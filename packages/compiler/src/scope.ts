@@ -36,7 +36,7 @@ import type {
 
 type Names = Map<string, LexicalDeclaration>;
 
-const PANIO_MODULE = /^panio(?:\/|$)/u;
+const PANIO_MODULE = /^@0xp\/panio(?:\/|$)/u;
 const cache = new WeakMap<Node, Names>();
 
 export function isPanioModule(specifier: string): boolean {

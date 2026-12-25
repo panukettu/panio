@@ -1,4 +1,4 @@
-import type { BusKind, NeoPixelOrder, PinDefinition } from "panio/hal";
+import type { BusKind, NeoPixelOrder, PinDefinition } from "@0xp/panio/hal";
 import type {
   ArrowFunction,
   BindingElement,
@@ -232,7 +232,7 @@ export interface Session {
 export interface Module {
   readonly path: string;
   readonly file: SourceFile;
-  /** Resolved file by module specifier; `panio/*` specifiers are absent. */
+  /** Resolved file by module specifier; `@0xp/panio/*` specifiers are absent. */
   readonly imports: ReadonlyMap<string, string>;
 }
 

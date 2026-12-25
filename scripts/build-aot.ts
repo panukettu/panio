@@ -55,7 +55,7 @@ async function cliAssets(stagingDir: string): Promise<readonly string[]> {
 /** `packages/hal-sim` extracts these for projects without `node_modules`. */
 async function simAssets(stagingDir: string): Promise<readonly string[]> {
   const root = path.join(stagingDir, "sim-pkgs");
-  const target = path.join(root, "node_modules/panio");
+  const target = path.join(root, "node_modules/@0xp/panio");
   await cp(path.join(ROOT, "package.json"), path.join(target, "package.json"));
   for (const name of SIM_PACKAGES) {
     const source = path.join("packages", name, "src");

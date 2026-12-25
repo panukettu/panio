@@ -35,21 +35,22 @@ const BUN_FFI: Pattern = {
 };
 
 const DEEP_INTERNAL: Pattern = {
-  regex: String.raw`^(panio/|#)(.+/)?(src|dist)(/|$)`,
+  regex: String.raw`^(@0xp/panio/|#)(.+/)?(src|dist)(/|$)`,
   message:
-    "import cross-package APIs only through panio/<pkg> or #<pkg> entries, never /src or /dist",
+    "import cross-package APIs only through @0xp/panio/<pkg> or #<pkg> entries, never /src or /dist",
 };
 
 const RELATIVE_ESCAPE: Pattern = {
   regex: String.raw`^\.\./\.\./(?:\.\./)*(?:packages/|runtime/|native/|desktop/|(?:${ALL_PACKAGES.join("|")})/)`,
-  message: "never traverse across packages via relative paths; use panio/<pkg> or #<pkg> entries",
+  message:
+    "never traverse across packages via relative paths; use @0xp/panio/<pkg> or #<pkg> entries",
 };
 
 const PUBLIC_ENTRIES: Partial<Record<PackageName, string>> = {
-  core: "panio$",
-  hal: "panio/hal(/|$)",
-  "hal-sim": "panio/hal-sim(/|$)",
-  std: "panio/std(/|$)",
+  core: "@0xp/panio$",
+  hal: "@0xp/panio/hal(/|$)",
+  "hal-sim": "@0xp/panio/hal-sim(/|$)",
+  std: "@0xp/panio/std(/|$)",
 };
 
 function entryRegex(pkg: PackageName): string {
@@ -431,7 +432,7 @@ export default defineConfig({
       files: ["packages/boards/**"],
       rules: allowOnly(
         ["hal"],
-        "packages/boards is pure board data: it may import only panio/hal",
+        "packages/boards is pure board data: it may import only @0xp/panio/hal",
         [RUNTIME_APIS],
       ),
     },
@@ -439,7 +440,7 @@ export default defineConfig({
       files: ["packages/std/**"],
       rules: allowOnly(
         ["hal"],
-        "packages/std is MCU/simulator-portable Panio TS: it may import only panio/hal",
+        "packages/std is MCU/simulator-portable Panio TS: it may import only @0xp/panio/hal",
         [RUNTIME_APIS],
       ),
     },
@@ -447,7 +448,7 @@ export default defineConfig({
       files: ["packages/compiler/**"],
       rules: allowOnly(
         ["hal", "boards"],
-        "packages/compiler is pure analysis/codegen: it may import only panio/hal and #boards",
+        "packages/compiler is pure analysis/codegen: it may import only @0xp/panio/hal and #boards",
         [CHILD_PROCESS, BUN_FFI],
       ),
     },
@@ -478,7 +479,7 @@ export default defineConfig({
       files: ["packages/cli/**"],
       rules: allowOnly(
         ["core"],
-        "packages/cli is a thin terminal shell: reach all functionality through panio only",
+        "packages/cli is a thin terminal shell: reach all functionality through @0xp/panio only",
         [CHILD_PROCESS, BUN_FFI],
       ),
     },
@@ -486,14 +487,14 @@ export default defineConfig({
       files: ["packages/hal-sim/**"],
       rules: allowOnly(
         ["hal", "boards"],
-        "packages/hal-sim implements panio/hal virtually: it may import only panio/hal and #boards",
+        "packages/hal-sim implements @0xp/panio/hal virtually: it may import only @0xp/panio/hal and #boards",
       ),
     },
     {
       files: ["desktop/**"],
       rules: allowOnly(
         ["core", "hal-sim"],
-        "desktop UI reaches Panio only through panio (and panio/hal-sim for simulation)",
+        "desktop UI reaches Panio only through @0xp/panio (and @0xp/panio/hal-sim for simulation)",
         [CHILD_PROCESS, BUN_FFI],
       ),
     },

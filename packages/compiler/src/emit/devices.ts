@@ -1,4 +1,4 @@
-import type { NeoPixelOrder } from "panio/hal";
+import type { NeoPixelOrder } from "@0xp/panio/hal";
 
 import { U8, cIdentifier } from "../ctypes.ts";
 import {

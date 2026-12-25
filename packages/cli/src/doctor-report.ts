@@ -1,4 +1,4 @@
-import type { BoardReadiness, CoreDoctorReport, PackageStatus } from "panio";
+import type { BoardReadiness, CoreDoctorReport, PackageStatus } from "@0xp/panio";
 
 import { formatTable } from "./text.ts";
 import type { Lines } from "./types.ts";

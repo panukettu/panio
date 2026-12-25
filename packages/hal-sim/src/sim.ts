@@ -1,4 +1,4 @@
-import { type BoardId, asU16 } from "panio/hal";
+import { type BoardId, asU16 } from "@0xp/panio/hal";
 
 import { getBoard, getPinById } from "#boards";
 

@@ -3,8 +3,8 @@ import { chmod, cp, mkdtemp, readdir, realpath, rm, stat } from "node:fs/promise
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { doctor } from "panio";
-import type { BoardInfo, ServerMessage, SimSnapshot } from "panio/hal-sim";
+import { doctor } from "@0xp/panio";
+import type { BoardInfo, ServerMessage, SimSnapshot } from "@0xp/panio/hal-sim";
 
 import { BOARD_IDS } from "#boards";
 
@@ -14,14 +14,14 @@ import { linkPanio } from "../link-panio.ts";
 const ROOT = path.join(import.meta.dir, "../..");
 const BUILT_FLASHER = path.join(ROOT, "native/flasher/target/release/panio-flasher");
 
-const SIM_CONFIG = `import { defineConfig } from "panio";
+const SIM_CONFIG = `import { defineConfig } from "@0xp/panio";
 
 export default defineConfig({ board: "pico" });
 `;
-const SIM_APP = `import { board } from "panio/board";
-import { Program, log, ms } from "panio/std/core";
-import { SSD1306 } from "panio/std/drivers/ssd1306";
-import { Led } from "panio/std/led";
+const SIM_APP = `import { board } from "@0xp/panio/board";
+import { Program, log, ms } from "@0xp/panio/std/core";
+import { SSD1306 } from "@0xp/panio/std/drivers/ssd1306";
+import { Led } from "@0xp/panio/std/led";
 
 const { GP4: sda, GP5: scl, LED } = board.pins;
 const program = new Program(board, {
@@ -254,9 +254,9 @@ describe("panio-sim", () => {
       expect.stringMatching(/^[0-9a-f]{12}$/),
     ]);
 
-    await Bun.write(main, `import "panio/std/missing";\n`);
+    await Bun.write(main, `import "@0xp/panio/std/missing";\n`);
     const failure = await until(({ type }) => type === "app_error");
-    expect(failure).toMatchObject({ message: expect.stringContaining("panio/std/missing") });
+    expect(failure).toMatchObject({ message: expect.stringContaining("@0xp/panio/std/missing") });
     expect(failure).not.toMatchObject({ message: expect.stringContaining("$bunfs") });
 
     child.kill("SIGINT");

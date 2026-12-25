@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "panio",
+      "name": "@0xp/panio",
       "dependencies": {
         "typescript": "^7.1.2",
       },

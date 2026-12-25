@@ -1,4 +1,4 @@
-import type { BusKind } from "panio/hal";
+import type { BusKind } from "@0xp/panio/hal";
 import {
   type BindingElement,
   type Expression,
@@ -53,7 +53,7 @@ export function propertyKey(name: Node): string | undefined {
 }
 
 function externalRef({ module, name }: PanioExport): Ref {
-  if (module === "panio/board") {
+  if (module === "@0xp/panio/board") {
     return { kind: "board" };
   }
   return { kind: "builtin", name };

@@ -6,7 +6,7 @@ import {
   type NeoPixelHal,
   type PwmHal,
   asU16,
-} from "panio/hal";
+} from "@0xp/panio/hal";
 
 import type { BoardManifest } from "#boards";
 

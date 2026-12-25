@@ -64,7 +64,7 @@ export type {
   SdkId,
   ToolchainId,
 } from "#boards";
-export type { BusKind, BusPinMapping, PinCapability, PinDefinition } from "panio/hal";
+export type { BusKind, BusPinMapping, PinCapability, PinDefinition } from "@0xp/panio/hal";
 export type {
   Diagnostic,
   DiagnosticCode,

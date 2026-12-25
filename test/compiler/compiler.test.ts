@@ -57,8 +57,8 @@ async function typecheck(board: BoardId, source: string): Promise<string[]> {
 
 describe("generateBoardDts", () => {
   const dualCoreApp = `
-    import { board } from "panio/board";
-    import { Led, Program } from "panio/std";
+    import { board } from "@0xp/panio/board";
+    import { Led, Program } from "@0xp/panio/std";
     const program = new Program(board, { devices: { led: new Led(board.pins.LED) } });
     program.spawn1(async () => program.devices.led.on());
   `;
@@ -75,8 +75,8 @@ describe("generateBoardDts", () => {
 
   test("types pins, aliases, buses and the board id", async () => {
     const source = `
-      import { board } from "panio/board";
-      import type { Pin } from "panio/hal";
+      import { board } from "@0xp/panio/board";
+      import type { Pin } from "@0xp/panio/hal";
       const analog: Pin<number, "adc"> = board.pins.GP26;
       const digital: Pin<number, "adc"> = board.pins.GP15;
       const led: Pin<25, "gpio"> = board.pins.LED;
@@ -97,9 +97,9 @@ describe("generateBoardDts", () => {
 
 type Files = Readonly<Record<string, string>>;
 
-const PRELUDE = `import { board } from "panio/board";
-import { BME280, Button, Channel, Led, NeoPixel, Program, SSD1306, ST7789, err, isErr, isOk, log, ms, ok, rgb565, sec, sleep, type Result } from "panio/std";
-import { asI16, asU8, type f32, type i32, type u8, type u16, type u32 } from "panio/hal";
+const PRELUDE = `import { board } from "@0xp/panio/board";
+import { BME280, Button, Channel, Led, NeoPixel, Program, SSD1306, ST7789, err, isErr, isOk, log, ms, ok, rgb565, sec, sleep, type Result } from "@0xp/panio/std";
+import { asI16, asU8, type f32, type i32, type u8, type u16, type u32 } from "@0xp/panio/hal";
 `;
 
 async function compile(board: BoardId, files: Files): Promise<CompileResult> {
@@ -453,11 +453,11 @@ describe("generated C11", () => {
     await execute("peripherals", "pico", { "main.ts": app });
   });
 
-  /** Runs a module on Bun with panio/std, in virtual time. */
+  /** Runs a module on Bun with @0xp/panio/std, in virtual time. */
   async function runInBun(path: string): Promise<string> {
     const simulator = new MockHal();
     const board = createBoard(simulator.hal, 2);
-    await mock.module("panio/board", () => ({ board }));
+    await mock.module("@0xp/panio/board", () => ({ board }));
     await import(path);
     await simulator.advance(300);
     const pressed = simulator.drive(board.pins.GP15, false);

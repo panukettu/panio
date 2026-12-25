@@ -1,13 +1,13 @@
 import { describe, expect, test } from "bun:test";
 
-import type { Hal, Pin } from "panio/hal";
-import { Program, type Result, err, hz, log, ms, ok, sleep, timeout } from "panio/std/core";
-import { BME280 } from "panio/std/drivers/bme280";
-import { SSD1306 } from "panio/std/drivers/ssd1306";
-import { ST7789 } from "panio/std/drivers/st7789";
-import { Canvas, type PixelFormat, rgb565 } from "panio/std/gfx";
-import { Button, type ButtonOptions } from "panio/std/input";
-import { Led, NeoPixel } from "panio/std/led";
+import type { Hal, Pin } from "@0xp/panio/hal";
+import { Program, type Result, err, hz, log, ms, ok, sleep, timeout } from "@0xp/panio/std/core";
+import { BME280 } from "@0xp/panio/std/drivers/bme280";
+import { SSD1306 } from "@0xp/panio/std/drivers/ssd1306";
+import { ST7789 } from "@0xp/panio/std/drivers/st7789";
+import { Canvas, type PixelFormat, rgb565 } from "@0xp/panio/std/gfx";
+import { Button, type ButtonOptions } from "@0xp/panio/std/input";
+import { Led, NeoPixel } from "@0xp/panio/std/led";
 
 import { MockHal, createBoard } from "./mock-hal.ts";
 

@@ -10,7 +10,7 @@
 
 # Architecture & Package Boundaries
 
-Strict unidirectional dependency graph enforced by `oxlint.config.mts`. Never weaken `no-restricted-imports` or bypass package entries with relative paths or `panio/<pkg>/src/...` deep imports.
+Strict unidirectional dependency graph enforced by `oxlint.config.mts`. Never weaken `no-restricted-imports` or bypass package entries with relative paths or `@0xp/panio/<pkg>/src/...` deep imports.
 
 | Package                   | Owns                                                                          | Allowed Package Deps                              | Forbidden                                                     |
 | ------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------- |
@@ -26,7 +26,7 @@ Strict unidirectional dependency graph enforced by `oxlint.config.mts`. Never we
 | `desktop/` _(v1)_         | Electrobun 2 desktop UI                                                       | `core`, `hal-sim`                                 | `node:child_process`, `bun:ffi`, compiler/builder/flasher/cli |
 
 - **Native layers**: `runtime/` is pure C11 (`-std=c11 -Os`, zero C++, zero Arduino Core). `native/flasher/` is Rust. **Zero Python anywhere.**
-- **Public boundaries**: Everything is one npm package, `panio`; the root `package.json` is the only manifest. Cross-package imports must target its `exports` (`panio` = `packages/core`, `panio/hal`, `panio/std`, `panio/hal-sim`) or its internal `imports` (`#boards`, `#builder`, `#cli`, `#compiler`, `#flasher`). Never import `panio/<pkg>/src/...` or traverse `../../<other-pkg>/...`.
+- **Public boundaries**: Everything is one npm package, `@0xp/panio`; the root `package.json` is the only manifest. Cross-package imports must target its `exports` (`@0xp/panio` = `packages/core`, `@0xp/panio/hal`, `@0xp/panio/std`, `@0xp/panio/hal-sim`) or its internal `imports` (`#boards`, `#builder`, `#cli`, `#compiler`, `#flasher`). Never import `@0xp/panio/<pkg>/src/...` or traverse `../../<other-pkg>/...`.
 
 # Code Style, Rules and Tests
 

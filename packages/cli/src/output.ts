@@ -1,4 +1,4 @@
-import type { EventSink } from "panio";
+import type { EventSink } from "@0xp/panio";
 
 import { formatError, formatEvent } from "./events.ts";
 import type { CliRuntime, EventView, Lines, Output, TextWriter } from "./types.ts";
