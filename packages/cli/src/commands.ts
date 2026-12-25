@@ -1,0 +1,113 @@
+import {
+  BOARD_IDS,
+  ConfigError,
+  type CoreDoctorReport,
+  build,
+  check,
+  describeBoard,
+  dev,
+  doctor,
+  flash,
+  initProject,
+  listProjectBoards,
+  monitor,
+} from "@panio/core";
+
+import { formatBoard, formatBoardList } from "./boards.ts";
+import type { CommandContext, CommandHandler, CommandName, Outcome } from "./types.ts";
+
+export const EXIT_OK = 0;
+export const EXIT_FAILURE = 1;
+export const EXIT_USAGE = 2;
+export const EXIT_INTERRUPTED = 130;
+
+function exitCode({ ok }: Outcome): number {
+  return ok ? EXIT_OK : EXIT_FAILURE;
+}
+
+function printBoards({ options: { board }, output }: CommandContext): number {
+  if (board === undefined) {
+    const boards = listProjectBoards();
+    output.print(boards, () => formatBoardList(boards));
+  } else {
+    const manifest = describeBoard(board);
+    output.print([manifest], () => formatBoard(manifest));
+  }
+  return EXIT_OK;
+}
+
+async function runMonitor({ options, onEvent }: CommandContext): Promise<number> {
+  const { done } = await monitor(options, onEvent);
+  const result = await done;
+  return options.signal?.aborted === true ? EXIT_OK : exitCode(result);
+}
+
+/** Without a project, reports every board; installing for all of them has to be asked for. */
+async function inspect({ options, onEvent }: CommandContext): Promise<CoreDoctorReport> {
+  const { board, install } = options;
+  const boards = board === undefined ? {} : { boards: [board] };
+  try {
+    return await doctor({ ...options, ...boards }, onEvent);
+  } catch (error) {
+    const isOutside = error instanceof ConfigError && error.code === "CONFIG_NOT_FOUND";
+    if (install || !isOutside) {
+      throw error;
+    }
+    return doctor({ ...options, boards: BOARD_IDS }, onEvent);
+  }
+}
+
+async function runDoctor(context: CommandContext): Promise<number> {
+  try {
+    return exitCode(await inspect(context));
+  } catch (error) {
+    if (error instanceof ConfigError || !(error instanceof Error)) {
+      throw error;
+    }
+    context.onEvent({ type: "error", code: "TOOLCHAIN_FAILED", message: error.message });
+    return EXIT_FAILURE;
+  }
+}
+
+const HANDLERS: Readonly<Record<CommandName, CommandHandler>> = {
+  init: async ({ options, onEvent }) => {
+    await initProject(options, onEvent);
+    return EXIT_OK;
+  },
+  boards: async (context) => printBoards(context),
+  check: async ({ options, onEvent }) => exitCode(await check(options, onEvent)),
+  build: async ({ options, onEvent }) => exitCode(await build(options, onEvent)),
+  flash: async ({ options, onEvent }) => exitCode(await flash(options, onEvent)),
+  monitor: runMonitor,
+  dev: async ({ options, onEvent }) => {
+    const { done } = await dev(options, onEvent);
+    await done;
+    return EXIT_OK;
+  },
+  doctor: runDoctor,
+};
+
+/** These release the port before they end. */
+const STOPPABLE: readonly CommandName[] = ["monitor", "dev"];
+
+/** Abandons `running` when the signal comes first. */
+async function interruptible(running: Promise<number>, signal: AbortSignal): Promise<number> {
+  const settled = new AbortController();
+  const interruption = new Promise<number>((resolve) => {
+    const options = { once: true, signal: settled.signal };
+    signal.addEventListener("abort", () => resolve(EXIT_INTERRUPTED), options);
+  });
+  try {
+    return await Promise.race([running, interruption]);
+  } finally {
+    settled.abort();
+  }
+}
+
+export async function runCommand(command: CommandName, context: CommandContext): Promise<number> {
+  const { signal } = context.options;
+  if (signal === undefined || STOPPABLE.includes(command)) {
+    return HANDLERS[command](context);
+  }
+  return signal.aborted ? EXIT_INTERRUPTED : interruptible(HANDLERS[command](context), signal);
+}
