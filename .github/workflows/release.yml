@@ -1,0 +1,93 @@
+name: release
+
+# A tag `v<version>` publishes to npm. A manual run only builds the tarballs.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  flasher:
+    strategy:
+      matrix:
+        include:
+          - { target: darwin-arm64, runner: macos-15, triple: aarch64-apple-darwin }
+          - { target: darwin-x64, runner: macos-15-intel, triple: x86_64-apple-darwin }
+          - { target: linux-arm64, runner: ubuntu-22.04-arm, triple: aarch64-unknown-linux-gnu }
+          - { target: linux-x64, runner: ubuntu-22.04, triple: x86_64-unknown-linux-gnu }
+          - { target: win32-x64, runner: windows-2022, triple: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: native/flasher
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.triple }}
+      - run: cargo test --locked --release --target ${{ matrix.triple }}
+      - run: cargo build --locked --release --target ${{ matrix.triple }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flasher-${{ matrix.target }}
+          path: native/flasher/target/${{ matrix.triple }}/release/panio-flasher${{ matrix.target == 'win32-x64' && '.exe' || '' }}
+          if-no-files-found: error
+
+  pack:
+    needs: flasher
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag is the version
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(jq -r .version package.json)"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - run: bun install --frozen-lockfile
+      - run: bun run lint && bun run fmt:check && bun run typecheck
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: flasher-*
+          path: dist/flasher
+      - run: bash scripts/pack-npm.sh dist/flasher "git+$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm
+          path: dist/npm/*.tgz
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push'
+    needs: pack
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm
+      # `panio` depends on the flashers, so it goes last.
+      - run: |
+          for tarball in ./0xp-panio-flasher-*.tgz ./panio-[0-9]*.tgz; do
+            id=$(tar xzOf "$tarball" package/package.json | jq -r '"\(.name)@\(.version)"')
+            if npm view "$id" version >/dev/null 2>&1; then
+              echo "$id is already published"
+            else
+              npm publish "$tarball" --access public
+            fi
+          done
