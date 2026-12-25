@@ -54,29 +54,58 @@ export default defineConfig({
 });
 ```
 
-### Example User App (`src/main.ts` — No `loop()`)
+### Example User App (`src/main.ts` — Declarative `Program`, No `loop()`)
 ```ts
 import { board } from "@panio/board";
-import { on, spawn, sleep, every, log } from "@panio/std/core";
+import { Program, log, ms, sleep } from "@panio/std/core";
+import { SSD1306 } from "@panio/std/drivers/ssd1306";
 import { Button } from "@panio/std/input";
 import { Led } from "@panio/std/led";
 
-const led = new Led(board.pins.LED);
-const btn = new Button(board.pins.GP15, { pull: "up", debounceMs: 25 });
+const program = new Program(board, {
+  state: {
+    ledOn: false,
+    blinking: true,
+  },
+  devices: {
+    oled: new SSD1306(board.i2c0, {
+      sda: board.pins.GP4,
+      scl: board.pins.GP5,
+      width: 128,
+      height: 64,
+    }),
+    btn: new Button(board.pins.GP15, { pull: "up", debounceMs: 25 }),
+    led: new Led(board.pins.LED),
+  },
+});
 
-spawn(async () => {
-  for await (const _ of every(500)) {
-    led.toggle();
+program.on(program.devices.btn.press, () => {
+  program.state.blinking = !program.state.blinking;
+  log("toggled");
+});
+
+program.every(ms(500), () => {
+  if (program.state.blinking) {
+    program.state.ledOn = !program.state.ledOn;
   }
 });
 
-on(btn.press, async () => {
-  log("pressed");
-  led.set(true);
-  await sleep(100);
-  led.set(false);
+program.watch("ledOn", (ledOn) => {
+  if (ledOn) program.devices.led.on();
+  else program.devices.led.off();
+});
+
+program.spawn(async () => {
+  const { oled } = program.devices;
+  await oled.init();
+  oled.canvas.clear();
+  oled.canvas.text(8, 28, "Hello world!");
+  await oled.flush();
+  await sleep(ms(100));
 });
 ```
+
+*(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `program.spawn1(async () => { ... })` is also available and type-gated by `.panio/board.d.ts`.)*
 
 ### VS Code Integration (v0)
 - Standard TypeScript LSP handles autocomplete, pin capability type errors, hover docs, and go-to-definition via `tsconfig.json` + `.panio/board.d.ts`.
@@ -103,10 +132,11 @@ on(btn.press, async () => {
 
 **Included in v0**
 - Typechecking & subset enforcement with source-mapped error diagnostics.
-- Sized primitives (`u8`..`i32`, `f32`, `bool`), structs, discriminated unions, `Result<T, E>`, `Bytes<N>`, `FixedArray<T, N>`, `FixedString<N>`, flash-resident string literals.
+- Declarative `new Program(board, { state, devices })` lowering: flat `panio_state_t` + 1-bit dirty flags for `program.watch(...)`, static device table, compile-time pin collision & cross-core peripheral ownership checks.
+- Sized primitives (`u8`..`i32`, `f32`, `bool`), zero-cost duration helpers (`ms`, `sec`, `hz`), structs, discriminated unions, `Result<T, E>`, `Bytes<N>`, `FixedArray<T, N>`, `FixedString<N>`, `Channel<T, N>`, flash-resident string literals.
 - Static module bundling across `src/`, `@panio/std`, and `@panio/hal`.
 - `async function` / `await` lowering to flat C11 `switch (state)` frames.
-- Top-level `spawn(...)`, `on(event, ...)`, `every(ms)`, `sleep(ms)`.
+- `program.spawn(...)`, `program.spawn1(...)` (dual-core boards with automatic `_Atomic` state promotion), `program.on(event, ...)`, `program.watch(key, ...)`, `program.every(duration, ...)`, `sleep(duration)`.
 - Compile-time static SRAM budget check against target board limit.
 
 **Deferred Past v0**
@@ -130,10 +160,10 @@ on(btn.press, async () => {
 - `neopixel`: raw RGB/RGBW buffer write (PIO on RP2, RMT on ESP32, cycle-timed C/asm on AVR)
 
 ### Portable Stdlib (`@panio/std`, Pure Panio TS)
-- `core`: `spawn`, `on`, `sleep`, `every`, `timeout`, `log`, `Result`
-- `input`: `Button` (debounced `press`, `release`, `longPress`)
+- `core`: `Program`, `Channel<T, N>`, `ms`, `sec`, `hz`, `sleep`, `timeout`, `log`, `Result`
+- `input`: `Button` (debounced `press`, `release`, `change`, `longPress`)
 - `led`: `Led` (on/off/toggle/PWM brightness), `NeoPixel<N>` (RGB/HSV helpers)
-- `gfx`: `Canvas<W, H, Format>` (`mono1`, `rgb565`) — `clear`, `pixel`, `line`, `rect`, `fillRect`, `circle`, `blit`, built-in 5×7 bitmap font
+- `gfx`: `Canvas<W, H, Format>` (`mono1`, `rgb565`) — `clear`, `pixel`, `line`, `rect`, `fillRect`, `circle`, `text`, `blit`, built-in 5×7 bitmap font
 - `drivers`:
   - `SSD1306` (I2C monochrome OLED over `gfx` `mono1` canvas)
   - `ST7789` (SPI color TFT over `gfx` `rgb565` canvas)

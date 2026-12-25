@@ -1,0 +1,11 @@
+node_modules/
+dist/
+build/
+.panio/
+.agents/temp*
+native/flasher/target/
+*.uf2
+*.elf
+*.hex
+*.bin
+.DS_Store
