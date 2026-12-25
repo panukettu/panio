@@ -1,0 +1,442 @@
+#include "mock_hal.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#define AVR_SRAM_BUDGET 512
+
+static panio_rt_t rt;
+static int failures;
+static char trace[256];
+static size_t trace_len;
+
+#define CHECK(cond)                                                \
+  do {                                                             \
+    if (!(cond)) {                                                 \
+      printf("FAIL %s:%d: %s\n", __func__, __LINE__, #cond);       \
+      failures++;                                                  \
+    }                                                              \
+  } while (0)
+
+#define CHECK_TRACE(expected)                                                              \
+  do {                                                                                     \
+    if (strcmp(trace, (expected)) != 0) {                                                  \
+      printf("FAIL %s:%d: trace \"%s\" != \"%s\"\n", __func__, __LINE__, trace, expected); \
+      failures++;                                                                          \
+    }                                                                                      \
+  } while (0)
+
+static void tracef(const char *format, ...) {
+  va_list args;
+  va_start(args, format);
+  int written = vsnprintf(&trace[trace_len], sizeof trace - trace_len, format, args);
+  va_end(args);
+  trace_len += (size_t)written;
+  CHECK(trace_len < sizeof trace);
+}
+
+static void boot(uint32_t now_ms) {
+  mock_reset(now_ms);
+  trace_len = 0;
+  trace[0] = '\0';
+  panio_hal_init();
+  panio_rt_init(&rt);
+}
+
+static void trace_time(void *tag) {
+  tracef("%s@%lu ", (const char *)tag, (unsigned long)panio_hal_now_ms());
+}
+
+/* ---- async tasks ---- */
+
+typedef struct {
+  uint8_t state;
+  char tag;
+  uint8_t remaining;
+  uint32_t delay_ms;
+} blink_frame_t;
+
+static panio_poll_t blink_poll(void *frame, const panio_ctx_t *ctx) {
+  blink_frame_t *f = frame;
+  switch (f->state) {
+    case 0:
+      while (f->remaining > 0) {
+        f->remaining--;
+        tracef("%c@%lu ", f->tag, (unsigned long)panio_hal_now_ms());
+        panio_rt_sleep_ms(ctx->rt, ctx->task_id, f->delay_ms);
+        f->state = 1;
+        return PANIO_POLL_PENDING;
+        case 1:;
+      }
+  }
+  tracef("%c:done ", f->tag);
+  return PANIO_POLL_READY;
+}
+
+static void test_concurrent_tasks(void) {
+  boot(0);
+  blink_frame_t a = {.tag = 'a', .remaining = 3, .delay_ms = 10};
+  blink_frame_t b = {.tag = 'b', .remaining = 2, .delay_ms = 25};
+  panio_rt_spawn(&rt, blink_poll, &a);
+  panio_rt_spawn(&rt, blink_poll, &b);
+  mock_run_for(&rt, 100);
+  CHECK_TRACE("a@0 b@0 a@10 a@20 b@25 a:done b:done ");
+  uint32_t deadline;
+  CHECK(!panio_rt_next_deadline_ms(&rt, &deadline));
+}
+
+static void test_task_slots_are_reused(void) {
+  boot(0);
+  blink_frame_t frames[PANIO_MAX_TASKS] = {0};
+  for (uint8_t i = 0; i < PANIO_MAX_TASKS; i++) {
+    frames[i].tag = '.';
+    CHECK(panio_rt_spawn(&rt, blink_poll, &frames[i]) == i);
+  }
+  CHECK(panio_rt_spawn(&rt, blink_poll, &frames[0]) == PANIO_TASK_NONE);
+  while (panio_rt_step(&rt)) {
+  }
+  CHECK(panio_rt_spawn(&rt, blink_poll, &frames[0]) == 0);
+}
+
+static panio_poll_t spin_poll(void *frame, const panio_ctx_t *ctx) {
+  (void)frame;
+  panio_rt_wake_task(ctx->rt, ctx->task_id);
+  return PANIO_POLL_PENDING;
+}
+
+static void test_spinning_task_does_not_starve_timers(void) {
+  boot(0);
+  panio_rt_spawn(&rt, spin_poll, NULL);
+  panio_rt_every(&rt, 10, trace_time, "t");
+  for (uint8_t i = 0; i < 3; i++) {
+    CHECK(panio_rt_step(&rt));
+    mock_busy_ms(5);
+  }
+  CHECK_TRACE("t@10 ");
+}
+
+/* ---- every ---- */
+
+static void slow_tick(void *user_ctx) {
+  trace_time(user_ctx);
+  mock_busy_ms(3);
+}
+
+static void count_tick(void *user_ctx) { ++*(uint32_t *)user_ctx; }
+
+static void test_every_fires_without_drift(void) {
+  boot(0);
+  uint32_t ticks = 0;
+  panio_rt_every(&rt, 10, slow_tick, "t");
+  panio_rt_every(&rt, 1, count_tick, &ticks);
+  mock_run_for(&rt, 45);
+  CHECK_TRACE("t@10 t@20 t@30 t@40 ");
+  CHECK(ticks == 45);
+}
+
+static void test_clock_wraparound(void) {
+  boot(UINT32_MAX - 14);
+  blink_frame_t a = {.tag = 'a', .remaining = 2, .delay_ms = 20};
+  panio_rt_every(&rt, 10, trace_time, "t");
+  panio_rt_spawn(&rt, blink_poll, &a);
+  uint32_t deadline = 0;
+  panio_rt_step(&rt);
+  CHECK(panio_rt_next_deadline_ms(&rt, &deadline) && deadline == UINT32_MAX - 4);
+  mock_run_for(&rt, 45);
+  CHECK_TRACE("a@4294967281 t@4294967291 t@5 a@5 t@15 t@25 a:done ");
+}
+
+/* ---- on ---- */
+
+static void trace_edge(const panio_isr_event_t *event, void *tag) {
+  tracef("%s:%u=%u@%u ", (const char *)tag, event->id, event->arg0, event->arg1);
+}
+
+static void test_gpio_edge_reaches_listener(void) {
+  boot(0);
+  panio_hal_gpio_configure(15, PANIO_GPIO_INPUT, PANIO_GPIO_PULL_UP);
+  panio_hal_gpio_watch_edge(15, PANIO_GPIO_EDGE_BOTH);
+  panio_hal_gpio_watch_edge(16, PANIO_GPIO_EDGE_RISE);
+  panio_rt_on_event(&rt, PANIO_EVENT_GPIO_EDGE, 15, trace_edge, "btn");
+  mock_gpio_edge_at(7, 15, false);
+  mock_gpio_edge_at(8, 16, true);
+  mock_gpio_edge_at(30, 15, true);
+  mock_run_for(&rt, 50);
+  CHECK_TRACE("btn:15=0@7 btn:15=1@30 ");
+}
+
+static void test_edge_racing_with_sleep_is_not_lost(void) {
+  boot(0);
+  panio_hal_gpio_watch_edge(15, PANIO_GPIO_EDGE_BOTH);
+  panio_rt_on_event(&rt, PANIO_EVENT_GPIO_EDGE, 15, trace_edge, "btn");
+  mock_gpio_edge_before_sleep(15, true);
+  mock_run_for(&rt, 50);
+  CHECK_TRACE("btn:15=1@0 ");
+}
+
+/* ---- watch: state writes lowered to compare-and-set + dirty bit ---- */
+
+enum { STATE_LED_ON, STATE_LEVEL };
+
+static struct {
+  bool led_on;
+  uint8_t level;
+} state;
+
+static void set_led_on(bool value) {
+  if (state.led_on == value) return;
+  state.led_on = value;
+  panio_rt_mark_dirty(&rt, STATE_LED_ON);
+}
+
+static void set_level(uint8_t value) {
+  if (state.level == value) return;
+  state.level = value;
+  panio_rt_mark_dirty(&rt, STATE_LEVEL);
+}
+
+static void on_led(void *user_ctx) {
+  (void)user_ctx;
+  tracef("led=%d ", state.led_on);
+  panio_hal_gpio_write(25, state.led_on);
+}
+
+static void on_level(void *user_ctx) {
+  (void)user_ctx;
+  tracef("level=%u ", state.level);
+}
+
+static void advance_state(void *user_ctx) {
+  uint8_t *tick = user_ctx;
+  ++*tick;
+  trace_time("t");
+  set_led_on(*tick >= 2);
+  set_level(*tick / 3);
+}
+
+static void test_watch_fires_only_on_change(void) {
+  boot(0);
+  memset(&state, 0, sizeof state);
+  uint8_t tick = 0;
+  panio_rt_watch(&rt, STATE_LED_ON, on_led, NULL);
+  panio_rt_watch(&rt, STATE_LEVEL, on_level, NULL);
+  panio_rt_every(&rt, 10, advance_state, &tick);
+  mock_run_for(&rt, 40);
+  CHECK_TRACE("t@10 t@20 led=1 t@30 level=1 t@40 ");
+  CHECK(mock.levels[25]);
+}
+
+/* ---- HAL completions ---- */
+
+typedef struct {
+  uint8_t state;
+  uint8_t reg;
+  uint8_t value;
+  panio_err_t err;
+  uint16_t sample;
+} sensor_frame_t;
+
+static panio_poll_t sensor_poll(void *frame, const panio_ctx_t *ctx) {
+  sensor_frame_t *f = frame;
+  switch (f->state) {
+    case 0:
+      f->reg = 0xD0;
+      f->state = 1;
+      panio_hal_i2c_write_read_async(0, 0x76, &f->reg, 1, &f->value, 1, ctx->task_id, &f->err);
+      return PANIO_POLL_PENDING;
+    case 1:
+      tracef("i2c=%d/%x@%lu ", (int)f->err, f->value, (unsigned long)panio_hal_now_ms());
+      f->state = 2;
+      panio_hal_adc_read_async(26, ctx->task_id, &f->sample);
+      return PANIO_POLL_PENDING;
+    default:
+      tracef("adc=%u@%lu ", f->sample, (unsigned long)panio_hal_now_ms());
+      panio_hal_uart_log("done");
+      return PANIO_POLL_READY;
+  }
+}
+
+static void test_async_hal_completion_wakes_task(void) {
+  boot(0);
+  mock.i2c_reply[0] = 0x60;
+  mock.i2c_result = PANIO_ERR_NACK;
+  mock.adc[26] = 1234;
+  sensor_frame_t sensor = {0};
+  panio_rt_spawn(&rt, sensor_poll, &sensor);
+  mock_run_for(&rt, 10);
+  CHECK_TRACE("i2c=1/60@1 adc=1234@2 ");
+  CHECK(mock.i2c_addr == 0x76 && mock.i2c_tx.len == 1 && mock.i2c_tx.bytes[0] == 0xD0);
+  CHECK(mock.log.len == 4 && memcmp(mock.log.bytes, "done", 4) == 0);
+}
+
+static void test_edge_storm_does_not_drop_task_wakes(void) {
+  boot(0);
+  panio_hal_gpio_watch_edge(15, PANIO_GPIO_EDGE_BOTH);
+  sensor_frame_t sensor = {0};
+  panio_rt_spawn(&rt, sensor_poll, &sensor);
+  panio_rt_step(&rt);
+  for (uint16_t i = 0; i < PANIO_ISR_RING_CAP * 2; i++) mock_gpio_edge(15, i % 2 == 0);
+  mock_busy_ms(1);
+  mock_run_for(&rt, 10);
+  CHECK(sensor.state == 2);
+  CHECK(mock.log.len == 4);
+}
+
+/* ---- Channel<u16, 3> ---- */
+
+PANIO_CHANNEL_DECL(samples, uint16_t, 3);
+
+typedef struct {
+  uint16_t next;
+  uint16_t count;
+  samples_t *channel;
+} pipe_frame_t;
+
+static panio_poll_t producer_poll(void *frame, const panio_ctx_t *ctx) {
+  pipe_frame_t *f = frame;
+  while (f->next < f->count) {
+    if (!samples_try_send(f->channel, ctx, f->next)) return PANIO_POLL_PENDING;
+    f->next++;
+  }
+  return PANIO_POLL_READY;
+}
+
+static panio_poll_t slow_consumer_poll(void *frame, const panio_ctx_t *ctx) {
+  pipe_frame_t *f = frame;
+  uint16_t value;
+  if (!samples_try_recv(f->channel, ctx, &value)) return PANIO_POLL_PENDING;
+  tracef("%u@%lu ", value, (unsigned long)panio_hal_now_ms());
+  panio_rt_sleep_ms(ctx->rt, ctx->task_id, 5);
+  return PANIO_POLL_PENDING;
+}
+
+static void test_channel_blocks_and_wakes_both_ends(void) {
+  boot(0);
+  static samples_t channel;
+  pipe_frame_t producer = {.channel = &channel, .count = 6};
+  pipe_frame_t consumer = {.channel = &channel};
+  panio_rt_spawn(&rt, slow_consumer_poll, &consumer);
+  panio_rt_spawn(&rt, producer_poll, &producer);
+  mock_run_for(&rt, 4);
+  CHECK(producer.next == 4);
+  mock_run_for(&rt, 40);
+  CHECK_TRACE("0@0 1@5 2@10 3@15 4@20 5@25 ");
+  CHECK(samples_try_send(&channel, NULL, 6));
+  mock_run_for(&rt, 1);
+  CHECK(strstr(trace, "6@44 ") != NULL);
+}
+
+/* ---- dual-core ---- */
+
+#if PANIO_CORES > 1
+#define STREAM_LEN 50000
+
+/* Capacity 1: every item needs a wake from the other core, so a single lost one hangs the stream. */
+PANIO_CHANNEL_DECL(handoff, uint16_t, 1);
+
+static panio_rt_t rt1;
+static handoff_t stream;
+static uint16_t stream_sent;
+static uint16_t stream_received;
+
+static void test_dirty_bit_crosses_cores(void) {
+  boot(0);
+  mock_core = 1;
+  panio_rt_init(&rt1);
+  panio_rt_watch(&rt1, STATE_LEVEL, trace_time, "core1");
+  panio_hal_gpio_watch_edge(3, PANIO_GPIO_EDGE_RISE);
+  panio_rt_on_event(&rt1, PANIO_EVENT_GPIO_EDGE, 3, trace_edge, "core1");
+  mock_gpio_edge(3, true);
+  mock_core = 0;
+  mock_notified[1] = 0;
+  panio_rt_mark_dirty(&rt1, STATE_LEVEL);
+  CHECK(mock_notified[1] == 1);
+  CHECK(!panio_rt_step(&rt));
+  mock_core = 1;
+  CHECK(panio_rt_step(&rt1));
+  panio_rt_mark_dirty(&rt1, STATE_LED_ON);
+  CHECK(mock_notified[1] == 1);
+  mock_core = 0;
+  CHECK_TRACE("core1:3=1@0 core1@0 ");
+}
+
+static panio_poll_t stream_send_poll(void *frame, const panio_ctx_t *ctx) {
+  (void)frame;
+  while (stream_sent < STREAM_LEN) {
+    if (!handoff_try_send(&stream, ctx, stream_sent)) return PANIO_POLL_PENDING;
+    stream_sent++;
+  }
+  return PANIO_POLL_READY;
+}
+
+static panio_poll_t stream_recv_poll(void *frame, const panio_ctx_t *ctx) {
+  bool *in_order = frame;
+  uint16_t value;
+  while (stream_received < STREAM_LEN) {
+    if (!handoff_try_recv(&stream, ctx, &value)) return PANIO_POLL_PENDING;
+    *in_order = *in_order && value == stream_received;
+    stream_received++;
+  }
+  return PANIO_POLL_READY;
+}
+
+static bool stream_in_order = true;
+
+static void core1_entry(void) {
+  panio_rt_init(&rt1);
+  panio_rt_spawn(&rt1, stream_recv_poll, &stream_in_order);
+  while (stream_received < STREAM_LEN) panio_rt_step(&rt1);
+}
+
+static void test_channel_streams_across_cores(void) {
+  boot(0);
+  panio_hal_core1_launch(core1_entry);
+  panio_rt_spawn(&rt, stream_send_poll, NULL);
+  while (stream_sent < STREAM_LEN) panio_rt_step(&rt);
+  mock_core1_join();
+  CHECK(stream_in_order);
+}
+#endif
+
+/* AVR has 2-byte pointers and no padding, so shrinking the pointers gives an upper bound there. */
+static size_t avr_size_bound(void) {
+  size_t handlers = PANIO_MAX_TASKS + PANIO_MAX_WATCHERS + PANIO_MAX_EVENTS + PANIO_MAX_TIMERS;
+  return sizeof(panio_rt_t) - handlers * 2 * (sizeof(void *) - 2);
+}
+
+static void test_fits_avr_sram(void) {
+  printf("sizeof(panio_rt_t)=%u avr<=%u\n", (unsigned)sizeof(panio_rt_t),
+         (unsigned)avr_size_bound());
+#ifdef PANIO_AVR_SIZED
+  CHECK(avr_size_bound() < AVR_SRAM_BUDGET);
+#endif
+}
+
+#define RUN(test)                                    \
+  do {                                               \
+    int before = failures;                           \
+    test_##test();                                   \
+    if (failures == before) printf("ok %s\n", #test); \
+  } while (0)
+
+int main(void) {
+  RUN(concurrent_tasks);
+  RUN(task_slots_are_reused);
+  RUN(spinning_task_does_not_starve_timers);
+  RUN(every_fires_without_drift);
+  RUN(clock_wraparound);
+  RUN(gpio_edge_reaches_listener);
+  RUN(edge_racing_with_sleep_is_not_lost);
+  RUN(watch_fires_only_on_change);
+  RUN(async_hal_completion_wakes_task);
+  RUN(edge_storm_does_not_drop_task_wakes);
+  RUN(channel_blocks_and_wakes_both_ends);
+#if PANIO_CORES > 1
+  RUN(dirty_bit_crosses_cores);
+  RUN(channel_streams_across_cores);
+#endif
+  RUN(fits_avr_sram);
+  printf("%s cores=%d\n", failures == 0 ? "PASS" : "FAILED", PANIO_CORES);
+  return failures == 0 ? 0 : 1;
+}
