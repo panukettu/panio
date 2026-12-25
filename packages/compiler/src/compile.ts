@@ -1,0 +1,106 @@
+import type { Program } from "typescript/async";
+
+import { checkPins } from "./analysis/pins.ts";
+import { buildModel } from "./analysis/program.ts";
+import { checkSubset } from "./analysis/subset.ts";
+import { analyzeUsage } from "./analysis/usage.ts";
+import { generate } from "./generate.ts";
+import { reportMemory } from "./memory.ts";
+import { loadProject } from "./project.ts";
+import { type DiagnosticLog, createLog, fromTypeScript, hasErrors } from "./reporter.ts";
+import { withSession } from "./session.ts";
+import type {
+  Analysis,
+  CheckResult,
+  CompileOutput,
+  CompileResult,
+  Diagnostic,
+  GeneratedProgram,
+  MemoryReport,
+  ProgramModel,
+  Project,
+  ProjectOptions,
+} from "./types.ts";
+
+interface Build {
+  readonly memory: MemoryReport;
+  readonly output: CompileOutput;
+}
+
+async function logTypeErrors(
+  program: Program,
+  { root, modules }: Project,
+  log: DiagnosticLog,
+): Promise<void> {
+  const files = [...modules.keys()];
+  const groups = await Promise.all([
+    program.getProgramDiagnostics(),
+    program.getGlobalDiagnostics(),
+    program.getSyntacticDiagnostics(files),
+    program.getSemanticDiagnostics(files),
+  ]);
+  for (const diagnostic of groups.flat()) {
+    log.add(fromTypeScript(root, diagnostic));
+  }
+}
+
+function kilobytes(bytes: number): string {
+  return bytes < 10_000 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function byPosition(a: Diagnostic, b: Diagnostic): number {
+  return a.file.localeCompare(b.file) || a.line - b.line || a.col - b.col;
+}
+
+function measure(
+  { project, reporter }: Analysis,
+  model: ProgramModel,
+  { source, header, statics }: GeneratedProgram,
+): Build {
+  const memory = reportMemory(project.board, statics);
+  if (!memory.fits) {
+    const used = kilobytes(memory.totalSramBytes);
+    const message = `needs ${used} of SRAM, but ${project.board.name} has ${kilobytes(memory.sramLimitBytes)}`;
+    reporter.error(model.node, "SRAM_OVERFLOW", message);
+  }
+  return { memory, output: { source, header } };
+}
+
+/** Everything after loading is synchronous: the type facts are already collected. */
+function build(project: Project, log: DiagnosticLog): Build | undefined {
+  const analysis: Analysis = { project, reporter: log, resolving: new Set() };
+  checkSubset(analysis);
+  const model = buildModel(analysis);
+  if (model === undefined) {
+    return undefined;
+  }
+  checkPins(analysis, [...model.devices.values()]);
+  const ownership = analyzeUsage(analysis, model);
+  return hasErrors(log.diagnostics)
+    ? undefined
+    : measure(analysis, model, generate(analysis, model, ownership));
+}
+
+/** Typechecks, validates and compiles a project to C11. */
+export async function compileProject(options: ProjectOptions): Promise<CompileResult> {
+  return withSession(options, async (session) => {
+    const log = createLog(options.projectRoot);
+    const project = await loadProject(session, options, log);
+    await logTypeErrors(session.program, project, log);
+    const result = build(project, log);
+    const diagnostics = log.diagnostics.toSorted(byPosition);
+    const isComplete =
+      !hasErrors(diagnostics) || diagnostics.some(({ code }) => code === "SRAM_OVERFLOW");
+    return {
+      diagnostics,
+      ...(result && isComplete && { memory: result.memory }),
+      ...(result && !hasErrors(diagnostics) && { output: result.output }),
+    };
+  });
+}
+
+/** Like `compileProject`, for callers that only need diagnostics and the SRAM estimate. */
+export async function checkProject(options: ProjectOptions): Promise<CheckResult> {
+  const { output: _, ...result } = await compileProject(options);
+  return result;
+}

@@ -1,0 +1,288 @@
+import type { CallExpression, Node } from "typescript/ast";
+
+import { registrationMethod } from "../analysis/program.ts";
+import { resolveRef } from "../analysis/refs.ts";
+import {
+  BOOL,
+  DURATION,
+  F32,
+  I32,
+  U16,
+  U8,
+  intOf,
+  intRange,
+  isIntName,
+  isNumeric,
+  isScalar,
+  spell,
+} from "../ctypes.ts";
+import type {
+  CType,
+  Expr,
+  FunctionNode,
+  FunctionScope,
+  FunctionUnit,
+  InstanceRef,
+  IntName,
+  Ref,
+  StructType,
+} from "../types.ts";
+import { channelOf, receivedType } from "./channels.ts";
+import { lowerCanvasCall, lowerDeviceCall } from "./devices.ts";
+import { lowerAs, lowerExpression } from "./expressions.ts";
+import { unitOf } from "./functions.ts";
+import { lowerMath } from "./math.ts";
+import { checkOperandOrder } from "./order.ts";
+import { isPromiseCall } from "./promises.ts";
+import { lowerLog } from "./text.ts";
+import { INVALID, cast, fail, floatLiteral, use } from "./values.ts";
+
+type BuiltinCall = (scope: FunctionScope, node: CallExpression, args: readonly Node[]) => Expr;
+
+/* ---- Builtins ---- */
+
+/** Whole milliseconds, rounded up, in `count` units of `unitUs` microseconds. */
+function toMs(count: string, unitUs: number): string {
+  if (unitUs < 1000) {
+    return `((${count} + 999u) / 1000u)`;
+  }
+  return unitUs === 1000 ? count : `(${count} * ${unitUs / 1000}u)`;
+}
+
+function lowerDuration(unitUs: number): BuiltinCall {
+  return (scope, node, [argument = node]) => {
+    const { codegen } = scope;
+    const count = lowerExpression(scope, argument);
+    if (!isNumeric(count.type)) {
+      return fail(scope, argument, "a duration needs a number");
+    }
+    const positive = (whole: string): string =>
+      `(uint32_t)${use(codegen, "panio_max_i32")}(${whole}, 0)`;
+    if (isScalar(count.type, "f32")) {
+      const ms = `${use(codegen, "panio_ceil_i32")}(${count.code} * ${floatLiteral(unitUs / 1000)})`;
+      return { code: positive(ms), type: DURATION };
+    }
+    return { code: toMs(positive(cast(count, I32)), unitUs), type: DURATION };
+  };
+}
+
+function saturateUnsigned({ codegen }: FunctionScope, value: Expr, target: IntName): string {
+  const [, max] = intRange(target);
+  return target === "u32"
+    ? value.code
+    : `(${spellInt(target)})${use(codegen, "panio_min_u32")}(${value.code}, UINT32_C(${max}))`;
+}
+
+function saturateSigned({ codegen }: FunctionScope, value: Expr, target: IntName): string {
+  const whole = isScalar(value.type, "f32")
+    ? `${use(codegen, "panio_trunc_i32")}(${value.code})`
+    : cast(value, I32);
+  if (target === "i32") {
+    return whole;
+  }
+  if (target === "u32") {
+    return `(uint32_t)${use(codegen, "panio_max_i32")}(${whole}, 0)`;
+  }
+  const [min, max] = intRange(target);
+  return `(${spellInt(target)})${use(codegen, "panio_clamp_i32")}(${whole}, ${min}, ${max})`;
+}
+
+function spellInt(name: IntName): string {
+  return spell({ kind: "scalar", name });
+}
+
+function lowerSaturation(target: IntName): BuiltinCall {
+  return (scope, node, [argument = node]) => {
+    const value = lowerExpression(scope, argument);
+    const type: CType = { kind: "scalar", name: target };
+    if (!isNumeric(value.type)) {
+      return fail(scope, argument, "only numbers can be converted");
+    }
+    if (target === "u32" && isScalar(value.type, "f32")) {
+      return { code: `${use(scope.codegen, "panio_trunc_u32")}(${value.code})`, type };
+    }
+    const saturate = isScalar(value.type, "u32") ? saturateUnsigned : saturateSigned;
+    return {
+      code: intOf(value.type) === target ? value.code : saturate(scope, value, target),
+      type,
+    };
+  };
+}
+
+function lowerResultTest(isOk: boolean): BuiltinCall {
+  return (scope, node, [argument = node]) => {
+    const { code, type } = lowerExpression(scope, argument);
+    return type.kind === "struct" && type.role === "result"
+      ? { code: `${isOk ? "" : "!"}${code}.ok`, type: BOOL }
+      : fail(scope, argument, "expected a `Result`");
+  };
+}
+
+function lowerRgb565(scope: FunctionScope, _: CallExpression, args: readonly Node[]): Expr {
+  const channels = args.map((argument) => lowerAs(scope, argument, U8));
+  return { code: `${use(scope.codegen, "panio_rgb565")}(${channels.join(", ")})`, type: U16 };
+}
+
+function untypedResult(scope: FunctionScope, node: CallExpression): Expr {
+  return fail(scope, node, "declare the type of this `Result`, e.g. as the return type");
+}
+
+const BUILTINS: Readonly<Record<string, BuiltinCall>> = {
+  log: lowerLog,
+  us: lowerDuration(1),
+  ms: lowerDuration(1000),
+  sec: lowerDuration(1_000_000),
+  isOk: lowerResultTest(true),
+  isErr: lowerResultTest(false),
+  rgb565: lowerRgb565,
+  ok: untypedResult,
+  err: untypedResult,
+  asF32: (scope, node, [argument = node]) => {
+    const value = lowerExpression(scope, argument);
+    return isNumeric(value.type)
+      ? { code: cast(value, F32), type: F32 }
+      : fail(scope, argument, "only numbers can be converted");
+  },
+};
+
+function builtinCall(name: string): BuiltinCall | undefined {
+  const integer = name.slice(2).toLowerCase();
+  if (name.startsWith("as") && isIntName(integer)) {
+    return lowerSaturation(integer);
+  }
+  return Object.hasOwn(BUILTINS, name) ? BUILTINS[name] : undefined;
+}
+
+const RESULT_FIELDS: Readonly<Record<string, string>> = { ok: "value", err: "error" };
+
+/** `ok(...)` and `err(...)` where the `Result` type is known. */
+export function lowerResultCall(
+  scope: FunctionScope,
+  node: CallExpression,
+  type: StructType,
+): string | undefined {
+  const callee = resolveRef(scope.codegen.analysis, node.expression);
+  const [argument] = node.arguments;
+  const name = callee?.kind === "builtin" ? RESULT_FIELDS[callee.name] : undefined;
+  if (name === undefined || type.role !== "result" || argument === undefined) {
+    return undefined;
+  }
+  const field = type.fields.find((candidate) => candidate.name === name);
+  const value = field ? `, .${name} = ${lowerAs(scope, argument, field.type)}` : "";
+  return `(${type.name}){.ok = ${name === "value"}${value}}`;
+}
+
+/* ---- User functions ---- */
+
+export function lowerArguments(
+  scope: FunctionScope,
+  call: CallExpression,
+  { node, params }: FunctionUnit,
+): readonly string[] {
+  checkOperandOrder(scope, call, [...call.arguments]);
+  return params.map(({ type }, index) => {
+    const argument = call.arguments[index] ?? node.parameters[index]?.initializer;
+    return argument === undefined
+      ? `(${spell(type)}){.some = false}`
+      : lowerAs(scope, argument, type);
+  });
+}
+
+export function lowerUserCall(
+  scope: FunctionScope,
+  call: CallExpression,
+  node: FunctionNode,
+): Expr {
+  const unit = unitOf(scope.codegen, node);
+  const args = lowerArguments(scope, call, unit);
+  return { code: `${unit.cName}(${args.join(", ")})`, type: unit.returns };
+}
+
+/* ---- Channels ---- */
+
+function lowerChannelCall(
+  scope: FunctionScope,
+  call: CallExpression,
+  { node }: InstanceRef,
+  name: string,
+): Expr {
+  const channel = channelOf(scope.codegen, node);
+  if (channel === undefined) {
+    return INVALID;
+  }
+  const { cName, element } = channel;
+  const [argument] = call.arguments;
+  if (name === "trySend" && argument !== undefined) {
+    const value = lowerAs(scope, argument, element);
+    return { code: `${cName}_try_send(&${cName}, NULL, ${value})`, type: BOOL };
+  }
+  return name === "tryRecv"
+    ? { code: `${cName}_take(&${cName})`, type: receivedType(scope.codegen, channel) }
+    : fail(scope, call, `\`Channel.${name}\` is not available on the device`);
+}
+
+/* ---- Dispatch ---- */
+
+function lowerMemberCall(
+  scope: FunctionScope,
+  call: CallExpression,
+  { owner, name }: Extract<Ref, { kind: "member" }>,
+): Expr {
+  if (owner.kind === "global" && owner.name === "Math") {
+    return lowerMath(scope, call, name);
+  }
+  if (owner.kind === "instance") {
+    return owner.className === "Channel"
+      ? lowerChannelCall(scope, call, owner, name)
+      : lowerDeviceCall(scope, call, owner, name);
+  }
+  const isCanvas =
+    owner.kind === "member" && owner.name === "canvas" && owner.owner.kind === "instance";
+  return isCanvas
+    ? lowerCanvasCall(scope, call, owner.owner, name)
+    : fail(scope, call, `\`${call.expression.getText()}\` cannot be called on the device`);
+}
+
+function rejectedCall(scope: FunctionScope, node: CallExpression): Expr | undefined {
+  const { analysis } = scope.codegen;
+  if (registrationMethod(analysis, node) !== undefined) {
+    const message = "register tasks and handlers at module level, not inside functions";
+    analysis.reporter.error(node, "PROGRAM_SHAPE", message);
+    return INVALID;
+  }
+  if (isPromiseCall(analysis, node)) {
+    const message = "this call returns a promise; `await` it or start it with `program.spawn`";
+    analysis.reporter.error(node, "FLOATING_PROMISE", message);
+    return INVALID;
+  }
+  return undefined;
+}
+
+function lowerCallee(scope: FunctionScope, node: CallExpression, callee: Ref): Expr | undefined {
+  switch (callee.kind) {
+    case "function": {
+      return lowerUserCall(scope, node, callee.node);
+    }
+    case "member": {
+      return lowerMemberCall(scope, node, callee);
+    }
+    case "builtin": {
+      return builtinCall(callee.name)?.(scope, node, [...node.arguments]);
+    }
+    default: {
+      return undefined;
+    }
+  }
+}
+
+export function lowerCall(scope: FunctionScope, node: CallExpression): Expr {
+  const rejected = rejectedCall(scope, node);
+  if (rejected !== undefined) {
+    return rejected;
+  }
+  const callee = resolveRef(scope.codegen.analysis, node.expression);
+  const lowered = callee && lowerCallee(scope, node, callee);
+  return (
+    lowered ?? fail(scope, node, `\`${node.expression.getText()}\` cannot be called on the device`)
+  );
+}

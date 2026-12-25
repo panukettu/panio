@@ -1,0 +1,293 @@
+import { declare, spell } from "../ctypes.ts";
+import { selectSnippets } from "../drivers/snippets.ts";
+import { SSD1306_MIN_TX } from "../drivers/structs.ts";
+import { LIBM_FUNCTIONS } from "../lower/math.ts";
+import { stringLiteral, symbolName } from "../lower/values.ts";
+import type {
+  CSnippet,
+  CodeUnit,
+  Codegen,
+  CoreId,
+  Device,
+  ExecutorSizing,
+  GeneratedProgram,
+  Handler,
+  LoweredFunction,
+  StaticObject,
+} from "../types.ts";
+import {
+  channelObject,
+  declareChannels,
+  defineObject,
+  defineStructs,
+  structsIn,
+} from "./declarations.ts";
+import { emitDevices } from "./devices.ts";
+import { defineFunction } from "./format.ts";
+import { emitHandlers } from "./handlers.ts";
+import { emitState } from "./state.ts";
+
+export interface ProgramParts {
+  readonly handlers: readonly Handler[];
+  /** Module-level statements, run after the devices are set up. */
+  readonly boot: readonly string[];
+  readonly usage: ExecutorSizing;
+}
+
+const SYMBOL_FUNCTION = "panio_symbol_name";
+
+function wordsOf(lines: Iterable<string>): ReadonlySet<string> {
+  return new Set([...lines].flatMap((line) => line.match(/\w+/gu) ?? []));
+}
+
+/* ---- Functions ---- */
+
+function signatureOf({ unit }: LoweredFunction): string {
+  if (unit.suspends) {
+    return `static panio_poll_t poll_${unit.cName}(void *raw, const panio_ctx_t *ctx)`;
+  }
+  const params = unit.params.map(({ type, name }) => declare(type, name)).join(", ") || "void";
+  const returns = spell(unit.returns);
+  return `static ${returns}${returns.endsWith("*") ? "" : " "}${unit.cName}(${params})`;
+}
+
+function emitFunctions(codegen: Codegen): CodeUnit {
+  const functions = [...codegen.functions.values()];
+  return {
+    statics: [...codegen.channels.values()].map(channelObject),
+    prototypes: functions.map((lowered) => `${signatureOf(lowered)};`),
+    functions: functions.flatMap((lowered) => defineFunction(signatureOf(lowered), lowered.body)),
+    init: { 0: [], 1: [] },
+  };
+}
+
+function symbolFunction({ symbols, snippets }: Codegen): readonly string[] {
+  const cases = [...symbols].flatMap(([literal, name]) => [
+    `case ${name}:`,
+    `return PANIO_STR(${stringLiteral(literal)});`,
+  ]);
+  return snippets.has(SYMBOL_FUNCTION)
+    ? defineFunction(`static const char *${SYMBOL_FUNCTION}(uint8_t symbol)`, [
+        "switch (symbol) {",
+        ...cases,
+        "default:",
+        'return PANIO_STR("");',
+        "}",
+      ])
+    : [];
+}
+
+/* ---- Entry points ---- */
+
+function hasCore1({ model }: Codegen): boolean {
+  return model.registrations.some(({ kind }) => kind === "spawn1");
+}
+
+function initOf(units: readonly CodeUnit[], core: CoreId): readonly string[] {
+  return units.flatMap(({ init }) => init[core]);
+}
+
+const CORE1_ENTRY = [
+  "",
+  "static void panio_core1_entry(void) {",
+  "  panio_app_core1_init();",
+  "  panio_rt_run(&g_rt1);",
+  "}",
+];
+
+function entryPoint(signature: string, isDual: boolean, end: readonly string[]): readonly string[] {
+  const launch = isDual ? ["panio_hal_core1_launch(panio_core1_entry);"] : [];
+  return defineFunction(signature, [
+    "panio_app_init();",
+    ...launch,
+    "panio_rt_run(&g_rt0);",
+    ...end,
+  ]).slice(1);
+}
+
+function emitEntry(
+  codegen: Codegen,
+  units: readonly CodeUnit[],
+  parts: ProgramParts,
+): readonly string[] {
+  const isDual = hasCore1(codegen);
+  const core1 = [
+    ...defineFunction("panio_rt_t *panio_app_rt1(void)", ["return &g_rt1;"]),
+    ...defineFunction("void panio_app_core1_init(void)", [
+      "panio_rt_init(&g_rt1);",
+      ...initOf(units, 1),
+    ]),
+  ];
+  return [
+    ...defineFunction("panio_rt_t *panio_app_rt0(void)", ["return &g_rt0;"]),
+    ...defineFunction("void panio_app_init(void)", [
+      "panio_hal_init();",
+      "panio_rt_init(&g_rt0);",
+      ...initOf(units, 0),
+      ...parts.boot,
+    ]),
+    ...(isDual ? core1 : []),
+    "",
+    "#ifndef PANIO_HOST_TEST",
+    ...(isDual ? CORE1_ENTRY.slice(1) : []),
+    "#ifdef ESP_PLATFORM",
+    ...entryPoint("void app_main(void)", isDual, []),
+    "#else",
+    ...entryPoint("int main(void)", isDual, ["return 0;"]),
+    "#endif",
+    "#endif",
+  ];
+}
+
+/* ---- Driver configuration ---- */
+
+function sharesSpiBus(devices: readonly Device[]): boolean {
+  const buses = devices.flatMap((device) => (device.kind === "ST7789" ? [device.bus.id] : []));
+  return new Set(buses).size < buses.length;
+}
+
+function driverSwitches({ model, snippets }: Codegen): readonly string[] {
+  const devices = [...model.devices.values()];
+  const kinds = new Set(devices.map(({ kind }) => kind));
+  const switches: readonly (readonly [string, boolean])[] = [
+    ["PANIO_LED_PWM", snippets.has("panio_led_set_brightness")],
+    ["PANIO_CANVAS_MONO1", kinds.has("SSD1306")],
+    ["PANIO_CANVAS_RGB565", kinds.has("ST7789")],
+    ["PANIO_ST7789_SHARED_BUS", sharesSpiBus(devices)],
+    [`PANIO_SSD1306_MIN_TX ${SSD1306_MIN_TX}`, kinds.has("SSD1306")],
+  ];
+  const defines = switches.flatMap(([name, isOn]) => (isOn ? [`#define ${name}`] : []));
+  const events = "PANIO_BUTTON_RELEASE = 0, PANIO_BUTTON_PRESS, PANIO_BUTTON_LONG_PRESS";
+  return [...defines, ...(kinds.has("Button") ? [`enum { ${events} };`] : [])];
+}
+
+/* ---- Files ---- */
+
+function internDriverSymbols(codegen: Codegen, snippets: readonly CSnippet[]): void {
+  for (const { code } of snippets) {
+    for (const { groups } of code.matchAll(/PANIO_SYM_(?<literal>\w+)/gu)) {
+      symbolName(codegen, groups?.["literal"] ?? "");
+    }
+  }
+}
+
+function tableChecks({ tasks, watchers, events, timers }: ExecutorSizing): readonly string[] {
+  const needs = { TASKS: tasks, WATCHERS: watchers, EVENTS: events, TIMERS: timers };
+  return Object.entries(needs)
+    .filter(([, count]) => count > 0)
+    .map(
+      ([table, count]) =>
+        `_Static_assert(PANIO_MAX_${table} >= ${count}, "this program needs PANIO_MAX_${table} >= ${count}");`,
+    );
+}
+
+const FLASH_MACROS = [
+  "#ifdef __AVR__",
+  "#define PANIO_STR(s) PSTR(s)",
+  "#define PANIO_LOG_FLASH(p) panio_hal_uart_log_p(p)",
+  "#else",
+  "#define PANIO_STR(s) (s)",
+  "#define PANIO_LOG_FLASH(p) panio_hal_uart_log(p)",
+  "#endif",
+  "#define PANIO_FALLTHROUGH __attribute__((fallthrough))",
+];
+
+const CORE1_DECLARATIONS = [
+  '_Static_assert(PANIO_CORES >= 2, "spawn1 needs PANIO_CORES >= 2");',
+  "void panio_app_core1_init(void);",
+  "panio_rt_t *panio_app_rt1(void);",
+];
+
+function structNames(
+  codegen: Codegen,
+  statics: readonly StaticObject[],
+  used: ReadonlySet<string>,
+) {
+  const { structs } = codegen.analysis.project;
+  const frames = [...codegen.functions.values()].flatMap(({ frame }) => frame ?? []);
+  const named = [...structs.values()].filter(({ name }) => used.has(name));
+  const objects = statics.filter(({ category }) => category !== "channels" && category !== "tasks");
+  const elements = [...codegen.channels.values()].map(({ element }) => element);
+  return structsIn([...named, ...elements, ...objects.map(({ type }) => type), ...frames]);
+}
+
+function emitHeader(
+  codegen: Codegen,
+  statics: readonly StaticObject[],
+  used: ReadonlySet<string>,
+  { usage }: ProgramParts,
+): string {
+  const { symbols, snippets, analysis } = codegen;
+  const channels = declareChannels(codegen, used);
+  const structs = structNames(codegen, statics, new Set([...used, ...wordsOf(channels)]));
+  const usesLibm = LIBM_FUNCTIONS.some((name) => snippets.has(name));
+  const names = [...symbols.values()].join(", ");
+  return `${[
+    `/* Generated by panio for ${analysis.project.board.id}. Do not edit. */`,
+    "#ifndef PANIO_GEN_H",
+    "#define PANIO_GEN_H",
+    "",
+    ...(usesLibm ? ["#include <math.h>"] : []),
+    "#include <string.h>",
+    "",
+    '#include "panio_rt.h"',
+    "",
+    ...FLASH_MACROS,
+    "",
+    ...tableChecks(usage),
+    "",
+    ...(symbols.size === 0 ? [] : [`enum { ${names} };`, ""]),
+    ...defineStructs(structs.values()),
+    ...channels,
+    "void panio_app_init(void);",
+    "panio_rt_t *panio_app_rt0(void);",
+    ...(hasCore1(codegen) ? CORE1_DECLARATIONS : []),
+    "",
+    "#endif",
+  ].join("\n")}\n`;
+}
+
+interface SourceParts {
+  readonly prototypes: readonly string[];
+  readonly statics: readonly StaticObject[];
+  readonly code: readonly string[];
+}
+
+function emitSource(codegen: Codegen, { prototypes, statics, code }: SourceParts): string {
+  const snippets = selectSnippets(codegen.snippets);
+  internDriverSymbols(codegen, snippets);
+  const rts = hasCore1(codegen) ? ["g_rt0", "g_rt1"] : ["g_rt0"];
+  const lines = [
+    '#include "panio_gen.h"',
+    "",
+    ...driverSwitches(codegen),
+    ...snippets.flatMap((snippet) => ["", snippet.code]),
+    "",
+    ...prototypes,
+    "",
+    ...rts.map((name) => `static panio_rt_t ${name};`),
+    ...statics.map(defineObject),
+    ...symbolFunction(codegen),
+    ...code,
+  ];
+  return `${lines.join("\n")}\n`;
+}
+
+export function emitProgram(codegen: Codegen, parts: ProgramParts): GeneratedProgram {
+  const functions = emitFunctions(codegen);
+  const units = [emitDevices(codegen), functions, ...emitHandlers(codegen, parts.handlers)];
+  const entry = emitEntry(codegen, units, parts);
+  const lowered = [...units.flatMap((unit) => unit.functions), ...entry];
+  const state = emitState(codegen, (name) => wordsOf(lowered).has(name));
+  const code = [...state.functions, ...lowered];
+  const used = wordsOf(code);
+  const statics = [state, ...units].flatMap((unit) => unit.statics).filter(isReferenced(used));
+  const prototypes = units.flatMap((unit) => unit.prototypes);
+  const source = emitSource(codegen, { prototypes, statics, code });
+  return { source, header: emitHeader(codegen, statics, used, parts), statics };
+}
+
+/** Buffers are only named by the device that owns them. */
+function isReferenced(used: ReadonlySet<string>): (object: StaticObject) => boolean {
+  return ({ name, category }) => category === "devices" || used.has(name);
+}

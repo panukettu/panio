@@ -1,0 +1,14 @@
+{
+  "name": "@panio/compiler",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@panio/boards": "workspace:*",
+    "@panio/hal": "workspace:*",
+    "typescript": "^7.1.2"
+  }
+}

@@ -1,0 +1,186 @@
+import {
+  type AwaitExpression,
+  type CallExpression,
+  type Node,
+  isCallExpression,
+} from "typescript/ast";
+
+import { evaluate } from "../analysis/constants.ts";
+import { wholeMs } from "../analysis/program.ts";
+import { resolveRef } from "../analysis/refs.ts";
+import { unwrap } from "../ast.ts";
+import { DURATION, VOID } from "../ctypes.ts";
+import type {
+  CType,
+  ChannelInstance,
+  Expr,
+  FunctionNode,
+  FunctionScope,
+  InstanceRef,
+  MemberRef,
+  MethodSpec,
+} from "../types.ts";
+import { lowerArguments, lowerUserCall } from "./calls.ts";
+import { channelOf } from "./channels.ts";
+import { deviceSpec, methodArguments } from "./devices.ts";
+import { lowerAs } from "./expressions.ts";
+import { unitOf } from "./functions.ts";
+import { isAwaitFirst } from "./order.ts";
+import { INVALID, fail, use } from "./values.ts";
+
+const DONE: Expr = { code: "", type: VOID };
+
+/** Records where the task resumes and returns the matching `case`. */
+function suspensionPoint(scope: FunctionScope, node: Node): string {
+  scope.suspensions.push(node);
+  const state = scope.suspensions.length;
+  scope.lines.push(`f->state = ${state};`);
+  return `case ${state}:;`;
+}
+
+function childFrame(scope: FunctionScope, name: string, type: CType): string {
+  scope.awaited.set(name, type);
+  return `f->await.${name}`;
+}
+
+/** Checks `isPending` now and again after every wake until it is false. */
+function awaitWhile(scope: FunctionScope, node: Node, isPending: string): void {
+  const resume = suspensionPoint(scope, node);
+  scope.lines.push("PANIO_FALLTHROUGH;", resume, `if (${isPending}) return PANIO_POLL_PENDING;`);
+}
+
+function sleepDuration(scope: FunctionScope, node: Node): string {
+  const { analysis } = scope.codegen;
+  const value = evaluate(analysis, node);
+  return typeof value === "object" && value.kind === "duration"
+    ? `${wholeMs(analysis, node, value.us) ?? 1}u`
+    : lowerAs(scope, node, DURATION);
+}
+
+function awaitSleep(scope: FunctionScope, call: CallExpression): Expr {
+  const [duration = call] = call.arguments;
+  scope.lines.push(`panio_rt_sleep_ms(ctx->rt, ctx->task_id, ${sleepDuration(scope, duration)});`);
+  const resume = suspensionPoint(scope, call);
+  scope.lines.push("return PANIO_POLL_PENDING;", resume);
+  return DONE;
+}
+
+function awaitFunction(scope: FunctionScope, call: CallExpression, node: FunctionNode): Expr {
+  const unit = unitOf(scope.codegen, node);
+  if (!unit.suspends) {
+    return lowerUserCall(scope, call, node);
+  }
+  const { frame } = scope.codegen.functions.get(node) ?? {};
+  if (frame === undefined) {
+    return INVALID;
+  }
+  const args = lowerArguments(scope, call, unit);
+  const child = childFrame(scope, unit.cName, frame);
+  const copies = unit.params.map(({ name }, index) => `${child}.${name} = ${args[index] ?? "0"};`);
+  scope.lines.push(...copies, `${child}.state = 0;`);
+  awaitWhile(scope, call, `poll_${unit.cName}(&${child}, ctx) == PANIO_POLL_PENDING`);
+  return { code: unit.returns.kind === "void" ? "" : `${child}.ret`, type: unit.returns };
+}
+
+function awaitOperation(
+  scope: FunctionScope,
+  call: CallExpression,
+  dev: string,
+  spec: MethodSpec,
+): Expr {
+  const { op, fn, params, returns, resultField = "result" } = spec;
+  if (op === undefined) {
+    return fail(scope, call, "this method does not return a promise");
+  }
+  const args = methodArguments(scope, call, spec);
+  const fields = params.map(({ name }, index) => `.${name} = ${args[index] ?? "0"}`);
+  const child = childFrame(scope, op.name.replace(/^panio_(?<name>\w+)_t$/u, "$<name>"), op);
+  scope.lines.push(`${child} = (${op.name}){${fields.join(", ") || "0"}};`);
+  const poll = `${use(scope.codegen, fn)}(&${dev}, &${child}, ctx)`;
+  awaitWhile(scope, call, `${poll} == PANIO_POLL_PENDING`);
+  return { code: returns.kind === "void" ? "" : `${child}.${resultField}`, type: returns };
+}
+
+function awaitSend(
+  scope: FunctionScope,
+  call: CallExpression,
+  { cName, element }: ChannelInstance,
+): Expr {
+  const [argument = call] = call.arguments;
+  const value = lowerAs(scope, argument, element);
+  const slot = childFrame(scope, `send_${cName}`, element);
+  scope.lines.push(`${slot} = ${value};`);
+  awaitWhile(scope, call, `!${cName}_try_send(&${cName}, ctx, ${slot})`);
+  return DONE;
+}
+
+function awaitReceive(
+  scope: FunctionScope,
+  call: CallExpression,
+  { cName, element }: ChannelInstance,
+): Expr {
+  const slot = childFrame(scope, `recv_${cName}`, element);
+  awaitWhile(scope, call, `!${cName}_try_recv(&${cName}, ctx, &${slot})`);
+  return { code: slot, type: element };
+}
+
+function awaitChannel(
+  scope: FunctionScope,
+  call: CallExpression,
+  { node }: InstanceRef,
+  name: string,
+): Expr {
+  const channel = channelOf(scope.codegen, node);
+  if (channel === undefined) {
+    return INVALID;
+  }
+  if (name === "send") {
+    return awaitSend(scope, call, channel);
+  }
+  return name === "recv"
+    ? awaitReceive(scope, call, channel)
+    : fail(scope, call, `\`Channel.${name}\` does not return a promise`);
+}
+
+function awaitMember(scope: FunctionScope, call: CallExpression, { owner, name }: MemberRef): Expr {
+  if (owner.kind === "instance" && owner.className === "Channel") {
+    return awaitChannel(scope, call, owner, name);
+  }
+  const found = owner.kind === "instance" ? deviceSpec(scope, owner, name) : undefined;
+  return found === undefined
+    ? fail(scope, call, `\`${call.expression.getText()}\` cannot be awaited on the device`)
+    : awaitOperation(scope, call, found[0].cName, found[1]);
+}
+
+/** Emits the code that waits for `call` and returns where its result is stored. */
+export function awaitCall(scope: FunctionScope, call: CallExpression): Expr {
+  const callee = resolveRef(scope.codegen.analysis, call.expression);
+  if (callee?.kind === "function") {
+    return awaitFunction(scope, call, callee.node);
+  }
+  if (callee?.kind === "member") {
+    return awaitMember(scope, call, callee);
+  }
+  return callee?.kind === "builtin" && callee.name === "sleep"
+    ? awaitSleep(scope, call)
+    : fail(scope, call, `\`${call.expression.getText()}\` cannot be awaited on the device`);
+}
+
+export function lowerAwait(scope: FunctionScope, node: AwaitExpression): Expr {
+  const { analysis } = scope.codegen;
+  if (scope.unit?.suspends !== true) {
+    const message = "`await` works inside async functions; start one with `program.spawn`";
+    analysis.reporter.error(node, "AWAIT_POSITION", message);
+    return INVALID;
+  }
+  if (!isAwaitFirst(analysis, node)) {
+    const message =
+      "values computed before this `await` would be lost; store its result in a `const` first";
+    analysis.reporter.error(node, "AWAIT_POSITION", message);
+    return INVALID;
+  }
+  const call = unwrap(node.expression);
+  return isCallExpression(call)
+    ? awaitCall(scope, call)
+    : fail(scope, node, "only calls can be awaited");
+}

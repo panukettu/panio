@@ -1,0 +1,297 @@
+import {
+  type Node,
+  isBindingElement,
+  isCallExpression,
+  isNewExpression,
+  isParameterDeclaration,
+  isPropertyAccessExpression,
+  isPropertyAssignment,
+  isShorthandPropertyAssignment,
+  isVariableDeclaration,
+} from "typescript/ast";
+import {
+  type Checker,
+  SymbolFlags,
+  type Symbol as TsSymbol,
+  type Type,
+  TypeFlags,
+} from "typescript/async";
+
+import { descendants, isFunctionNode } from "./ast.ts";
+import {
+  BOOL,
+  DURATION,
+  STRING,
+  SYMBOL,
+  VOID,
+  cIdentifier,
+  internStruct,
+  isIntName,
+  optionalOf,
+  resultOf,
+  sizedType,
+} from "./ctypes.ts";
+import type {
+  CType,
+  Field,
+  FunctionFact,
+  FunctionNode,
+  Module,
+  ScalarName,
+  StructRegistry,
+  TypeFact,
+  TypeFacts,
+} from "./types.ts";
+
+interface Conversion {
+  readonly checker: Checker;
+  readonly structs: StructRegistry;
+  readonly known: Map<number, TypeFact>;
+  /** Types being converted right now; a repeat means the type contains itself. */
+  readonly path: readonly number[];
+}
+
+/** Contract types without a runtime value on the device. */
+const COMPILE_TIME_TYPES = new Set([
+  "BoardHandle",
+  "BusRef",
+  "EventSource",
+  "Frequency",
+  "Hal",
+  "PanioBoard",
+  "Pin",
+]);
+
+const PRIMITIVE_FACTS: readonly (readonly [TypeFlags, TypeFact])[] = [
+  [TypeFlags.BooleanLike, BOOL],
+  [TypeFlags.StringLiteral, SYMBOL],
+  [TypeFlags.String, STRING],
+  [TypeFlags.NumberLike, { kind: "number" }],
+  [TypeFlags.VoidLike | TypeFlags.Never, VOID],
+];
+
+const ANONYMOUS_NAMES = new Set(["__type", "__object"]);
+
+async function unsupported({ checker }: Conversion, type: Type): Promise<TypeFact> {
+  return { kind: "unsupported", text: await checker.typeToString(type) };
+}
+
+function sizedAlias(name: string | undefined): CType | undefined {
+  const isSized = name !== undefined && (isIntName(name) || name === "f32");
+  const scalar: ScalarName | undefined = isSized ? name : undefined;
+  return scalar && { kind: "scalar", name: scalar };
+}
+
+/** Primitive facts are shared constants, so equal primitives are the same object. */
+function commonFact(facts: readonly TypeFact[]): TypeFact | undefined {
+  const [first] = facts;
+  return facts.every((fact) => fact === first) ? first : undefined;
+}
+
+async function resultValueFact(
+  conversion: Conversion,
+  members: readonly Type[],
+): Promise<TypeFact> {
+  const symbols = await Promise.all(members.map(async (member) => member.getSymbol()));
+  const okType = members[symbols.findIndex((symbol) => symbol?.name === "Ok")];
+  const value = await okType?.getProperty("value");
+  return value === undefined
+    ? VOID
+    : convert(conversion, await conversion.checker.getTypeOfSymbol(value));
+}
+
+async function convertResult(
+  conversion: Conversion,
+  type: Type,
+  members: readonly Type[],
+): Promise<TypeFact> {
+  const value = sizedType(await resultValueFact(conversion, members));
+  return value === undefined ? unsupported(conversion, type) : resultOf(conversion.structs, value);
+}
+
+async function isResult(members: readonly Type[]): Promise<boolean> {
+  const symbols = await Promise.all(members.map(async (member) => member.getSymbol()));
+  return symbols.every((symbol) => symbol?.name === "Ok" || symbol?.name === "Err");
+}
+
+async function convertUnion(conversion: Conversion, type: Type): Promise<TypeFact> {
+  const members = type.isUnionType() ? await type.getTypes() : [];
+  if (await isResult(members)) {
+    return convertResult(conversion, type, members);
+  }
+  const present = members.filter(({ flags }) => (flags & TypeFlags.Undefined) === 0);
+  const facts = await Promise.all(present.map(async (member) => convert(conversion, member)));
+  const common = commonFact(facts);
+  if (common === undefined || present.length === members.length) {
+    return common ?? unsupported(conversion, type);
+  }
+  const value = sizedType(common);
+  return value === undefined
+    ? unsupported(conversion, type)
+    : optionalOf(conversion.structs, value);
+}
+
+async function convertField(conversion: Conversion, symbol: TsSymbol): Promise<Field | undefined> {
+  const fact = await convert(conversion, await conversion.checker.getTypeOfSymbol(symbol));
+  const type = sizedType(fact);
+  const isOptional = (symbol.flags & SymbolFlags.Optional) !== 0;
+  return type === undefined || type.kind === "void" || isOptional
+    ? undefined
+    : { name: cIdentifier(symbol.name), type };
+}
+
+async function convertRecord(conversion: Conversion, type: Type, name: string): Promise<TypeFact> {
+  const properties = await type.getProperties();
+  const fields = await Promise.all(
+    properties.map(async (property) => convertField(conversion, property)),
+  );
+  const sized = fields.filter((field) => field !== undefined);
+  return sized.length === 0 || sized.length < fields.length
+    ? unsupported(conversion, type)
+    : internStruct(conversion.structs, "record", cIdentifier(name), sized);
+}
+
+async function convertChannel(conversion: Conversion, type: Type): Promise<TypeFact> {
+  const [element] = type.isTypeReference() ? await conversion.checker.getTypeArguments(type) : [];
+  const fact = element && sizedType(await convert(conversion, element));
+  return fact === undefined ? unsupported(conversion, type) : { kind: "channel", element: fact };
+}
+
+const DATA_SYMBOLS = SymbolFlags.Interface | SymbolFlags.TypeLiteral | SymbolFlags.ObjectLiteral;
+
+function isData({ name, flags }: TsSymbol): boolean {
+  return (flags & DATA_SYMBOLS) !== 0 && !COMPILE_TIME_TYPES.has(name);
+}
+
+async function convertData(
+  conversion: Conversion,
+  type: Type,
+  symbol: TsSymbol,
+): Promise<TypeFact> {
+  if (!isData(symbol)) {
+    return unsupported(conversion, type);
+  }
+  const alias = await type.getAliasSymbol();
+  const name = ANONYMOUS_NAMES.has(symbol.name) ? "record" : symbol.name;
+  return convertRecord(conversion, type, alias?.name ?? name);
+}
+
+async function convertObject(conversion: Conversion, type: Type): Promise<TypeFact> {
+  const symbol = await type.getSymbol();
+  if (symbol?.name === "Channel") {
+    return convertChannel(conversion, type);
+  }
+  if (symbol?.name === "Duration") {
+    return DURATION;
+  }
+  return symbol === undefined
+    ? unsupported(conversion, type)
+    : convertData(conversion, type, symbol);
+}
+
+async function convertUncached(conversion: Conversion, type: Type): Promise<TypeFact> {
+  const alias = await type.getAliasSymbol();
+  const sized = sizedAlias(alias?.name);
+  if (sized !== undefined) {
+    return sized;
+  }
+  const primitive = PRIMITIVE_FACTS.find(([flags]) => (type.flags & flags) !== 0);
+  if (primitive !== undefined) {
+    return primitive[1];
+  }
+  if (type.isUnionType()) {
+    return convertUnion(conversion, type);
+  }
+  return type.isObjectType() ? convertObject(conversion, type) : unsupported(conversion, type);
+}
+
+async function convert(conversion: Conversion, type: Type): Promise<TypeFact> {
+  const { known, path } = conversion;
+  if (path.includes(type.id)) {
+    return unsupported(conversion, type);
+  }
+  const fact =
+    known.get(type.id) ??
+    (await convertUncached({ ...conversion, path: [...path, type.id] }, type));
+  known.set(type.id, fact);
+  return fact;
+}
+
+async function functionFact(conversion: Conversion, node: FunctionNode): Promise<FunctionFact> {
+  const { checker } = conversion;
+  const signature = await checker.getSignatureFromDeclaration(node);
+  const returned = await checker.getReturnTypeOfSignature(signature);
+  const symbol = await returned.getSymbol();
+  const awaited = await checker.getAwaitedType(returned);
+  return {
+    returns: await convert(conversion, awaited ?? returned),
+    isPromise: symbol?.name === "Promise",
+  };
+}
+
+function typedName(node: Node): Node | undefined {
+  const isDeclaration =
+    isVariableDeclaration(node) ||
+    isBindingElement(node) ||
+    isParameterDeclaration(node) ||
+    isPropertyAssignment(node) ||
+    isShorthandPropertyAssignment(node);
+  if (isDeclaration) {
+    return node.name;
+  }
+  return isNewExpression(node) ? node : undefined;
+}
+
+async function nodeFacts(
+  conversion: Conversion,
+  nodes: readonly Node[],
+): Promise<ReadonlyMap<Node, TypeFact>> {
+  const names = nodes.map(typedName).filter((name) => name !== undefined);
+  const types = await conversion.checker.getTypeAtLocation(names);
+  const facts = await Promise.all(types.map(async (type) => convert(conversion, type)));
+  return new Map(names.map((name, index) => [name, facts[index] ?? VOID]));
+}
+
+function callReceiver(node: Node): Node | undefined {
+  return isCallExpression(node) && isPropertyAccessExpression(node.expression)
+    ? node.expression.expression
+    : undefined;
+}
+
+async function arrayReceivers(
+  checker: Checker,
+  nodes: readonly Node[],
+): Promise<ReadonlySet<Node>> {
+  const receivers = nodes.map(callReceiver).filter((receiver) => receiver !== undefined);
+  const types = await checker.getTypeAtLocation(receivers);
+  const isArray = await Promise.all(types.map(async (type) => checker.isArrayType(type)));
+  return new Set(receivers.filter((_, index) => isArray[index]));
+}
+
+/** Resolves every type the synchronous compiler phases need, so they never call the checker. */
+export async function collectFacts(
+  checker: Checker,
+  modules: Iterable<Module>,
+  structs: StructRegistry,
+): Promise<TypeFacts> {
+  const conversion: Conversion = { checker, structs, known: new Map(), path: [] };
+  const nodes = [...modules].flatMap(({ file }) => descendants(file));
+  const functions = nodes.filter(isFunctionNode);
+  const [ofNode, arrays, returns] = await Promise.all([
+    nodeFacts(conversion, nodes),
+    arrayReceivers(checker, nodes),
+    Promise.all(functions.map(async (node) => functionFact(conversion, node))),
+  ]);
+  const ofFunction = new Map(functions.map((node, index) => [node, returns[index]]));
+  return { ofNode, arrays, ofFunction: withoutGaps(ofFunction) };
+}
+
+function withoutGaps<K, V>(entries: ReadonlyMap<K, V | undefined>): ReadonlyMap<K, V> {
+  const present = new Map<K, V>();
+  for (const [key, value] of entries) {
+    if (value !== undefined) {
+      present.set(key, value);
+    }
+  }
+  return present;
+}

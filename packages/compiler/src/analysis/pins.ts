@@ -1,0 +1,120 @@
+import type { PinDefinition } from "@panio/hal";
+
+import type { Analysis, BusRef, Device, I2cSettings, PinClaim, PinRole } from "../types.ts";
+
+interface BusPort {
+  readonly id: number;
+  readonly pins: Readonly<Partial<Record<string, readonly number[]>>>;
+}
+
+interface OwnedClaim {
+  readonly device: Device;
+  readonly claim: PinClaim;
+}
+
+/** Bus lines several devices may sit on; every other role needs the pin for itself. */
+const SHARED_ROLES = new Set<PinRole>(["i2c_sda", "i2c_scl", "spi_sck", "spi_mosi"]);
+
+/** Wired to the radio chip, which offers no input or edge interrupts. */
+const RADIO_LED = "WL_LED";
+
+function busName({ bus, id }: BusRef): string {
+  return `${bus}${id}`;
+}
+
+function isSameBus(a: BusRef | undefined, b: BusRef | undefined): boolean {
+  return a !== undefined && b !== undefined && busName(a) === busName(b);
+}
+
+function routablePins({ project }: Analysis, bus: BusRef, role: PinRole): readonly PinDefinition[] {
+  const ports: readonly BusPort[] = project.board.buses[bus.bus];
+  const routable = ports.find(({ id }) => id === bus.id)?.pins[role];
+  return project.board.pins.filter(({ id }) => routable?.includes(id));
+}
+
+function checkRouting(analysis: Analysis, { bus, pin, role, node }: PinClaim): void {
+  const pins = bus === undefined ? [pin] : routablePins(analysis, bus, role);
+  if (bus !== undefined && !pins.some(({ id }) => id === pin.id)) {
+    const options = pins.map(({ name }) => name).join(", ");
+    const message = `${pin.name} cannot be ${role} of ${busName(bus)}; use one of ${options}`;
+    analysis.reporter.error(node, "BUS_PIN", message);
+  }
+}
+
+function checkInput({ reporter }: Analysis, { pin, role, node }: PinClaim): void {
+  if (role === "input" && pin.name === RADIO_LED) {
+    const message = `${RADIO_LED} is an output of the radio chip and cannot be read`;
+    reporter.error(node, "INPUT_UNSUPPORTED", message);
+  }
+}
+
+function isShared(a: PinClaim, b: PinClaim): boolean {
+  return a.role === b.role && SHARED_ROLES.has(a.role) && isSameBus(a.bus, b.bus);
+}
+
+function checkCollision({ reporter }: Analysis, first: OwnedClaim, second: OwnedClaim): void {
+  if (first.claim.pin.id === second.claim.pin.id && !isShared(first.claim, second.claim)) {
+    const { name } = first.claim.pin;
+    const message = `${name} is already used by \`${first.device.name}\` as ${first.claim.role}`;
+    reporter.error(second.claim.node, "PIN_CONFLICT", message);
+  }
+}
+
+/** One bus has one pin per line, so devices on it must agree on the wiring. */
+function checkBusWiring({ reporter }: Analysis, first: OwnedClaim, second: OwnedClaim): void {
+  const { claim, device } = first;
+  const isSameLine =
+    SHARED_ROLES.has(claim.role) &&
+    claim.role === second.claim.role &&
+    isSameBus(claim.bus, second.claim.bus);
+  if (isSameLine && claim.pin.id !== second.claim.pin.id) {
+    const message = `\`${device.name}\` already routes ${claim.role} of this bus to ${claim.pin.name}`;
+    reporter.error(second.claim.node, "BUS_PIN", message);
+  }
+}
+
+function pairs<T>(items: readonly T[]): readonly (readonly [T, T])[] {
+  return items.flatMap((first, index) =>
+    items.slice(index + 1).map((second): readonly [T, T] => [first, second]),
+  );
+}
+
+function i2cOf(device: Device): I2cSettings | undefined {
+  return "i2c" in device ? device.i2c : undefined;
+}
+
+function checkAddress({ reporter }: Analysis, first: Device, second: Device): void {
+  const a = i2cOf(first);
+  const b = i2cOf(second);
+  if (a !== undefined && a.address === b?.address && isSameBus(a.bus, b.bus)) {
+    const address = `0x${a.address.toString(16)}`;
+    const message = `\`${first.name}\` already uses address ${address} on ${busName(a.bus)}`;
+    reporter.error(second.node, "I2C_ADDRESS_CONFLICT", message);
+  }
+}
+
+function checkChipSelect({ reporter }: Analysis, first: Device, second: Device): void {
+  const isSharedSpi =
+    first.kind === "ST7789" && second.kind === "ST7789" && isSameBus(first.bus, second.bus);
+  if (isSharedSpi && (first.wiring.cs === undefined || second.wiring.cs === undefined)) {
+    const message = `\`${first.name}\` and \`${second.name}\` share ${busName(first.bus)}, so each needs its own \`cs\``;
+    reporter.error(second.node, "PIN_CONFLICT", message);
+  }
+}
+
+/** Pins are compared by id, so aliases such as `LED` and `GP25` count as one pin. */
+export function checkPins(analysis: Analysis, devices: readonly Device[]): void {
+  const claims = devices.flatMap((device) => device.pins.map((claim) => ({ device, claim })));
+  for (const { claim } of claims) {
+    checkRouting(analysis, claim);
+    checkInput(analysis, claim);
+  }
+  for (const [first, second] of pairs(claims)) {
+    checkCollision(analysis, first, second);
+    checkBusWiring(analysis, first, second);
+  }
+  for (const [first, second] of pairs(devices)) {
+    checkAddress(analysis, first, second);
+    checkChipSelect(analysis, first, second);
+  }
+}
