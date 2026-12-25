@@ -1,0 +1,263 @@
+declare const PANIO_PRIMITIVE: unique symbol;
+
+export type u8 = number & { readonly [PANIO_PRIMITIVE]?: "u8" };
+export type i8 = number & { readonly [PANIO_PRIMITIVE]?: "i8" };
+export type u16 = number & { readonly [PANIO_PRIMITIVE]?: "u16" };
+export type i16 = number & { readonly [PANIO_PRIMITIVE]?: "i16" };
+export type u32 = number & { readonly [PANIO_PRIMITIVE]?: "u32" };
+export type i32 = number & { readonly [PANIO_PRIMITIVE]?: "i32" };
+export type f32 = number & { readonly [PANIO_PRIMITIVE]?: "f32" };
+export type bool = boolean;
+
+export interface Duration {
+  readonly __kind: "duration";
+  readonly us: number;
+}
+
+export interface Frequency {
+  readonly __kind: "frequency";
+  readonly hz: number;
+}
+
+export interface Ok<T> {
+  readonly ok: true;
+  readonly value: T;
+}
+
+export interface Err<E> {
+  readonly ok: false;
+  readonly error: E;
+}
+
+export type Result<T, E> = Ok<T> | Err<E>;
+
+export type PinCapability =
+  | "gpio"
+  | "pwm"
+  | "adc"
+  | "i2c_sda"
+  | "i2c_scl"
+  | "spi_mosi"
+  | "spi_miso"
+  | "spi_sck"
+  | "spi_cs"
+  | "uart_tx"
+  | "uart_rx"
+  | "neopixel"
+  | "led";
+
+export type CapabilityFlags<Caps extends PinCapability> = Readonly<Record<Caps, true>>;
+
+/** Contravariant in `Caps`: a pin fits wherever a subset of its capabilities is required. */
+export interface Pin<Id extends number = number, Caps extends PinCapability = PinCapability> {
+  readonly id: Id;
+  readonly name: string;
+  readonly caps: CapabilityFlags<Caps>;
+}
+
+export type BusKind = "i2c" | "spi" | "uart";
+
+export interface BusRef<Kind extends BusKind, Id extends number> {
+  readonly __kind: Kind;
+  readonly id: Id;
+}
+
+export type I2cBusRef<Id extends number = number> = BusRef<"i2c", Id>;
+export type SpiBusRef<Id extends number = number> = BusRef<"spi", Id>;
+export type UartBusRef<Id extends number = number> = BusRef<"uart", Id>;
+
+export type EventHandler<T> = (payload: T) => void | Promise<void>;
+
+export interface EventSource<T = void> {
+  readonly __eventSource: true;
+  readonly id: string;
+  readonly subscribe: (handler: EventHandler<T>) => () => void;
+}
+
+export interface EventEmitter<T = void> {
+  readonly source: EventSource<T>;
+  /** Resolves once every handler has settled successfully; rejects with the first handler error. */
+  readonly emit: (payload: T) => Promise<void>;
+}
+
+export type BoardId =
+  | "pico"
+  | "picow"
+  | "pico2"
+  | "pico2w"
+  | "esp32-s3"
+  | "esp32-c3"
+  | "esp32-c6"
+  | "esp32-c5"
+  | "arduino-nano"
+  | "arduino-micro"
+  | "arduino-uno-v2";
+
+export type HalFamily = "avr" | "rp2" | "esp32";
+export type McuArch = "avr" | "cortex-m0plus" | "cortex-m33" | "riscv32" | "xtensa-lx7";
+export type FlashProtocol = "uf2-picoboot" | "espflash" | "stk500v1" | "avr109" | "updi";
+export type ToolchainId =
+  | "avr-gcc"
+  | "arm-none-eabi-gcc"
+  | "riscv32-esp-elf-gcc"
+  | "xtensa-esp32s3-elf-gcc";
+export type WirelessCapability = "wifi" | "ble" | "zigbee" | "thread";
+
+export interface UsbVidPid {
+  readonly vid: number;
+  readonly pid: number;
+}
+
+export interface PinDefinition {
+  readonly id: number;
+  readonly name: string;
+  readonly capabilities: readonly PinCapability[];
+}
+
+export type BusSignal<Kind extends BusKind> = Extract<PinCapability, `${Kind}_${string}`>;
+
+/** Pin ids that can carry each signal of one hardware bus instance. */
+export interface BusPinMapping<Kind extends BusKind> {
+  readonly id: number;
+  readonly pins: Readonly<Record<BusSignal<Kind>, readonly number[]>>;
+}
+
+export interface BoardSpec {
+  readonly id: BoardId;
+  readonly name: string;
+  readonly mcu: string;
+  readonly arch: McuArch;
+  readonly hal: HalFamily;
+  readonly cores: 1 | 2;
+  readonly clock: Frequency;
+  readonly sramBytes: number;
+  readonly flashBytes: number;
+  readonly toolchain: ToolchainId;
+  readonly flashProtocol: FlashProtocol;
+  readonly usb: readonly UsbVidPid[];
+  readonly wireless: readonly WirelessCapability[];
+  readonly pins: readonly PinDefinition[];
+  readonly buses: { readonly [Kind in BusKind]: readonly BusPinMapping<Kind>[] };
+}
+
+export interface BoardHandle<Cores extends 1 | 2 = 1 | 2> {
+  readonly id: BoardId;
+  readonly cores: Cores;
+  readonly hal: Hal;
+}
+
+export interface ClockHal {
+  readonly nowMs: () => u32;
+  readonly nowUs: () => u32;
+  readonly sleep: (duration: Duration) => Promise<void>;
+}
+
+export type GpioMode = "input" | "output";
+export type GpioPull = "none" | "up" | "down";
+export type GpioEdge = "rise" | "fall" | "both";
+
+export interface GpioHal {
+  readonly configure: (pin: Pin<number, "gpio">, mode: GpioMode, pull?: GpioPull) => void;
+  readonly read: (pin: Pin<number, "gpio">) => bool;
+  readonly write: (pin: Pin<number, "gpio">, high: bool) => void;
+  /** Payload is the pin level sampled at the edge. */
+  readonly edge: (pin: Pin<number, "gpio">, edge: GpioEdge) => EventSource<bool>;
+}
+
+export interface PwmHal {
+  readonly configure: (pin: Pin<number, "pwm">, frequency: Frequency) => void;
+  /** `duty` is a 0..1 ratio. */
+  readonly setDuty: (pin: Pin<number, "pwm">, duty: f32) => void;
+  readonly setDutyU16: (pin: Pin<number, "pwm">, duty: u16) => void;
+}
+
+export interface AdcHal {
+  /** Samples are scaled to the full 0..65535 range regardless of ADC resolution. */
+  readonly read: (pin: Pin<number, "adc">) => Promise<u16>;
+}
+
+export interface I2cConfig {
+  readonly sda: Pin<number, "i2c_sda">;
+  readonly scl: Pin<number, "i2c_scl">;
+  readonly frequency: Frequency;
+}
+
+export type I2cError = "nack" | "timeout" | "arbitration_lost" | "bus_error";
+
+export interface I2cHal {
+  readonly configure: (bus: I2cBusRef, config: I2cConfig) => void;
+  readonly write: (
+    bus: I2cBusRef,
+    address: u8,
+    data: Uint8Array,
+  ) => Promise<Result<void, I2cError>>;
+  readonly read: (bus: I2cBusRef, address: u8, into: Uint8Array) => Promise<Result<void, I2cError>>;
+  readonly writeRead: (
+    bus: I2cBusRef,
+    address: u8,
+    data: Uint8Array,
+    into: Uint8Array,
+  ) => Promise<Result<void, I2cError>>;
+}
+
+export type SpiMode = 0 | 1 | 2 | 3;
+
+export interface SpiConfig {
+  readonly sck: Pin<number, "spi_sck">;
+  readonly mosi: Pin<number, "spi_mosi">;
+  readonly miso?: Pin<number, "spi_miso">;
+  /** When set, the HAL asserts it around each transaction. */
+  readonly cs?: Pin<number, "spi_cs">;
+  readonly frequency: Frequency;
+  readonly mode: SpiMode;
+}
+
+export type SpiError = "timeout" | "overrun";
+
+export interface SpiHal {
+  readonly configure: (bus: SpiBusRef, config: SpiConfig) => void;
+  readonly write: (bus: SpiBusRef, data: Uint8Array) => Promise<Result<void, SpiError>>;
+  readonly transfer: (
+    bus: SpiBusRef,
+    data: Uint8Array,
+    into: Uint8Array,
+  ) => Promise<Result<void, SpiError>>;
+}
+
+export interface UartConfig {
+  readonly tx: Pin<number, "uart_tx">;
+  readonly rx: Pin<number, "uart_rx">;
+  readonly baud: u32;
+}
+
+export type UartError = "overrun" | "framing";
+
+export interface UartHal {
+  readonly configure: (bus: UartBusRef, config: UartConfig) => void;
+  readonly write: (bus: UartBusRef, data: Uint8Array) => Promise<void>;
+  /** Waits for at least one byte; resolves with the number of bytes stored in `into`. */
+  readonly read: (bus: UartBusRef, into: Uint8Array) => Promise<Result<u32, UartError>>;
+  readonly log: (message: string) => void;
+}
+
+/** Channel order on the wire; pixel buffers are always RGB or RGBW. */
+export type NeoPixelOrder = "rgb" | "grb" | "rgbw" | "grbw";
+
+export interface NeoPixelHal {
+  readonly write: (
+    pin: Pin<number, "neopixel">,
+    pixels: Uint8Array,
+    order: NeoPixelOrder,
+  ) => Promise<void>;
+}
+
+export interface Hal {
+  readonly clock: ClockHal;
+  readonly gpio: GpioHal;
+  readonly pwm: PwmHal;
+  readonly adc: AdcHal;
+  readonly i2c: I2cHal;
+  readonly spi: SpiHal;
+  readonly uart: UartHal;
+  readonly neopixel: NeoPixelHal;
+}
