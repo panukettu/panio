@@ -1,0 +1,87 @@
+import type { BoardManifest } from "@panio/boards";
+
+import type { BoardFlags } from "./types.ts";
+
+/** Applied to every C file of the runtime and the application. */
+export const COMMON_FLAGS = ["-std=c11", "-Os", "-ffunction-sections", "-fdata-sections"] as const;
+
+const RP2350_CPU = [
+  "-mcpu=cortex-m33",
+  "-mthumb",
+  "-march=armv8-m.main+fp+dsp",
+  "-mfloat-abi=softfp",
+  "-mcmse",
+];
+
+/** Capacities of `panio_rt_t`; `@panio/compiler` sizes its SRAM report with the same numbers. */
+function executorDefines({ hal, cores }: BoardManifest): readonly string[] {
+  const tiny = hal === "avr";
+  return [
+    `-DPANIO_MAX_TASKS=${tiny ? 8 : 16}`,
+    `-DPANIO_MAX_WATCHERS=${tiny ? 8 : 16}`,
+    `-DPANIO_MAX_EVENTS=${tiny ? 8 : 16}`,
+    `-DPANIO_MAX_TIMERS=${tiny ? 4 : 8}`,
+    `-DPANIO_ISR_RING_CAP=${tiny ? 16 : 32}`,
+    `-DPANIO_CORES=${cores}`,
+  ];
+}
+
+function hardwareDefines(board: BoardManifest): readonly string[] {
+  switch (board.hal) {
+    case "avr": {
+      return [`-DF_CPU=${board.clock.hz}UL`];
+    }
+    case "rp2": {
+      return board.wireless.length > 0 ? ["-DPANIO_BOARD_CYW43=1"] : [];
+    }
+    case "esp32": {
+      return [`-DPANIO_ESP32_RGB_LED_PIN=${board.pinAliases["LED"]}`];
+    }
+    default: {
+      return board.hal satisfies never;
+    }
+  }
+}
+
+function riscvArch({ mcu }: BoardManifest): string {
+  return mcu === "esp32c3" ? "rv32imc_zicsr_zifencei" : "rv32imac_zicsr_zifencei";
+}
+
+function cpuFlags(board: BoardManifest): readonly string[] {
+  switch (board.arch) {
+    case "avr": {
+      return [`-mmcu=${board.mcu}`];
+    }
+    case "cortex-m0plus": {
+      return ["-mcpu=cortex-m0plus", "-mthumb"];
+    }
+    case "cortex-m33": {
+      return RP2350_CPU;
+    }
+    case "riscv32": {
+      return [`-march=${riscvArch(board)}`, "-mabi=ilp32"];
+    }
+    case "xtensa-lx7": {
+      return ["-mlongcalls"];
+    }
+    default: {
+      return board.arch satisfies never;
+    }
+  }
+}
+
+/** The ATmega4809 ships with BOOTEND=0x02: interrupts are fetched from 0x200, reset from 0. The
+ * application goes to 0x200 and the HAL's jump instruction to 0. */
+const BOOT_SECTION_LINK = [
+  "-Wl,-Ttext=0x200",
+  "-Wl,--section-start=.panio_reset=0x0",
+  "-Wl,--undefined=panio_reset",
+];
+
+export function boardFlags(board: BoardManifest): BoardFlags {
+  return {
+    defines: [...executorDefines(board), ...hardwareDefines(board)],
+    cpu: cpuFlags(board),
+    link: ["-Wl,--gc-sections", ...(board.mcu === "atmega4809" ? BOOT_SECTION_LINK : [])],
+  };
+}
