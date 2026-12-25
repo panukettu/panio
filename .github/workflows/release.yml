@@ -1,16 +1,57 @@
 name: release
 
-# A tag `v<version>` publishes to npm. A manual run only builds the tarballs.
+# A push to main publishes the version in package.json, unless npm has it. A manual run only builds.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+
 jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      is-new: ${{ steps.version.outputs.is-new }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          version=$(jq -r .version package.json)
+          status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/@0xp%2fpanio/$version")
+          case $status in
+            200) is_new=false ;;
+            404) is_new=true ;;
+            *) echo "npm answered $status"; exit 1 ;;
+          esac
+          echo "$version is new: $is_new"
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "is-new=$is_new" >>"$GITHUB_OUTPUT"
+
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - run: bun install --frozen-lockfile
+      - run: bun run lint && bun run fmt:check && bun run typecheck
+      # One process per file, because module mocks outlive a file.
+      - run: git ls-files 'test/**/*.test.ts' | xargs -I{} bun test ./{}
+
   flasher:
+    needs: version
+    if: needs.version.outputs.is-new == 'true' || github.event_name == 'workflow_dispatch'
     strategy:
       matrix:
         include:
@@ -41,20 +82,16 @@ jobs:
           if-no-files-found: error
 
   pack:
-    needs: flasher
+    needs: [flasher, test]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check that the tag is the version
-        if: github.ref_type == 'tag'
-        run: test "$GITHUB_REF_NAME" = "v$(jq -r .version package.json)"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
       - run: bun install --frozen-lockfile
-      - run: bun run lint && bun run fmt:check && bun run typecheck
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: flasher-*
@@ -67,8 +104,8 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'push'
     needs: pack
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       id-token: write
@@ -91,3 +128,15 @@ jobs:
               npm publish "$tarball" --access public
             fi
           done
+
+  tag:
+    needs: [version, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.version.outputs.version }}
+    steps:
+      - run: gh release view "$TAG" || gh release create "$TAG" --target "$GITHUB_SHA" --generate-notes
