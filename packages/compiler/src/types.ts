@@ -1,4 +1,4 @@
-import type { BusKind, NeoPixelOrder, PinDefinition } from "@0xp/panio/hal";
+import type { BleCharSpec, BusKind, NeoPixelOrder, PinDefinition } from "@0xp/panio/hal";
 import type {
   ArrowFunction,
   BindingElement,
@@ -59,6 +59,7 @@ export type DiagnosticCode =
   | "LOSSY_NUMBER"
   | "MODULE_NOT_FOUND"
   | "MUTABLE_CAPTURE"
+  | "NO_RADIO"
   | "NOT_CONSTANT"
   | "NUMBER_RANGE"
   | "PIN_CONFLICT"
@@ -108,11 +109,17 @@ export interface CheckResult {
   readonly memory?: MemoryReport;
 }
 
+export type RadioKind = "wifi" | "ble";
+
+/** Radio stacks the firmware needs: `PANIO_USE_WIFI` and `PANIO_USE_BLE`. */
+export type Features = Readonly<Record<RadioKind, boolean>>;
+
 export interface CompileOutput {
   /** `app.c` */
   readonly source: string;
   /** `panio_gen.h` */
   readonly header: string;
+  readonly features: Features;
 }
 
 export interface CompileResult extends CheckResult {
@@ -124,7 +131,7 @@ export interface CompileResult extends CheckResult {
 
 export type IntName = "u8" | "i8" | "u16" | "i16" | "u32" | "i32";
 
-/** `symbol` is an interned string-literal union member, `string` points to flash text. */
+/** `symbol` is an interned string-literal union member, `string` points to static text. */
 export type ScalarName =
   | IntName
   | "bool"
@@ -133,7 +140,10 @@ export type ScalarName =
   | "symbol"
   | "string"
   | "size"
-  | "error";
+  | "char"
+  | "error"
+  | "wifi_error"
+  | "ble_error";
 
 export interface VoidType {
   readonly kind: "void";
@@ -167,6 +177,8 @@ export interface StructType {
   readonly name: string;
   readonly role: "record" | "result" | "optional";
   readonly fields: readonly Field[];
+  /** Declared by `panio_hal.h`. */
+  readonly isExternal?: true;
 }
 
 export interface UnionType {
@@ -293,6 +305,11 @@ export interface BusRef {
   readonly id: number;
 }
 
+export interface RadioRef {
+  readonly kind: "radio";
+  readonly radio: RadioKind;
+}
+
 export interface InstanceRef {
   readonly kind: "instance";
   readonly className: string;
@@ -332,6 +349,7 @@ export type Ref =
   | BoardRef
   | PinRef
   | BusRef
+  | RadioRef
   | InstanceRef
   | ProgramPartRef
   | StateFieldRef
@@ -462,17 +480,66 @@ export interface St7789Device extends DeviceBase {
   readonly yOffset: number;
 }
 
+/** Buffer capacities are in UTF-8 bytes. */
+export interface WifiDevice extends DeviceBase {
+  readonly kind: "Wifi";
+  readonly rxBytes: number;
+  readonly txBytes: number;
+  readonly urlBytes: number;
+}
+
+export interface BleChar extends BleCharSpec {
+  readonly name: string;
+}
+
+export interface BleDevice extends DeviceBase {
+  readonly kind: "Ble";
+  readonly advertisedName: string;
+  /** By id. */
+  readonly chars: readonly BleChar[];
+}
+
+export type RadioDevice = WifiDevice | BleDevice;
+
 export type Device =
   | LedDevice
   | ButtonDevice
   | NeoPixelDevice
   | Ssd1306Device
   | St7789Device
-  | Bme280Device;
+  | Bme280Device
+  | RadioDevice;
 
 export type DeviceKind = Device["kind"];
 
 export type ButtonEvent = "press" | "release" | "change" | "longPress";
+
+export type LinkEvent = "connected" | "disconnected";
+
+export interface ButtonOrigin {
+  readonly kind: "button";
+  readonly device: ButtonDevice;
+  readonly event: ButtonEvent;
+}
+
+export interface LinkOrigin {
+  readonly kind: "link";
+  readonly device: RadioDevice;
+  readonly event: LinkEvent;
+}
+
+/** One characteristic of a `Ble` device. */
+export interface BoundChar {
+  readonly device: BleDevice;
+  readonly char: BleChar;
+}
+
+/** Writes of a characteristic by the central. */
+export interface WriteOrigin extends BoundChar {
+  readonly kind: "write";
+}
+
+export type EventOrigin = ButtonOrigin | LinkOrigin | WriteOrigin;
 
 export interface RegistrationBase {
   readonly handler: FunctionNode;
@@ -481,8 +548,7 @@ export interface RegistrationBase {
 
 export interface OnRegistration extends RegistrationBase {
   readonly kind: "on";
-  readonly device: ButtonDevice;
-  readonly event: ButtonEvent;
+  readonly origin: EventOrigin;
 }
 
 export interface EveryRegistration extends RegistrationBase {
@@ -627,6 +693,15 @@ export interface TextPart {
   readonly args: string;
 }
 
+/** Static memory that keeps a text while an operation runs. */
+export interface TextTarget {
+  readonly chars: string;
+  /** C expression, including the NUL. */
+  readonly capacity: string;
+  /** Flag that is set when the text does not fit. */
+  readonly overflow: string;
+}
+
 /** Calls that consume a string, given the C expression of its characters. */
 export interface TextSink {
   readonly flash: (chars: string) => string;
@@ -647,6 +722,8 @@ export interface ParamSpec {
   readonly type: ScalarType;
   /** C expression used when the argument is omitted. */
   readonly fallback?: string;
+  /** Member of the device that holds a copy of the text while the operation runs. */
+  readonly buffer?: string;
 }
 
 export interface MethodSpec {
@@ -657,6 +734,8 @@ export interface MethodSpec {
   readonly op?: StructType;
   /** Member of `op` that holds the outcome; `result` when absent. */
   readonly resultField?: string;
+  /** For functions of the board's only radio, which need no device argument. */
+  readonly takesDevice?: false;
 }
 
 export interface CSnippet {

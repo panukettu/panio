@@ -14,28 +14,48 @@ import type {
 } from "../types.ts";
 import { lowerAs } from "./expressions.ts";
 import { checkOperandOrder } from "./order.ts";
-import { lowerText } from "./text.ts";
+import { lowerText, lowerTextInto } from "./text.ts";
 import { fail, use } from "./values.ts";
+
+/** The buffers of an operation in flight belong to the HAL, so nothing is stored while busy. */
+function lowerBuffered(scope: FunctionScope, node: Node, device: string, buffer: string): string {
+  const chars = `${device}.${buffer}`;
+  const capacity = `${device}.busy ? 0 : sizeof ${chars}`;
+  lowerTextInto(scope, node, { chars, capacity, overflow: `${device}.cut` });
+  return chars;
+}
 
 function lowerParam(
   scope: FunctionScope,
   call: CallExpression,
-  { type, name, fallback }: ParamSpec,
+  device: string,
+  { type, name, fallback, buffer }: ParamSpec,
   index: number,
 ): string {
   const argument = call.arguments[index];
-  return argument === undefined
-    ? (fallback ?? fail(scope, call, `\`${name}\` is missing`).code)
-    : lowerAs(scope, argument, type);
+  if (argument === undefined) {
+    return fallback ?? fail(scope, call, `\`${name}\` is missing`).code;
+  }
+  return buffer === undefined
+    ? lowerAs(scope, argument, type)
+    : lowerBuffered(scope, argument, device, buffer);
 }
 
 export function methodArguments(
   scope: FunctionScope,
   call: CallExpression,
+  device: string,
   { params }: MethodSpec,
 ): readonly string[] {
-  checkOperandOrder(scope, call, [...call.arguments]);
-  return params.map((param, index) => lowerParam(scope, call, param, index));
+  /* Buffered texts are copied one after the other, before the call. */
+  const unordered = [...call.arguments].filter((_, index) => params[index]?.buffer === undefined);
+  checkOperandOrder(scope, call, unordered);
+  return params.map((param, index) => lowerParam(scope, call, device, param, index));
+}
+
+/** The leading `&device` argument, unless the function has none. */
+export function deviceArgument(device: string, { takesDevice }: MethodSpec): readonly string[] {
+  return takesDevice === false ? [] : [`&${device}`];
 }
 
 function deviceAt({ codegen }: FunctionScope, { node }: InstanceRef): Device | undefined {
@@ -69,7 +89,7 @@ export function lowerDeviceCall(
     return unknownMethod(scope, call);
   }
   const [{ cName }, spec] = found;
-  const args = [`&${cName}`, ...methodArguments(scope, call, spec)];
+  const args = [...deviceArgument(cName, spec), ...methodArguments(scope, call, cName, spec)];
   return { code: `${use(scope.codegen, spec.fn)}(${args.join(", ")})`, type: spec.returns };
 }
 
@@ -120,7 +140,7 @@ function lowerShape(
   canvas: string,
   spec: MethodSpec,
 ): Expr {
-  const args = [canvas, ...methodArguments(scope, call, spec)];
+  const args = [canvas, ...methodArguments(scope, call, canvas, spec)];
   return { code: `${use(scope.codegen, spec.fn)}(${args.join(", ")})`, type: spec.returns };
 }
 

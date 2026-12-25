@@ -2,11 +2,13 @@ import type { HalFamily } from "@0xp/panio/hal";
 
 import type {
   Analysis,
+  BleChar,
   CoreId,
   DiagnosticCode,
   ExecutorSizing,
   Handler,
   ProgramModel,
+  RadioDevice,
   Registration,
 } from "../types.ts";
 
@@ -23,7 +25,7 @@ const SIZING: Readonly<Record<HalFamily, ExecutorSizing>> = {
 const TABLES = {
   tasks: "tasks (including async handlers and buttons)",
   watchers: "watched state fields",
-  events: "buttons",
+  events: "event sources (buttons, radio links and written characteristics)",
   timers: "`every` timers",
 };
 
@@ -31,6 +33,20 @@ const MAX_SYMBOLS = 256;
 
 function countOf(registrations: readonly Registration[], kind: Registration["kind"]): number {
   return registrations.filter((registration) => registration.kind === kind).length;
+}
+
+/** A link has one listener for both of its events, a characteristic one for all its handlers. */
+function radioListeners(registrations: readonly Registration[]): number {
+  const sources = new Set<BleChar | RadioDevice>();
+  for (const registration of registrations) {
+    const origin = registration.kind === "on" ? registration.origin : undefined;
+    if (origin?.kind === "write") {
+      sources.add(origin.char);
+    } else if (origin?.kind === "link") {
+      sources.add(origin.device);
+    }
+  }
+  return sources.size;
 }
 
 function isCore0Task({ registration, unit }: Handler): boolean {
@@ -49,7 +65,7 @@ function usageOn(core: CoreId, model: ProgramModel, handlers: readonly Handler[]
   return {
     tasks: handlers.filter(isCore0Task).length + buttons,
     watchers: new Set(watched).size,
-    events: buttons,
+    events: buttons + radioListeners(model.registrations),
     timers: countOf(model.registrations, "every"),
   };
 }

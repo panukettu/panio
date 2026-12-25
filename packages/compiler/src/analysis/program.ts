@@ -3,14 +3,11 @@ import {
   type NewExpression,
   type Node,
   type ObjectLiteralExpression,
-  type PropertyName,
   type Statement,
   SyntaxKind,
   isCallExpression,
   isExpressionStatement,
   isNewExpression,
-  isPropertyAssignment,
-  isShorthandPropertyAssignment,
   isVariableStatement,
 } from "typescript/ast";
 
@@ -21,8 +18,9 @@ import type {
   ButtonEvent,
   Constant,
   Device,
+  EventOrigin,
   FunctionNode,
-  OnRegistration,
+  LinkEvent,
   ProgramModel,
   Ref,
   Registration,
@@ -32,7 +30,15 @@ import type {
 } from "../types.ts";
 import { evaluate, isStaticVariable } from "./constants.ts";
 import { buildDevice } from "./devices.ts";
-import { programConfig, propertyKey, resolveInstance, resolveRef } from "./refs.ts";
+import { boundChar, checkSingleRadios, isRadioDevice } from "./radios.ts";
+import {
+  type Entry,
+  entryOf,
+  programConfig,
+  propertyKey,
+  resolveInstance,
+  resolveRef,
+} from "./refs.ts";
 
 type Draft = Omit<ProgramModel, "registrations" | "boot">;
 type Registrar = (
@@ -44,6 +50,7 @@ type Registrar = (
 
 const MAX_MS = 2_147_483_647;
 const BUTTON_EVENTS: readonly ButtonEvent[] = ["press", "release", "change", "longPress"];
+const LINK_EVENTS: readonly LinkEvent[] = ["connected", "disconnected"];
 
 /** Statements that only declare things and produce no init code. */
 const DECLARATIONS = new Set([
@@ -75,22 +82,6 @@ function stateType(fact: TypeFact | undefined, initial: Constant): ScalarType | 
     fact?.kind === "scalar" &&
     (isIntName(fact.name) || ["bool", "f32", "symbol"].includes(fact.name));
   return isPrimitive ? fact : undefined;
-}
-
-/** `name: value` or `name` in the object literals passed to `new Program`. */
-interface Entry {
-  readonly node: Node;
-  readonly name: PropertyName;
-  readonly value: Node;
-}
-
-function entryOf(property: Node): Entry | undefined {
-  if (isPropertyAssignment(property)) {
-    return { node: property, name: property.name, value: property.initializer };
-  }
-  return isShorthandPropertyAssignment(property)
-    ? { node: property, name: property.name, value: property.name }
-    : undefined;
 }
 
 function buildStateField(analysis: Analysis, property: Node): StateField | undefined {
@@ -149,26 +140,33 @@ function buildDevices(
   analysis: Analysis,
   literal: ObjectLiteralExpression | undefined,
 ): ReadonlyMap<NewExpression, Device> {
-  const devices = (literal?.properties ?? []).map((property) =>
-    buildDeviceEntry(analysis, property),
-  );
-  return new Map(
-    devices.filter((device) => device !== undefined).map((device) => [device.node, device]),
-  );
+  const devices = (literal?.properties ?? [])
+    .map((property) => buildDeviceEntry(analysis, property))
+    .filter((device) => device !== undefined);
+  checkSingleRadios(analysis, devices);
+  return new Map(devices.map((device) => [device.node, device]));
 }
 
 /* ---- Registrations ---- */
 
-function buttonEvent(
-  model: Draft,
-  ref: Ref | undefined,
-): Pick<OnRegistration, "device" | "event"> | undefined {
-  if (ref?.kind !== "member" || ref.owner.kind !== "instance") {
+function deviceEvent(device: Device | undefined, name: string): EventOrigin | undefined {
+  if (device?.kind === "Button") {
+    const event = BUTTON_EVENTS.find((candidate) => candidate === name);
+    return event && { kind: "button", device, event };
+  }
+  const event = LINK_EVENTS.find((candidate) => candidate === name);
+  return device && isRadioDevice(device) ? event && { kind: "link", device, event } : undefined;
+}
+
+function eventOrigin({ devices }: Draft, ref: Ref | undefined): EventOrigin | undefined {
+  if (ref?.kind !== "member") {
     return undefined;
   }
-  const device = model.devices.get(ref.owner.node);
-  const event = BUTTON_EVENTS.find((name) => name === ref.name);
-  return device?.kind === "Button" && event !== undefined ? { device, event } : undefined;
+  const { owner, name } = ref;
+  const written = name === "write" ? boundChar(devices, owner) : undefined;
+  return written === undefined
+    ? deviceEvent(owner.kind === "instance" ? devices.get(owner.node) : undefined, name)
+    : { kind: "write", ...written };
 }
 
 function registerOn(
@@ -178,13 +176,17 @@ function registerOn(
   handler: FunctionNode,
 ): Registration | undefined {
   const [source] = call.arguments;
-  const target = source && buttonEvent(model, resolveRef(analysis, source));
-  if (target === undefined) {
-    const message = "the event must be written as `program.devices.<button>.<event>`";
+  const origin = source && eventOrigin(model, resolveRef(analysis, source));
+  if (origin === undefined) {
+    const message = "the event must be written as `program.devices.<device>.<event>`";
     analysis.reporter.error(source ?? call, "PROGRAM_SHAPE", message);
     return undefined;
   }
-  return { kind: "on", ...target, handler, node: call };
+  if (origin.kind === "write" && !origin.char.write) {
+    const message = `the central cannot write \`${origin.char.name}\`; give it \`write: true\``;
+    analysis.reporter.error(source ?? call, "DEVICE_OPTION", message);
+  }
+  return { kind: "on", origin, handler, node: call };
 }
 
 function registerEvery(

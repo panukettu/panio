@@ -31,7 +31,10 @@ export const DURATION = scalar("duration");
 export const SYMBOL = scalar("symbol");
 export const STRING = scalar("string");
 export const SIZE = scalar("size");
+export const CHAR = scalar("char");
 export const ERROR = scalar("error");
+export const WIFI_ERROR = scalar("wifi_error");
+export const BLE_ERROR = scalar("ble_error");
 
 const SCALAR_NAMES: Readonly<Record<ScalarName, string>> = {
   bool: "bool",
@@ -46,7 +49,10 @@ const SCALAR_NAMES: Readonly<Record<ScalarName, string>> = {
   symbol: "uint8_t",
   string: "const char *",
   size: "size_t",
+  char: "char",
   error: "panio_err_t",
+  wifi_error: "panio_wifi_err_t",
+  ble_error: "panio_ble_err_t",
 };
 
 const INT_RANGES: Readonly<Record<IntName, readonly [min: number, max: number]>> = {
@@ -151,6 +157,7 @@ function alignUp(offset: number, align: number): number {
 function scalarBytes(name: ScalarName, abi: Abi): number {
   const sizes: Readonly<Record<ScalarName, number>> = {
     bool: 1,
+    char: 1,
     u8: 1,
     i8: 1,
     symbol: 1,
@@ -163,6 +170,8 @@ function scalarBytes(name: ScalarName, abi: Abi): number {
     string: abi.pointerBytes,
     size: abi.sizeBytes,
     error: abi.errorBytes,
+    wifi_error: abi.errorBytes,
+    ble_error: abi.errorBytes,
   };
   return sizes[name];
 }

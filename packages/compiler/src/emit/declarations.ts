@@ -88,7 +88,9 @@ export function structsIn(types: readonly CType[]): ReadonlyMap<string, StructTy
 }
 
 export function defineStructs(structs: Iterable<StructType>): readonly string[] {
-  return [...structs].flatMap((type) => [...indent(defineStruct(type))]);
+  return [...structs]
+    .filter(({ isExternal }) => isExternal !== true)
+    .flatMap((type) => [...indent(defineStruct(type))]);
 }
 
 export function defineObject({ type, name, initializer }: StaticObject): string {

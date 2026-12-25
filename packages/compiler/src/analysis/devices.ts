@@ -1,115 +1,25 @@
 import type { NeoPixelOrder, PinDefinition } from "@0xp/panio/hal";
 import type { NewExpression, Node } from "typescript/ast";
 
-import { cIdentifier } from "../ctypes.ts";
-import type {
-  Analysis,
-  BusRef,
-  Constant,
-  Device,
-  DeviceBase,
-  I2cSettings,
-  PinClaim,
-  PinRole,
-} from "../types.ts";
-import { evaluate } from "./constants.ts";
-import { recordProperty, resolveRef } from "./refs.ts";
-
-interface DeviceContext {
-  readonly analysis: Analysis;
-  readonly name: string;
-  readonly node: NewExpression;
-}
-
-interface IntRule {
-  readonly key: string;
-  readonly fallback?: number;
-  readonly min: number;
-  readonly max: number;
-}
+import type { Analysis, BusRef, Device, I2cSettings, PinClaim, PinRole } from "../types.ts";
+import {
+  type DeviceContext,
+  argument,
+  boolOption,
+  checkedInt,
+  choice,
+  deviceBase,
+  hzOption,
+  intOption,
+  literalAt,
+  option,
+} from "./options.ts";
+import { buildBle, buildWifi } from "./radios.ts";
+import { resolveRef } from "./refs.ts";
 
 type DeviceBuilder = (context: DeviceContext) => Device | undefined;
 
 const MAX_U16 = 0xff_ff;
-const MAX_HZ = 0x7f_ff_ff_ff;
-
-function argument({ node }: DeviceContext, index: number): Node | undefined {
-  return node.arguments?.[index];
-}
-
-function option(context: DeviceContext, key: string): Node | undefined {
-  const { analysis, name, node } = context;
-  const options = argument(context, 1) && lastArgument(node);
-  const ref = options && resolveRef(analysis, options);
-  if (options !== undefined && ref !== undefined && ref.kind !== "record") {
-    const message = `options of \`${name}\` must be an object literal`;
-    analysis.reporter.error(options, "NOT_CONSTANT", message);
-  }
-  return ref?.kind === "record" ? recordProperty(ref.node, key) : undefined;
-}
-
-function lastArgument(node: NewExpression): Node | undefined {
-  return node.arguments?.at(-1);
-}
-
-function constant({ analysis }: DeviceContext, node: Node | undefined): Constant | undefined {
-  const value = node && evaluate(analysis, node);
-  if (node !== undefined && value === undefined) {
-    analysis.reporter.error(node, "NOT_CONSTANT", "device options must be compile-time constants");
-  }
-  return value;
-}
-
-function isWhole(value: Constant | undefined, min: number, max: number): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
-}
-
-function checkedInt(context: DeviceContext, node: Node | undefined, rule: IntRule): number {
-  const { key, min, max, fallback = min } = rule;
-  const value = node === undefined ? fallback : constant(context, node);
-  if (isWhole(value, min, max)) {
-    return value;
-  }
-  if (node !== undefined) {
-    const message = `\`${key}\` must be an integer in ${min}..${max}`;
-    context.analysis.reporter.error(node, "DEVICE_OPTION", message);
-  }
-  return fallback;
-}
-
-function intOption(context: DeviceContext, rule: IntRule): number {
-  return checkedInt(context, option(context, rule.key), rule);
-}
-
-function boolOption(context: DeviceContext, key: string, fallback: boolean): boolean {
-  const value = constant(context, option(context, key));
-  return typeof value === "boolean" ? value : fallback;
-}
-
-function choice<T extends string>(
-  context: DeviceContext,
-  key: string,
-  values: readonly T[],
-): T | undefined {
-  const value = constant(context, option(context, key));
-  return values.find((candidate) => candidate === value);
-}
-
-function hzOption(context: DeviceContext, key: string, fallback: number): number {
-  const node = option(context, key);
-  const value = constant(context, node);
-  if (typeof value !== "object" || value.kind !== "frequency") {
-    return fallback;
-  }
-  if (isWhole(value.hz, 1, MAX_HZ)) {
-    return value.hz;
-  }
-  if (node !== undefined) {
-    const message = `\`${key}\` must be a whole number of Hz in 1..${MAX_HZ}`;
-    context.analysis.reporter.error(node, "DEVICE_OPTION", message);
-  }
-  return fallback;
-}
 
 function pinAt({ analysis }: DeviceContext, node: Node | undefined): PinDefinition | undefined {
   const ref = node && resolveRef(analysis, node);
@@ -140,19 +50,11 @@ function claim(
   return node && pin && { pin, role, node, ...(bus && { bus }) };
 }
 
-function base(
-  { name, node }: DeviceContext,
-  claims: readonly (PinClaim | undefined)[],
-): DeviceBase {
-  const pins = claims.filter((entry) => entry !== undefined);
-  return { name, node, cName: `dev_${cIdentifier(name)}`, pins };
-}
-
 function buildLed(context: DeviceContext): Device | undefined {
   const pin = claim(context, argument(context, 0), "output");
   return (
     pin && {
-      ...base(context, [pin]),
+      ...deviceBase(context, [pin]),
       kind: "Led",
       pin: pin.pin.id,
       activeLow: boolOption(context, "activeLow", false),
@@ -167,7 +69,7 @@ function buildButton(context: DeviceContext): Device | undefined {
   const limits = { min: 0, max: MAX_U16 };
   return (
     pin && {
-      ...base(context, [pin]),
+      ...deviceBase(context, [pin]),
       kind: "Button",
       pin: pin.pin.id,
       pull,
@@ -188,12 +90,11 @@ function neoPixelOrder(context: DeviceContext): NeoPixelOrder {
 
 function buildNeoPixel(context: DeviceContext): Device | undefined {
   const pin = claim(context, argument(context, 0), "neopixel");
-  const hasOptions = context.node.arguments?.length === 3;
-  const order = hasOptions ? neoPixelOrder(context) : "grb";
+  const order = neoPixelOrder(context);
   const max = Math.floor(MAX_U16 / order.length);
   return (
     pin && {
-      ...base(context, [pin]),
+      ...deviceBase(context, [pin]),
       kind: "NeoPixel",
       pin: pin.pin.id,
       count: checkedInt(context, argument(context, 1), { key: "count", min: 1, max }),
@@ -228,7 +129,7 @@ function buildSsd1306(context: DeviceContext): Device | undefined {
   const wiring = i2cWiring(context, 0x3c);
   return (
     wiring && {
-      ...base(context, wiring.pins),
+      ...deviceBase(context, wiring.pins),
       kind: "SSD1306",
       i2c: wiring.i2c,
       width: intOption(context, { key: "width", min: 1, max: 128 }),
@@ -239,7 +140,7 @@ function buildSsd1306(context: DeviceContext): Device | undefined {
 
 function buildBme280(context: DeviceContext): Device | undefined {
   const wiring = i2cWiring(context, 0x76);
-  return wiring && { ...base(context, wiring.pins), kind: "BME280", i2c: wiring.i2c };
+  return wiring && { ...deviceBase(context, wiring.pins), kind: "BME280", i2c: wiring.i2c };
 }
 
 function wired(
@@ -263,7 +164,7 @@ function buildSt7789(context: DeviceContext): Device | undefined {
   const required = { sck: sck.pin.id, mosi: mosi.pin.id, dc: dc.pin.id };
   const wiring = { ...required, ...wired("cs", cs), ...wired("rst", rst), ...wired("bl", bl) };
   return {
-    ...base(context, [sck, mosi, dc, cs, rst, bl]),
+    ...deviceBase(context, [sck, mosi, dc, cs, rst, bl]),
     ...panelOptions(context),
     kind: "ST7789",
     bus,
@@ -290,7 +191,14 @@ const BUILDERS: Readonly<Record<string, DeviceBuilder>> = {
   SSD1306: buildSsd1306,
   ST7789: buildSt7789,
   BME280: buildBme280,
+  Wifi: buildWifi,
+  Ble: buildBle,
 };
+
+/** Options are the second argument, but a strip takes its pixel count there. */
+function optionsArgument(className: string, node: NewExpression): Node | undefined {
+  return node.arguments?.[className === "NeoPixel" ? 2 : 1];
+}
 
 export function buildDevice(
   analysis: Analysis,
@@ -303,5 +211,7 @@ export function buildDevice(
     const message = `\`${className}\` is not a device from @0xp/panio/std`;
     analysis.reporter.error(node, "PROGRAM_SHAPE", message);
   }
-  return builder?.({ analysis, name, node });
+  const literal = optionsArgument(className, node);
+  const options = literal && literalAt(analysis, literal, `options of \`${name}\``);
+  return builder?.({ analysis, name, node, options });
 }

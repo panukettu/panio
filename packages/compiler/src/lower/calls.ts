@@ -1,6 +1,7 @@
 import type { CallExpression, Node } from "typescript/ast";
 
 import { registrationMethod } from "../analysis/program.ts";
+import { boundChar } from "../analysis/radios.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import {
   BOOL,
@@ -24,6 +25,7 @@ import type {
   FunctionUnit,
   InstanceRef,
   IntName,
+  MemberRef,
   Ref,
   StructType,
 } from "../types.ts";
@@ -34,6 +36,7 @@ import { unitOf } from "./functions.ts";
 import { lowerMath } from "./math.ts";
 import { checkOperandOrder } from "./order.ts";
 import { isPromiseCall } from "./promises.ts";
+import { lowerCharCall } from "./radios.ts";
 import { lowerLog } from "./text.ts";
 import { INVALID, cast, fail, floatLiteral, use } from "./values.ts";
 
@@ -223,10 +226,26 @@ function lowerChannelCall(
 
 /* ---- Dispatch ---- */
 
+/** Calls on a part of a device: its `canvas`, or one of its `chars`. */
+function lowerPartCall(
+  scope: FunctionScope,
+  call: CallExpression,
+  part: MemberRef,
+  name: string,
+): Expr | undefined {
+  const char = boundChar(scope.codegen.model.devices, part);
+  if (char !== undefined) {
+    return lowerCharCall(scope, call, char, name);
+  }
+  return part.name === "canvas" && part.owner.kind === "instance"
+    ? lowerCanvasCall(scope, call, part.owner, name)
+    : undefined;
+}
+
 function lowerMemberCall(
   scope: FunctionScope,
   call: CallExpression,
-  { owner, name }: Extract<Ref, { kind: "member" }>,
+  { owner, name }: MemberRef,
 ): Expr {
   if (owner.kind === "global" && owner.name === "Math") {
     return lowerMath(scope, call, name);
@@ -236,11 +255,10 @@ function lowerMemberCall(
       ? lowerChannelCall(scope, call, owner, name)
       : lowerDeviceCall(scope, call, owner, name);
   }
-  const isCanvas =
-    owner.kind === "member" && owner.name === "canvas" && owner.owner.kind === "instance";
-  return isCanvas
-    ? lowerCanvasCall(scope, call, owner.owner, name)
-    : fail(scope, call, `\`${call.expression.getText()}\` cannot be called on the device`);
+  const lowered = owner.kind === "member" ? lowerPartCall(scope, call, owner, name) : undefined;
+  return (
+    lowered ?? fail(scope, call, `\`${call.expression.getText()}\` cannot be called on the device`)
+  );
 }
 
 function rejectedCall(scope: FunctionScope, node: CallExpression): Expr | undefined {

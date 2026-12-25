@@ -1,7 +1,13 @@
 import type { BoardManifest } from "#boards";
 
 import { abiOf, layoutOf } from "./ctypes.ts";
-import type { MemoryBreakdownItem, MemoryCategory, MemoryReport, StaticObject } from "./types.ts";
+import type {
+  Features,
+  MemoryBreakdownItem,
+  MemoryCategory,
+  MemoryReport,
+  StaticObject,
+} from "./types.ts";
 
 /** `sizeof(panio_rt_t)` with the table sizes from `emit/limits.ts`. */
 const RT_BYTES = { avr: 313, rp2: 916, esp32: 916 };
@@ -14,6 +20,17 @@ function rtItems({ hal, cores }: BoardManifest): readonly MemoryBreakdownItem[] 
   }));
 }
 
+function halItems(
+  { halOverheadBytes, wifiOverheadBytes = 0, bleOverheadBytes = 0 }: BoardManifest,
+  { wifi, ble }: Features,
+): readonly MemoryBreakdownItem[] {
+  return [
+    { name: "HAL", category: "hal", bytes: halOverheadBytes },
+    ...(wifi ? [{ name: "Wi-Fi stack", category: "hal", bytes: wifiOverheadBytes } as const] : []),
+    ...(ble ? [{ name: "BLE stack", category: "hal", bytes: bleOverheadBytes } as const] : []),
+  ];
+}
+
 function sumOf(items: readonly MemoryBreakdownItem[], category?: MemoryCategory): number {
   let total = 0;
   for (const item of items) {
@@ -23,10 +40,14 @@ function sumOf(items: readonly MemoryBreakdownItem[], category?: MemoryCategory)
 }
 
 /** Static SRAM of the firmware. The stack uses what is left. */
-export function reportMemory(board: BoardManifest, statics: readonly StaticObject[]): MemoryReport {
+export function reportMemory(
+  board: BoardManifest,
+  statics: readonly StaticObject[],
+  features: Features,
+): MemoryReport {
   const abi = abiOf(board.hal);
   const items: readonly MemoryBreakdownItem[] = [
-    { name: "HAL", category: "hal", bytes: board.halOverheadBytes },
+    ...halItems(board, features),
     ...rtItems(board),
     ...statics.map(({ label, category, type }) => ({
       name: label,

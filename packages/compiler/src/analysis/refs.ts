@@ -6,6 +6,7 @@ import {
   type NewExpression,
   type Node,
   type ObjectLiteralExpression,
+  type PropertyName,
   type VariableDeclaration,
   isBindingElement,
   isIdentifier,
@@ -27,6 +28,7 @@ import type {
   BuiltinRef,
   InstanceRef,
   PanioExport,
+  RadioKind,
   Ref,
   ValueDeclaration,
 } from "../types.ts";
@@ -48,6 +50,23 @@ export function recordProperty(node: ObjectLiteralExpression, key: string): Node
   return undefined;
 }
 
+/** `name: value` or `name` in an object literal. */
+export interface Entry {
+  readonly node: Node;
+  readonly name: PropertyName;
+  readonly value: Node;
+}
+
+/** `undefined` for spreads and methods. */
+export function entryOf(property: Node): Entry | undefined {
+  if (isPropertyAssignment(property)) {
+    return { node: property, name: property.name, value: property.initializer };
+  }
+  return isShorthandPropertyAssignment(property)
+    ? { node: property, name: property.name, value: property.name }
+    : undefined;
+}
+
 export function propertyKey(name: Node): string | undefined {
   return isIdentifier(name) || isStringLiteral(name) ? name.text : undefined;
 }
@@ -66,9 +85,16 @@ function instanceRef(analysis: Analysis, node: NewExpression): Ref | undefined {
     : undefined;
 }
 
+function isRadio(name: string): name is RadioKind {
+  return name === "wifi" || name === "ble";
+}
+
 function boardMember({ project }: Analysis, name: string): Ref | undefined {
   if (name === "pins") {
     return { kind: "pins" };
+  }
+  if (isRadio(name)) {
+    return project.board.wireless.includes(name) ? { kind: "radio", radio: name } : undefined;
   }
   const { bus, id } = BUS_NAME.exec(name)?.groups ?? {};
   const isWired = isBusKind(bus) && project.board.buses[bus].some((port) => port.id === Number(id));
@@ -205,6 +231,15 @@ export function resolveRef(analysis: Analysis, node: Node): Ref | undefined {
     return { kind: "record", node: target };
   }
   return isFunctionNode(target) ? { kind: "function", node: target } : undefined;
+}
+
+/** The object a member belongs to, however deep it is nested. */
+export function rootOf(ref: Ref): Ref {
+  let root = ref;
+  while (root.kind === "member") {
+    root = root.owner;
+  }
+  return root;
 }
 
 export function isBuiltin(ref: Ref | undefined, name: string): ref is BuiltinRef {

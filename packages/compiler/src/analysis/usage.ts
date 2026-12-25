@@ -5,6 +5,7 @@ import {
   isCallExpression,
   isIdentifier,
   isPropertyAccessExpression,
+  isPropertyAssignment,
 } from "typescript/ast";
 
 import { descendants, isAsync, isFunctionNode, ownDescendants } from "../ast.ts";
@@ -21,7 +22,8 @@ import type {
   ProgramModel,
   Ref,
 } from "../types.ts";
-import { bindingElementRef, resolveRef } from "./refs.ts";
+import { isRadioDevice } from "./radios.ts";
+import { bindingElementRef, resolveRef, rootOf } from "./refs.ts";
 
 /** One independently scheduled piece of code: a registration, or the boot statements. */
 interface Root {
@@ -51,7 +53,8 @@ function recordRef(model: ProgramModel, draft: UsageDraft, ref: Ref, node: Node)
   if (ref.kind === "stateField") {
     draft.state.set(ref.name, node);
   }
-  const device = ref.kind === "instance" ? model.devices.get(ref.node) : undefined;
+  const root = rootOf(ref);
+  const device = root.kind === "instance" ? model.devices.get(root.node) : undefined;
   if (device !== undefined) {
     draft.devices.set(device, node);
   }
@@ -72,10 +75,19 @@ function recordCall(analysis: Analysis, draft: UsageDraft, node: CallExpression)
   }
 }
 
+/** The name of a member is not a reference to a variable that happens to share it. */
+function isMemberName(node: Node): boolean {
+  const { parent } = node;
+  return isPropertyAccessExpression(parent) || isPropertyAssignment(parent)
+    ? parent.name === node
+    : isBindingElement(parent) && parent.propertyName === node;
+}
+
 function usageOf(analysis: Analysis, model: ProgramModel, nodes: readonly Node[]): FunctionUsage {
   const draft: UsageDraft = { calls: [], state: new Map(), devices: new Map(), channels: [] };
   for (const node of nodes) {
-    const isReference = isIdentifier(node) || isPropertyAccessExpression(node);
+    const isReference =
+      (isIdentifier(node) && !isMemberName(node)) || isPropertyAccessExpression(node);
     const ref = isBindingElement(node)
       ? bindingElementRef(analysis, node)
       : isReference && resolveRef(analysis, node);
@@ -144,7 +156,7 @@ function buildRoots(
             {
               calls: [],
               state,
-              devices: new Map([[registration.device, registration.node]]),
+              devices: new Map([[registration.origin.device, registration.node]]),
               channels,
             },
           ]
@@ -176,15 +188,26 @@ function sharesHardware(a: Device, b: Device): boolean {
   return a === b || isSameBus;
 }
 
+/** Why `device` cannot belong to core 1, given the devices of core 0. */
+function core1Conflict(device: Device, core0: Iterable<Device>): string | undefined {
+  if (isRadioDevice(device)) {
+    return "radio devices must be used on core 0; pass data to core 1 via a Channel";
+  }
+  const rival = [...core0].find((other) => sharesHardware(device, other));
+  if (rival === undefined) {
+    return undefined;
+  }
+  const reason = rival === device ? "is" : `shares its bus with \`${rival.name}\`, which is`;
+  return `\`${device.name}\` ${reason} also used on core 0; keep each peripheral on one core`;
+}
+
 /** Interrupts are routed to the core that set a peripheral up, so one core must own it. */
 function checkDevices({ reporter }: Analysis, roots: readonly Root[]): ReadonlySet<Device> {
   const core0 = devicesOn(roots, 0);
   const core1 = devicesOn(roots, 1);
   for (const [device, node] of core1) {
-    const rival = [...core0.keys()].find((other) => sharesHardware(device, other));
-    if (rival !== undefined) {
-      const reason = rival === device ? "is" : `shares its bus with \`${rival.name}\`, which is`;
-      const message = `\`${device.name}\` ${reason} also used on core 0; keep each peripheral on one core`;
+    const message = core1Conflict(device, core0.keys());
+    if (message !== undefined) {
       reporter.error(node, "CROSS_CORE_DEVICE", message);
     }
   }

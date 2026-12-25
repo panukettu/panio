@@ -22,10 +22,11 @@ import type {
 } from "../types.ts";
 import { lowerArguments, lowerUserCall } from "./calls.ts";
 import { channelOf } from "./channels.ts";
-import { deviceSpec, methodArguments } from "./devices.ts";
+import { deviceArgument, deviceSpec, lowerDeviceCall, methodArguments } from "./devices.ts";
 import { lowerAs } from "./expressions.ts";
 import { unitOf } from "./functions.ts";
 import { isAwaitFirst } from "./order.ts";
+import { isPromiseCall } from "./promises.ts";
 import { INVALID, fail, use } from "./values.ts";
 
 const DONE: Expr = { code: "", type: VOID };
@@ -92,11 +93,12 @@ function awaitOperation(
   if (op === undefined) {
     return fail(scope, call, "this method does not return a promise");
   }
-  const args = methodArguments(scope, call, spec);
+  const args = methodArguments(scope, call, dev, spec);
   const fields = params.map(({ name }, index) => `.${name} = ${args[index] ?? "0"}`);
   const child = childFrame(scope, op.name.replace(/^panio_(?<name>\w+)_t$/u, "$<name>"), op);
   scope.lines.push(`${child} = (${op.name}){${fields.join(", ") || "0"}};`);
-  const poll = `${use(scope.codegen, fn)}(&${dev}, &${child}, ctx)`;
+  const pollArgs = [...deviceArgument(dev, spec), `&${child}`, "ctx"];
+  const poll = `${use(scope.codegen, fn)}(${pollArgs.join(", ")})`;
   awaitWhile(scope, call, `${poll} == PANIO_POLL_PENDING`);
   return { code: returns.kind === "void" ? "" : `${child}.${resultField}`, type: returns };
 }
@@ -142,14 +144,32 @@ function awaitChannel(
     : fail(scope, call, `\`Channel.${name}\` does not return a promise`);
 }
 
+function awaitDevice(
+  scope: FunctionScope,
+  call: CallExpression,
+  owner: InstanceRef,
+  name: string,
+): Expr | undefined {
+  const [device, spec] = deviceSpec(scope, owner, name) ?? [];
+  if (device === undefined || spec === undefined) {
+    return undefined;
+  }
+  const isImmediate = spec.op === undefined && isPromiseCall(scope.codegen.analysis, call);
+  if (!isImmediate) {
+    return awaitOperation(scope, call, device.cName, spec);
+  }
+  scope.lines.push(`${lowerDeviceCall(scope, call, owner, name).code};`);
+  return DONE;
+}
+
 function awaitMember(scope: FunctionScope, call: CallExpression, { owner, name }: MemberRef): Expr {
   if (owner.kind === "instance" && owner.className === "Channel") {
     return awaitChannel(scope, call, owner, name);
   }
-  const found = owner.kind === "instance" ? deviceSpec(scope, owner, name) : undefined;
-  return found === undefined
-    ? fail(scope, call, `\`${call.expression.getText()}\` cannot be awaited on the device`)
-    : awaitOperation(scope, call, found[0].cName, found[1]);
+  const awaited = owner.kind === "instance" ? awaitDevice(scope, call, owner, name) : undefined;
+  return (
+    awaited ?? fail(scope, call, `\`${call.expression.getText()}\` cannot be awaited on the device`)
+  );
 }
 
 /** Emits the code that waits for `call` and returns where its result is stored. */

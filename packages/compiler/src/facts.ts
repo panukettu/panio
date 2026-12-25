@@ -53,6 +53,9 @@ interface Conversion {
 
 /** Contract types without a runtime value on the device. */
 const COMPILE_TIME_TYPES = new Set([
+  "BleCharacteristic",
+  "BleChars",
+  "BleRef",
   "BoardHandle",
   "BusRef",
   "EventSource",
@@ -60,6 +63,7 @@ const COMPILE_TIME_TYPES = new Set([
   "Hal",
   "PanioBoard",
   "Pin",
+  "WifiRef",
 ]);
 
 const PRIMITIVE_FACTS: readonly (readonly [TypeFlags, TypeFact])[] = [
@@ -159,8 +163,9 @@ async function convertChannel(conversion: Conversion, type: Type): Promise<TypeF
 
 const DATA_SYMBOLS = SymbolFlags.Interface | SymbolFlags.TypeLiteral | SymbolFlags.ObjectLiteral;
 
-function isData({ name, flags }: TsSymbol): boolean {
-  return (flags & DATA_SYMBOLS) !== 0 && !COMPILE_TIME_TYPES.has(name);
+function isData({ name, flags }: TsSymbol, alias = name): boolean {
+  const isCompileTime = COMPILE_TIME_TYPES.has(name) || COMPILE_TIME_TYPES.has(alias);
+  return (flags & DATA_SYMBOLS) !== 0 && !isCompileTime;
 }
 
 async function convertData(
@@ -168,10 +173,10 @@ async function convertData(
   type: Type,
   symbol: TsSymbol,
 ): Promise<TypeFact> {
-  if (!isData(symbol)) {
+  const alias = await type.getAliasSymbol();
+  if (!isData(symbol, alias?.name)) {
     return unsupported(conversion, type);
   }
-  const alias = await type.getAliasSymbol();
   const name = ANONYMOUS_NAMES.has(symbol.name) ? "record" : symbol.name;
   return convertRecord(conversion, type, alias?.name ?? name);
 }

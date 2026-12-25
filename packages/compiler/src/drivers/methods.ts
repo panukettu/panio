@@ -1,4 +1,4 @@
-import { BOOL, F32, I32, U16, U8, VOID, resultOf } from "../ctypes.ts";
+import { BOOL, F32, I32, STRING, U16, U8, VOID, resultOf } from "../ctypes.ts";
 import type {
   CanvasInfo,
   Device,
@@ -9,7 +9,18 @@ import type {
   StructRegistry,
   StructType,
 } from "../types.ts";
-import { NEOPIXEL_OP, bme280Op, bme280Reading, ssd1306Op, st7789Op } from "./structs.ts";
+import {
+  NEOPIXEL_OP,
+  bleStartOp,
+  bme280Op,
+  bme280Reading,
+  httpResponse,
+  ssd1306Op,
+  st7789Op,
+  wifiConnectOp,
+  wifiConnection,
+  wifiHttpOp,
+} from "./structs.ts";
 
 type Methods = Readonly<Record<string, MethodSpec>>;
 
@@ -96,6 +107,56 @@ function bme280Methods(structs: StructRegistry): Methods {
   };
 }
 
+function radioCall(fn: string, returns: MethodSpec["returns"] = VOID): MethodSpec {
+  return { ...method(fn, {}, returns), takesDevice: false };
+}
+
+const RSSI: ScalarType = { kind: "scalar", name: "i8" };
+const URL: ParamSpec = { name: "url", type: STRING, buffer: "url_buf" };
+
+function wifiMethods(structs: StructRegistry): Methods {
+  const http = {
+    fn: "panio_wifi_http",
+    returns: resultOf(structs, httpResponse(structs)),
+    op: wifiHttpOp(structs),
+  };
+  return {
+    connect: {
+      fn: "panio_wifi_connect",
+      params: [
+        { name: "ssid", type: STRING, buffer: "ssid_buf" },
+        { name: "password", type: STRING, buffer: "pass_buf", fallback: '""' },
+      ],
+      returns: resultOf(structs, wifiConnection(structs)),
+      op: wifiConnectOp(structs),
+    },
+    disconnect: radioCall("panio_hal_wifi_disconnect"),
+    isConnected: radioCall("panio_hal_wifi_is_connected", BOOL),
+    rssi: radioCall("panio_hal_wifi_rssi", RSSI),
+    ip: radioCall("panio_hal_wifi_ip", STRING),
+    httpGet: { ...http, params: [URL] },
+    httpPost: {
+      ...http,
+      params: [
+        URL,
+        { name: "body", type: STRING, buffer: "tx_buf" },
+        { name: "content_type", type: STRING, buffer: "ct_buf", fallback: '"text/plain"' },
+      ],
+    },
+  };
+}
+
+function bleMethods(structs: StructRegistry): Methods {
+  return {
+    startAdvertising: {
+      ...radioCall("panio_ble_start", resultOf(structs, VOID)),
+      op: bleStartOp(structs),
+    },
+    stopAdvertising: radioCall("panio_hal_ble_stop_adv"),
+    isConnected: radioCall("panio_hal_ble_is_connected", BOOL),
+  };
+}
+
 const DEVICE_METHODS: Readonly<Record<DeviceKind, (structs: StructRegistry) => Methods>> = {
   Led: () => LED_METHODS,
   Button: () => BUTTON_METHODS,
@@ -103,6 +164,8 @@ const DEVICE_METHODS: Readonly<Record<DeviceKind, (structs: StructRegistry) => M
   SSD1306: ssd1306Methods,
   ST7789: st7789Methods,
   BME280: bme280Methods,
+  Wifi: wifiMethods,
+  Ble: bleMethods,
 };
 
 function own(methods: Methods, name: string): MethodSpec | undefined {

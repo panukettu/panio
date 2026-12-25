@@ -73,6 +73,26 @@ describe("generateBoardDts", () => {
     expect(await typecheck(board, dualCoreApp)).toEqual(errors);
   });
 
+  const radioApp = `
+    import { board } from "@0xp/panio/board";
+    import type { BleRef, WifiRef } from "@0xp/panio/hal";
+    const wifi: WifiRef = board.wifi;
+    const ble: BleRef = board.ble;
+  `;
+  const radioLines = ["const wifi: WifiRef = board.wifi;", "const ble: BleRef = board.ble;"];
+
+  test.each<[BoardId, string[]]>([
+    ["esp32-c3", []],
+    ["esp32-s3", []],
+    ["picow", []],
+    ["pico2w", []],
+    ["pico", radioLines],
+    ["pico2", radioLines],
+    ["arduino-nano", radioLines],
+  ])("gates the radios by board: %s", async (board, errors) => {
+    expect(await typecheck(board, radioApp)).toEqual(errors);
+  });
+
   test("types pins, aliases, buses and the board id", async () => {
     const source = `
       import { board } from "@0xp/panio/board";
@@ -98,9 +118,14 @@ describe("generateBoardDts", () => {
 type Files = Readonly<Record<string, string>>;
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
-import { BME280, Button, Channel, Led, NeoPixel, Program, SSD1306, ST7789, err, isErr, isOk, log, ms, ok, rgb565, sec, sleep, type Result } from "@0xp/panio/std";
+import { BME280, Ble, Button, Channel, Led, NeoPixel, Program, SSD1306, ST7789, Wifi, err, isErr, isOk, log, ms, ok, rgb565, sec, sleep, type Result } from "@0xp/panio/std";
 import { asI16, asU8, type f32, type i32, type u8, type u16, type u32 } from "@0xp/panio/hal";
 `;
+
+/** A `new Ble(...)` with the given entries of `characteristics`. */
+function bleDevice(characteristics: string, name = "panio", service = "181a"): string {
+  return `new Ble(board.ble, { name: "${name}", service: "${service}", characteristics: { ${characteristics} } })`;
+}
 
 async function compile(board: BoardId, files: Files): Promise<CompileResult> {
   return compileProject({
@@ -122,6 +147,10 @@ describe("Static Panio TS", () => {
 
   const i2c = "sda: board.pins.GP4, scl: board.pins.GP5";
   const oled = `new SSD1306(board.i2c0, { ${i2c}, width: 128, height: 64 })`;
+
+  const led = `led: { uuid: "ff01", type: "bool" }`;
+  const seventeen = Array.from({ length: 17 }, (_, id) => `c${id}: { uuid: "ff01", type: "u32" }`);
+  const writable = seventeen.slice(1).map((entry) => entry.replace("}", ", write: true }"));
 
   const REJECTIONS: readonly Rejection[] = [
     { name: "any", code: "ANY_TYPE", source: "let x: any = 1; //!" },
@@ -251,6 +280,122 @@ describe("Static Panio TS", () => {
         p.state.n = p.state.n + (await one()); //!
       });`,
     },
+    {
+      name: "Wi-Fi on a board without a radio",
+      code: "NO_RADIO",
+      source: "new Program(board, { devices: { wifi: new Wifi(board.wifi) } }); //!",
+    },
+    {
+      name: "BLE on a board without a radio",
+      code: "NO_RADIO",
+      board: "arduino-nano",
+      source: `new Program(board, { devices: { ble: ${bleDevice(led)} } }); //!`,
+    },
+    {
+      name: "a second Wi-Fi device",
+      code: "PROGRAM_SHAPE",
+      board: "picow",
+      source: `new Program(board, { devices: {
+        a: new Wifi(board.wifi),
+        b: new Wifi(board.wifi), //!
+      } });`,
+    },
+    {
+      name: "a second BLE device",
+      code: "PROGRAM_SHAPE",
+      board: "esp32-c3",
+      source: `new Program(board, { devices: {
+        a: ${bleDevice(led)},
+        b: ${bleDevice(led)}, //!
+      } });`,
+    },
+    {
+      name: "a Wi-Fi buffer without room for its NUL",
+      code: "DEVICE_OPTION",
+      board: "picow",
+      source: `new Program(board, { devices: {
+        wifi: new Wifi(board.wifi, { rxBufferSize: 65_535 }), //!
+      } });`,
+    },
+    {
+      name: "Wi-Fi options that are not a literal",
+      code: "NOT_CONSTANT",
+      board: "picow",
+      source: `let options = { urlBufferSize: 64 };
+      new Program(board, { devices: { wifi: new Wifi(board.wifi, options) } }); //!`,
+    },
+    {
+      name: "an invalid characteristic UUID",
+      code: "DEVICE_OPTION",
+      board: "picow",
+      source: `new Program(board, { devices: {
+        ble: ${bleDevice(`led: { uuid: "0xff01", type: "bool" }`)}, //!
+      } });`,
+    },
+    {
+      name: "an invalid service UUID",
+      code: "DEVICE_OPTION",
+      board: "picow",
+      source: `new Program(board, { devices: { ble: ${bleDevice(led, "panio", "18")} } }); //!`,
+    },
+    {
+      name: "an empty BLE name",
+      code: "DEVICE_OPTION",
+      board: "picow",
+      source: `new Program(board, { devices: { ble: ${bleDevice(led, "")} } }); //!`,
+    },
+    {
+      name: "a text longer than one BLE write",
+      code: "DEVICE_OPTION",
+      board: "picow",
+      source: `new Program(board, { devices: {
+        ble: ${bleDevice(`msg: { uuid: "ff01", type: "text", maxLength: 245 }`)}, //!
+      } });`,
+    },
+    {
+      name: "spread characteristics",
+      code: "NOT_CONSTANT",
+      board: "picow",
+      source: `const shared = { led: { uuid: "ff01", type: "bool" } } as const;
+      new Program(board, { devices: { ble: ${bleDevice("...shared")} } }); //!`,
+    },
+    {
+      name: "more than 16 characteristics",
+      code: "LIMIT_EXCEEDED",
+      board: "picow",
+      source: `new Program(board, { devices: { ble: ${bleDevice(seventeen.join(", "))} } }); //!`,
+    },
+    {
+      name: "more radio events than the executor has",
+      code: "LIMIT_EXCEEDED",
+      board: "picow",
+      source: `const p = new Program(board, { devices: { ble: ${bleDevice(writable.join(", "))} } }); //!
+      p.on(p.devices.ble.connected, () => log("up"));
+      p.on(p.devices.ble.disconnected, () => log("down"));
+      ${writable.map((_, id) => `p.on(p.devices.ble.chars.c${id + 1}.write, () => log("w"));`).join("\n")}`,
+    },
+    {
+      name: "a write handler on a characteristic the central cannot write",
+      code: "DEVICE_OPTION",
+      board: "picow",
+      source: `const p = new Program(board, { devices: { ble: ${bleDevice(led)} } });
+      p.on(p.devices.ble.chars.led.write, () => log("x")); //!`,
+    },
+    {
+      name: "Wi-Fi on core 1",
+      code: "CROSS_CORE_DEVICE",
+      board: "picow",
+      source: `const p = new Program(board, { devices: { wifi: new Wifi(board.wifi) } });
+      p.spawn1(async () => log(p.devices.wifi.ip())); //!`,
+    },
+    {
+      name: "an aliased characteristic on core 1",
+      code: "CROSS_CORE_DEVICE",
+      board: "picow",
+      source: `const p = new Program(board, { devices: { ble: ${bleDevice(led)} } });
+      const ch = p.devices.ble.chars.led;
+      p.spawn1(async () => ch.set(true)); //!`,
+    },
   ];
 
   test.each(REJECTIONS.map((entry) => [entry.name, entry] as const))(
@@ -274,6 +419,47 @@ describe("Static Panio TS", () => {
         sensor: new BME280(board.i2c0, { ${i2c} }),
       } });`;
     expect((await compile("pico", { "main.ts": source })).diagnostics).toEqual([]);
+  });
+
+  test("lets core 1 use state and fields named like a characteristic", async () => {
+    const source = `${PRELUDE}
+      const program = new Program(board, {
+        state: { led: false },
+        devices: { ble: ${bleDevice(led)} },
+      });
+      const { led } = program.devices.ble.chars;
+      program.every(ms(5), () => led.set(program.state.led));
+      program.spawn1(async () => { program.state.led = true; });`;
+    expect((await compile("picow", { "main.ts": source })).diagnostics).toEqual([]);
+  });
+
+  test("adds the SRAM of a radio only when the program uses it", async () => {
+    const tft = `tft: new ST7789(board.spi0, {
+      sck: board.pins.GP18, mosi: board.pins.GP19, dc: board.pins.GP20, width: 240, height: 320,
+    })`;
+    const wifi = "wifi: new Wifi(board.wifi, { rxBufferSize: 24_000 })";
+    const build = async (devices: string[]) => {
+      const main = `${PRELUDE}const program = new Program(board, { devices: { ${devices.join(", ")} } });
+        ${devices.includes(wifi) ? 'program.spawn(async () => { await program.devices.wifi.httpGet("http://a"); });' : ""}`;
+      const { diagnostics, memory, output } = await compile("picow", { "main.ts": main });
+      const codes = diagnostics.map(({ code }) => code);
+      return { codes, hal: memory?.halOverheadBytes, features: output?.features };
+    };
+    expect(await build([tft])).toEqual({
+      codes: [],
+      hal: 12_288,
+      features: { wifi: false, ble: false },
+    });
+    expect(await build([tft, wifi])).toEqual({
+      codes: [],
+      hal: 12_288 + 49_152,
+      features: { wifi: true, ble: false },
+    });
+    expect(await build([tft, wifi, `ble: ${bleDevice(led)}`])).toEqual({
+      codes: ["SRAM_OVERFLOW"],
+      hal: 12_288 + 49_152 + 32_768,
+      features: undefined,
+    });
   });
 });
 
@@ -451,6 +637,162 @@ describe("generated C11", () => {
       });
     `;
     await execute("peripherals", "pico", { "main.ts": app });
+  });
+
+  const RADIOS = ["-DPANIO_USE_WIFI=1", "-DPANIO_USE_BLE=1"];
+
+  test("joins Wi-Fi and exchanges HTTP requests", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board, {
+        state: { page: 7 as u8 },
+        devices: {
+          wifi: new Wifi(board.wifi, { rxBufferSize: 8, txBufferSize: 100, urlBufferSize: 40 }),
+        },
+      });
+      const { wifi } = program.devices;
+      program.on(wifi.connected, () => log("up "));
+      program.on(wifi.disconnected, async () => {
+        await sleep(ms(1));
+        log("down ");
+      });
+
+      async function join(): Promise<bool> {
+        const joined = await wifi.connect("home", \`secret-\${program.state.page}\`);
+        if (!joined.ok) {
+          log(\`\${joined.error} \`);
+          return false;
+        }
+        log(\`\${joined.value.ip} \${joined.value.rssi} \${wifi.ip()} \${wifi.rssi()} \${wifi.isConnected()} \`);
+        return true;
+      }
+
+      async function get(path: string): Promise<void> {
+        const res = await wifi.httpGet(\`http://api.local/\${path}?page=\${program.state.page}\`);
+        if (!res.ok) {
+          log(\`\${path} \${res.error} \`);
+        } else if (res.value.body === "ok") {
+          log(\`\${path} \${res.value.status} \${res.value.length} \`);
+        } else {
+          log(res.value.body);
+        }
+      }
+
+      program.spawn(async () => {
+        while (!(await join())) {
+          await sleep(ms(10));
+        }
+        await sleep(ms(10));
+        await get("a");
+        await sleep(ms(10));
+        const posted = await wifi.httpPost(
+          "http://api.local/v1",
+          \`{"rssi":\${wifi.rssi()},"note":"a body longer than the 64 bytes that log() can format"}\`,
+        );
+        log(posted.ok && posted.value.body !== "ok" ? "created " : "failed ");
+        await sleep(ms(10));
+        await get("a-path-longer-than-the-url-buffer");
+        await get("b");
+        await wifi.disconnect();
+        await get("c");
+      });
+      program.spawn(async () => {
+        await sleep(ms(100));
+        const echoed = await wifi.httpPost("http://api.local/v2", "", "application/json");
+        log(echoed.ok ? "?" : echoed.error);
+      });
+      program.spawn(async () => {
+        await sleep(ms(100));
+        log((await wifi.connect("open")).ok ? "?" : " second ");
+      });
+    `;
+    const files = { "main.ts": app.replace("type f32", "type bool, type f32") };
+    const { header } = await execute("wifi", "picow", files, RADIOS);
+    expect(header).toContain("panio_WifiConnection_t");
+    const unflagged = run([
+      "cc",
+      ...["-std=c11", "-fsyntax-only", "-Iruntime/include", "-Iruntime/rt"],
+      join(outDir, "wifi/app.c"),
+    ]);
+    expect(unflagged.exitCode).not.toBe(0);
+    expect(unflagged.stderr).toContain("PANIO_USE_WIFI=1");
+  });
+
+  test("serves typed BLE characteristics", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board, {
+        devices: {
+          ble: new Ble(board.ble, {
+            name: "panio",
+            service: "181a",
+            characteristics: {
+              temp: { uuid: "2a6e", type: "f32", notify: true },
+              count: { uuid: "0000FF01-0000-1000-8000-00805f9b34fb", type: "u32", service: "ff00" },
+              led: { uuid: "ff02", type: "bool", write: true },
+              msg: { uuid: "ff03", type: "text", read: false, write: true, maxLength: 100 },
+              offset: { uuid: "ff04", type: "i32", write: true },
+            },
+          }),
+        },
+      });
+      const { ble } = program.devices;
+      const { temp, count, led, msg, offset } = ble.chars;
+
+      function show(): void {
+        log(\`\${temp.get()} \${count.get()} \${led.get()} \${offset.get()} [\${msg.get()}] \`);
+      }
+
+      program.on(ble.connected, () => log(ble.isConnected() ? "up " : "?"));
+      program.on(ble.disconnected, () => log(ble.isConnected() ? "?" : "down "));
+      program.on(led.write, (on) => log(\`led \${on} \${led.get()} \`));
+      program.on(offset.write, (value) => log(\`offset \${value} \`));
+      program.on(msg.write, (text) => {
+        msg.set("ack");
+        log(\`\${msg.get()} \${text} \`);
+        switch (text) {
+          case "stop":
+            ble.stopAdvertising();
+            break;
+          default:
+            log("? ");
+        }
+      });
+      program.on(msg.write, async () => {
+        await sleep(ms(5));
+        log("later ");
+      });
+
+      program.spawn(async () => {
+        show();
+        const started = await ble.startAdvertising();
+        log(started.ok ? "advertising " : started.error);
+        temp.set(24.5);
+        count.set(4_000_000_000);
+        offset.set(-2);
+        await sleep(ms(10));
+        msg.set(\`\${temp.get()} degrees is a text longer than the 64 bytes that log() can format\`);
+        show();
+      });
+    `;
+    const { header } = await execute("ble", "esp32-c3", { "main.ts": app }, RADIOS);
+    expect(header).not.toContain("} panio_ble_char_def_t;");
+  });
+
+  test("advertises without characteristics and reports why it could not", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board, { devices: { ble: ${bleDevice("")} } });
+      async function advertise(): Promise<void> {
+        const started = await program.devices.ble.startAdvertising();
+        if (started.ok) {
+          log("ok ");
+        } else {
+          log(\`\${started.error} \`);
+        }
+      }
+      program.spawn(async () => advertise());
+      program.spawn(async () => advertise());
+      program.every(ms(10), async () => advertise());
+    `;
+    await execute("beacon", "picow", { "main.ts": app }, RADIOS);
   });
 
   /** Runs a module on Bun with @0xp/panio/std, in virtual time. */

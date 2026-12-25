@@ -11,11 +11,14 @@ import {
 import { evaluate } from "../analysis/constants.ts";
 import { unwrap } from "../ast.ts";
 import { F32, I32, STRING, U32, VOID, intOf, isNumeric, isScalar } from "../ctypes.ts";
-import type { Expr, FunctionScope, TextPart, TextSink } from "../types.ts";
+import type { Expr, FunctionScope, TextPart, TextSink, TextTarget } from "../types.ts";
 import { lowerExpression } from "./expressions.ts";
 import { INVALID, cast, coerce, fail, stringLiteral, use } from "./values.ts";
 
 const MAX_DECIMALS = 6;
+
+/** Bytes of the stack buffer for texts without a length of their own, including the NUL. */
+const STACK_TEXT_BYTES = 64;
 
 function flashPart(text: string): readonly TextPart[] {
   const args = `PANIO_STR(${stringLiteral(text)})`;
@@ -94,20 +97,39 @@ function textParts(scope: FunctionScope, node: Node): readonly TextPart[] {
   return [fixed ?? valuePart(scope, target, lowerExpression(scope, target))];
 }
 
-/** Strings that are not in flash are formatted into a stack buffer around the call. */
-export function lowerText(scope: FunctionScope, node: Node, sink: TextSink): Expr {
+function format(
+  { codegen }: FunctionScope,
+  parts: readonly TextPart[],
+  { chars, capacity }: Omit<TextTarget, "overflow">,
+): readonly string[] {
+  const appends = parts.map(({ helper, args }) => `${use(codegen, helper)}(&text, ${args});`);
+  const begin = `${use(codegen, "panio_text_begin")}(&text, ${chars}, ${capacity});`;
+  return ["panio_text_t text;", begin, ...appends];
+}
+
+/** Copies a text into static memory, where it survives an `await`. */
+export function lowerTextInto(scope: FunctionScope, node: Node, target: TextTarget): void {
+  const lines = format(scope, textParts(scope, node), target);
+  scope.lines.push("{", ...lines, `if (text.cut) ${target.overflow} = true;`, "}");
+}
+
+/** Strings that are not static are formatted into a stack buffer around the call. */
+export function lowerText(
+  scope: FunctionScope,
+  node: Node,
+  sink: TextSink,
+  capacity = STACK_TEXT_BYTES,
+): Expr {
   const parts = textParts(scope, node);
   const [first] = parts;
   if (parts.length === 1 && first?.helper === "panio_text_flash") {
     return { code: sink.flash(first.args), type: VOID };
   }
-  const appends = parts.map(({ helper, args }) => `${use(scope.codegen, helper)}(&text, ${args});`);
   scope.lines.push(
     "{",
-    "panio_text_t text;",
-    `${use(scope.codegen, "panio_text_begin")}(&text);`,
-    ...appends,
-    `${sink.ram("text.chars")};`,
+    `char chars[${capacity}];`,
+    ...format(scope, parts, { chars: "chars", capacity: "sizeof chars" }),
+    `${sink.ram("chars")};`,
     "}",
   );
   return { code: "", type: VOID };

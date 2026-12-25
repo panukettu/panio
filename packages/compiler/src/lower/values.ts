@@ -33,7 +33,7 @@ export function fail(scope: FunctionScope, node: Node, message: string): Expr {
   return INVALID;
 }
 
-/** Requests a driver or helper function and returns its name. */
+/** Requests a driver function or buffer, which is only emitted on demand, and returns its name. */
 export function use(codegen: Codegen, snippet: string): string {
   codegen.snippets.add(snippet);
   return snippet;

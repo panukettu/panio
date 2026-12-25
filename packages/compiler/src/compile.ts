@@ -55,15 +55,15 @@ function byPosition(a: Diagnostic, b: Diagnostic): number {
 function measure(
   { project, reporter }: Analysis,
   model: ProgramModel,
-  { source, header, statics }: GeneratedProgram,
+  { source, header, features, statics }: GeneratedProgram,
 ): Build {
-  const memory = reportMemory(project.board, statics);
+  const memory = reportMemory(project.board, statics, features);
   if (!memory.fits) {
     const used = kilobytes(memory.totalSramBytes);
     const message = `needs ${used} of SRAM, but ${project.board.name} has ${kilobytes(memory.sramLimitBytes)}`;
     reporter.error(model.node, "SRAM_OVERFLOW", message);
   }
-  return { memory, output: { source, header } };
+  return { memory, output: { source, header, features } };
 }
 
 /** Everything after loading is synchronous: the type facts are already collected. */

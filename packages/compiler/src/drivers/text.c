@@ -1,18 +1,24 @@
 /* @snippet panio_text_begin */
-/* Formatted text lives on the stack; anything past its capacity is cut off. */
+/* Formats into chars, which hold cap bytes including the NUL; anything past that is cut off. With
+ * a cap of 0 chars stay untouched. */
 typedef struct {
-  uint8_t len;
-  char chars[64];
+  char *chars;
+  uint16_t cap;
+  uint16_t len;
+  bool cut;
 } panio_text_t;
 
-static void panio_text_begin(panio_text_t *text) {
-  text->len = 0;
-  text->chars[0] = '\0';
+static void panio_text_begin(panio_text_t *text, char *chars, uint16_t cap) {
+  *text = (panio_text_t){.chars = chars, .cap = cap};
+  if (cap > 0) chars[0] = '\0';
 }
 
 /* @snippet panio_text_char */
 static void panio_text_char(panio_text_t *text, char symbol) {
-  if (text->len + 1u >= sizeof text->chars) return;
+  if (text->len + 1u >= text->cap) {
+    text->cut = true;
+    return;
+  }
   text->chars[text->len] = symbol;
   text->len += 1;
   text->chars[text->len] = '\0';
@@ -70,6 +76,16 @@ static void panio_text_f32(panio_text_t *text, float value, uint8_t decimals, bo
     panio_text_char(text, (char)('0' + fraction / scale));
     fraction %= scale;
   }
+}
+
+/* @snippet panio_text_equal */
+/* Not strcmp: on AVR both strings are in flash. */
+static bool panio_text_equal(const char *a, const char *b) {
+  while (PANIO_READ_U8(a) != '\0' && PANIO_READ_U8(a) == PANIO_READ_U8(b)) {
+    a++;
+    b++;
+  }
+  return PANIO_READ_U8(a) == PANIO_READ_U8(b);
 }
 
 /* @snippet panio_text_bool */

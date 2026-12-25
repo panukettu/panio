@@ -10,9 +10,11 @@ import type {
   CoreId,
   Device,
   ExecutorSizing,
+  Features,
   GeneratedProgram,
   Handler,
   LoweredFunction,
+  ProgramModel,
   StaticObject,
 } from "../types.ts";
 import {
@@ -192,6 +194,22 @@ const FLASH_MACROS = [
   "#define PANIO_FALLTHROUGH __attribute__((fallthrough))",
 ];
 
+function featuresOf({ devices }: ProgramModel): Features {
+  const kinds = new Set([...devices.values()].map(({ kind }) => kind));
+  return { wifi: kinds.has("Wifi"), ble: kinds.has("Ble") };
+}
+
+/** Without its flag, `panio_hal.h` leaves the functions of a radio out. */
+function radioChecks({ wifi, ble }: Features): readonly string[] {
+  const flags = [...(wifi ? ["PANIO_USE_WIFI"] : []), ...(ble ? ["PANIO_USE_BLE"] : [])];
+  return flags.flatMap((flag) => [
+    `#if !defined(${flag}) || !${flag}`,
+    `#error "this program needs the runtime and app.c compiled with -D${flag}=1"`,
+    "#endif",
+    "",
+  ]);
+}
+
 const CORE1_DECLARATIONS = [
   '_Static_assert(PANIO_CORES >= 2, "spawn1 needs PANIO_CORES >= 2");',
   "void panio_app_core1_init(void);",
@@ -227,6 +245,7 @@ function emitHeader(
     "#ifndef PANIO_GEN_H",
     "#define PANIO_GEN_H",
     "",
+    ...radioChecks(featuresOf(codegen.model)),
     ...(usesLibm ? ["#include <math.h>"] : []),
     "#include <string.h>",
     "",
@@ -284,7 +303,8 @@ export function emitProgram(codegen: Codegen, parts: ProgramParts): GeneratedPro
   const statics = [state, ...units].flatMap((unit) => unit.statics).filter(isReferenced(used));
   const prototypes = units.flatMap((unit) => unit.prototypes);
   const source = emitSource(codegen, { prototypes, statics, code });
-  return { source, header: emitHeader(codegen, statics, used, parts), statics };
+  const header = emitHeader(codegen, statics, used, parts);
+  return { source, header, features: featuresOf(codegen.model), statics };
 }
 
 /** Buffers are only named by the device that owns them. */

@@ -1,14 +1,23 @@
-import { BOOL, U8, declare } from "../ctypes.ts";
+import { BOOL, CHAR, U8, cIdentifier, declare } from "../ctypes.ts";
 import { createScope } from "../lower/functions.ts";
+import { readChar } from "../lower/radios.ts";
 import { coerce, constantExpr } from "../lower/values.ts";
 import type {
+  BleChar,
+  BoundChar,
   ButtonDevice,
+  ButtonEvent,
+  CType,
   CodeUnit,
   Codegen,
   CoreId,
+  Device,
+  EventOrigin,
   EveryRegistration,
   Expr,
   Handler,
+  LinkEvent,
+  RadioDevice,
   StateField,
   StaticObject,
   StructType,
@@ -50,14 +59,33 @@ function stateValue({ cName, type }: StateField): Expr {
   return { code: `g_state.${cName}`, type };
 }
 
-function latestValues({ registration, name }: Handler): readonly Expr[] {
+/** A handler keeps its own copy of a text, which later writes and `get()` leave alone. */
+function writtenText({ name }: Handler): string {
+  return `written_${name}`;
+}
+
+function latestPayload(codegen: Codegen, handler: Handler, origin: EventOrigin): readonly Expr[] {
+  switch (origin.kind) {
+    case "button": {
+      return [{ code: `${origin.device.cName}.pressed`, type: BOOL }];
+    }
+    case "write": {
+      const isRead = handler.unit.params.length > 0;
+      return isRead ? [readChar(codegen, origin.char, writtenText(handler))] : [];
+    }
+    default: {
+      return [];
+    }
+  }
+}
+
+function latestValues(codegen: Codegen, handler: Handler): readonly Expr[] {
+  const { registration, name } = handler;
   if (registration.kind === "watch") {
     const { field } = registration;
     return [stateValue(field), { code: `seen_${name}`, type: field.type }];
   }
-  return registration.kind === "on"
-    ? [{ code: `${registration.device.cName}.pressed`, type: BOOL }]
-    : [];
+  return registration.kind === "on" ? latestPayload(codegen, handler, registration.origin) : [];
 }
 
 /** The value a run saw last, which is `prev` for the next one. */
@@ -81,7 +109,7 @@ function loadFrame(
   seen: readonly StaticObject[],
 ): readonly string[] {
   const { name, unit, registration } = handler;
-  const args = argumentsFor(codegen, handler, latestValues(handler));
+  const args = argumentsFor(codegen, handler, latestValues(codegen, handler));
   const stores = unit.params.map(
     (param, index) => `frame_${name}.${param.name} = ${args[index] ?? "0"};`,
   );
@@ -152,7 +180,7 @@ function task(codegen: Codegen, handler: Handler): CodeUnit {
   };
 }
 
-/* ---- Timers, watchers and buttons ---- */
+/* ---- Timers and watchers ---- */
 
 function timer(codegen: Codegen, handler: Handler, { periodMs }: EveryRegistration): CodeUnit {
   const { name } = handler;
@@ -185,27 +213,124 @@ function watcher(codegen: Codegen, field: StateField, handlers: readonly Handler
   };
 }
 
-const EVENT_TESTS = {
+/* ---- Events ---- */
+
+interface Subscriber {
+  readonly handler: Handler;
+  readonly origin: EventOrigin;
+}
+
+function subscriberOf(handler: Handler): readonly Subscriber[] {
+  const { registration } = handler;
+  return registration.kind === "on" ? [{ handler, origin: registration.origin }] : [];
+}
+
+const EVENT_TESTS: Readonly<Record<ButtonEvent | LinkEvent, string>> = {
   press: "event == PANIO_BUTTON_PRESS",
   release: "event == PANIO_BUTTON_RELEASE",
   change: "event != PANIO_BUTTON_LONG_PRESS",
   longPress: "event == PANIO_BUTTON_LONG_PRESS",
+  connected: "event->arg0 != 0",
+  disconnected: "event->arg0 == 0",
 };
 
-function button(codegen: Codegen, device: ButtonDevice, handlers: readonly Handler[]): CodeUnit {
-  const signature = `static void ${emitterOf(device)}(uint8_t event)`;
-  const pressed: Expr = { code: "(event == PANIO_BUTTON_PRESS)", type: BOOL };
-  const calls = handlers.flatMap((handler) =>
-    handler.registration.kind === "on"
-      ? [`if (${EVENT_TESTS[handler.registration.event]}) ${call(codegen, handler, [pressed])}`]
+/** One guarded call for every handler of the events that `device` itself emits. */
+function deviceCalls(
+  codegen: Codegen,
+  device: Device,
+  subscribers: readonly Subscriber[],
+  payload: readonly Expr[],
+): readonly string[] {
+  return subscribers.flatMap(({ handler, origin }) =>
+    origin.kind !== "write" && origin.device === device
+      ? [`if (${EVENT_TESTS[origin.event]}) ${call(codegen, handler, payload)}`]
       : [],
   );
+}
+
+function button(
+  codegen: Codegen,
+  device: ButtonDevice,
+  subscribers: readonly Subscriber[],
+): CodeUnit {
+  const signature = `static void ${emitterOf(device)}(uint8_t event)`;
+  const pressed: Expr = { code: "(event == PANIO_BUTTON_PRESS)", type: BOOL };
+  const calls = deviceCalls(codegen, device, subscribers, [pressed]);
   return {
     statics: [],
     prototypes: [`${signature};`],
     functions: defineFunction(signature, calls.length === 0 ? ["(void)event;"] : calls),
     init: NO_INIT,
   };
+}
+
+/** `source` is the event type and the id of what emits it. */
+function listener(name: string, source: string, calls: readonly string[]): CodeUnit {
+  const signature = `static void ${name}(const panio_isr_event_t *event, void *user_ctx)`;
+  return {
+    statics: [],
+    prototypes: [],
+    functions: defineFunction(signature, ["(void)event;", "(void)user_ctx;", ...calls]),
+    init: { 0: [`panio_rt_on_event(&g_rt0, ${source}, ${name}, NULL);`], 1: [] },
+  };
+}
+
+function link(
+  codegen: Codegen,
+  device: RadioDevice,
+  subscribers: readonly Subscriber[],
+): readonly CodeUnit[] {
+  const type = device.kind === "Wifi" ? "PANIO_EVENT_WIFI" : "PANIO_EVENT_BLE";
+  const calls = deviceCalls(codegen, device, subscribers, []);
+  const name = `link_${cIdentifier(device.name)}`;
+  return calls.length === 0 ? [] : [listener(name, `${type}, 0`, calls)];
+}
+
+function writtenObject(handler: Handler, { type, maxLength }: BleChar): readonly StaticObject[] {
+  const name = writtenText(handler);
+  const text: CType = { kind: "array", element: CHAR, length: maxLength + 1 };
+  return type === "text" && handler.unit.params.length > 0
+    ? [{ name, category: "tasks", type: text, label: `text of ${handler.name}` }]
+    : [];
+}
+
+function writes(
+  codegen: Codegen,
+  { device, char }: BoundChar,
+  subscribers: readonly Subscriber[],
+): readonly CodeUnit[] {
+  const own = subscribers.filter(({ origin }) => origin.kind === "write" && origin.char === char);
+  const calls = own.map(({ handler, origin }) =>
+    call(codegen, handler, latestPayload(codegen, handler, origin)),
+  );
+  const name = `write_${cIdentifier(device.name)}_${cIdentifier(char.name)}`;
+  const unit = listener(name, `PANIO_EVENT_BLE_WRITE, ${char.id}`, calls);
+  const statics = own.flatMap(({ handler }) => writtenObject(handler, char));
+  return own.length === 0 ? [] : [{ ...unit, statics }];
+}
+
+function eventUnits(
+  codegen: Codegen,
+  device: Device,
+  subscribers: readonly Subscriber[],
+): readonly CodeUnit[] {
+  switch (device.kind) {
+    case "Button": {
+      return [button(codegen, device, subscribers)];
+    }
+    case "Wifi": {
+      return link(codegen, device, subscribers);
+    }
+    case "Ble": {
+      const written = device.chars.flatMap((char) =>
+        writes(codegen, { device, char }, subscribers),
+      );
+      return [...link(codegen, device, subscribers), ...written];
+    }
+    default: {
+      return [];
+    }
+  }
 }
 
 /* ---- Program ---- */
@@ -228,18 +353,11 @@ function handlerUnits(codegen: Codegen, handler: Handler): readonly CodeUnit[] {
 
 export function emitHandlers(codegen: Codegen, handlers: readonly Handler[]): readonly CodeUnit[] {
   const watched = Map.groupBy(handlers, watchedField);
-  const buttons = [...codegen.model.devices.values()].filter((device) => device.kind === "Button");
+  const subscribers = handlers.flatMap(subscriberOf);
+  const devices = [...codegen.model.devices.values()];
   return [
     ...handlers.flatMap((handler) => handlerUnits(codegen, handler)),
     ...[...watched].flatMap(([field, group]) => (field ? [watcher(codegen, field, group)] : [])),
-    ...buttons.map((device) =>
-      button(
-        codegen,
-        device,
-        handlers.filter(
-          ({ registration }) => registration.kind === "on" && registration.device === device,
-        ),
-      ),
-    ),
+    ...devices.flatMap((device) => eventUnits(codegen, device, subscribers)),
   ];
 }

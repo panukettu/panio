@@ -22,7 +22,7 @@ import {
 import { evaluate } from "../analysis/constants.ts";
 import { propertyKey, recordProperty, resolveRef } from "../analysis/refs.ts";
 import { type NodeHandlers, handle, unwrap } from "../ast.ts";
-import { BOOL, cIdentifier, isNumeric, isScalar } from "../ctypes.ts";
+import { BOOL, STRING, cIdentifier, isNumeric, isScalar } from "../ctypes.ts";
 import { canvasOf } from "../drivers/methods.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, Expr, FunctionScope, InstanceRef, OperandPair, StructType } from "../types.ts";
@@ -31,7 +31,7 @@ import { lowerCall, lowerResultCall } from "./calls.ts";
 import { integerDivision } from "./math.ts";
 import { COMPARISONS, NUMBER_OPERATORS, commonNumber, compareNumbers, toInt32 } from "./numbers.ts";
 import { checkOperandOrder } from "./order.ts";
-import { INVALID, cast, coerce, constantExpr, fail, group, symbolName } from "./values.ts";
+import { INVALID, cast, coerce, constantExpr, fail, group, symbolName, use } from "./values.ts";
 
 /* ---- Names and members ---- */
 
@@ -167,6 +167,29 @@ function compareSymbols(
     : { code: `(${a} ${operator} ${b})`, type: BOOL };
 }
 
+function isText({ type }: Expr): boolean {
+  return isScalar(type, "string") || isScalar(type, "symbol");
+}
+
+/** Two interned strings compare as symbols; any other pair character by character. */
+function compareTexts(
+  scope: FunctionScope,
+  node: Node,
+  operator: string,
+  { left, right }: OperandPair,
+): Expr | undefined {
+  const sides = [left, right];
+  const isDynamic = sides.some(
+    ({ type, constant }) => isScalar(type, "string") && constant === undefined,
+  );
+  if (!isDynamic || !sides.every(isText)) {
+    return undefined;
+  }
+  const args = sides.map((side) => coerce(scope, node, side, STRING)).join(", ");
+  const equal = `${use(scope.codegen, "panio_text_equal")}(${args})`;
+  return { code: `${operator === "==" ? "" : "!"}${equal}`, type: BOOL };
+}
+
 export function compareValues(
   scope: FunctionScope,
   node: Node,
@@ -178,19 +201,20 @@ export function compareValues(
     return compareNumbers(operator, operands);
   }
   const isEquality = operator === "==" || operator === "!=";
-  const equality = isEquality ? compareEqual(scope, operator, operands) : undefined;
+  const equality = isEquality ? compareEqual(scope, node, operator, operands) : undefined;
   return equality ?? failOperand(scope, node, operands);
 }
 
 function compareEqual(
   scope: FunctionScope,
+  node: Node,
   operator: string,
   operands: OperandPair,
 ): Expr | undefined {
   const { left, right } = operands;
   return isScalar(left.type, "bool") && isScalar(right.type, "bool")
     ? { code: `(${left.code} ${operator} ${right.code})`, type: BOOL }
-    : compareSymbols(scope, operator, operands);
+    : (compareTexts(scope, node, operator, operands) ?? compareSymbols(scope, operator, operands));
 }
 
 function failOperand(scope: FunctionScope, node: Node, { left, right }: OperandPair): Expr {

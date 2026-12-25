@@ -1,12 +1,18 @@
 import { BOOL } from "../ctypes.ts";
-import type { CType, Codegen, Handler, Registration } from "../types.ts";
+import type { CType, Codegen, EventOrigin, Handler, Registration } from "../types.ts";
 import { unitOf } from "./functions.ts";
+import { CHAR_TYPES } from "./radios.ts";
 import { uniqueName } from "./values.ts";
+
+function eventName(origin: EventOrigin): string {
+  const event = origin.kind === "write" ? `${origin.char.name}_write` : origin.event;
+  return `${origin.device.name}_${event}`;
+}
 
 function stemOf(codegen: Codegen, registration: Registration): string {
   switch (registration.kind) {
     case "on": {
-      return uniqueName(codegen, "on", `${registration.device.name}_${registration.event}`);
+      return uniqueName(codegen, "on", eventName(registration.origin));
     }
     case "every": {
       return uniqueName(codegen, "every", `${registration.periodMs}ms`);
@@ -20,12 +26,19 @@ function stemOf(codegen: Codegen, registration: Registration): string {
   }
 }
 
+function payloadTypes(origin: EventOrigin): readonly CType[] {
+  if (origin.kind === "write") {
+    return [CHAR_TYPES[origin.char.type]];
+  }
+  return origin.event === "change" ? [BOOL] : [];
+}
+
 /** Types of the values a handler is called with; it may take fewer of them. */
 function argumentTypes(registration: Registration): readonly CType[] {
   if (registration.kind === "watch") {
     return [registration.field.type, registration.field.type];
   }
-  return registration.kind === "on" && registration.event === "change" ? [BOOL] : [];
+  return registration.kind === "on" ? payloadTypes(registration.origin) : [];
 }
 
 export function lowerHandlers(codegen: Codegen): readonly Handler[] {

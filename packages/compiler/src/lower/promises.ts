@@ -10,6 +10,8 @@ const DEVICE_OPERATIONS: Readonly<Record<string, ReadonlySet<string>>> = {
   SSD1306: new Set(["init", "flush", "setContrast", "setDisplayOn"]),
   ST7789: new Set(["init", "flush"]),
   BME280: new Set(["init", "read"]),
+  Wifi: new Set(["connect", "disconnect", "httpGet", "httpPost"]),
+  Ble: new Set(["startAdvertising"]),
   Channel: new Set(["send", "recv"]),
 };
 

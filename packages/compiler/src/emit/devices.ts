@@ -1,7 +1,8 @@
 import type { NeoPixelOrder } from "@0xp/panio/hal";
 
-import { U8, cIdentifier } from "../ctypes.ts";
+import { CHAR, U8, cIdentifier } from "../ctypes.ts";
 import {
+  BLE_CHAR_DEF,
   BME280,
   BUTTON,
   LED,
@@ -9,9 +10,13 @@ import {
   SSD1306,
   SSD1306_MIN_TX,
   ST7789,
+  wifiStruct,
 } from "../drivers/structs.ts";
-import { use } from "../lower/values.ts";
+import { textBuffer } from "../lower/radios.ts";
+import { stringLiteral, use } from "../lower/values.ts";
 import type {
+  BleChar,
+  BleDevice,
   Bme280Device,
   ButtonDevice,
   CodeUnit,
@@ -25,6 +30,7 @@ import type {
   St7789Device,
   StaticObject,
   StructType,
+  WifiDevice,
 } from "../types.ts";
 import { initializer } from "./format.ts";
 
@@ -70,7 +76,11 @@ function ledObjects(device: LedDevice): readonly StaticObject[] {
 
 function hasLongPress({ model }: Codegen, device: ButtonDevice): boolean {
   return model.registrations.some(
-    (entry) => entry.kind === "on" && entry.device === device && entry.event === "longPress",
+    (entry) =>
+      entry.kind === "on" &&
+      entry.origin.kind === "button" &&
+      entry.origin.device === device &&
+      entry.origin.event === "longPress",
   );
 }
 
@@ -128,6 +138,53 @@ function bme280Objects(device: Bme280Device): readonly StaticObject[] {
   return [deviceObject(device, BME280, { bus: bus.id, address })];
 }
 
+/** Only operations with texts or a response use the buffers. */
+function wifiObjects(device: WifiDevice, { snippets }: Codegen): readonly StaticObject[] {
+  const { name, cName, kind } = device;
+  const isUsed = snippets.has("panio_wifi_connect") || snippets.has("panio_wifi_http");
+  const label = `${name} (${kind})`;
+  return isUsed ? [{ name: cName, category: "devices", type: wifiStruct(device), label }] : [];
+}
+
+function charTable({ name }: BleDevice): string {
+  return `chars_${cIdentifier(name)}`;
+}
+
+function charDefinition({ serviceUuid, uuid, read, write, notify, maxLength }: BleChar): string {
+  const props = [
+    ...(read ? ["PANIO_BLE_PROP_READ"] : []),
+    ...(write ? ["PANIO_BLE_PROP_WRITE"] : []),
+    ...(notify ? ["PANIO_BLE_PROP_NOTIFY"] : []),
+  ];
+  return initializer({
+    service_uuid: stringLiteral(serviceUuid),
+    uuid: stringLiteral(uuid),
+    props: props.join(" | ") || 0,
+    max_len: maxLength,
+  });
+}
+
+function bleObjects(device: BleDevice, { snippets }: Codegen): readonly StaticObject[] {
+  const { name, chars } = device;
+  const table: StaticObject = {
+    name: charTable(device),
+    category: "devices",
+    type: { kind: "array", element: BLE_CHAR_DEF, length: chars.length },
+    initializer: `{${chars.map(charDefinition).join(", ")}}`,
+    label: `${name} characteristics`,
+  };
+  const texts = chars
+    .map((char) => ({ char, buffer: textBuffer({ device, char }) }))
+    .filter(({ buffer }) => snippets.has(buffer))
+    .map(({ char, buffer }): StaticObject => ({
+      name: buffer,
+      category: "devices",
+      type: { kind: "array", element: CHAR, length: char.maxLength + 1 },
+      label: `${name}.${char.name} text`,
+    }));
+  return [...(chars.length === 0 ? [] : [table]), ...texts];
+}
+
 function objectsOf(codegen: Codegen, device: Device): readonly StaticObject[] {
   switch (device.kind) {
     case "Led": {
@@ -145,10 +202,22 @@ function objectsOf(codegen: Codegen, device: Device): readonly StaticObject[] {
     case "ST7789": {
       return st7789Objects(device);
     }
-    default: {
+    case "BME280": {
       return bme280Objects(device);
     }
+    case "Wifi": {
+      return wifiObjects(device, codegen);
+    }
+    default: {
+      return bleObjects(device, codegen);
+    }
   }
+}
+
+function configureBle(device: BleDevice): string {
+  const { chars, advertisedName } = device;
+  const table = chars.length === 0 ? "NULL" : charTable(device);
+  return `panio_hal_ble_configure(${stringLiteral(advertisedName)}, ${table}, ${chars.length});`;
 }
 
 function attach(codegen: Codegen, device: Device): readonly string[] {
@@ -162,6 +231,9 @@ function attach(codegen: Codegen, device: Device): readonly string[] {
     }
     case "ST7789": {
       return [`${use(codegen, "panio_st7789_attach")}(&${device.cName});`];
+    }
+    case "Ble": {
+      return [configureBle(device)];
     }
     default: {
       return [];

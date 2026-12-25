@@ -1,4 +1,5 @@
 import type { CSnippet } from "../types.ts";
+import ble from "./ble.c" with { type: "text" };
 import bme280 from "./bme280.c" with { type: "text" };
 import button from "./button.c" with { type: "text" };
 import canvas from "./canvas.c" with { type: "text" };
@@ -9,6 +10,7 @@ import neopixel from "./neopixel.c" with { type: "text" };
 import ssd1306 from "./ssd1306.c" with { type: "text" };
 import st7789 from "./st7789.c" with { type: "text" };
 import text from "./text.c" with { type: "text" };
+import wifi from "./wifi.c" with { type: "text" };
 
 const MARKER = /^\/\* @snippet (?<name>\w+) \*\/\n/mu;
 
@@ -31,6 +33,8 @@ const SNIPPETS: readonly CSnippet[] = [
   ssd1306,
   st7789,
   bme280,
+  wifi,
+  ble,
 ].flatMap(splitSnippets);
 
 function identifiers(code: string): readonly string[] {
