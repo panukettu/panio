@@ -1,0 +1,226 @@
+import type { BoardId, BoardManifest } from "@panio/boards";
+import type { BuildEvent, BuildResult, DoctorReport, SearchPaths } from "@panio/builder";
+import type { CheckResult, Diagnostic, MemoryReport } from "@panio/compiler";
+import type {
+  DetectedPort,
+  FlashCompleteEvent,
+  FlashProgressEvent,
+  FlasherClientOptions,
+  FlasherErrorCode,
+  FlasherResult,
+  FlasherSuccess,
+  SerialDataEvent,
+  SerialStateEvent,
+} from "@panio/flasher";
+
+import type { ResolvedPanioConfig } from "./define-config.ts";
+
+export type { PanioConfig, ResolvedPanioConfig, SerialConfig } from "./define-config.ts";
+
+/* ---- Failures ---- */
+
+export type ConfigErrorCode = "CONFIG_NOT_FOUND" | "CONFIG_INVALID";
+
+export type CoreErrorCode =
+  | FlasherErrorCode
+  | ConfigErrorCode
+  | "COMPILE_FAILED"
+  | "PORT_AMBIGUOUS"
+  | "TOOLCHAIN_FAILED"
+  | "TOOLCHAIN_MISSING";
+
+export interface CoreError {
+  readonly code: CoreErrorCode;
+  readonly message: string;
+  /** The ports to choose from when `code` is `PORT_AMBIGUOUS`. */
+  readonly candidates?: readonly DetectedPort[];
+}
+
+export interface CoreFailure extends CoreError {
+  readonly ok: false;
+}
+
+export type CoreResult<T> = FlasherSuccess<T> | CoreFailure;
+
+/* ---- Events ---- */
+
+export type DevStage = "watching" | "rebuilding" | "flashing" | "monitoring" | "error";
+
+export interface InitFile {
+  readonly path: string;
+  /** False when the file existed and was left alone. */
+  readonly created: boolean;
+}
+
+export type PanioEvent =
+  | ({ readonly type: "init_file" } & InitFile)
+  | { readonly type: "board_dts_written"; readonly path: string; readonly board: BoardId }
+  | { readonly type: "diagnostics"; readonly diagnostics: readonly Diagnostic[] }
+  | { readonly type: "memory_report"; readonly board: BoardId; readonly report: MemoryReport }
+  | { readonly type: "build_event"; readonly board: BoardId; readonly event: BuildEvent }
+  | { readonly type: "build_complete"; readonly board: BoardId; readonly result: BuildResult }
+  | {
+      readonly type: "flash_progress";
+      readonly board: BoardId;
+      readonly event: FlashProgressEvent;
+    }
+  | {
+      readonly type: "flash_complete";
+      readonly board: BoardId;
+      readonly event: FlashCompleteEvent;
+    }
+  | { readonly type: "serial_state"; readonly event: SerialStateEvent }
+  | { readonly type: "serial_data"; readonly event: SerialDataEvent }
+  | { readonly type: "doctor_report"; readonly report: CoreDoctorReport }
+  | {
+      readonly type: "dev_cycle";
+      /** Counts from 1; events that arrive between cycles carry the last one. */
+      readonly cycle: number;
+      readonly stage: DevStage;
+      readonly message?: string;
+    }
+  | ({ readonly type: "error" } & CoreError);
+
+export type EventSink = (event: PanioEvent) => void;
+
+/* ---- Project ---- */
+
+export interface ProjectOptions {
+  readonly projectRoot: string;
+  /** Default: `board` of the config. */
+  readonly board?: BoardId;
+}
+
+export interface Project {
+  /** Absolute. */
+  readonly root: string;
+  readonly config: ResolvedPanioConfig;
+  readonly board: BoardManifest;
+}
+
+/** `build/<board>/manifest.json`: what the artifact next to it was built from. */
+export interface BuildManifest {
+  readonly fingerprint: string;
+  readonly target: BuildTarget;
+  /** File name in the directory of the manifest. */
+  readonly artifact: string;
+}
+
+/* ---- Operations ---- */
+
+export interface InitOptions {
+  readonly projectRoot: string;
+  /** Default: `"pico"`. An existing config keeps its own board. */
+  readonly board?: BoardId;
+}
+
+export interface InitResult {
+  readonly board: BoardId;
+  readonly files: readonly InitFile[];
+}
+
+export type CheckOptions = ProjectOptions;
+
+export interface CoreCheckResult extends CheckResult {
+  readonly ok: boolean;
+  readonly board: BoardId;
+}
+
+export type BuildTarget = "mcu" | "host";
+
+interface BaseBuildOptions extends ProjectOptions {
+  /** Default: the Panio cache, then `PATH`, then known installations. */
+  readonly search?: SearchPaths;
+}
+
+export interface McuBuildOptions extends BaseBuildOptions {
+  readonly target?: "mcu";
+}
+
+/** Links a native executable against a HAL for this machine. */
+export interface HostBuildOptions extends BaseBuildOptions {
+  readonly target: "host";
+  readonly hostHalSources: readonly string[];
+}
+
+export type BuildOptions = McuBuildOptions | HostBuildOptions;
+
+export interface CoreBuildSuccess extends CheckResult {
+  readonly ok: true;
+  readonly board: BoardId;
+  readonly firmware: BuildResult;
+}
+
+export interface CoreBuildFailure extends CheckResult, CoreFailure {
+  readonly board: BoardId;
+}
+
+export type CoreBuildResult = CoreBuildSuccess | CoreBuildFailure;
+
+export interface FlashOptions extends BaseBuildOptions {
+  /** Default: the only connected candidate. */
+  readonly port?: string;
+  /** Builds even when the artifact is up to date. */
+  readonly forceBuild?: boolean;
+  readonly flasherOptions?: FlasherClientOptions;
+}
+
+export interface Firmware {
+  readonly board: BoardId;
+  readonly artifactPath: string;
+}
+
+export interface CoreFlashSuccess extends Firmware {
+  readonly ok: true;
+  /** False when the existing artifact was up to date. */
+  readonly rebuilt: boolean;
+  readonly completed: FlashCompleteEvent;
+}
+
+export type CoreFlashResult = CoreFlashSuccess | CoreFailure;
+
+export interface MonitorOptions extends ProjectOptions {
+  /** Default: the only connected serial port of the board. */
+  readonly port?: string;
+  /** Default: `serial.baud` of the config. */
+  readonly baud?: number;
+  readonly signal?: AbortSignal;
+  readonly flasherOptions?: FlasherClientOptions;
+}
+
+export type CoreMonitorResult = FlasherResult<void> | CoreFailure;
+
+export interface CoreMonitorHandle {
+  /** Resolves once the port is released. */
+  readonly stop: () => Promise<void>;
+  readonly done: Promise<CoreMonitorResult>;
+}
+
+export interface DevOptions extends BaseBuildOptions {
+  /** Where the first flash goes; later ones use the serial port that is being monitored. */
+  readonly port?: string;
+  readonly signal?: AbortSignal;
+  readonly flasherOptions?: FlasherClientOptions;
+}
+
+export interface CoreDevHandle {
+  /** Resolves once a running build or flash has finished and the port is released. */
+  readonly stop: () => Promise<void>;
+  /** Settles when the session has ended; rejects only on unexpected errors. */
+  readonly done: Promise<void>;
+}
+
+export interface DoctorOptions {
+  readonly projectRoot: string;
+  /** Default: every board of the config, which is not read otherwise. */
+  readonly boards?: readonly BoardId[];
+  /** Downloads what is missing, then reports the new state. */
+  readonly install?: boolean;
+  readonly search?: SearchPaths;
+  readonly flasherOptions?: FlasherClientOptions;
+}
+
+export interface CoreDoctorReport extends DoctorReport {
+  /** Path of the `panio-flasher` binary. `ok` requires it too. */
+  readonly flasher: FlasherResult<string>;
+}

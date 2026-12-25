@@ -1,0 +1,20 @@
+{
+  "name": "@panio/core",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "panio-user": "./src/define-config.ts",
+      "default": "./src/index.ts"
+    },
+    "./tsconfig.base.json": "./tsconfig.base.json"
+  },
+  "dependencies": {
+    "@panio/boards": "workspace:*",
+    "@panio/builder": "workspace:*",
+    "@panio/compiler": "workspace:*",
+    "@panio/flasher": "workspace:*",
+    "@panio/hal": "workspace:*"
+  }
+}
