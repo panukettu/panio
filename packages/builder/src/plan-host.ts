@@ -1,6 +1,6 @@
 import path from "node:path";
 
-import { getBoard } from "@panio/boards";
+import { getBoard } from "#boards";
 
 import { COMMON_FLAGS, boardFlags } from "./flags.ts";
 import { executorFiles, runtimeIncludes } from "./runtime.ts";

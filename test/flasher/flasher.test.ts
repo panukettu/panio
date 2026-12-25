@@ -3,7 +3,7 @@ import { chmod, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { BoardId } from "@panio/boards";
+import type { BoardId } from "#boards";
 import {
   type FlashProgressEvent,
   FlasherClient,
@@ -15,7 +15,7 @@ import {
   openMonitor,
   resetBoard,
   resolveFlasherBinary,
-} from "@panio/flasher";
+} from "#flasher";
 
 type SerialEvent = SerialStateEvent | SerialDataEvent;
 

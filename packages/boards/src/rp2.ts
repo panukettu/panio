@@ -1,4 +1,4 @@
-import { type BoardSpec, type BusPinMapping, hz } from "@panio/hal";
+import { type BoardSpec, type BusPinMapping, hz } from "panio/hal";
 
 import { definePins, labelPins, range } from "./layout.ts";
 import type { BoardManifest, PinLabel, PinMap } from "./types.ts";

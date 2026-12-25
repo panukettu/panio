@@ -1,5 +1,4 @@
-import type { BoardManifest } from "@panio/boards";
-import type { BusKind, NeoPixelOrder, PinDefinition } from "@panio/hal";
+import type { BusKind, NeoPixelOrder, PinDefinition } from "panio/hal";
 import type {
   ArrowFunction,
   BindingElement,
@@ -14,6 +13,8 @@ import type {
   VariableDeclaration,
 } from "typescript/ast";
 import type { Checker, Program } from "typescript/async";
+
+import type { BoardManifest } from "#boards";
 
 /* ---- Public API ---- */
 
@@ -231,7 +232,7 @@ export interface Session {
 export interface Module {
   readonly path: string;
   readonly file: SourceFile;
-  /** Resolved file by module specifier; `@panio/*` specifiers are absent. */
+  /** Resolved file by module specifier; `panio/*` specifiers are absent. */
   readonly imports: ReadonlyMap<string, string>;
 }
 

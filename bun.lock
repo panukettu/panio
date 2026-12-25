@@ -4,94 +4,14 @@
   "workspaces": {
     "": {
       "name": "panio",
+      "dependencies": {
+        "typescript": "^7.1.2",
+      },
       "devDependencies": {
-        "@panio/boards": "workspace:*",
-        "@panio/builder": "workspace:*",
-        "@panio/cli": "workspace:*",
-        "@panio/compiler": "workspace:*",
-        "@panio/core": "workspace:*",
-        "@panio/flasher": "workspace:*",
-        "@panio/hal": "workspace:*",
-        "@panio/hal-sim": "workspace:*",
-        "@panio/std": "workspace:*",
         "@types/bun": "^1.5.0",
         "oxfmt": "^0.84.0",
         "oxlint": "^1.99.0",
         "oxlint-tsgolint": "^7.1.2000",
-        "typescript": "^7.1.2",
-      },
-    },
-    "packages/boards": {
-      "name": "@panio/boards",
-      "version": "0.0.0",
-      "dependencies": {
-        "@panio/hal": "workspace:*",
-      },
-    },
-    "packages/builder": {
-      "name": "@panio/builder",
-      "version": "0.0.0",
-      "dependencies": {
-        "@panio/boards": "workspace:*",
-      },
-    },
-    "packages/cli": {
-      "name": "@panio/cli",
-      "version": "0.0.0",
-      "bin": {
-        "panio": "./src/index.ts",
-      },
-      "dependencies": {
-        "@panio/core": "workspace:*",
-      },
-    },
-    "packages/compiler": {
-      "name": "@panio/compiler",
-      "version": "0.0.0",
-      "dependencies": {
-        "@panio/boards": "workspace:*",
-        "@panio/hal": "workspace:*",
-        "typescript": "^7.1.2",
-      },
-    },
-    "packages/core": {
-      "name": "@panio/core",
-      "version": "0.0.0",
-      "dependencies": {
-        "@panio/boards": "workspace:*",
-        "@panio/builder": "workspace:*",
-        "@panio/compiler": "workspace:*",
-        "@panio/flasher": "workspace:*",
-        "@panio/hal": "workspace:*",
-      },
-    },
-    "packages/flasher": {
-      "name": "@panio/flasher",
-      "version": "0.0.0",
-      "dependencies": {
-        "@panio/boards": "workspace:*",
-      },
-    },
-    "packages/hal": {
-      "name": "@panio/hal",
-      "version": "0.0.0",
-    },
-    "packages/hal-sim": {
-      "name": "@panio/hal-sim",
-      "version": "0.0.0",
-      "bin": {
-        "panio-sim": "./src/cli.ts",
-      },
-      "dependencies": {
-        "@panio/boards": "workspace:*",
-        "@panio/hal": "workspace:*",
-      },
-    },
-    "packages/std": {
-      "name": "@panio/std",
-      "version": "0.0.0",
-      "dependencies": {
-        "@panio/hal": "workspace:*",
       },
     },
   },
@@ -183,24 +103,6 @@
     "@oxlint/binding-win32-ia32-msvc": ["@oxlint/binding-win32-ia32-msvc@1.99.0", "", { "os": "win32", "cpu": "ia32" }, "sha512-LyN3w9BtJrkggacsffwNXLJKvx+ydveygD0hF4A/XbTnyvHBTY6NU8499rjhI3hCJjgbgDpcCVNx0vFY8i6paw=="],
 
     "@oxlint/binding-win32-x64-msvc": ["@oxlint/binding-win32-x64-msvc@1.99.0", "", { "os": "win32", "cpu": "x64" }, "sha512-HS6hOYbN2zJIM2mPND4V4Tnj+vx1FBLhdo/zZQh9+RHRvZ4WfMgVVfP4V4xF5Yj51aAs9HI3eFIjbf4ssaMfJQ=="],
-
-    "@panio/boards": ["@panio/boards@workspace:packages/boards"],
-
-    "@panio/builder": ["@panio/builder@workspace:packages/builder"],
-
-    "@panio/cli": ["@panio/cli@workspace:packages/cli"],
-
-    "@panio/compiler": ["@panio/compiler@workspace:packages/compiler"],
-
-    "@panio/core": ["@panio/core@workspace:packages/core"],
-
-    "@panio/flasher": ["@panio/flasher@workspace:packages/flasher"],
-
-    "@panio/hal": ["@panio/hal@workspace:packages/hal"],
-
-    "@panio/hal-sim": ["@panio/hal-sim@workspace:packages/hal-sim"],
-
-    "@panio/std": ["@panio/std@workspace:packages/std"],
 
     "@types/bun": ["@types/bun@1.5.0", "", { "dependencies": { "bun-types": "1.5.0" } }, "sha512-0M9ZFP/obsQnRCvch2JAtu4i4NOCs3Joij6C/vIeAnAql2Af90NZbgrFIOY/5KCZPQ0ModYyEfF6iCD95zsawQ=="],
 

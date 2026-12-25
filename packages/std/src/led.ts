@@ -8,7 +8,7 @@ import {
   type f32,
   type u8,
   hz,
-} from "@panio/hal";
+} from "panio/hal";
 
 import type { HalDevice, LedOptions, NeoPixelOptions } from "./types.ts";
 

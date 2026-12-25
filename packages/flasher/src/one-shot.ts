@@ -1,4 +1,4 @@
-import type { BoardId } from "@panio/boards";
+import type { BoardId } from "#boards";
 
 import { FlasherClient } from "./client.ts";
 import type {

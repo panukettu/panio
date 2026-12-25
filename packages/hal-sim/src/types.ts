@@ -10,7 +10,7 @@ import type {
   Pin,
   SpiBusRef,
   UartBusRef,
-} from "@panio/hal";
+} from "panio/hal";
 
 import type { RunnerListener } from "./worker-protocol.ts";
 

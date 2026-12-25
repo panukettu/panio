@@ -1,5 +1,6 @@
-import type { BoardManifest } from "@panio/boards";
-import type { Hal } from "@panio/hal";
+import type { Hal } from "panio/hal";
+
+import type { BoardManifest } from "#boards";
 
 import { I2cBuses, SpiBuses, UartPorts } from "./buses.ts";
 import { VirtualClock } from "./clock.ts";

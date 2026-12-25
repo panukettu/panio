@@ -17,7 +17,7 @@ static void panio_canvas_plot(const panio_canvas_t *c, int32_t x, int32_t y, uin
 }
 
 /* @snippet panio_canvas_i16 */
-/* Coordinates saturate to i16, like in @panio/std. */
+/* Coordinates saturate to i16, like in panio/std. */
 static int32_t panio_canvas_i16(int32_t value) {
   return value < INT16_MIN ? INT16_MIN : value > INT16_MAX ? INT16_MAX : value;
 }

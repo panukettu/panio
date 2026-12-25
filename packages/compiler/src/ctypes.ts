@@ -1,4 +1,4 @@
-import type { HalFamily } from "@panio/hal";
+import type { HalFamily } from "panio/hal";
 
 import type {
   Abi,

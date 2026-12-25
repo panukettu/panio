@@ -10,7 +10,7 @@ import {
   hz,
   ms,
   ok,
-} from "@panio/hal";
+} from "panio/hal";
 
 import type {
   BME280Options,

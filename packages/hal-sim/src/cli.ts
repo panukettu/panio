@@ -2,7 +2,7 @@
 import path from "node:path";
 import { parseArgs } from "node:util";
 
-import { BOARD_IDS, getBoard, isBoardId } from "@panio/boards";
+import { BOARD_IDS, getBoard, isBoardId } from "#boards";
 
 import { startSimProject } from "./runner.ts";
 import { DEFAULT_PORT, startSimServer } from "./server.ts";

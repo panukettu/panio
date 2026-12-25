@@ -1,4 +1,4 @@
-import type { SerialEventListener } from "@panio/flasher";
+import type { SerialEventListener } from "#flasher";
 
 import type { CoreFailure, EventSink } from "./types.ts";
 

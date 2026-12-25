@@ -1,10 +1,9 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { getEventListeners } from "node:events";
-import { chmod, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { chmod, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { type CliRuntime, runCli } from "@panio/cli";
 import {
   BOARD_IDS,
   type BoardId,
@@ -13,7 +12,12 @@ import {
   describeBoard,
   doctor,
   listProjectBoards,
-} from "@panio/core";
+} from "panio";
+
+import { type CliRuntime, runCli } from "#cli";
+
+import pkg from "../../package.json" with { type: "json" };
+import { linkPanio } from "../link-panio.ts";
 
 const ROOT = path.join(import.meta.dir, "../..");
 const CLI = path.join(ROOT, "packages/cli/src/index.ts");
@@ -42,10 +46,10 @@ afterAll(async () => {
 
 /* ---- Helpers ---- */
 
-/** An empty directory in which `@panio/*` resolves. */
+/** An empty directory in which `panio/*` resolves. */
 async function createDir(): Promise<string> {
   const root = await mkdtemp(path.join(workDir, "project-"));
-  await symlink(path.join(ROOT, "node_modules"), path.join(root, "node_modules"));
+  await linkPanio(root);
   return root;
 }
 
@@ -126,9 +130,9 @@ describe("command line", () => {
     expect(monitorHelp.code).toBe(0);
     expect(monitorHelp.stdout).toContain("--baud");
     expect(monitorHelp.stdout).not.toContain("--force");
-    expect(await run(["--version"])).toEqual({ code: 0, stdout: "0.0.0\n", stderr: "" });
+    expect(await run(["--version"])).toEqual({ code: 0, stdout: `${pkg.version}\n`, stderr: "" });
     expect(records((await run(["--json", "-v"])).stdout)).toEqual([
-      { type: "version", version: "0.0.0" },
+      { type: "version", version: pkg.version },
     ]);
     expect(typesOf((await run(["build", "--help", "--json"])).stdout)).toEqual(["help"]);
   });

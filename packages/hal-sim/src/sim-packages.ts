@@ -13,7 +13,7 @@ function isNamedBlob(blob: Blob): blob is NamedBlob {
   return "name" in blob && typeof blob.name === "string";
 }
 
-/** The cache root is the one of `@panio/builder`. */
+/** The cache root is the one of `#builder`. */
 async function installDir(files: readonly NamedBlob[]): Promise<string> {
   const cacheDir = process.env["PANIO_CACHE_DIR"] ?? path.join(homedir(), ".panio", "cache");
   const hash = createHash("sha256");

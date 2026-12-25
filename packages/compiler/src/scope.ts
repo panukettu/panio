@@ -36,11 +36,11 @@ import type {
 
 type Names = Map<string, LexicalDeclaration>;
 
-const PANIO_SCOPE = "@panio/";
+const PANIO_MODULE = /^panio(?:\/|$)/u;
 const cache = new WeakMap<Node, Names>();
 
 export function isPanioModule(specifier: string): boolean {
-  return specifier.startsWith(PANIO_SCOPE);
+  return PANIO_MODULE.test(specifier);
 }
 
 function bind(names: Names, name: BindingName | undefined, owner: ValueDeclaration): void {

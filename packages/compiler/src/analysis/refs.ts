@@ -1,5 +1,4 @@
-import { getPinByName } from "@panio/boards";
-import type { BusKind } from "@panio/hal";
+import type { BusKind } from "panio/hal";
 import {
   type BindingElement,
   type Expression,
@@ -18,6 +17,8 @@ import {
   isStringLiteral,
   isVariableDeclaration,
 } from "typescript/ast";
+
+import { getPinByName } from "#boards";
 
 import { enclosingFunction, isConst, isFunctionNode, unwrap } from "../ast.ts";
 import { resolveBinding } from "../scope.ts";
@@ -52,7 +53,7 @@ export function propertyKey(name: Node): string | undefined {
 }
 
 function externalRef({ module, name }: PanioExport): Ref {
-  if (module === "@panio/board") {
+  if (module === "panio/board") {
     return { kind: "board" };
   }
   return { kind: "builtin", name };

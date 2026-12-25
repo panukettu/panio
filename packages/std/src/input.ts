@@ -6,7 +6,7 @@ import {
   type u32,
   createEventSource,
   ms,
-} from "@panio/hal";
+} from "panio/hal";
 
 import type { ButtonEmitters, ButtonOptions, HalDevice } from "./types.ts";
 

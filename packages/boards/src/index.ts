@@ -8,12 +8,5 @@ export {
   isDualCore,
   listBoards,
 } from "./registry.ts";
-export type {
-  BoardId,
-  FlashProtocol,
-  HalFamily,
-  McuArch,
-  ToolchainId,
-  UsbVidPid,
-} from "@panio/hal";
+export type { BoardId, FlashProtocol, HalFamily, McuArch, ToolchainId, UsbVidPid } from "panio/hal";
 export type { BoardFilter, BoardManifest, BoardPhase, SdkId } from "./types.ts";

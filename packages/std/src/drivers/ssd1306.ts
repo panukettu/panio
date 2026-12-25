@@ -10,7 +10,7 @@ import {
   err,
   hz,
   ok,
-} from "@panio/hal";
+} from "panio/hal";
 
 import { Canvas } from "../gfx.ts";
 import type { HalDevice, SSD1306Options } from "../types.ts";

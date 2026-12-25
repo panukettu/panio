@@ -1,4 +1,3 @@
-import type { BoardManifest } from "@panio/boards";
 import {
   type AdcHal,
   type GpioHal,
@@ -7,7 +6,9 @@ import {
   type NeoPixelHal,
   type PwmHal,
   asU16,
-} from "@panio/hal";
+} from "panio/hal";
+
+import type { BoardManifest } from "#boards";
 
 import type { NeoPixelStrips } from "./neopixels.ts";
 import type { PinBank } from "./pins.ts";

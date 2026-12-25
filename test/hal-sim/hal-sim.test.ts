@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { BOARDS, BOARD_IDS } from "@panio/boards";
-import { type BoardHandle, type BoardId, type GpioEdge, hz, ok, us } from "@panio/hal";
+import { type BoardHandle, type BoardId, type GpioEdge, hz, ok, us } from "panio/hal";
 import {
   type SimController,
   type SimEvent,
@@ -9,14 +8,16 @@ import {
   VirtualSSD1306,
   VirtualST7789,
   createSimBoard,
-} from "@panio/hal-sim";
-import { Program, log, ms, sleep } from "@panio/std/core";
-import { BME280 } from "@panio/std/drivers/bme280";
-import { SSD1306 } from "@panio/std/drivers/ssd1306";
-import { ST7789 } from "@panio/std/drivers/st7789";
-import { Canvas, rgb565 } from "@panio/std/gfx";
-import { Button } from "@panio/std/input";
-import { Led, NeoPixel } from "@panio/std/led";
+} from "panio/hal-sim";
+import { Program, log, ms, sleep } from "panio/std/core";
+import { BME280 } from "panio/std/drivers/bme280";
+import { SSD1306 } from "panio/std/drivers/ssd1306";
+import { ST7789 } from "panio/std/drivers/st7789";
+import { Canvas, rgb565 } from "panio/std/gfx";
+import { Button } from "panio/std/input";
+import { Led, NeoPixel } from "panio/std/led";
+
+import { BOARDS, BOARD_IDS } from "#boards";
 
 type EventOf<T extends SimEvent["type"]> = Extract<SimEvent, { type: T }>;
 

@@ -1,7 +1,7 @@
 /** Scriptable `panio-flasher --ndjson` double. Ports and artifacts select the scenario. */
 import { appendFileSync } from "node:fs";
 
-import { type BoardId, type FlashProtocol, getBoard, isBoardId } from "@panio/boards";
+import { type BoardId, type FlashProtocol, getBoard, isBoardId } from "#boards";
 
 interface Command {
   readonly cmd: string;

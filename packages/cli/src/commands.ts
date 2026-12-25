@@ -11,7 +11,7 @@ import {
   initProject,
   listProjectBoards,
   monitor,
-} from "@panio/core";
+} from "panio";
 
 import { formatBoard, formatBoardList } from "./boards.ts";
 import type { CommandContext, CommandHandler, CommandName, Outcome } from "./types.ts";
