@@ -24,7 +24,7 @@ All 11 boards are modeled in `#boards` across 3 C11 HALs. Bring-up is split into
 | **P2**         | `arduino-micro`  | ATmega32U4 (AVR)      | 2.5 KB | 32 KB | `hal-avr`   | AVR109 (1200-touch) |
 | **P2**         | `arduino-uno-v2` | ATmega4809 (megaAVR)  | 6 KB   | 48 KB | `hal-avr`   | UPDI / jtag2updi    |
 
-_Wireless radios on `picow`, `pico2w`, and `esp32-*` are deferred to v1; in v0 these boards run full wired/peripheral workloads._
+_Wi-Fi and BLE are implemented on all 6 wireless boards (`picow`, `pico2w`, `esp32-s3`, `esp32-c3`, `esp32-c6`, `esp32-c5`) and in the simulator. Zigbee, Thread and OTA flashing are deferred to v1._
 
 ---
 
@@ -172,11 +172,18 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 - `uart`: async `write`/`read` + `log(...)`
 - `neopixel`: raw RGB/RGBW buffer write (PIO on RP2, RMT on ESP32, cycle-timed C/asm on AVR)
 
+On the 6 wireless boards only (`hal-rp2` and `hal-esp32`, see `specs/architecture.md` §5):
+
+- `wifi`: async station `connect` / `disconnect`, `rssi`, `ip`, link events, async HTTP GET/POST (HTTPS on ESP32 only)
+- `ble`: GATT server with a static characteristic table, `startAdvertising` / `stopAdvertising`, notifications, link and write events
+
 ### Portable Stdlib (`@0xp/panio/std`, Pure Panio TS)
 
 - `core`: `Program`, `Channel<T, N>`, `us`, `ms`, `sec`, `hz`, `sleep`, `timeout`, `log`, `Result` (`ok`, `err`, `isOk`, `isErr`). `timeout` is _not lowered by `#compiler` yet (see `specs/architecture.md` §3)_.
 - `input`: `Button` (debounced `press`, `release`, `change`, `longPress`)
 - `led`: `Led` (on/off/toggle/PWM brightness), `NeoPixel<N>` (RGB/HSV helpers)
+- `wifi`: `Wifi` (`connect`, `disconnect`, `isConnected`, `rssi`, `ip`, `httpGet`, `httpPost`; `connected` / `disconnected` events)
+- `ble`: `Ble` (`startAdvertising`, `stopAdvertising`, `isConnected`; `connected` / `disconnected` events; typed `chars.<name>` with `get`, `set` and a `write` event)
 - `gfx`: `Canvas<W, H, Format>` (`mono1`, `rgb565`) — `clear`, `pixel`, `line`, `rect`, `fillRect`, `circle`, `text`, `blit`, built-in 5×7 bitmap font
 - `drivers`:
   - `SSD1306` (I2C monochrome OLED over `gfx` `mono1` canvas)
@@ -188,7 +195,7 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 ## 7. Explicitly Out of Scope for v0 (Planned for v1+)
 
 - Electrobun 2 desktop IDE / pinout inspector / visual profiler. The virtual hardware simulator (`@0xp/panio/hal-sim`) and its browser workbench are already implemented: `bun run sim`, `dist/panio-sim`.
-- Wireless networking (`wifi`, `ble`, `zigbee`, `thread`, OTA flashing). Only the `wifi` / `ble` contracts and `@0xp/panio/std/{wifi,ble}` exist (see `specs/architecture.md` §5).
+- Zigbee, Thread and OTA flashing. Wi-Fi and BLE are already implemented on all 6 wireless boards and in the simulator: `@0xp/panio/std/{wifi,ble}` (see `specs/architecture.md` §5).
 - Custom VS Code extension / TS Language Service plugin.
 - SWD/JTAG step debugging (`probe-rs`).
 

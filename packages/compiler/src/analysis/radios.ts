@@ -1,5 +1,5 @@
 import type { BleValueType } from "@0xp/panio/hal";
-import type { NewExpression } from "typescript/ast";
+import type { NewExpression, Node } from "typescript/ast";
 
 import type {
   Analysis,
@@ -34,6 +34,10 @@ const UUID = /^(?:[\dA-Fa-f]{4}|[\dA-Fa-f]{8}(?:-[\dA-Fa-f]{4}){3}-[\dA-Fa-f]{12
 const MAX_CHARS = 16;
 /** What one packet carries at the usual maximum MTU of 247. */
 const MAX_TEXT_BYTES = 244;
+/** What the HALs reserve for the values of all characteristics. */
+const MAX_VALUE_BYTES = 1024;
+/** What fits a scan response. */
+const MAX_NAME_BYTES = 29;
 const VALUE_TYPES: readonly BleValueType[] = ["bool", "u32", "i32", "f32", "text"];
 
 export function isRadioDevice(device: Device): device is RadioDevice {
@@ -119,16 +123,34 @@ function buildChar(
   };
 }
 
+function checkCharLimits({ reporter }: Analysis, node: Node, chars: readonly BleChar[]): void {
+  if (chars.length > MAX_CHARS) {
+    const message = `${chars.length} characteristics exceed the ${MAX_CHARS} that a device can have`;
+    reporter.error(node, "LIMIT_EXCEEDED", message);
+  }
+  let bytes = 0;
+  for (const { maxLength } of chars) {
+    bytes += maxLength;
+  }
+  if (bytes > MAX_VALUE_BYTES) {
+    const message = `${bytes} bytes of characteristic values exceed the ${MAX_VALUE_BYTES} that a device can have`;
+    reporter.error(node, "LIMIT_EXCEEDED", message);
+  }
+}
+
 function buildChars(context: DeviceContext, service: string): readonly BleChar[] {
   const { analysis, node } = context;
   const table = option(context, "characteristics");
   const literal = table && literalAt(analysis, table, "`characteristics`");
   const entries = [...(literal?.properties ?? [])].flatMap((property) => entryOf(property) ?? []);
-  if (entries.length > MAX_CHARS) {
-    const message = `${entries.length} characteristics exceed the ${MAX_CHARS} that a device can have`;
-    analysis.reporter.error(table ?? node, "LIMIT_EXCEEDED", message);
-  }
-  return entries.map((entry, id) => buildChar(analysis, entry, id, service));
+  const chars = entries.map((entry, id) => buildChar(analysis, entry, id, service));
+  checkCharLimits(analysis, table ?? node, chars);
+  return chars;
+}
+
+function isDeviceName(text: string): boolean {
+  const { length } = new TextEncoder().encode(text);
+  return length > 0 && length <= MAX_NAME_BYTES;
 }
 
 export function buildBle(context: DeviceContext): Device {
@@ -136,7 +158,7 @@ export function buildBle(context: DeviceContext): Device {
   return {
     ...deviceBase(context, []),
     kind: "Ble",
-    advertisedName: textOption(context, "name", (text) => text !== "", "a non-empty string"),
+    advertisedName: textOption(context, "name", isDeviceName, `1 to ${MAX_NAME_BYTES} bytes long`),
     chars: buildChars(context, uuidOption(context, "service")),
   };
 }

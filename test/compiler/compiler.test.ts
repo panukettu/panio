@@ -150,6 +150,9 @@ describe("Static Panio TS", () => {
 
   const led = `led: { uuid: "ff01", type: "bool" }`;
   const seventeen = Array.from({ length: 17 }, (_, id) => `c${id}: { uuid: "ff01", type: "u32" }`);
+  const texts = [244, 244, 244, 244, 49].map(
+    (maxLength, id) => `t${id}: { uuid: "ff01", type: "text", maxLength: ${maxLength} }`,
+  );
   const writable = seventeen.slice(1).map((entry) => entry.replace("}", ", write: true }"));
 
   const REJECTIONS: readonly Rejection[] = [
@@ -345,6 +348,12 @@ describe("Static Panio TS", () => {
       source: `new Program(board, { devices: { ble: ${bleDevice(led, "")} } }); //!`,
     },
     {
+      name: "a BLE name of 30 bytes in 15 characters",
+      code: "DEVICE_OPTION",
+      board: "picow",
+      source: `new Program(board, { devices: { ble: ${bleDevice(led, "ä".repeat(15))} } }); //!`,
+    },
+    {
       name: "a text longer than one BLE write",
       code: "DEVICE_OPTION",
       board: "picow",
@@ -364,6 +373,12 @@ describe("Static Panio TS", () => {
       code: "LIMIT_EXCEEDED",
       board: "picow",
       source: `new Program(board, { devices: { ble: ${bleDevice(seventeen.join(", "))} } }); //!`,
+    },
+    {
+      name: "characteristics of 1025 bytes together",
+      code: "LIMIT_EXCEEDED",
+      board: "picow",
+      source: `new Program(board, { devices: { ble: ${bleDevice(texts.join(", "))} } }); //!`,
     },
     {
       name: "more radio events than the executor has",

@@ -46,12 +46,16 @@ static void begin(uint8_t phase, uint8_t task_id, panio_wifi_err_t *out_err) {
   operation.phase = phase;
 }
 
-/* Does nothing and returns false unless the operation is in one of phases. */
+static esp_timer_handle_t deadline; /* of a connect */
+
+/* Does nothing and returns false unless the operation is in one of phases. The deadline stops before
+ * the executor can start another connect, which sets its own. */
 static bool finish(uint8_t phases, panio_wifi_err_t err) {
   uint32_t irq = panio_hal_irq_save();
   uint8_t task_id = operation.task_id;
   bool pending = (operation.phase & phases) != 0;
   if (pending) {
+    esp_timer_stop(deadline);
     *operation.out_err = err;
     operation.phase = IDLE;
   }
@@ -64,7 +68,6 @@ static bool finish(uint8_t phases, panio_wifi_err_t err) {
 /* ---- Station ---- */
 
 static volatile uint32_t address; /* 0 while disconnected */
-static esp_timer_handle_t deadline;
 
 static void set_address(uint32_t value) {
   bool changed = (address != 0) != (value != 0);
@@ -91,12 +94,20 @@ static panio_wifi_err_t join_error(uint8_t reason) {
   }
 }
 
+/* Returns false when the connect has timed out or was cancelled. */
+static bool start_joining(void) {
+  uint32_t irq = panio_hal_irq_save();
+  bool starting = operation.phase == STARTING;
+  if (starting) operation.phase = JOINING;
+  panio_hal_irq_restore(irq);
+  return starting;
+}
+
 /* A connect restarts the radio, so whatever is still queued from the previous link precedes
  * WIFI_EVENT_STA_START and cannot be mistaken for the outcome of the new attempt. */
 static void on_wifi_event(void *context, esp_event_base_t base, int32_t id, void *data) {
   (void)context, (void)base;
-  if (id == WIFI_EVENT_STA_START && operation.phase == STARTING) {
-    operation.phase = JOINING;
+  if (id == WIFI_EVENT_STA_START && start_joining()) {
     if (esp_wifi_connect() != ESP_OK) finish(JOINING, PANIO_WIFI_IO_ERROR);
   } else if (id == WIFI_EVENT_STA_STOP) {
     set_address(0);
@@ -164,8 +175,8 @@ panio_err_t panio_hal_wifi_connect_async(const char *ssid, const char *password,
   if (password_len > sizeof((wifi_sta_config_t *)0)->password) return PANIO_ERR_INVALID;
   if (operation.phase != IDLE) return PANIO_ERR_BUSY;
   if (!station_ready()) return PANIO_ERR_BUS;
-  begin(STARTING, task_id, out_err);
   esp_timer_stop(deadline);
+  begin(STARTING, task_id, out_err);
   esp_timer_start_once(deadline, CONNECT_TIMEOUT_US);
   if (restart_radio(ssid, ssid_len, password, password_len) != ESP_OK)
     finish(STARTING, PANIO_WIFI_IO_ERROR);

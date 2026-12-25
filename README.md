@@ -56,11 +56,12 @@ bunx panio dev
 | `/core`                      | `Program`, `Channel`, `sleep`, `log` |
 | `/input`, `/led`             | `Button`, `Led`, `NeoPixel`          |
 | `/gfx`                       | `Canvas`                             |
+| `/wifi`, `/ble`              | `Wifi`, `Ble`                        |
 | `/drivers/*`                 | `SSD1306`, `ST7789`, `BME280`        |
 
 ## Limits
 
 - A typed subset of TypeScript: npm packages and dynamic JavaScript don't run on the chip
-- No Wi-Fi or Bluetooth yet
+- Wi-Fi and Bluetooth LE only on Pico W, Pico 2 W and ESP32 boards; HTTPS only on ESP32
 
 MIT

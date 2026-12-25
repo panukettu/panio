@@ -22,8 +22,10 @@ import {
 } from "@0xp/panio";
 
 import { linkPanio } from "../link-panio.ts";
+import { RADIO_APP } from "../radio-app.ts";
 
 const ROOT = path.join(import.meta.dir, "../..");
+const MOCK_HAL = path.join(ROOT, "test/runtime/mock_hal.c");
 const SERIAL_PORT = "/dev/cu.usbmodem101";
 const NO_TOOLCHAINS: SearchPaths = { cacheDir: "/nonexistent", path: "", fallbackRoots: [] };
 
@@ -343,8 +345,7 @@ describe("build", () => {
       "panio.config.ts": configFor("pico"),
       "src/main.ts": slice("GP15", SPAWN1),
     });
-    const hostHalSources = [path.join(ROOT, "test/runtime/mock_hal.c")];
-    const result = await build({ projectRoot: root, target: "host", hostHalSources });
+    const result = await build({ projectRoot: root, target: "host", hostHalSources: [MOCK_HAL] });
     expect(result).toMatchObject({
       ok: true,
       firmware: { artifactFormat: "executable", artifactPath: path.join(root, "build/pico/pico") },
@@ -377,6 +378,88 @@ describe("build", () => {
       { code: "TOOLCHAIN_MISSING", message: expect.stringContaining("avr-gcc") },
     ]);
   });
+});
+
+/* ---- Radios ---- */
+
+describe("radios", () => {
+  async function radioProject(board: BoardId): Promise<string> {
+    return createProject({ "panio.config.ts": configFor(board), "src/main.ts": RADIO_APP });
+  }
+
+  async function buildFor(board: BoardId, projectRoot: string) {
+    const result = await build({ projectRoot });
+    if (!result.ok) throw new Error(result.message);
+    const { flashBytes, sramBytes, durationMs } = result.firmware;
+    console.log(
+      `${board}: flash ${flashBytes} B, sram ${sramBytes} B, ${durationMs.toFixed(0)} ms`,
+    );
+    return result.firmware;
+  }
+
+  for (const board of ["esp32-c3", "esp32-s3"] as const) {
+    testOn(board)(
+      `${board} firmware holds both radio stacks`,
+      async () => {
+        const root = await radioProject(board);
+        const cold = await buildFor(board, root);
+        const image = await Bun.file(cold.artifactPath).bytes();
+        expect(image[0x1_0000]).toBe(0xe9);
+        expect(cold.flashBytes).toBeLessThan(describeBoard(board).flashBytes);
+        expect(cold.sramBytes).toBeLessThan(describeBoard(board).sramBytes);
+        expect(await buildFor(board, root)).toMatchObject({ halCacheHit: true });
+      },
+      120_000,
+    );
+  }
+
+  testOn("esp32-c3")(
+    "an app without radios does not pay for them",
+    async () => {
+      const board = "esp32-c3";
+      const files = { "panio.config.ts": configFor(board), "src/main.ts": slice("GPIO9") };
+      const wired = await buildFor(board, await createProject(files));
+      const radio = await buildFor(board, await radioProject(board));
+      expect(wired.halArchive).not.toBe(radio.halArchive);
+      expect(wired.flashBytes).toBeLessThan(220_000);
+      expect(wired.sramBytes).toBeLessThan(64_000);
+      expect(radio.flashBytes).toBeGreaterThan(1_000_000);
+      expect(radio.sramBytes).toBeGreaterThan(100_000);
+    },
+    120_000,
+  );
+
+  test.each<BoardId>(["pico", "arduino-nano"])(
+    "%s has none, which check and build report before GCC runs",
+    async (board) => {
+      const projectRoot = await radioProject(board);
+      const { name } = describeBoard(board);
+      const { onEvent, all } = recorder();
+      const checked = await check({ projectRoot });
+      /* Reaching the builder would end in TOOLCHAIN_MISSING. */
+      const built = await build({ projectRoot, search: NO_TOOLCHAINS }, onEvent);
+      expect(checked.ok).toBe(false);
+      expect(built).toMatchObject({ ok: false, code: "COMPILE_FAILED" });
+      expect(all("build_event")).toEqual([]);
+      for (const { diagnostics } of [checked, built]) {
+        const missing = diagnostics.filter(({ code }) => code === "NO_RADIO");
+        expect(missing.map(({ message }) => message)).toEqual([
+          `${name} has no Wi-Fi radio`,
+          `${name} has no BLE radio`,
+        ]);
+      }
+    },
+  );
+
+  test("builds a picow app with both radios for this machine", async () => {
+    const root = await radioProject("picow");
+    const result = await build({ projectRoot: root, target: "host", hostHalSources: [MOCK_HAL] });
+    expect(result).toMatchObject({ ok: true, firmware: { artifactFormat: "executable" } });
+    expect(await Bun.file(path.join(root, "build/picow/manifest.json")).json()).toMatchObject({
+      target: "host",
+      features: { wifi: true, ble: true },
+    });
+  }, 30_000);
 });
 
 /* ---- flash ---- */

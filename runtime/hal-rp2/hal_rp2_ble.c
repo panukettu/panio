@@ -89,6 +89,13 @@ static volatile hci_con_handle_t link_handle = HCI_CON_HANDLE_INVALID;
 static uint32_t subscribed;    /* bit = characteristic */
 static uint32_t notifications; /* waiting to be sent */
 
+/* A write that is longer than one packet arrives in parts, followed by a commit. */
+static struct {
+  uint8_t char_id;
+  uint16_t len;
+  uint8_t bytes[MAX_VALUE_BYTES];
+} long_write = {.char_id = NO_CHAR};
+
 static struct {
   volatile uint8_t owner; /* task_id + 1, 0 = idle */
   panio_ble_err_t *out_err;
@@ -106,6 +113,7 @@ static void set_link(hci_con_handle_t handle) {
   link_handle = handle;
   subscribed = 0;
   notifications = 0;
+  long_write.char_id = NO_CHAR;
   panio_rt_isr_push((panio_isr_event_t){.type = PANIO_EVENT_BLE,
                                         .arg0 = handle != HCI_CON_HANDLE_INVALID});
 }
@@ -132,13 +140,6 @@ void panio_hal_ble_char_write(uint8_t char_id, const uint8_t *data, uint16_t len
 }
 
 /* ---- GATT access by the central ---- */
-
-/* A write that is longer than one packet arrives in parts, followed by a commit. */
-static struct {
-  uint8_t char_id;
-  uint16_t len;
-  uint8_t bytes[MAX_VALUE_BYTES];
-} long_write = {.char_id = NO_CHAR};
 
 static uint8_t char_at(uint16_t handle) {
   for (uint8_t i = 0; i < value_count; i++) {

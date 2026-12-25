@@ -45,14 +45,14 @@ function outputDir({ root, board }: Project): string {
 }
 
 function builderOptions(
-  project: Project,
-  options: BuildOptions,
-  onEvent: EventSink,
+  { project, options, onEvent }: BuildJob,
+  { features }: CompileOutput,
 ): BuilderOptions {
   const { id } = project.board;
   const outDir = outputDir(project);
   const common = {
     board: id,
+    features,
     appSource: path.join(outDir, "app.c"),
     outDir,
     search: options.search ?? defaultSearch(),
@@ -92,8 +92,16 @@ async function writeSources(outDir: string, { source, header }: CompileOutput): 
   await Bun.write(path.join(outDir, "panio_gen.h"), header);
 }
 
-async function writeManifest(outDir: string, manifest: BuildManifest): Promise<void> {
-  await Bun.write(path.join(outDir, MANIFEST), `${JSON.stringify(manifest, null, 2)}\n`);
+async function writeManifest(
+  { project, options, sources }: BuildJob,
+  { features }: CompileOutput,
+  { artifactPath }: BuildResult,
+): Promise<void> {
+  const { target = "mcu" } = options;
+  const artifact = path.basename(artifactPath);
+  const manifest: BuildManifest = { fingerprint: sources, target, features, artifact };
+  const file = path.join(outputDir(project), MANIFEST);
+  await Bun.write(file, `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
 function compileFailure(diagnostics: readonly Diagnostic[]): CoreFailure {
@@ -103,20 +111,18 @@ function compileFailure(diagnostics: readonly Diagnostic[]): CoreFailure {
 }
 
 async function makeFirmware(
-  { project, options, sources, onEvent }: BuildJob,
+  job: BuildJob,
   output: CompileOutput,
 ): Promise<CoreResult<BuildResult>> {
-  const outDir = outputDir(project);
-  await writeSources(outDir, output);
-  const firmware = await runToolchain(builderOptions(project, options, onEvent));
+  const { project, onEvent } = job;
+  await writeSources(outputDir(project), output);
+  const firmware = await runToolchain(builderOptions(job, output));
   if (!firmware.ok) {
     emitFailure(firmware, onEvent);
     return firmware;
   }
   const { value: result } = firmware;
-  const { target = "mcu" } = options;
-  const artifact = path.basename(result.artifactPath);
-  await writeManifest(outDir, { fingerprint: sources, target, artifact });
+  await writeManifest(job, output, result);
   onEvent({ type: "build_complete", board: project.board.id, result });
   return firmware;
 }

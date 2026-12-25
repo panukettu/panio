@@ -10,14 +10,18 @@ import { BOARD_IDS } from "#boards";
 
 import pkg from "../../package.json" with { type: "json" };
 import { linkPanio } from "../link-panio.ts";
+import { RADIO_APP } from "../radio-app.ts";
 
 const ROOT = path.join(import.meta.dir, "../..");
 const BUILT_FLASHER = path.join(ROOT, "native/flasher/target/release/panio-flasher");
 
-const SIM_CONFIG = `import { defineConfig } from "@0xp/panio";
+function configFor(board: string): string {
+  return `import { defineConfig } from "@0xp/panio";
 
-export default defineConfig({ board: "pico" });
+export default defineConfig({ board: "${board}" });
 `;
+}
+
 const SIM_APP = `import { board } from "@0xp/panio/board";
 import { Program, log, ms } from "@0xp/panio/std/core";
 import { SSD1306 } from "@0xp/panio/std/drivers/ssd1306";
@@ -42,8 +46,8 @@ program.every(ms(20), async () => {
 });
 `;
 
-const { boards } = await doctor({ projectRoot: ROOT, boards: ["arduino-nano"] });
-const isNanoReady = boards.every(({ ready }) => ready);
+const { boards } = await doctor({ projectRoot: ROOT, boards: ["arduino-nano", "esp32-c3"] });
+const [isNanoReady, isC3Ready] = boards.map(({ ready }) => ready);
 
 let workDir: string;
 let project: string;
@@ -198,6 +202,26 @@ test.skipIf(!isNanoReady)(
   60_000,
 );
 
+test.skipIf(!isC3Ready)(
+  "build links both radios from the embedded runtime",
+  async () => {
+    const root = path.join(workDir, "radio");
+    await Bun.write(path.join(root, "panio.config.ts"), configFor("esp32-c3"));
+    await Bun.write(path.join(root, "src/main.ts"), RADIO_APP);
+    await linkPanio(root);
+    const { code, stdout, stderr } = await panio("build", "--json", "--dir", root);
+    expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+    const [hash = ""] = await readdir(path.join(cacheDir, "runtime"));
+    for (const radio of ["wifi", "ble"]) {
+      const source = path.join(cacheDir, "runtime", hash, `hal-esp32/hal_esp32_${radio}.c`);
+      expect(stdout).toContain(JSON.stringify({ type: "compile_start", file: source }));
+    }
+    const image = await Bun.file(path.join(root, "build/esp32-c3/esp32-c3.bin")).bytes();
+    expect(image[0x1_0000]).toBe(0xe9);
+  },
+  120_000,
+);
+
 test("a new embedded flasher replaces an extracted one of the same size", async () => {
   const name = process.platform === "win32" ? "panio-flasher.exe" : "panio-flasher";
   const directory = path.join(workDir, "flasher");
@@ -229,7 +253,7 @@ describe("panio-sim", () => {
   test("serves a project without node_modules until SIGINT", async () => {
     const root = path.join(workDir, "bare");
     const main = path.join(root, "src/main.ts");
-    await Bun.write(path.join(root, "panio.config.ts"), SIM_CONFIG);
+    await Bun.write(path.join(root, "panio.config.ts"), configFor("pico"));
     await Bun.write(main, SIM_APP);
     const { child, url } = await spawnSim(root);
     const until = listen(url);
@@ -259,6 +283,32 @@ describe("panio-sim", () => {
     expect(failure).toMatchObject({ message: expect.stringContaining("@0xp/panio/std/missing") });
     expect(failure).not.toMatchObject({ message: expect.stringContaining("$bunfs") });
 
+    child.kill("SIGINT");
+    expect(await child.exited).toBe(0);
+  }, 30_000);
+
+  test("gives a project without node_modules virtual radios", async () => {
+    const root = path.join(workDir, "bare-radio");
+    await Bun.write(path.join(root, "panio.config.ts"), configFor("picow"));
+    await Bun.write(path.join(root, "src/main.ts"), RADIO_APP);
+    const { child, url } = await spawnSim(root);
+    const until = listen(url);
+    await until(({ type }) => type === "wifi_http");
+    const snapshot = (await (await fetch(`${url}/api/snapshot`)).json()) as SimSnapshot;
+    expect(snapshot).toMatchObject({
+      board: { id: "picow" },
+      wifi: { connected: true, ssid: "home", ip: "192.168.4.2" },
+      ble: {
+        name: "panio",
+        advertising: true,
+        connected: false,
+        characteristics: [
+          { serviceUuid: "181a", uuid: "ff01", type: "bool", write: true },
+          { serviceUuid: "181a", uuid: "ff02", type: "u32", notify: true },
+        ],
+      },
+    });
+    expect(snapshot.wifi?.exchanges[0]?.request.url).toBe("http://api.local/status");
     child.kill("SIGINT");
     expect(await child.exited).toBe(0);
   }, 30_000);

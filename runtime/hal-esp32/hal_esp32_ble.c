@@ -221,11 +221,13 @@ static int set_advertising_data(void) {
   return rc == 0 ? ble_gap_adv_rsp_set_fields(&response) : rc;
 }
 
-/* Does nothing while a central is connected: its disconnect calls this again. */
+/* Does nothing while advertising, when NimBLE refuses new data, or while a central is connected: its
+ * disconnect calls this again. */
 static panio_ble_err_t advertise(void) {
   struct ble_gap_adv_params params = {.conn_mode = BLE_GAP_CONN_MODE_UND,
                                       .disc_mode = BLE_GAP_DISC_MODE_GEN};
-  if (!advertising_wanted || link_handle != BLE_HS_CONN_HANDLE_NONE) return PANIO_BLE_OK;
+  if (!advertising_wanted || link_handle != BLE_HS_CONN_HANDLE_NONE || ble_gap_adv_active())
+    return PANIO_BLE_OK;
   int rc = set_advertising_data();
   if (rc == 0)
     rc = ble_gap_adv_start(own_address_type, NULL, BLE_HS_FOREVER, &params, on_gap_event, NULL);
@@ -311,15 +313,17 @@ static bool host_ready(void) {
   return ready;
 }
 
+/* The start that brings up the host is finished by on_sync, maybe before host_ready returns. */
 panio_err_t panio_hal_ble_start_adv_async(uint8_t task_id, panio_ble_err_t *out_err) {
   if (!panio_esp32_on_radio_core()) return PANIO_ERR_INVALID;
   if (start.owner != 0) return PANIO_ERR_BUSY;
   start.out_err = out_err;
   start.owner = (uint8_t)(task_id + 1);
   advertising_wanted = true;
+  bool was_synced = synced;
   if (config_error != PANIO_BLE_OK) finish_start(config_error);
   else if (!host_ready()) finish_start(PANIO_BLE_INIT_FAILED);
-  else if (synced) finish_start(advertise());
+  else if (was_synced) finish_start(advertise());
   return PANIO_OK;
 }
 

@@ -1,5 +1,5 @@
 import type { BoardId, BoardManifest } from "#boards";
-import type { BuildEvent, BuildResult, DoctorReport, SearchPaths } from "#builder";
+import type { BuildEvent, BuildFeatures, BuildResult, DoctorReport, SearchPaths } from "#builder";
 import type { CheckResult, Diagnostic, MemoryReport } from "#compiler";
 import type {
   DetectedPort,
@@ -102,6 +102,7 @@ export interface Project {
 export interface BuildManifest {
   readonly fingerprint: string;
   readonly target: BuildTarget;
+  readonly features: BuildFeatures;
   /** File name in the directory of the manifest. */
   readonly artifact: string;
 }
