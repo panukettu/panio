@@ -1,0 +1,245 @@
+import { type BoardId, isBoardId } from "@panio/boards";
+
+import type {
+  BoardInfo,
+  EnvironmentReading,
+  JsonSimEvent,
+  SimEvent,
+  SimProject,
+  SimProjectOptions,
+  SimRunnerOptions,
+  SimSnapshot,
+} from "./types.ts";
+
+export type Fields = Readonly<Record<string, unknown>>;
+
+/** What each `SimCommand` carries besides its `type`. Pins go by name or alias. */
+interface CommandFields {
+  readonly setPin: { readonly pin: string; readonly high: boolean };
+  readonly releasePin: { readonly pin: string };
+  readonly pulsePin: { readonly pin: string; readonly high: boolean; readonly durationMs: number };
+  readonly setAdc: { readonly pin: string; readonly value: number };
+  readonly setBme280: {
+    readonly deviceId?: string;
+    readonly reading: Partial<EnvironmentReading>;
+  };
+  /** `busId` defaults to 0. `bytes` comes before `text`, which is sent as UTF-8. */
+  readonly injectUartRx: {
+    readonly busId?: number;
+    readonly text?: string;
+    readonly bytes?: readonly number[];
+  };
+  readonly pause: object;
+  readonly resume: object;
+  readonly step: { readonly ms: number };
+  readonly setSpeed: { readonly speed: number };
+  readonly reload: object;
+  readonly switchBoard: { readonly boardId: BoardId };
+}
+
+type CommandType = keyof CommandFields;
+type RunnerCommandType = "reload" | "switchBoard";
+export type WorkerCommandType = Exclude<CommandType, RunnerCommandType>;
+
+export type SimCommand<Type extends CommandType = CommandType> = {
+  readonly [Key in Type]: { readonly type: Key } & CommandFields[Key];
+}[Type];
+
+export interface AppErrorMessage {
+  readonly type: "app_error";
+  /** `app` errors last until the next reload; `command` errors concern one rejected command. */
+  readonly source: "app" | "command";
+  readonly message: string;
+}
+
+interface SnapshotMessage {
+  readonly type: "snapshot";
+  readonly snapshot: SimSnapshot;
+}
+
+/** The app was restarted. A fresh `snapshot` follows. */
+interface ReloadedMessage {
+  readonly type: "reloaded";
+  readonly boardId: BoardId;
+}
+
+interface BoardsMessage {
+  readonly type: "boards";
+  readonly boards: readonly BoardInfo[];
+}
+
+/** What the runner reports to its observers. */
+export type RunnerMessage = JsonSimEvent | AppErrorMessage | ReloadedMessage | SnapshotMessage;
+export type RunnerListener = (message: RunnerMessage) => void;
+
+/** What WebSocket clients receive. */
+export type ServerMessage = RunnerMessage | BoardsMessage;
+
+export interface StartRequest
+  extends
+    Required<Pick<SimRunnerOptions, "projectRoot" | "clock" | "autoDevices">>,
+    Pick<SimProjectOptions, "board" | "entry"> {
+  readonly type: "start";
+  /** Simulated without the app when the config has become invalid. */
+  readonly fallbackBoard?: BoardId;
+}
+
+interface SnapshotRequest {
+  readonly type: "snapshot";
+  readonly requestId: number;
+}
+
+export type HostMessage = StartRequest | SnapshotRequest | SimCommand<WorkerCommandType>;
+
+/** The board exists and takes commands; the app is about to be imported. */
+interface ConfiguredMessage {
+  readonly type: "configured";
+  readonly project: SimProject;
+}
+
+/** The app was imported, or failed to with an `app_error` before this. */
+interface BootedMessage {
+  readonly type: "booted";
+  readonly snapshot: SimSnapshot;
+}
+
+/** There is no board to simulate. */
+interface StartFailedMessage {
+  readonly type: "start_failed";
+  readonly message: string;
+}
+
+export interface SnapshotResponse {
+  readonly type: "snapshot_response";
+  readonly requestId: number;
+  readonly snapshot: SimSnapshot;
+}
+
+export type WorkerMessage =
+  | ConfiguredMessage
+  | BootedMessage
+  | StartFailedMessage
+  | SnapshotResponse
+  | AppErrorMessage
+  | JsonSimEvent;
+
+export function toJsonEvent(event: SimEvent): JsonSimEvent {
+  return "pixels" in event ? { ...event, pixels: [...event.pixels] } : event;
+}
+
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function isFields(value: unknown): value is Fields {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stringField(fields: Fields, name: string): string {
+  const value = fields[name];
+  if (typeof value !== "string") {
+    throw new TypeError(`"${name}" must be a string`);
+  }
+  return value;
+}
+
+function numberField(fields: Fields, name: string): number {
+  const value = fields[name];
+  if (typeof value !== "number") {
+    throw new TypeError(`"${name}" must be a number`);
+  }
+  return value;
+}
+
+function booleanField(fields: Fields, name: string): boolean {
+  const value = fields[name];
+  if (typeof value !== "boolean") {
+    throw new TypeError(`"${name}" must be true or false`);
+  }
+  return value;
+}
+
+function isByte(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0xff;
+}
+
+function bytesField(fields: Fields, name: string): readonly number[] {
+  const value = fields[name];
+  if (!Array.isArray(value) || !value.every(isByte)) {
+    throw new TypeError(`"${name}" must be an array of bytes`);
+  }
+  return value;
+}
+
+function boardField(fields: Fields, name: string): BoardId {
+  const value = stringField(fields, name);
+  if (!isBoardId(value)) {
+    throw new TypeError(`"${name}" is "${value}", which is no board`);
+  }
+  return value;
+}
+
+function readingField(fields: Fields, name: string): Partial<EnvironmentReading> {
+  const value = fields[name];
+  if (!isFields(value)) {
+    throw new TypeError(`"${name}" must be an object`);
+  }
+  return {
+    ...(value["temperatureC"] !== undefined && {
+      temperatureC: numberField(value, "temperatureC"),
+    }),
+    ...(value["pressurePa"] !== undefined && { pressurePa: numberField(value, "pressurePa") }),
+    ...(value["humidityPct"] !== undefined && { humidityPct: numberField(value, "humidityPct") }),
+  };
+}
+
+const PARSERS: { readonly [Type in CommandType]: (fields: Fields) => SimCommand<Type> } = {
+  setPin: (fields) => ({
+    type: "setPin",
+    pin: stringField(fields, "pin"),
+    high: booleanField(fields, "high"),
+  }),
+  releasePin: (fields) => ({ type: "releasePin", pin: stringField(fields, "pin") }),
+  pulsePin: (fields) => ({
+    type: "pulsePin",
+    pin: stringField(fields, "pin"),
+    high: booleanField(fields, "high"),
+    durationMs: numberField(fields, "durationMs"),
+  }),
+  setAdc: (fields) => ({
+    type: "setAdc",
+    pin: stringField(fields, "pin"),
+    value: numberField(fields, "value"),
+  }),
+  setBme280: (fields) => ({
+    type: "setBme280",
+    ...(fields["deviceId"] !== undefined && { deviceId: stringField(fields, "deviceId") }),
+    reading: readingField(fields, "reading"),
+  }),
+  injectUartRx: (fields) => ({
+    type: "injectUartRx",
+    ...(fields["busId"] !== undefined && { busId: numberField(fields, "busId") }),
+    ...(fields["bytes"] === undefined
+      ? { text: stringField(fields, "text") }
+      : { bytes: bytesField(fields, "bytes") }),
+  }),
+  pause: () => ({ type: "pause" }),
+  resume: () => ({ type: "resume" }),
+  step: (fields) => ({ type: "step", ms: numberField(fields, "ms") }),
+  setSpeed: (fields) => ({ type: "setSpeed", speed: numberField(fields, "speed") }),
+  reload: () => ({ type: "reload" }),
+  switchBoard: (fields) => ({ type: "switchBoard", boardId: boardField(fields, "boardId") }),
+};
+
+function isCommandType(value: unknown): value is CommandType {
+  return typeof value === "string" && Object.hasOwn(PARSERS, value);
+}
+
+/** Throws unless `json` is a complete `SimCommand`. */
+export function parseCommand(json: string): SimCommand {
+  const value: unknown = JSON.parse(json);
+  if (!isFields(value) || !isCommandType(value["type"])) {
+    throw new TypeError(`expected a command, one of ${Object.keys(PARSERS).join(", ")}`);
+  }
+  return PARSERS[value["type"]](value);
+}
