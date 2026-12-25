@@ -1,0 +1,210 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serialport::{SerialPortInfo, SerialPortType, UsbPortInfo};
+
+use crate::error::Error;
+use crate::protocol::{Board, PortInfo, PortKind};
+
+const VID_ATMEL: u16 = 0x03EB;
+const VID_FTDI: u16 = 0x0403;
+const VID_SILABS: u16 = 0x10C4;
+const VID_WCH: u16 = 0x1A86;
+const VID_ARDUINO: u16 = 0x2341;
+const VID_ARDUINO_ORG: u16 = 0x2A03;
+const VID_RASPBERRY_PI: u16 = 0x2E8A;
+const VID_ESPRESSIF: u16 = 0x303A;
+
+pub const MEDBG: (u16, u16) = (VID_ATMEL, 0x2145);
+pub const ESP_USB_JTAG: (u16, u16) = (VID_ESPRESSIF, 0x1001);
+
+const UF2_INFO_FILE: &str = "INFO_UF2.TXT";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rp2Chip {
+    Rp2040,
+    Rp2350,
+}
+
+impl Rp2Chip {
+    /// USB identity of the BOOTSEL bootrom.
+    pub fn bootsel_id(self) -> (u16, u16) {
+        match self {
+            Self::Rp2040 => (VID_RASPBERRY_PI, 0x0003),
+            Self::Rp2350 => (VID_RASPBERRY_PI, 0x000F),
+        }
+    }
+
+    /// `Board-ID` in `INFO_UF2.TXT`, also the volume label.
+    pub fn volume_label(self) -> &'static str {
+        match self {
+            Self::Rp2040 => "RPI-RP2",
+            Self::Rp2350 => "RP2350",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Uf2Volume {
+    pub path: PathBuf,
+    pub chip: Rp2Chip,
+}
+
+pub fn ports(board: Option<Board>) -> Result<Vec<PortInfo>, Error> {
+    let mut ports: Vec<PortInfo> =
+        serialport::available_ports()?.into_iter().filter(is_callout).map(serial_port).collect();
+    ports.extend(uf2_volumes().into_iter().map(volume_port));
+    if let Some(board) = board {
+        ports.retain(|port| port.board_hints.contains(&board));
+    }
+    ports.sort_by(|a, b| a.port.cmp(&b.port));
+    Ok(ports)
+}
+
+/// The one serial port that can be `board`, or an error naming the candidates.
+pub fn resolve_serial(board: Board) -> Result<String, Error> {
+    let mut names: Vec<String> = ports(Some(board))?
+        .into_iter()
+        .filter(|port| port.kind == PortKind::Serial)
+        .map(|port| port.port)
+        .collect();
+    match names.len() {
+        0 => Err(Error::PortNotFound(format!("no serial port looks like {board}"))),
+        1 => Ok(names.remove(0)),
+        _ => Err(Error::PortNotFound(format!(
+            "several ports could be {board}, pass one explicitly: {}",
+            names.join(", ")
+        ))),
+    }
+}
+
+pub fn usb_info(name: &str) -> Option<UsbPortInfo> {
+    // Resolves /dev/serial/by-id style links to the enumerated device node.
+    let resolved = if cfg!(unix) { fs::canonicalize(name).ok() } else { None };
+    let device = resolved.as_deref().and_then(Path::to_str).unwrap_or(name);
+    serialport::available_ports().ok()?.into_iter().find(|port| port.port_name == device).and_then(
+        |port| match port.port_type {
+            SerialPortType::UsbPort(usb) => Some(usb),
+            _ => None,
+        },
+    )
+}
+
+pub fn usb_id(name: &str) -> Option<(u16, u16)> {
+    usb_info(name).map(|usb| (usb.vid, usb.pid))
+}
+
+/// Native-USB firmware withholds output until DTR is raised. On UART bridges and ESP USB-JTAG
+/// the same line drives the boot strap, so only these vendors qualify.
+pub fn waits_for_dtr(name: &str) -> bool {
+    usb_id(name)
+        .is_some_and(|(vid, _)| matches!(vid, VID_RASPBERRY_PI | VID_ARDUINO | VID_ARDUINO_ORG))
+}
+
+pub fn is_caterina(name: &str) -> bool {
+    matches!(usb_id(name), Some((VID_ARDUINO | VID_ARDUINO_ORG, 0x0037 | 0x0237)))
+}
+
+pub fn uf2_volumes() -> Vec<Uf2Volume> {
+    mount_points()
+        .into_iter()
+        .filter_map(|path| Some(Uf2Volume { chip: volume_chip(&path)?, path }))
+        .collect()
+}
+
+/// `None` when `path` is not a mounted RP2 bootloader volume.
+pub fn volume_chip(path: &Path) -> Option<Rp2Chip> {
+    let info = fs::read_to_string(path.join(UF2_INFO_FILE)).ok()?;
+    let board_id = info.lines().find_map(|line| line.strip_prefix("Board-ID:"))?.trim();
+    [Rp2Chip::Rp2040, Rp2Chip::Rp2350]
+        .into_iter()
+        .find(|chip| board_id.starts_with(chip.volume_label()))
+}
+
+fn board_hints(vid: u16, pid: u16) -> &'static [Board] {
+    use Board::*;
+    match (vid, pid) {
+        (VID_RASPBERRY_PI, 0x0003 | 0x000A) => &[Pico, Picow],
+        (VID_RASPBERRY_PI, 0x0009 | 0x000F) => &[Pico2, Pico2w],
+        // Picoprobe and Debug Probe are programmers, not targets.
+        (VID_RASPBERRY_PI, 0x0004 | 0x000C) => &[],
+        (VID_RASPBERRY_PI, _) => &[Pico, Picow, Pico2, Pico2w],
+        (VID_ESPRESSIF, _) => &[Esp32S3, Esp32C3, Esp32C6, Esp32C5],
+        (VID_SILABS | VID_WCH | VID_FTDI, _) => &[Esp32S3, Esp32C3, Esp32C6, Esp32C5, ArduinoNano],
+        (VID_ARDUINO | VID_ARDUINO_ORG, 0x0037 | 0x0237 | 0x8037 | 0x8237) => &[ArduinoMicro],
+        MEDBG => &[ArduinoUnoV2],
+        _ => &[],
+    }
+}
+
+/// macOS lists every device twice; opening the `tty.` twin blocks until carrier detect.
+fn is_callout(port: &SerialPortInfo) -> bool {
+    !(cfg!(target_os = "macos") && port.port_name.starts_with("/dev/tty."))
+}
+
+fn serial_port(port: SerialPortInfo) -> PortInfo {
+    let usb = match port.port_type {
+        SerialPortType::UsbPort(usb) => Some(usb),
+        _ => None,
+    };
+    PortInfo {
+        port: port.port_name,
+        kind: PortKind::Serial,
+        vid: usb.as_ref().map(|usb| usb.vid),
+        pid: usb.as_ref().map(|usb| usb.pid),
+        board_hints: usb.as_ref().map_or(&[][..], |usb| board_hints(usb.vid, usb.pid)).to_vec(),
+        manufacturer: usb.as_ref().and_then(|usb| usb.manufacturer.clone()),
+        product: usb.as_ref().and_then(|usb| usb.product.clone()),
+        serial_number: usb.and_then(|usb| usb.serial_number),
+    }
+}
+
+fn volume_port(volume: Uf2Volume) -> PortInfo {
+    let (vid, pid) = volume.chip.bootsel_id();
+    PortInfo {
+        port: volume.path.display().to_string(),
+        kind: PortKind::Uf2Volume,
+        vid: Some(vid),
+        pid: Some(pid),
+        manufacturer: Some("Raspberry Pi".to_owned()),
+        product: Some(volume.chip.volume_label().to_owned()),
+        serial_number: None,
+        board_hints: board_hints(vid, pid).to_vec(),
+    }
+}
+
+#[cfg(windows)]
+fn mount_points() -> Vec<PathBuf> {
+    ('D'..='Z').map(|letter| PathBuf::from(format!("{letter}:\\"))).collect()
+}
+
+/// Matches on the label first, so unrelated (possibly hung) mounts are never touched.
+#[cfg(unix)]
+fn mount_points() -> Vec<PathBuf> {
+    let roots: Vec<PathBuf> = if cfg!(target_os = "macos") {
+        vec![PathBuf::from("/Volumes")]
+    } else {
+        let mut roots = vec![PathBuf::from("/media")];
+        roots.extend(children(Path::new("/media")));
+        roots.extend(children(Path::new("/run/media")));
+        roots
+    };
+    roots
+        .iter()
+        .flat_map(|root| children(root))
+        .filter(|path| {
+            path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                [Rp2Chip::Rp2040, Rp2Chip::Rp2350]
+                    .iter()
+                    .any(|chip| name.starts_with(chip.volume_label()))
+            })
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn children(directory: &Path) -> Vec<PathBuf> {
+    fs::read_dir(directory)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default()
+}
