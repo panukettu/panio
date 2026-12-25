@@ -1,0 +1,16 @@
+{
+  "name": "@panio/hal-sim",
+  "version": "0.0.0",
+  "private": true,
+  "bin": {
+    "panio-sim": "./src/cli.ts"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@panio/boards": "workspace:*",
+    "@panio/hal": "workspace:*"
+  }
+}

@@ -1,0 +1,187 @@
+import { AutoDevices } from "./auto-devices.ts";
+import { resolveProject } from "./project.ts";
+import { resolvePackagesDir } from "./sim-packages.ts";
+import { type SimController, createSimBoard } from "./sim.ts";
+import type { SimBoard, SimProject } from "./types.ts";
+import {
+  type HostMessage,
+  type SimCommand,
+  type StartRequest,
+  type WorkerCommandType,
+  type WorkerMessage,
+  errorMessage,
+  toJsonEvent,
+} from "./worker-protocol.ts";
+
+interface Simulated {
+  readonly sim: SimController;
+  readonly autoDevices: AutoDevices;
+  /** Absent when the config is invalid. */
+  readonly entry: string | undefined;
+}
+
+type LaunchPlan = Pick<SimProject, "boardId"> & Pick<Simulated, "entry">;
+
+type CommandHandler<Type extends WorkerCommandType> = (
+  simulated: Simulated,
+  command: SimCommand<Type>,
+) => void | Promise<void>;
+
+const HANDLERS: { readonly [Type in WorkerCommandType]: CommandHandler<Type> } = {
+  setPin: ({ sim }, { pin, high }) => sim.setPin(pin, high),
+  releasePin: ({ sim }, { pin }) => sim.releasePin(pin),
+  pulsePin: ({ sim }, { pin, high, durationMs }) => sim.pulsePin(pin, high, durationMs),
+  setAdc: ({ sim }, { pin, value }) => sim.setAdc(pin, value),
+  setBme280: ({ autoDevices }, { deviceId, reading }) => autoDevices.setBme280(deviceId, reading),
+  injectUartRx: ({ sim }, { busId = 0, text = "", bytes = new TextEncoder().encode(text) }) =>
+    sim.injectUartRx(busId, Uint8Array.from(bytes)),
+  pause: ({ sim }) => sim.pause(),
+  resume: ({ sim }) => sim.resume(),
+  step: async ({ sim }, { ms }) => {
+    await sim.advance(ms);
+    sim.reportClock();
+  },
+  setSpeed: ({ sim }, { speed }) => sim.setSpeed(speed),
+};
+
+/** Set by the first message; the later ones wait for it. */
+let simulated: Promise<Simulated> | undefined;
+
+function post(message: WorkerMessage): void {
+  globalThis.postMessage(message, []);
+}
+
+/** Only `Bun.inspect` prints where a syntax error is. */
+function reportAppError(error: unknown): void {
+  const message = error instanceof Error ? Bun.inspect(error) : String(error);
+  post({ type: "app_error", source: "app", message });
+}
+
+function provideModule(name: string, exports: Record<string, unknown>): void {
+  Bun.plugin({
+    name,
+    setup: (build) => {
+      build.module(name, () => ({ exports, loader: "object" }));
+    },
+  });
+}
+
+function resolvePackage(name: string, directory: string, fallbackDir: string): string {
+  try {
+    return Bun.resolveSync(name, directory);
+  } catch {
+    return Bun.resolveSync(name, fallbackDir);
+  }
+}
+
+/** Projects without `node_modules` use the packages of the simulator. */
+function providePackages(packagesDir: string): void {
+  Bun.plugin({
+    name: "panio-packages",
+    setup: (build) => {
+      build.onResolve({ filter: /^@panio\/(?!board$|core$)/ }, ({ path, resolveDir }) => ({
+        path: resolvePackage(path, resolveDir, packagesDir),
+      }));
+    },
+  });
+}
+
+/** Names the pin that an app misses after a switch to another board, and where it asks for it. */
+function requirePins({ id, pins }: SimBoard): SimBoard["pins"] {
+  const get = (target: SimBoard["pins"], name: string | symbol): unknown => {
+    if (typeof name === "string" && !Object.hasOwn(target, name)) {
+      const error = new RangeError(`${id} has no pin ${name}`);
+      Error.captureStackTrace(error, get);
+      throw error;
+    }
+    return Reflect.get(target, name);
+  };
+  return new Proxy(pins, { get });
+}
+
+async function planLaunch(request: StartRequest): Promise<LaunchPlan> {
+  try {
+    const project = await resolveProject(request.projectRoot, request);
+    post({ type: "configured", project });
+    return project;
+  } catch (error) {
+    if (request.fallbackBoard === undefined) {
+      throw error;
+    }
+    reportAppError(errorMessage(error));
+    return { boardId: request.fallbackBoard, entry: undefined };
+  }
+}
+
+async function simulate(request: StartRequest): Promise<Simulated> {
+  provideModule("@panio/core", { defineConfig: (config: unknown) => config });
+  providePackages(await resolvePackagesDir());
+  const { boardId, entry } = await planLaunch(request);
+  const autoDevices = new AutoDevices();
+  const { clock } = request;
+  const { onUnmatchedI2c, onUnmatchedSpi } = autoDevices;
+  const { board, sim } = createSimBoard(
+    boardId,
+    request.autoDevices ? { clock, onUnmatchedI2c, onUnmatchedSpi } : { clock },
+  );
+  sim.subscribe((event) => post(toJsonEvent(event)));
+  provideModule("@panio/board", { board: { ...board, pins: requirePins(board) } });
+  return { sim, autoDevices, entry };
+}
+
+async function runApp(entry: string): Promise<void> {
+  try {
+    await import(entry);
+  } catch (error) {
+    reportAppError(error);
+  }
+}
+
+async function start(request: StartRequest): Promise<void> {
+  simulated = simulate(request);
+  try {
+    const { sim, entry } = await simulated;
+    if (entry !== undefined) {
+      await runApp(entry);
+    }
+    /* Runs the tasks that the app has spawned until they wait for time to pass. */
+    await sim.advance(0);
+    post({ type: "booted", snapshot: sim.snapshot() });
+  } catch (error) {
+    post({ type: "start_failed", message: errorMessage(error) });
+  }
+}
+
+async function execute<Type extends WorkerCommandType>(
+  target: Simulated,
+  command: SimCommand<Type>,
+): Promise<void> {
+  try {
+    await HANDLERS[command.type](target, command);
+  } catch (error) {
+    post({ type: "app_error", source: "command", message: errorMessage(error) });
+  }
+}
+
+async function receive(message: HostMessage): Promise<void> {
+  if (message.type === "start") {
+    await start(message);
+    return;
+  }
+  const target = await simulated;
+  if (target === undefined) {
+    return;
+  }
+  if (message.type === "snapshot") {
+    post({ ...message, type: "snapshot_response", snapshot: target.sim.snapshot() });
+  } else {
+    await execute(target, message);
+  }
+}
+
+process.on("unhandledRejection", reportAppError);
+/* An "error" listener on `globalThis` would report the error too, but the worker would still exit. */
+process.on("uncaughtException", reportAppError);
+globalThis.addEventListener("message", (event: MessageEvent<HostMessage>) => {
+  void receive(event.data);
+});

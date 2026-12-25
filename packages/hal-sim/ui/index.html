@@ -1,0 +1,1129 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Panio Workbench</title>
+    <link rel="icon" href="data:," />
+    <style>
+      :root {
+        --bg: #0a0e0f;
+        --panel: #11181a;
+        --raised: #182225;
+        --line: #233034;
+        --text: #d9e4e3;
+        --muted: #819593;
+        --accent: #45dba0;
+        --warm: #ffb65c;
+        --danger: #ff6b67;
+        --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+        --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        background: var(--bg);
+        color: var(--text);
+        font: 13px/1.45 var(--sans);
+      }
+      button,
+      select,
+      input {
+        font: inherit;
+        color: inherit;
+      }
+      button,
+      select,
+      input[type="text"] {
+        height: 28px;
+        padding: 0 10px;
+        background: var(--raised);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+      }
+      button {
+        cursor: pointer;
+        user-select: none;
+      }
+      button:hover,
+      select:hover {
+        border-color: #3a5054;
+      }
+      button[aria-pressed="true"] {
+        background: #17372c;
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
+      input[type="range"] {
+        width: 100%;
+        margin: 0;
+        accent-color: var(--accent);
+      }
+
+      header {
+        position: sticky;
+        top: 0;
+        z-index: 2;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px 16px;
+        padding: 10px 16px;
+        background: var(--panel);
+        border-bottom: 1px solid var(--line);
+      }
+      h1 {
+        margin: 0;
+        font: 600 14px var(--mono);
+        color: var(--accent);
+      }
+      .group {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 4px;
+      }
+      .badge {
+        padding: 2px 8px;
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        color: var(--muted);
+        font: 11px var(--mono);
+        white-space: nowrap;
+      }
+      #clock {
+        min-width: 12ch;
+        text-align: right;
+        font: 600 16px var(--mono);
+        font-variant-numeric: tabular-nums;
+      }
+      #clock.paused {
+        color: var(--warm);
+      }
+      #connection {
+        margin-left: auto;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        color: var(--muted);
+      }
+      #connection::before {
+        content: "";
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--danger);
+      }
+      #connection.online::before {
+        background: var(--accent);
+      }
+
+      #banner {
+        display: flex;
+        align-items: flex-start;
+        gap: 12px;
+        padding: 10px 16px;
+        background: #2b1516;
+        border-bottom: 1px solid var(--danger);
+      }
+      #banner.command {
+        background: #2a2013;
+        border-color: var(--warm);
+      }
+      #banner pre {
+        flex: 1;
+        max-height: 30vh;
+        margin: 0;
+        overflow: auto;
+        font: 12px/1.5 var(--mono);
+        white-space: pre-wrap;
+      }
+
+      main {
+        flex: 1;
+        display: grid;
+        grid-template-columns: minmax(300px, 1.1fr) minmax(300px, 1.2fr) minmax(280px, 1fr);
+        align-items: start;
+        gap: 12px;
+        padding: 12px 16px;
+      }
+      .column {
+        display: grid;
+        gap: 12px;
+        min-width: 0;
+      }
+      section {
+        min-width: 0;
+        padding: 12px;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+      }
+      h2 {
+        margin: 0 0 10px;
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .empty {
+        margin: 0;
+        color: var(--muted);
+      }
+      @media (max-width: 1080px) {
+        main {
+          grid-template-columns: 1fr 1fr;
+        }
+        .column:last-child {
+          grid-column: 1 / -1;
+        }
+      }
+      @media (max-width: 700px) {
+        main {
+          grid-template-columns: 1fr;
+        }
+        #connection {
+          margin-left: 0;
+        }
+      }
+
+      #led {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+      }
+      #led-lamp {
+        --glow: 0;
+        --color: 69 219 160;
+        width: 40px;
+        height: 40px;
+        flex: none;
+        border: 2px solid #2d3d41;
+        border-radius: 50%;
+        background: rgb(var(--color) / calc(0.06 + 0.94 * var(--glow)));
+        box-shadow: 0 0 calc(28px * var(--glow)) rgb(var(--color) / calc(0.8 * var(--glow)));
+      }
+      #led-state {
+        font: 600 15px var(--mono);
+      }
+
+      figure {
+        margin: 0;
+      }
+      figure + figure {
+        margin-top: 14px;
+      }
+      figcaption {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 6px;
+        color: var(--muted);
+        font: 11px var(--mono);
+      }
+      canvas {
+        display: block;
+        max-width: 100%;
+        height: auto;
+        background: #000;
+        border: 6px solid #05080a;
+        border-radius: 6px;
+        box-shadow: 0 0 0 1px var(--line);
+        image-rendering: pixelated;
+      }
+      .strip {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 10px;
+        background: #05080a;
+        border-radius: 6px;
+      }
+      .pixel {
+        width: 18px;
+        height: 18px;
+        border: 1px solid #2d3d41;
+        border-radius: 4px;
+      }
+
+      .pins {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+        gap: 8px;
+      }
+      .pin {
+        display: grid;
+        align-content: start;
+        gap: 6px;
+        padding: 8px;
+        background: var(--raised);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+      }
+      .pin.high {
+        border-color: #2f7d60;
+      }
+      .pin-head {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font: 600 12px var(--mono);
+      }
+      .pin-head::before {
+        content: "";
+        width: 8px;
+        height: 8px;
+        flex: none;
+        border-radius: 50%;
+        background: #35474b;
+      }
+      .pin.high .pin-head::before {
+        background: var(--accent);
+      }
+      .pin-mode {
+        margin-left: auto;
+        color: var(--muted);
+        font-weight: 400;
+        font-size: 11px;
+      }
+      .pin-input {
+        display: flex;
+        gap: 6px;
+      }
+      .pin-input .push {
+        flex: 1;
+        touch-action: none;
+      }
+      .pin-input .push:active,
+      .pin-input .push.held {
+        background: var(--accent);
+        color: #06130d;
+      }
+      .duty {
+        height: 6px;
+        overflow: hidden;
+        background: #0a1011;
+        border-radius: 3px;
+      }
+      .duty > div {
+        height: 100%;
+        background: var(--warm);
+      }
+      .duty-label {
+        color: var(--muted);
+        font: 11px var(--mono);
+      }
+      details {
+        margin-top: 10px;
+      }
+      summary {
+        cursor: pointer;
+        color: var(--muted);
+      }
+      #unused {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        margin-top: 8px;
+      }
+
+      .slider {
+        display: grid;
+        grid-template-columns: 92px 1fr 84px;
+        align-items: center;
+        gap: 10px;
+        min-height: 26px;
+      }
+      .slider output {
+        text-align: right;
+        font: 12px var(--mono);
+        font-variant-numeric: tabular-nums;
+      }
+      .slider span {
+        overflow: hidden;
+        font: 12px var(--mono);
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #adc {
+        max-height: 230px;
+        overflow: auto;
+      }
+      .sensor + .sensor {
+        margin-top: 12px;
+      }
+      .sensor p {
+        margin: 0 0 4px;
+        color: var(--muted);
+        font: 11px var(--mono);
+      }
+
+      .console-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 8px;
+      }
+      .console-head h2 {
+        margin: 0;
+      }
+      #log {
+        height: min(62vh, 640px);
+        margin: 0;
+        padding: 8px 10px;
+        overflow: auto;
+        background: #060a0b;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        font: 12px/1.6 var(--mono);
+        list-style: none;
+      }
+      #log li {
+        display: flex;
+        gap: 10px;
+        overflow-wrap: anywhere;
+        white-space: pre-wrap;
+      }
+      #log time {
+        flex: none;
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+      #rx {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        margin-top: 8px;
+      }
+      #rx input[type="text"] {
+        flex: 1;
+        min-width: 100px;
+        font-family: var(--mono);
+      }
+      #rx label {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        color: var(--muted);
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>panio sim</h1>
+      <div class="group">
+        <select id="board" aria-label="Board"></select>
+        <span class="badge" id="mcu"></span>
+        <span class="badge" id="sram"></span>
+        <span class="badge" id="flash"></span>
+      </div>
+      <output id="clock" aria-label="Virtual time">0 ms</output>
+      <div class="group">
+        <button id="pause" type="button">Pause</button>
+        <button type="button" data-step="10">+10 ms</button>
+        <button type="button" data-step="100">+100 ms</button>
+        <button type="button" data-step="500">+500 ms</button>
+      </div>
+      <div class="group" role="group" aria-label="Speed">
+        <button type="button" data-speed="0.25">0.25×</button>
+        <button type="button" data-speed="1">1×</button>
+        <button type="button" data-speed="2">2×</button>
+      </div>
+      <button id="reload" type="button">Reload</button>
+      <div id="connection" role="status">Connecting</div>
+    </header>
+    <div id="banner" role="alert" hidden>
+      <pre id="banner-text"></pre>
+      <button id="banner-close" type="button">Dismiss</button>
+    </div>
+    <main>
+      <div class="column">
+        <section>
+          <h2>Onboard LED</h2>
+          <div id="led">
+            <div id="led-lamp"></div>
+            <div>
+              <div id="led-state">off</div>
+              <div class="duty-label" id="led-pin"></div>
+            </div>
+          </div>
+        </section>
+        <section>
+          <h2>Displays</h2>
+          <div id="displays"></div>
+          <p class="empty" id="no-displays">A display shows up here once the app writes to it.</p>
+        </section>
+        <section id="strips-panel" hidden>
+          <h2>NeoPixels</h2>
+          <div id="strips"></div>
+        </section>
+      </div>
+      <div class="column">
+        <section>
+          <h2>GPIO</h2>
+          <div class="pins" id="pins"></div>
+          <p class="empty" id="no-pins">The app has not configured any pins.</p>
+          <details>
+            <summary>Unused pins</summary>
+            <div id="unused"></div>
+          </details>
+        </section>
+        <section id="sensors-panel" hidden>
+          <h2>BME280</h2>
+          <div id="sensors"></div>
+        </section>
+        <section>
+          <h2>Analog inputs</h2>
+          <div id="adc"></div>
+        </section>
+      </div>
+      <div class="column">
+        <section>
+          <div class="console-head">
+            <h2>Serial console</h2>
+            <button id="clear" type="button">Clear</button>
+          </div>
+          <ol id="log" tabindex="0" aria-label="Serial log"></ol>
+          <form id="rx">
+            <select id="uart" aria-label="UART"></select>
+            <input
+              id="rx-text"
+              type="text"
+              placeholder="Send to the app"
+              aria-label="Text to send"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <label><input id="rx-newline" type="checkbox" checked /> newline</label>
+            <button type="submit">Send</button>
+          </form>
+        </section>
+      </div>
+    </main>
+
+    <script type="module">
+      const RECONNECT_MS = 1000;
+      const COMMAND_ERROR_MS = 5000;
+      const LOG_CAPACITY = 1000;
+      const DISPLAY_WIDTH_PX = 384;
+      const OLED_COLOR = [178, 235, 255];
+
+      const $ = (id) => document.getElementById(id);
+
+      const boards = new Map();
+      /** Live state by pin or device id, rebuilt from every snapshot. */
+      const pins = new Map();
+      const pinViews = new Map();
+      const adcViews = new Map();
+      const displays = new Map();
+      const strips = new Map();
+      const sensors = new Map();
+      /** Pins that a switch holds at their active level. */
+      const latched = new Set();
+      const dirtyDisplays = new Set();
+
+      let board;
+      let socket;
+      let clock = { mode: "stepped", paused: true, speed: 1 };
+      let anchor = { nowMs: 0, at: 0 };
+      let commandErrorTimer;
+
+      function element(tag, properties = {}, ...children) {
+        const node = Object.assign(document.createElement(tag), properties);
+        node.append(...children);
+        return node;
+      }
+
+      function send(command) {
+        if (socket?.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify(command));
+        }
+      }
+
+      /* ---- Clock ---- */
+
+      function isRunning() {
+        return clock.mode === "realtime" && !clock.paused && socket?.readyState === WebSocket.OPEN;
+      }
+
+      function currentMs() {
+        const elapsed = isRunning() ? (performance.now() - anchor.at) * clock.speed : 0;
+        return Math.floor(anchor.nowMs + elapsed);
+      }
+
+      function setTime(nowMs) {
+        anchor = { nowMs, at: performance.now() };
+      }
+
+      function setClock({ mode, paused, speed }) {
+        clock = { mode, paused, speed };
+        $("pause").textContent = paused ? "Resume" : "Pause";
+        $("pause").setAttribute("aria-pressed", String(paused));
+        $("clock").classList.toggle("paused", paused);
+        for (const button of document.querySelectorAll("[data-speed]")) {
+          button.setAttribute("aria-pressed", String(Number(button.dataset.speed) === speed));
+        }
+      }
+
+      /* ---- Displays ---- */
+
+      function paintMono({ width, height, pixels, contrast, inverted }, rgba) {
+        const brightness = 0.35 + (0.65 * contrast) / 255;
+        const [red, green, blue] = OLED_COLOR.map((channel) => channel * brightness);
+        for (let y = 0; y < height; y += 1) {
+          for (let x = 0; x < width; x += 1) {
+            const isSet = ((pixels[(y >> 3) * width + x] >> (y & 7)) & 1) === 1;
+            if (isSet !== inverted) {
+              rgba.set([red, green, blue], (y * width + x) * 4);
+            }
+          }
+        }
+      }
+
+      function paintRgb565({ width, height, pixels }, rgba) {
+        for (let index = 0; index < width * height; index += 1) {
+          const color = (pixels[index * 2] << 8) | pixels[index * 2 + 1];
+          rgba[index * 4] = ((color >> 11) * 255) / 31;
+          rgba[index * 4 + 1] = (((color >> 5) & 0x3f) * 255) / 63;
+          rgba[index * 4 + 2] = ((color & 0x1f) * 255) / 31;
+        }
+      }
+
+      const PAINTERS = { mono1: paintMono, rgb565: paintRgb565 };
+
+      function paintDisplay({ frame, canvas, status }) {
+        const { width, height, format, displayOn } = frame;
+        if (canvas.width !== width || canvas.height !== height) {
+          canvas.width = width;
+          canvas.height = height;
+          const scale = Math.max(1, Math.floor(DISPLAY_WIDTH_PX / width));
+          canvas.style.width = `${width * scale + 12}px`;
+        }
+        status.textContent = `${width}×${height}${displayOn ? "" : ", off"}`;
+        if (width === 0 || height === 0) {
+          return;
+        }
+        const image = new ImageData(width, height);
+        new Uint32Array(image.data.buffer).fill(0xff000000);
+        if (displayOn) {
+          PAINTERS[format](frame, image.data);
+        }
+        canvas.getContext("2d").putImageData(image, 0, 0);
+      }
+
+      function showDisplay(frame) {
+        const { deviceId, format } = frame;
+        let view = displays.get(deviceId);
+        if (view === undefined) {
+          const kind = format === "mono1" ? "SSD1306" : "ST7789";
+          const canvas = element("canvas", { ariaLabel: `${kind} display`, role: "img" });
+          const status = element("span");
+          const caption = element(
+            "figcaption",
+            {},
+            element("span", {}, `${kind} ${deviceId}`),
+            status,
+          );
+          view = { canvas, status, root: element("figure", {}, caption, canvas) };
+          displays.set(deviceId, view);
+          $("displays").append(view.root);
+          $("no-displays").hidden = true;
+        }
+        view.frame = frame;
+        dirtyDisplays.add(view);
+      }
+
+      /* ---- LEDs ---- */
+
+      function toRgbPixels({ pixels, order }) {
+        const channels = order.length;
+        return Array.from({ length: pixels.length / channels }, (_, index) => {
+          const [red, green, blue, white = 0] = pixels.slice(
+            index * channels,
+            (index + 1) * channels,
+          );
+          return [red, green, blue].map((channel) => Math.min(255, channel + white));
+        });
+      }
+
+      /** LEDs look much brighter than their duty cycle. */
+      function glow([red, green, blue]) {
+        const peak = Math.max(red, green, blue);
+        const color = peak === 0 ? [0, 0, 0] : [red, green, blue].map((c) => (c * 255) / peak);
+        return { color: color.map(Math.round).join(" "), level: Math.sqrt(peak / 255) };
+      }
+
+      function showStrip(strip) {
+        const { pinId, pinName, order } = strip;
+        let view = strips.get(pinId);
+        if (view === undefined) {
+          const caption = element("figcaption");
+          const row = element("div", { className: "strip" });
+          view = { caption, row, root: element("figure", {}, caption, row) };
+          strips.set(pinId, view);
+          $("strips").append(view.root);
+          $("strips-panel").hidden = false;
+        }
+        view.pixels = toRgbPixels(strip);
+        view.caption.textContent = `${pinName}, ${view.pixels.length} × ${order.length === 4 ? "RGBW" : "RGB"}`;
+        while (view.row.childElementCount > view.pixels.length) {
+          view.row.lastElementChild.remove();
+        }
+        while (view.row.childElementCount < view.pixels.length) {
+          view.row.append(element("div", { className: "pixel" }));
+        }
+        for (const [index, pixel] of view.pixels.entries()) {
+          const { color, level } = glow(pixel);
+          const { style } = view.row.children[index];
+          style.background = `rgb(${color} / ${level})`;
+          style.boxShadow = `0 0 ${12 * level}px rgb(${color} / ${level})`;
+          view.row.children[index].title = `${index}: rgb(${pixel.join(", ")})`;
+        }
+        renderLed();
+      }
+
+      function ledState(pin) {
+        const pixel = strips.get(pin.id)?.pixels[0];
+        if (pin.mode === "neopixel" && pixel !== undefined) {
+          return { ...glow(pixel), label: `rgb(${pixel.join(", ")})` };
+        }
+        const duty = pin.pwmDuty ?? Number(pin.level && pin.mode === "output");
+        const label = pin.mode === "pwm" ? `${Math.round(duty * 100)} %` : duty > 0 ? "on" : "off";
+        return { color: "69 219 160", level: Math.sqrt(duty), label };
+      }
+
+      function renderLed() {
+        const pin = pins.get(board?.ledPinId);
+        if (pin === undefined) {
+          return;
+        }
+        const { color, level, label } = ledState(pin);
+        $("led-lamp").style.setProperty("--glow", level);
+        $("led-lamp").style.setProperty("--color", color);
+        $("led-state").textContent = label;
+        $("led-pin").textContent = pin.name;
+      }
+
+      /* ---- Pins ---- */
+
+      /** Buttons are wired against the pull resistor of their pin. */
+      function activeLevel(pin) {
+        return pin.pull !== "up";
+      }
+
+      function letGo(pin) {
+        send(
+          latched.has(pin.id)
+            ? { type: "setPin", pin: pin.name, high: activeLevel(pin) }
+            : { type: "releasePin", pin: pin.name },
+        );
+      }
+
+      function createPushButton(id) {
+        const button = element("button", { type: "button", className: "push" }, "Push");
+        let isHeld = false;
+        const hold = () => {
+          const pin = pins.get(id);
+          isHeld = true;
+          button.classList.add("held");
+          send({ type: "setPin", pin: pin.name, high: activeLevel(pin) });
+        };
+        const release = () => {
+          if (isHeld) {
+            isHeld = false;
+            button.classList.remove("held");
+            const entry = pins.get(id);
+            if (entry) {
+              letGo(entry);
+            }
+          }
+        };
+        const isPushKey = ({ key }) => key === " " || key === "Enter";
+        button.addEventListener("pointerdown", (event) => {
+          button.setPointerCapture(event.pointerId);
+          hold();
+        });
+        for (const type of ["pointerup", "pointercancel", "blur"]) {
+          button.addEventListener(type, release);
+        }
+        button.addEventListener("keydown", (event) => {
+          if (isPushKey(event) && !event.repeat) {
+            hold();
+          }
+        });
+        button.addEventListener("keyup", (event) => {
+          if (isPushKey(event)) {
+            release();
+          }
+        });
+        return button;
+      }
+
+      function createHoldSwitch(id) {
+        const button = element(
+          "button",
+          { type: "button", title: "Hold at the pushed level" },
+          "Hold",
+        );
+        button.addEventListener("click", () => {
+          if (!latched.delete(id)) {
+            latched.add(id);
+          }
+          letGo(pins.get(id));
+          renderPin(pins.get(id));
+        });
+        return button;
+      }
+
+      function createPinView(pin) {
+        const alias = Object.entries(board?.pinAliases ?? {}).find(([, id]) => id === pin.id)?.[0];
+        const mode = element("span", { className: "pin-mode" });
+        const label = alias === undefined || alias === pin.name ? pin.name : `${pin.name} ${alias}`;
+        const hold = createHoldSwitch(pin.id);
+        const input = element("div", { className: "pin-input" }, createPushButton(pin.id), hold);
+        const bar = element("div");
+        const dutyLabel = element("div", { className: "duty-label" });
+        const pwm = element("div", {}, element("div", { className: "duty" }, bar), dutyLabel);
+        const head = element("div", { className: "pin-head" }, label, mode);
+        const root = element("div", { className: "pin" }, head, input, pwm);
+        return { root, mode, input, hold, pwm, bar, dutyLabel };
+      }
+
+      function pinModeLabel({ mode, pull, level }) {
+        if (mode === "input") {
+          return pull === "none" ? "input" : `input, pull-${pull}`;
+        }
+        return mode === "output" ? `output ${level ? "high" : "low"}` : mode;
+      }
+
+      function renderPin(pin) {
+        const isUsed = pin.mode !== "unset";
+        let view = pinViews.get(pin.id);
+        if (isUsed && view === undefined) {
+          view = createPinView(pin);
+          pinViews.set(pin.id, view);
+          view.root.style.order = pin.id;
+          $("pins").append(view.root);
+          $("no-pins").hidden = true;
+          renderUnusedPins();
+        }
+        if (view === undefined) {
+          return;
+        }
+        const { root, mode, input, hold, pwm, bar, dutyLabel } = view;
+        const duty = pin.pwmDuty ?? 0;
+        root.classList.toggle("high", pin.level);
+        mode.textContent = pinModeLabel(pin);
+        input.hidden = pin.mode !== "input";
+        hold.setAttribute("aria-pressed", String(latched.has(pin.id)));
+        pwm.hidden = pin.mode !== "pwm";
+        bar.style.width = `${duty * 100}%`;
+        dutyLabel.textContent = `${(duty * 100).toFixed(1)} % at ${pin.pwmHz} Hz`;
+        if (pin.id === board?.ledPinId) {
+          renderLed();
+        }
+      }
+
+      function renderUnusedPins() {
+        const unused = [...pins.values()].filter(({ mode }) => mode === "unset");
+        $("unused").replaceChildren(
+          ...unused.map(({ name }) => element("span", { className: "badge" }, name)),
+        );
+      }
+
+      function updatePin(id, change) {
+        const pin = pins.get(id);
+        if (pin !== undefined) {
+          Object.assign(pin, change);
+          renderPin(pin);
+        }
+      }
+
+      /* ---- Sliders ---- */
+
+      function createSlider({ label, min, max, step, format, onInput }) {
+        const range = element("input", { type: "range", min, max, step, ariaLabel: label });
+        const output = element("output");
+        const root = element(
+          "div",
+          { className: "slider" },
+          element("span", {}, label),
+          range,
+          output,
+        );
+        range.addEventListener("input", () => {
+          output.textContent = format(range.valueAsNumber);
+          onInput(range.valueAsNumber);
+        });
+        /* The echo of an older value must not move the thumb while it is dragged. */
+        const show = (value) => {
+          if (!range.matches(":active")) {
+            range.value = value;
+            output.textContent = format(value);
+          }
+        };
+        return { root, show };
+      }
+
+      function renderAdc() {
+        adcViews.clear();
+        for (const id of board?.adcPinIds ?? []) {
+          const { name, adcValue } = pins.get(id);
+          const slider = createSlider({
+            label: name,
+            min: 0,
+            max: 65535,
+            step: 1,
+            format: (value) => String(Math.round(value)),
+            onInput: (value) => send({ type: "setAdc", pin: name, value }),
+          });
+          slider.show(adcValue);
+          adcViews.set(id, slider);
+        }
+        $("adc").replaceChildren(...[...adcViews.values()].map(({ root }) => root));
+      }
+
+      function createSensorView(deviceId) {
+        const update = (reading) => send({ type: "setBme280", deviceId, reading });
+        const temperature = createSlider({
+          label: "Temperature",
+          min: -40,
+          max: 85,
+          step: 0.1,
+          format: (value) => `${value.toFixed(1)} °C`,
+          onInput: (temperatureC) => update({ temperatureC }),
+        });
+        const pressure = createSlider({
+          label: "Pressure",
+          min: 850,
+          max: 1100,
+          step: 0.1,
+          format: (value) => `${value.toFixed(1)} hPa`,
+          onInput: (hPa) => update({ pressurePa: Math.round(hPa * 100) }),
+        });
+        const humidity = createSlider({
+          label: "Humidity",
+          min: 0,
+          max: 100,
+          step: 0.1,
+          format: (value) => `${value.toFixed(1)} %`,
+          onInput: (humidityPct) => update({ humidityPct }),
+        });
+        const root = element(
+          "div",
+          { className: "sensor" },
+          element("p", {}, deviceId),
+          temperature.root,
+          pressure.root,
+          humidity.root,
+        );
+        return { root, temperature, pressure, humidity };
+      }
+
+      function showSensor({ deviceId, temperatureC, pressurePa, humidityPct }) {
+        let view = sensors.get(deviceId);
+        if (view === undefined) {
+          view = createSensorView(deviceId);
+          sensors.set(deviceId, view);
+          $("sensors").append(view.root);
+          $("sensors-panel").hidden = false;
+        }
+        view.temperature.show(temperatureC);
+        view.pressure.show(pressurePa / 100);
+        view.humidity.show(humidityPct);
+      }
+
+      /* ---- Console ---- */
+
+      function appendLogs(lines) {
+        const log = $("log");
+        const isAtEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+        log.append(
+          ...lines.map(({ timestampMs, message }) =>
+            element("li", {}, element("time", {}, (timestampMs / 1000).toFixed(3)), message),
+          ),
+        );
+        while (log.childElementCount > LOG_CAPACITY) {
+          log.firstElementChild.remove();
+        }
+        if (isAtEnd) {
+          log.scrollTop = log.scrollHeight;
+        }
+      }
+
+      /* ---- Errors ---- */
+
+      function hideError() {
+        clearTimeout(commandErrorTimer);
+        $("banner").hidden = true;
+      }
+
+      function showError({ source, message }) {
+        const banner = $("banner");
+        const isCommand = source === "command";
+        if (isCommand && !banner.hidden && !banner.classList.contains("command")) {
+          return;
+        }
+        clearTimeout(commandErrorTimer);
+        $("banner-text").textContent = message;
+        banner.classList.toggle("command", isCommand);
+        banner.hidden = false;
+        if (isCommand) {
+          commandErrorTimer = setTimeout(hideError, COMMAND_ERROR_MS);
+        }
+      }
+
+      /* ---- Messages ---- */
+
+      function renderBoard(boardId) {
+        board = boards.get(boardId);
+        if (board === undefined) {
+          return;
+        }
+        $("board").value = board.id;
+        $("mcu").textContent = `${board.mcu}${board.cores === 2 ? ", dual core" : ""}`;
+        $("sram").textContent = `${board.sramBytes / 1024} KB SRAM`;
+        const flashKb = board.flashBytes / 1024;
+        $("flash").textContent =
+          `${flashKb >= 1024 ? `${flashKb / 1024} MB` : `${flashKb} KB`} flash`;
+      }
+
+      function clearViews() {
+        for (const views of [pins, pinViews, displays, strips, sensors, latched, dirtyDisplays]) {
+          views.clear();
+        }
+        for (const id of ["pins", "displays", "strips", "sensors", "log"]) {
+          $(id).replaceChildren();
+        }
+        $("no-pins").hidden = false;
+        $("no-displays").hidden = false;
+        $("strips-panel").hidden = true;
+        $("sensors-panel").hidden = true;
+      }
+
+      function showSnapshot({ snapshot }) {
+        clearViews();
+        renderBoard(snapshot.board.id);
+        setClock(snapshot.clock);
+        setTime(snapshot.nowMs);
+        for (const pin of snapshot.pins) {
+          pins.set(pin.id, { ...pin });
+        }
+        snapshot.neopixels.forEach(showStrip);
+        [...pins.values()].forEach(renderPin);
+        renderUnusedPins();
+        renderAdc();
+        renderLed();
+        snapshot.displays.forEach(showDisplay);
+        snapshot.sensors.forEach(showSensor);
+        appendLogs(snapshot.logs);
+        $("uart").replaceChildren(
+          ...snapshot.uarts.map(({ busId }) => element("option", { value: busId }, `uart${busId}`)),
+        );
+      }
+
+      const HANDLERS = {
+        boards: (message) => {
+          for (const info of message.boards) {
+            boards.set(info.id, info);
+          }
+          $("board").replaceChildren(
+            ...message.boards.map(({ id, name }) => element("option", { value: id }, name)),
+          );
+        },
+        snapshot: showSnapshot,
+        reloaded: hideError,
+        app_error: showError,
+        clock_state: setClock,
+        pin_change: ({ pinId, mode, pull, level }) =>
+          updatePin(pinId, { mode, pull, level, ...(mode === "pwm" ? {} : { pwmDuty: null }) }),
+        pwm_change: ({ pinId, duty, hz }) => updatePin(pinId, { pwmDuty: duty, pwmHz: hz }),
+        adc_change: ({ pinId, value }) => adcViews.get(pinId)?.show(value),
+        display_frame: showDisplay,
+        neopixel_frame: showStrip,
+        sensor_change: showSensor,
+        uart_log: (line) => appendLogs([line]),
+      };
+
+      function setOnline(isOnline) {
+        $("connection").textContent = isOnline ? "Connected" : "Disconnected, retrying";
+        $("connection").classList.toggle("online", isOnline);
+      }
+
+      function connect() {
+        const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+        socket = new WebSocket(`${scheme}//${location.host}/ws`);
+        socket.addEventListener("open", () => {
+          hideError();
+          setOnline(true);
+        });
+        socket.addEventListener("message", ({ data }) => {
+          const message = JSON.parse(data);
+          if (message.timestampMs !== undefined) {
+            setTime(message.timestampMs);
+          }
+          HANDLERS[message.type]?.(message);
+        });
+        socket.addEventListener("close", () => {
+          setTime(currentMs());
+          setOnline(false);
+          setTimeout(connect, RECONNECT_MS);
+        });
+      }
+
+      function render() {
+        $("clock").textContent = `${currentMs().toLocaleString("en")} ms`;
+        for (const view of dirtyDisplays) {
+          paintDisplay(view);
+        }
+        dirtyDisplays.clear();
+        requestAnimationFrame(render);
+      }
+
+      /* ---- Controls ---- */
+
+      $("board").addEventListener("change", ({ target }) =>
+        send({ type: "switchBoard", boardId: target.value }),
+      );
+      $("pause").addEventListener("click", () => send({ type: clock.paused ? "resume" : "pause" }));
+      $("reload").addEventListener("click", () => send({ type: "reload" }));
+      $("clear").addEventListener("click", () => $("log").replaceChildren());
+      $("banner-close").addEventListener("click", hideError);
+      for (const button of document.querySelectorAll("[data-step]")) {
+        button.addEventListener("click", () => {
+          if (!clock.paused) {
+            send({ type: "pause" });
+          }
+          send({ type: "step", ms: Number(button.dataset.step) });
+        });
+      }
+      for (const button of document.querySelectorAll("[data-speed]")) {
+        button.addEventListener("click", () =>
+          send({ type: "setSpeed", speed: Number(button.dataset.speed) }),
+        );
+      }
+      $("rx").addEventListener("submit", (event) => {
+        event.preventDefault();
+        const text = $("rx-text").value + ($("rx-newline").checked ? "\n" : "");
+        send({ type: "injectUartRx", busId: Number($("uart").value), text });
+        $("rx-text").value = "";
+      });
+
+      connect();
+      render();
+    </script>
+  </body>
+</html>
