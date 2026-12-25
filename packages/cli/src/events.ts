@@ -1,0 +1,135 @@
+import path from "node:path";
+
+import {
+  type BoardId,
+  type BuildResult,
+  type Diagnostic,
+  type MemoryReport,
+  type SerialDataEvent,
+  describeBoard,
+} from "@panio/core";
+
+import { formatDoctorReport } from "./doctor-report.ts";
+import { displayPath, formatBytes, formatPercent, formatTable } from "./text.ts";
+import type {
+  BuildEventMap,
+  CliError,
+  EventFormatters,
+  EventOf,
+  EventView,
+  Lines,
+  ReportEvent,
+  ReportEventMap,
+} from "./types.ts";
+
+const PROGRESS_STEP_PERCENT = 25;
+
+/** `file:line:col` from the working directory, which is what editors resolve it against. */
+function formatDiagnostic(
+  { cwd, projectRoot }: EventView,
+  { file, line, col, severity, code, message }: Diagnostic,
+): string {
+  const text = `${severity} [${code}]: ${message}`;
+  /* TypeScript reports problems with the project as a whole without a file. */
+  return file === ""
+    ? text
+    : `${displayPath(cwd, path.join(projectRoot, file))}:${line}:${col}: ${text}`;
+}
+
+function formatEstimate({ totalSramBytes, sramLimitBytes, sramPct }: MemoryReport): string {
+  return `SRAM estimate: ${totalSramBytes} of ${sramLimitBytes} B (${formatPercent(sramPct)})`;
+}
+
+function usageRow(name: string, used: number, limit: number): Lines {
+  return [name, `${used} B`, `${limit} B`, formatPercent((used / limit) * 100)];
+}
+
+function formatUsage(id: BoardId, { flashBytes, sramBytes }: BuildResult): Lines {
+  const board = describeBoard(id);
+  return formatTable([
+    ["MEMORY", "USED", "LIMIT", "USAGE"],
+    usageRow("Flash", flashBytes, board.flashBytes),
+    usageRow("SRAM", sramBytes, board.sramBytes),
+  ]);
+}
+
+/** In UTC. */
+function formatSerialData({ timestampMs, line }: SerialDataEvent): string {
+  return `[${new Date(timestampMs).toISOString().slice(11, 23)}] ${line}`;
+}
+
+export function formatError({ message, candidates = [] }: CliError): Lines {
+  const ports = candidates.map(({ port, manufacturer, product }) => [
+    `  ${port}`,
+    [manufacturer, product].filter((text) => text !== null).join(" "),
+  ]);
+  return [`error: ${message}`, ...formatTable(ports)];
+}
+
+const BUILD_FORMATTERS: EventFormatters<BuildEventMap> = {
+  install_start: ({ id, url }) => [`downloading ${id} from ${url}`],
+  download_progress: ({ id, receivedBytes, totalBytes }, { progress }) =>
+    progress(`downloading ${id}`, totalBytes === null ? 0 : (receivedBytes / totalBytes) * 100),
+  extract_start: ({ id }) => [`extracting ${id}`],
+  install_complete: ({ id, root }) => [`installed ${id} in ${root}`],
+  hal_cache_hit: () => [],
+  hal_cache_miss: ({ board }) => [`building the HAL of ${board}`],
+  compile_start: ({ file }) => [`compiling ${path.basename(file)}`],
+  link_start: ({ output }) => [`linking ${path.basename(output)}`],
+  /* `build_complete` carries the same sizes. */
+  size_report: () => [],
+  artifact_ready: ({ path: file, bytes }, { cwd }) => [
+    `created ${displayPath(cwd, file)} (${formatBytes(bytes)})`,
+  ],
+};
+
+const FORMATTERS: EventFormatters<ReportEventMap> = {
+  init_file: ({ path: file, created }, { cwd }) => [
+    `${created ? "created" : "kept"} ${displayPath(cwd, file)}`,
+  ],
+  board_dts_written: ({ path: file, board }, { cwd }) => [
+    `generated ${displayPath(cwd, file)} for ${board}`,
+  ],
+  diagnostics: ({ diagnostics }, view) =>
+    diagnostics.map((diagnostic) => formatDiagnostic(view, diagnostic)),
+  memory_report: ({ report }) => [formatEstimate(report)],
+  build_event: ({ event }, view) => formatWith(BUILD_FORMATTERS, event, view),
+  build_complete: ({ board, result }) => formatUsage(board, result),
+  flash_progress: ({ event: { stage, percent } }, { progress }) => progress(stage, percent),
+  flash_complete: ({ event: { bytes, port, durationMs } }) => [
+    `flashed ${formatBytes(bytes)} to ${port} in ${(durationMs / 1000).toFixed(1)} s`,
+  ],
+  serial_state: ({ event: { connected, port } }) => [
+    `${connected ? "connected to" : "disconnected from"} ${port}`,
+  ],
+  serial_data: ({ event }) => [formatSerialData(event)],
+  doctor_report: ({ report }) => formatDoctorReport(report),
+  /* The message repeats the `error` or `diagnostics` event before it. */
+  dev_cycle: ({ cycle, stage }) => [`cycle ${cycle}: ${stage}`],
+};
+
+function formatWith<M, T extends keyof M>(
+  formatters: EventFormatters<M>,
+  event: EventOf<M, T>,
+  view: EventView,
+): Lines {
+  return formatters[event.type](event, view);
+}
+
+export function formatEvent(event: ReportEvent, view: EventView): Lines {
+  return formatWith(FORMATTERS, event, view);
+}
+
+/** One line per stage and quarter. */
+export function createProgress(): EventView["progress"] {
+  let last = "";
+  return (stage, percent) => {
+    const step = Math.floor(percent / PROGRESS_STEP_PERCENT) * PROGRESS_STEP_PERCENT;
+    const line = `${stage} ${step}%`;
+    if (line === last) {
+      return [];
+    }
+    last = line;
+    return [line];
+  };
+}
