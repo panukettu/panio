@@ -1,4 +1,11 @@
-import { type BusKind, type BusRef, type Hal, createPin } from "@0xp/panio/hal";
+import {
+  type BusKind,
+  type BusRef,
+  type Hal,
+  createBleRef,
+  createPin,
+  createWifiRef,
+} from "@0xp/panio/hal";
 
 import type { BoardManifest } from "#boards";
 
@@ -32,6 +39,8 @@ export function createBoard(manifest: BoardManifest, hal: Hal): SimBoard {
     uart0: { __kind: "uart", id: 0 },
     uart1: optionalBus(manifest, "uart", 1),
     uart2: optionalBus(manifest, "uart", 2),
+    ...(manifest.wireless.includes("wifi") && { wifi: createWifiRef() }),
+    ...(manifest.wireless.includes("ble") && { ble: createBleRef() }),
     pins: createPins(manifest),
   };
 }

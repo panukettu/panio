@@ -89,6 +89,47 @@ program.spawn(async () => {
 });
 `;
 
+const RADIO_APP = `import { board } from "@0xp/panio/board";
+import { Ble } from "@0xp/panio/std/ble";
+import { Program, log, ms, sleep } from "@0xp/panio/std/core";
+import { Led } from "@0xp/panio/std/led";
+import { Wifi } from "@0xp/panio/std/wifi";
+
+const program = new Program(board, {
+  state: { ledOn: false },
+  devices: {
+    wifi: new Wifi(board.wifi),
+    ble: new Ble(board.ble, {
+      name: "lamp",
+      service: "181a",
+      characteristics: {
+        on: { uuid: "ff01", type: "bool", write: true },
+        reply: { uuid: "ff02", type: "text", notify: true },
+      },
+    }),
+    led: new Led(board.pins.LED),
+  },
+});
+const { wifi, ble, led } = program.devices;
+
+program.on(wifi.disconnected, () => log("offline"));
+program.on(ble.chars.on.write, (on) => {
+  program.state.ledOn = on;
+});
+program.watch("ledOn", (ledOn) => led.set(ledOn));
+program.spawn(async () => {
+  await ble.startAdvertising();
+  await wifi.connect("home", "secret");
+  while (wifi.isConnected()) {
+    const response = await wifi.httpGet("http://api.local/lamp");
+    const reply = response.ok ? response.value.status + " " + response.value.body : response.error;
+    log("got " + reply);
+    ble.chars.reply.set(reply);
+    await sleep(ms(20));
+  }
+});
+`;
+
 /** An app that says which version of it runs. */
 function versionApp(version: string): string {
   return `import { board } from "@0xp/panio/board";
@@ -260,6 +301,7 @@ describe.each([
       cores: 2,
       sramBytes: 264 * 1024,
       flashBytes: 2 * 1024 * 1024,
+      wireless: ["wifi", "ble"],
       ledPinId: 64,
       adcPinIds: [26, 27, 28],
       pinAliases: { LED: 64 },
@@ -366,6 +408,9 @@ describe("commands", () => {
       [`{"type":"switchBoard","boardId":"uno"}`, "no board"],
       [`{"type":"setPin","pin":"GP99","high":true}`, "pico has no pin GP99"],
       [`{"type":"step","ms":-1}`, "cannot advance"],
+      [`{"type":"wifiDrop"}`, "pico has no Wi-Fi"],
+      [`{"type":"wifiMockHttp","method":"PUT"}`, `"method" must be "GET" or "POST"`],
+      [`{"type":"bleWrite","charId":0,"value":null}`, `"value" must be a boolean`],
     ] as const) {
       client.sendText(text);
       const { source, message } = await client.until("app_error");
@@ -375,6 +420,48 @@ describe("commands", () => {
     expect(server.runner.appError).toBeUndefined();
     const foreign = await fetch(`${server.url}/ws`, { headers: { origin: "http://evil.test" } });
     expect(foreign.status).toBe(403);
+  });
+});
+
+describe("an unmodified Wi-Fi and BLE app", () => {
+  test("is driven through the workbench", async () => {
+    const server = await serve(await createProject(RADIO_APP), { board: "esp32-s3" });
+    const client = await connect(server);
+    const { snapshot } = await client.until("snapshot");
+    expect(snapshot).toMatchObject({
+      wifi: { connected: true, ssid: "home", ip: "192.168.4.2", rssi: -48 },
+      ble: { name: "lamp", advertising: true, connected: false },
+    });
+    await client.until("uart_log", ({ message }) => message === "got dns_failed");
+
+    client.send({ type: "wifiSetRssi", rssi: -71 });
+    await client.until("wifi_state", ({ rssi }) => rssi === -71);
+    const url = "http://api.local/";
+    client.send({ type: "wifiMockHttp", method: "GET", url, status: 200, body: "päällä" });
+    expect(await client.until("wifi_http", ({ result }) => result.ok)).toMatchObject({
+      request: { method: "GET", url: `${url}lamp` },
+      result: { value: { status: 200, body: "päällä", length: 9 } },
+    });
+
+    client.send({ type: "bleConnect" });
+    await client.until("ble_state", ({ connected, advertising }) => connected && !advertising);
+    await client.until("ble_char", ({ notified, value }) => notified && value === "200 päällä");
+    client.send({ type: "bleWrite", charId: 0, value: true });
+    await client.until("ble_char", ({ charId, value }) => charId === 0 && value === true);
+    await client.until("neopixel_frame", ({ pixels }) => pixels.some((channel) => channel > 0));
+    client.send({ type: "bleWrite", charId: 1, value: "no" });
+    expect((await client.until("app_error")).message).toContain("ff02 is not writable");
+    client.send({ type: "bleDisconnect" });
+    await client.until("ble_state", ({ connected, advertising }) => !connected && advertising);
+
+    client.send({ type: "wifiDrop" });
+    await client.until("wifi_state", ({ connected }) => !connected);
+    await client.until("uart_log", ({ message }) => message === "offline");
+
+    client.send({ type: "reload" });
+    await client.until("reloaded");
+    const reloaded = await client.until("snapshot");
+    expect(reloaded.snapshot.wifi?.exchanges[0]?.result).toMatchObject({ ok: true });
   });
 });
 

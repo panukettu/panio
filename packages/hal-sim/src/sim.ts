@@ -1,13 +1,17 @@
-import { type BoardId, asU16 } from "@0xp/panio/hal";
+import { type BleValue, type BoardId, type HttpMethod, asU16 } from "@0xp/panio/hal";
 
 import { getBoard, getPinById } from "#boards";
 
+import type { VirtualBle } from "./ble.ts";
 import { createBoard } from "./board.ts";
 import { VirtualHardware } from "./hal.ts";
 import type {
+  BleCharRef,
   CoresOf,
   PinPulse,
   PinRef,
+  RadioRefs,
+  RadiosOf,
   SimBoard,
   SimListener,
   SimOptions,
@@ -15,10 +19,13 @@ import type {
   SimSnapshot,
   VirtualI2cDevice,
   VirtualSpiDevice,
+  WifiReply,
+  WifiSetup,
 } from "./types.ts";
+import type { VirtualWifi } from "./wifi.ts";
 
-export interface Simulation<Cores extends 1 | 2 = 1 | 2> {
-  readonly board: SimBoard<Cores>;
+export interface Simulation<Cores extends 1 | 2 = 1 | 2, Radios extends RadioRefs = RadioRefs> {
+  readonly board: SimBoard<Cores> & Radios;
   readonly sim: SimController;
 }
 
@@ -48,6 +55,7 @@ export class SimController {
 
   snapshot(): SimSnapshot {
     const { manifest, clock, pins, strips, i2c, spi, uart } = this.#hardware;
+    const { wifi, ble } = this.#hardware.radios;
     const { id, name, mcu, hal, cores } = manifest;
     return {
       board: { id, name, mcu, hal, cores },
@@ -59,6 +67,8 @@ export class SimController {
       sensors: [...i2c.devices.sensors(), ...spi.devices.sensors()],
       uarts: uart.snapshot(),
       logs: uart.lines(),
+      ...(wifi && { wifi: wifi.snapshot() }),
+      ...(ble && { ble: ble.snapshot() }),
     };
   }
 
@@ -110,6 +120,39 @@ export class SimController {
     this.#hardware.uart.inject(busId, bytes);
   }
 
+  /** Changes what later `connect`s and requests of the app get. A `joinError` drops no link. */
+  configureWifi(change: Partial<WifiSetup>): void {
+    this.#wifi().configure(change);
+  }
+
+  /**
+   * Answers requests whose URL starts with `url`. The longest match wins; without any, requests
+   * fail with `dns_failed` unless `allowRealFetch` is set.
+   */
+  setWifiRoute(method: HttpMethod, url: string, reply: WifiReply): void {
+    this.#wifi().setRoute({ method, url, reply });
+  }
+
+  /** The link stays down until the app joins again. */
+  dropWifi(): void {
+    this.#wifi().drop();
+  }
+
+  /** Connects a central. Throws unless the app is advertising. */
+  bleConnect(): void {
+    this.#ble().connect();
+  }
+
+  /** The app advertises again unless it has stopped advertising. */
+  bleDisconnect(): void {
+    this.#ble().disconnect();
+  }
+
+  /** The central writes a characteristic. Numbers and text are cut to what its type holds. */
+  bleWrite(char: BleCharRef, value: BleValue): void {
+    this.#ble().write(char, value);
+  }
+
   /** Resolves once everything due within `durationMs` has run. */
   async advance(durationMs: number): Promise<void> {
     await this.advanceUs(durationMs * 1000);
@@ -145,6 +188,22 @@ export class SimController {
     this.#hardware.dispose();
   }
 
+  #wifi(): VirtualWifi {
+    const { manifest, radios } = this.#hardware;
+    if (radios.wifi === undefined) {
+      throw new RangeError(`${manifest.id} has no Wi-Fi`);
+    }
+    return radios.wifi;
+  }
+
+  #ble(): VirtualBle {
+    const { manifest, radios } = this.#hardware;
+    if (radios.ble === undefined) {
+      throw new RangeError(`${manifest.id} has no BLE`);
+    }
+    return radios.ble;
+  }
+
   #pinId(pin: PinRef): number {
     return typeof pin === "string" ? this.pin(pin).id : pin.id;
   }
@@ -153,7 +212,7 @@ export class SimController {
 export function createSimBoard<Id extends BoardId>(
   boardId: Id,
   options?: SimOptions,
-): Simulation<CoresOf<Id>>;
+): Simulation<CoresOf<Id>, RadiosOf<Id>>;
 export function createSimBoard(boardId: BoardId, options: SimOptions = {}): Simulation {
   const hardware = new VirtualHardware(getBoard(boardId), options);
   const board = createBoard(hardware.manifest, hardware.hal);

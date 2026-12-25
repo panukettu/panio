@@ -19,7 +19,7 @@ export interface SimServer {
 type Client = Bun.ServerWebSocket;
 
 const BOARD_INFOS: readonly BoardInfo[] = listBoards().map((board) => {
-  const { id, name, mcu, hal, cores, sramBytes, flashBytes, pins, pinAliases } = board;
+  const { id, name, mcu, hal, cores, sramBytes, flashBytes, wireless, pins, pinAliases } = board;
   const adcPins = pins.filter(({ capabilities }) => capabilities.includes("adc"));
   return {
     id,
@@ -29,6 +29,7 @@ const BOARD_INFOS: readonly BoardInfo[] = listBoards().map((board) => {
     cores,
     sramBytes,
     flashBytes,
+    wireless,
     ledPinId: pinAliases["LED"] ?? null,
     adcPinIds: adcPins.map((pin) => pin.id),
     pinAliases,

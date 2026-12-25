@@ -1,3 +1,5 @@
+import type { BleValue, HttpMethod } from "@0xp/panio/hal";
+
 import { type BoardId, isBoardId } from "#boards";
 
 import type {
@@ -9,6 +11,7 @@ import type {
   SimProjectOptions,
   SimRunnerOptions,
   SimSnapshot,
+  WifiRoute,
 } from "./types.ts";
 
 export type Fields = Readonly<Record<string, unknown>>;
@@ -33,6 +36,18 @@ interface CommandFields {
   readonly resume: object;
   readonly step: { readonly ms: number };
   readonly setSpeed: { readonly speed: number };
+  readonly wifiDrop: object;
+  readonly wifiSetRssi: { readonly rssi: number };
+  /** Answers requests whose URL starts with `url`, also after a reload. */
+  readonly wifiMockHttp: {
+    readonly method: HttpMethod;
+    readonly url: string;
+    readonly status: number;
+    readonly body: string;
+  };
+  readonly bleConnect: object;
+  readonly bleDisconnect: object;
+  readonly bleWrite: { readonly charId: number; readonly value: BleValue };
   readonly reload: object;
   readonly switchBoard: { readonly boardId: BoardId };
 }
@@ -80,6 +95,7 @@ export interface StartRequest
     Required<Pick<SimRunnerOptions, "projectRoot" | "clock" | "autoDevices">>,
     Pick<SimProjectOptions, "board" | "entry"> {
   readonly type: "start";
+  readonly wifiRoutes: readonly WifiRoute[];
   /** Simulated without the app when the config has become invalid. */
   readonly fallbackBoard?: BoardId;
 }
@@ -179,6 +195,22 @@ function boardField(fields: Fields, name: string): BoardId {
   return value;
 }
 
+function methodField(fields: Fields, name: string): HttpMethod {
+  const value = fields[name];
+  if (value !== "GET" && value !== "POST") {
+    throw new TypeError(`"${name}" must be "GET" or "POST"`);
+  }
+  return value;
+}
+
+function bleValueField(fields: Fields, name: string): BleValue {
+  const value = fields[name];
+  if (typeof value !== "boolean" && typeof value !== "number" && typeof value !== "string") {
+    throw new TypeError(`"${name}" must be a boolean, a number or a string`);
+  }
+  return value;
+}
+
 function readingField(fields: Fields, name: string): Partial<EnvironmentReading> {
   const value = fields[name];
   if (!isFields(value)) {
@@ -227,6 +259,22 @@ const PARSERS: { readonly [Type in CommandType]: (fields: Fields) => SimCommand<
   resume: () => ({ type: "resume" }),
   step: (fields) => ({ type: "step", ms: numberField(fields, "ms") }),
   setSpeed: (fields) => ({ type: "setSpeed", speed: numberField(fields, "speed") }),
+  wifiDrop: () => ({ type: "wifiDrop" }),
+  wifiSetRssi: (fields) => ({ type: "wifiSetRssi", rssi: numberField(fields, "rssi") }),
+  wifiMockHttp: (fields) => ({
+    type: "wifiMockHttp",
+    method: methodField(fields, "method"),
+    url: stringField(fields, "url"),
+    status: numberField(fields, "status"),
+    body: stringField(fields, "body"),
+  }),
+  bleConnect: () => ({ type: "bleConnect" }),
+  bleDisconnect: () => ({ type: "bleDisconnect" }),
+  bleWrite: (fields) => ({
+    type: "bleWrite",
+    charId: numberField(fields, "charId"),
+    value: bleValueField(fields, "value"),
+  }),
   reload: () => ({ type: "reload" }),
   switchBoard: (fields) => ({ type: "switchBoard", boardId: boardField(fields, "boardId") }),
 };

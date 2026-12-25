@@ -37,18 +37,25 @@
       }
       button,
       select,
-      input {
+      input,
+      textarea {
         font: inherit;
         color: inherit;
       }
       button,
       select,
-      input[type="text"] {
+      input[type="text"],
+      input[type="number"],
+      textarea {
         height: 28px;
         padding: 0 10px;
         background: var(--raised);
         border: 1px solid var(--line);
         border-radius: 6px;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: default;
       }
       button {
         cursor: pointer;
@@ -103,6 +110,10 @@
         color: var(--muted);
         font: 11px var(--mono);
         white-space: nowrap;
+      }
+      .badge.on {
+        border-color: var(--accent);
+        color: var(--accent);
       }
       #clock {
         min-width: 12ch;
@@ -370,14 +381,119 @@
         font: 11px var(--mono);
       }
 
-      .console-head {
+      .facts {
+        display: grid;
+        grid-template-columns: 92px 1fr;
+        gap: 4px 10px;
+        margin: 0 0 4px;
+        font: 12px var(--mono);
+      }
+      .facts dt {
+        color: var(--muted);
+      }
+      .facts dd {
+        margin: 0;
+        overflow-wrap: anywhere;
+      }
+      #mock {
+        display: grid;
+        grid-template-columns: auto 1fr 72px;
+        gap: 6px;
+        margin-top: 10px;
+      }
+      #mock textarea {
+        grid-column: 1 / -1;
+        height: 60px;
+        padding: 6px 10px;
+        resize: vertical;
+        font-family: var(--mono);
+      }
+      #mock input {
+        min-width: 0;
+        font-family: var(--mono);
+      }
+      #mock button {
+        grid-column: 1 / -1;
+      }
+      #wifi-routes {
+        display: grid;
+        gap: 4px;
+        margin-top: 6px;
+      }
+      #wifi-routes button {
+        overflow: hidden;
+        font: 11px var(--mono);
+        text-align: left;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #wifi-log {
+        max-height: 220px;
+        margin: 10px 0 0;
+        padding: 0;
+        overflow: auto;
+        font: 11px/1.6 var(--mono);
+        list-style: none;
+      }
+      #wifi-log li {
+        padding: 4px 0;
+        border-top: 1px solid var(--line);
+        overflow-wrap: anywhere;
+      }
+      #wifi-log time,
+      #wifi-log div {
+        color: var(--muted);
+      }
+      #wifi-log .failed {
+        color: var(--danger);
+      }
+
+      #ble-panel {
+        overflow-x: auto;
+      }
+      #ble-chars {
+        width: 100%;
+        border-collapse: collapse;
+        font: 11px var(--mono);
+      }
+      #ble-chars th {
+        color: var(--muted);
+        font-weight: 400;
+        text-align: left;
+      }
+      #ble-chars th,
+      #ble-chars td {
+        padding: 5px 8px 5px 0;
+        border-bottom: 1px solid var(--line);
+        white-space: nowrap;
+      }
+      #ble-chars td:first-child,
+      #ble-chars td:nth-child(3) {
+        min-width: 72px;
+        overflow-wrap: anywhere;
+        white-space: normal;
+      }
+      #ble-chars form {
+        display: flex;
+        gap: 4px;
+      }
+      #ble-chars form > :first-child {
+        flex: 1;
+        width: 0;
+        min-width: 72px;
+      }
+
+      .panel-head {
         display: flex;
         align-items: center;
-        justify-content: space-between;
+        gap: 8px;
         margin-bottom: 8px;
       }
-      .console-head h2 {
+      .panel-head h2 {
         margin: 0;
+      }
+      .panel-head button {
+        margin-left: auto;
       }
       #log {
         height: min(62vh, 640px);
@@ -470,6 +586,71 @@
           <h2>NeoPixels</h2>
           <div id="strips"></div>
         </section>
+        <section id="wifi-panel" hidden>
+          <div class="panel-head">
+            <h2>Wi-Fi</h2>
+            <span class="badge" id="wifi-status"></span>
+            <button id="wifi-drop" type="button">Drop Link</button>
+          </div>
+          <dl class="facts">
+            <dt>SSID</dt>
+            <dd id="wifi-ssid"></dd>
+            <dt>IP</dt>
+            <dd id="wifi-ip"></dd>
+          </dl>
+          <div id="wifi-rssi"></div>
+          <form id="mock">
+            <select id="mock-method" aria-label="Method">
+              <option>GET</option>
+              <option>POST</option>
+            </select>
+            <input
+              id="mock-url"
+              type="text"
+              placeholder="http://"
+              aria-label="URL or its beginning"
+              autocomplete="off"
+              spellcheck="false"
+              required
+            />
+            <input
+              id="mock-status"
+              type="number"
+              min="100"
+              max="599"
+              value="200"
+              aria-label="Status"
+              required
+            />
+            <textarea id="mock-body" aria-label="Response body" spellcheck="false"></textarea>
+            <button type="submit">Set Response</button>
+          </form>
+          <div id="wifi-routes"></div>
+          <ol id="wifi-log" aria-label="HTTP requests"></ol>
+        </section>
+        <section id="ble-panel" hidden>
+          <div class="panel-head">
+            <h2>Bluetooth LE</h2>
+            <span class="badge" id="ble-status"></span>
+            <button id="ble-link" type="button"></button>
+          </div>
+          <dl class="facts">
+            <dt>Name</dt>
+            <dd id="ble-name"></dd>
+          </dl>
+          <table id="ble-chars">
+            <thead>
+              <tr>
+                <th>UUID</th>
+                <th>Type</th>
+                <th>Value</th>
+                <th>Notified</th>
+                <th>Write</th>
+              </tr>
+            </thead>
+            <tbody id="ble-rows"></tbody>
+          </table>
+        </section>
       </div>
       <div class="column">
         <section>
@@ -492,7 +673,7 @@
       </div>
       <div class="column">
         <section>
-          <div class="console-head">
+          <div class="panel-head">
             <h2>Serial console</h2>
             <button id="clear" type="button">Clear</button>
           </div>
@@ -519,6 +700,7 @@
       const COMMAND_ERROR_MS = 5000;
       const LOG_CAPACITY = 1000;
       const DISPLAY_WIDTH_PX = 384;
+      const EXCHANGE_CAPACITY = 50;
       const OLED_COLOR = [178, 235, 255];
 
       const $ = (id) => document.getElementById(id);
@@ -531,6 +713,7 @@
       const displays = new Map();
       const strips = new Map();
       const sensors = new Map();
+      const bleViews = new Map();
       /** Pins that a switch holds at their active level. */
       const latched = new Set();
       const dirtyDisplays = new Set();
@@ -540,6 +723,7 @@
       let clock = { mode: "stepped", paused: true, speed: 1 };
       let anchor = { nowMs: 0, at: 0 };
       let commandErrorTimer;
+      let ble;
 
       function element(tag, properties = {}, ...children) {
         const node = Object.assign(document.createElement(tag), properties);
@@ -946,6 +1130,168 @@
         view.humidity.show(humidityPct);
       }
 
+      /* ---- Wi-Fi ---- */
+
+      const rssiSlider = createSlider({
+        label: "RSSI",
+        min: -100,
+        max: -20,
+        step: 1,
+        format: (value) => `${value} dBm`,
+        onInput: (rssi) => send({ type: "wifiSetRssi", rssi }),
+      });
+      $("wifi-rssi").append(rssiSlider.root);
+
+      function createRouteButton({ method, url, reply }) {
+        const { status, body } = reply;
+        const label = `${method} ${url} ${status}`;
+        const button = element("button", { type: "button", title: label }, label);
+        button.addEventListener("click", () => {
+          $("mock-method").value = method;
+          $("mock-url").value = url;
+          $("mock-status").value = status;
+          $("mock-body").value = body;
+        });
+        return button;
+      }
+
+      function showWifi({ connected, ssid, ip, rssi, routes }) {
+        $("wifi-status").textContent = connected ? "Connected" : "Disconnected";
+        $("wifi-status").classList.toggle("on", connected);
+        $("wifi-drop").disabled = !connected;
+        $("wifi-ssid").textContent = ssid ?? "–";
+        $("wifi-ip").textContent = connected ? ip : "–";
+        rssiSlider.show(rssi);
+        $("wifi-routes").replaceChildren(...routes.map(createRouteButton));
+      }
+
+      function showExchange({ timestampMs, request, result }) {
+        const { method, url, body: sent } = request;
+        const outcome = result.ok
+          ? element("span", {}, ` ${result.value.status}`)
+          : element("span", { className: "failed" }, ` ${result.error}`);
+        const time = element("time", {}, `${(timestampMs / 1000).toFixed(3)} `);
+        const bodies = [sent, result.value?.body].filter(Boolean);
+        const lines = bodies.map((body) => element("div", {}, body));
+        const log = $("wifi-log");
+        log.prepend(element("li", {}, time, `${method} ${url}`, outcome, ...lines));
+        while (log.childElementCount > EXCHANGE_CAPACITY) {
+          log.lastElementChild.remove();
+        }
+      }
+
+      /* ---- Bluetooth LE ---- */
+
+      const NUMBER_INPUTS = {
+        u32: { min: 0, max: 4294967295, step: 1 },
+        i32: { min: -2147483648, max: 2147483647, step: 1 },
+        f32: { step: "any" },
+      };
+
+      function createBleInput({ uuid, type }) {
+        const ariaLabel = `Value for ${uuid}`;
+        if (type === "bool") {
+          const options = ["true", "false"].map((value) => element("option", {}, value));
+          const select = element("select", { ariaLabel }, ...options);
+          return { input: select, read: () => select.value === "true" };
+        }
+        if (type === "text") {
+          const input = element("input", { type: "text", ariaLabel });
+          return { input, read: () => input.value };
+        }
+        const limits = NUMBER_INPUTS[type];
+        const input = element("input", { type: "number", required: true, ariaLabel, ...limits });
+        return { input, read: () => input.valueAsNumber };
+      }
+
+      function createBleForm(char) {
+        const { input, read } = createBleInput(char);
+        const button = element("button", { type: "submit" }, "Write");
+        const form = element("form", {}, input, button);
+        form.addEventListener("submit", (event) => {
+          event.preventDefault();
+          send({ type: "bleWrite", charId: char.id, value: read() });
+        });
+        return { form, button };
+      }
+
+      function createBleView(char) {
+        const { form, button } = char.write ? createBleForm(char) : { form: "" };
+        const value = element("td");
+        const notifyCount = element("td");
+        const root = element(
+          "tr",
+          {},
+          element("td", { title: `Service ${char.serviceUuid}` }, char.uuid),
+          element("td", {}, char.type),
+          value,
+          notifyCount,
+          element("td", {}, form),
+        );
+        return { root, char, value, notifyCount, button };
+      }
+
+      function formatBleValue(type, value) {
+        if (type === "text") {
+          return JSON.stringify(value);
+        }
+        return String(type === "f32" ? Number(value.toPrecision(7)) : value);
+      }
+
+      function showBleChar({ charId, value, notifyCount }) {
+        const view = bleViews.get(charId);
+        if (view !== undefined) {
+          view.value.textContent = formatBleValue(view.char.type, value);
+          view.notifyCount.textContent = view.char.notify ? notifyCount : "–";
+        }
+      }
+
+      function bleLayout(characteristics) {
+        return JSON.stringify(
+          characteristics.map(({ value: _value, notifyCount: _count, ...spec }) => spec),
+        );
+      }
+
+      /** Rebuilds the table only for another set of characteristics, so that inputs keep their text. */
+      function layOutBle(characteristics) {
+        const shown = [...bleViews.values()].map(({ char }) => char);
+        if (bleLayout(characteristics) === bleLayout(shown)) {
+          return;
+        }
+        bleViews.clear();
+        for (const char of characteristics) {
+          bleViews.set(char.id, createBleView(char));
+        }
+        $("ble-rows").replaceChildren(...[...bleViews.values()].map(({ root }) => root));
+      }
+
+      function bleStatus({ connected, advertising }) {
+        if (connected) {
+          return "Connected";
+        }
+        return advertising ? "Advertising" : "Idle";
+      }
+
+      function showBle(state) {
+        ble = state;
+        const { name, connected, advertising, characteristics } = state;
+        $("ble-status").textContent = bleStatus(state);
+        $("ble-status").classList.toggle("on", connected || advertising);
+        $("ble-link").textContent = connected ? "Disconnect Central" : "Connect Central";
+        $("ble-link").disabled = !connected && !advertising;
+        $("ble-name").textContent = name;
+        $("ble-chars").hidden = characteristics.length === 0;
+        layOutBle(characteristics);
+        for (const { id, value, notifyCount } of characteristics) {
+          showBleChar({ charId: id, value, notifyCount });
+        }
+        for (const { button } of bleViews.values()) {
+          if (button !== undefined) {
+            button.disabled = !connected;
+          }
+        }
+      }
+
       /* ---- Console ---- */
 
       function appendLogs(lines) {
@@ -1002,16 +1348,37 @@
       }
 
       function clearViews() {
-        for (const views of [pins, pinViews, displays, strips, sensors, latched, dirtyDisplays]) {
+        for (const views of [
+          pins,
+          pinViews,
+          displays,
+          strips,
+          sensors,
+          bleViews,
+          latched,
+          dirtyDisplays,
+        ]) {
           views.clear();
         }
-        for (const id of ["pins", "displays", "strips", "sensors", "log"]) {
+        for (const id of ["pins", "displays", "strips", "sensors", "wifi-log", "ble-rows", "log"]) {
           $(id).replaceChildren();
         }
         $("no-pins").hidden = false;
         $("no-displays").hidden = false;
         $("strips-panel").hidden = true;
         $("sensors-panel").hidden = true;
+      }
+
+      function showRadios({ wifi, ble: gatt }) {
+        $("wifi-panel").hidden = wifi === undefined;
+        $("ble-panel").hidden = gatt === undefined;
+        if (wifi !== undefined) {
+          showWifi(wifi);
+          wifi.exchanges.forEach(showExchange);
+        }
+        if (gatt !== undefined) {
+          showBle(gatt);
+        }
       }
 
       function showSnapshot({ snapshot }) {
@@ -1029,6 +1396,7 @@
         renderLed();
         snapshot.displays.forEach(showDisplay);
         snapshot.sensors.forEach(showSensor);
+        showRadios(snapshot);
         appendLogs(snapshot.logs);
         $("uart").replaceChildren(
           ...snapshot.uarts.map(({ busId }) => element("option", { value: busId }, `uart${busId}`)),
@@ -1056,6 +1424,10 @@
         neopixel_frame: showStrip,
         sensor_change: showSensor,
         uart_log: (line) => appendLogs([line]),
+        wifi_state: showWifi,
+        wifi_http: showExchange,
+        ble_state: showBle,
+        ble_char: showBleChar,
       };
 
       function setOnline(isOnline) {
@@ -1121,6 +1493,21 @@
         send({ type: "injectUartRx", busId: Number($("uart").value), text });
         $("rx-text").value = "";
       });
+
+      $("wifi-drop").addEventListener("click", () => send({ type: "wifiDrop" }));
+      $("mock").addEventListener("submit", (event) => {
+        event.preventDefault();
+        send({
+          type: "wifiMockHttp",
+          method: $("mock-method").value,
+          url: $("mock-url").value,
+          status: $("mock-status").valueAsNumber,
+          body: $("mock-body").value,
+        });
+      });
+      $("ble-link").addEventListener("click", () =>
+        send({ type: ble.connected ? "bleDisconnect" : "bleConnect" }),
+      );
 
       connect();
       render();

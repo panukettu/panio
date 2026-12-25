@@ -42,6 +42,13 @@ const HANDLERS: { readonly [Type in WorkerCommandType]: CommandHandler<Type> } =
     sim.reportClock();
   },
   setSpeed: ({ sim }, { speed }) => sim.setSpeed(speed),
+  wifiDrop: ({ sim }) => sim.dropWifi(),
+  wifiSetRssi: ({ sim }, { rssi }) => sim.configureWifi({ rssi }),
+  wifiMockHttp: ({ sim }, { method, url, status, body }) =>
+    sim.setWifiRoute(method, url, { status, body }),
+  bleConnect: ({ sim }) => sim.bleConnect(),
+  bleDisconnect: ({ sim }) => sim.bleDisconnect(),
+  bleWrite: ({ sim }, { charId, value }) => sim.bleWrite(charId, value),
 };
 
 /** Set by the first message; the later ones wait for it. */
@@ -118,12 +125,12 @@ async function simulate(request: StartRequest): Promise<Simulated> {
   providePackages(await resolvePackagesDir());
   const { boardId, entry } = await planLaunch(request);
   const autoDevices = new AutoDevices();
-  const { clock } = request;
   const { onUnmatchedI2c, onUnmatchedSpi } = autoDevices;
-  const { board, sim } = createSimBoard(
-    boardId,
-    request.autoDevices ? { clock, onUnmatchedI2c, onUnmatchedSpi } : { clock },
-  );
+  const { board, sim } = createSimBoard(boardId, {
+    clock: request.clock,
+    wifi: { routes: request.wifiRoutes },
+    ...(request.autoDevices && { onUnmatchedI2c, onUnmatchedSpi }),
+  });
   sim.subscribe((event) => post(toJsonEvent(event)));
   provideModule("@0xp/panio/board", { board: { ...board, pins: requirePins(board) } });
   return { sim, autoDevices, entry };

@@ -1,22 +1,43 @@
 import type {
+  BleCharSpec,
+  BleRef,
+  BleValue,
   BoardHandle,
   BoardId,
   BoardSpec,
   BusKind,
   GpioMode,
   GpioPull,
+  HttpMethod,
+  HttpRequest,
+  HttpResponse,
   I2cBusRef,
   NeoPixelOrder,
   Pin,
+  Result,
   SpiBusRef,
   UartBusRef,
+  WifiError,
+  WifiRef,
 } from "@0xp/panio/hal";
 
 import type { RunnerListener } from "./worker-protocol.ts";
 
 type DualCoreBoardId = "pico" | "picow" | "pico2" | "pico2w" | "esp32-s3";
 
+type RadioBoardId = "picow" | "pico2w" | "esp32-s3" | "esp32-c3" | "esp32-c6" | "esp32-c5";
+
 export type CoresOf<Id extends BoardId> = Id extends DualCoreBoardId ? 2 : 1;
+
+/** Absent on boards without the radio. */
+export interface RadioRefs {
+  readonly wifi?: WifiRef;
+  readonly ble?: BleRef;
+}
+
+export type RadiosOf<Id extends BoardId> = Id extends RadioBoardId
+  ? Required<RadioRefs>
+  : RadioRefs;
 
 /** Every dual-core board has the bus; the single-core ones differ. */
 type DualCoreBus<Cores extends 1 | 2, Ref, Otherwise> = Cores extends 2 ? Ref : Otherwise;
@@ -24,7 +45,7 @@ type DualCoreBus<Cores extends 1 | 2, Ref, Otherwise> = Cores extends 2 ? Ref : 
 /** Typed with every capability; `caps` holds the ones the board gives it. */
 export type SimPin = Pin;
 
-export interface SimBoard<Cores extends 1 | 2 = 1 | 2> extends BoardHandle<Cores> {
+export interface SimBoard<Cores extends 1 | 2 = 1 | 2> extends BoardHandle<Cores>, RadioRefs {
   readonly i2c0: I2cBusRef<0>;
   readonly i2c1: DualCoreBus<Cores, I2cBusRef<1>, undefined>;
   readonly spi0: SpiBusRef<0>;
@@ -183,11 +204,40 @@ export interface UnmatchedHooks {
   readonly onUnmatchedSpi?: (request: UnmatchedSpi) => VirtualSpiDevice | undefined;
 }
 
+export type WifiReply = Pick<HttpResponse, "status" | "body"> | WifiError;
+
+/** Answers requests whose URL starts with `url`. The longest match wins. */
+export interface WifiRoute {
+  readonly method: HttpMethod;
+  readonly url: string;
+  readonly reply: WifiReply;
+}
+
+export interface WifiSetup {
+  /** Defaults to `"192.168.4.2"`. */
+  readonly ip: string;
+  /** In dBm. Defaults to -48. */
+  readonly rssi: number;
+  /** While set, every `connect` fails with it. */
+  readonly joinError: WifiError | undefined;
+  /** Sends requests that no route answers to the network of the host. Defaults to `false`. */
+  readonly allowRealFetch: boolean;
+}
+
+export interface VirtualWifiOptions extends Partial<WifiSetup> {
+  readonly routes?: readonly WifiRoute[];
+}
+
+/** The id or the UUID of a characteristic. */
+export type BleCharRef = number | string;
+
 export interface SimOptions extends UnmatchedHooks {
   /** Defaults to `"stepped"`. */
   readonly clock?: ClockMode;
   /** Virtual seconds per real second of a realtime clock. */
   readonly speed?: number;
+  /** Ignored by boards without Wi-Fi. */
+  readonly wifi?: VirtualWifiOptions;
 }
 
 export interface NeoPixelStrip {
@@ -262,6 +312,40 @@ export interface ClockStateEvent extends ClockState {
   readonly type: "clock_state";
 }
 
+export interface WifiState {
+  readonly connected: boolean;
+  /** `null` while disconnected. */
+  readonly ssid: string | null;
+  /** `ip` and `rssi` are what the app gets while it is connected. */
+  readonly ip: string;
+  readonly rssi: number;
+  readonly routes: readonly WifiRoute[];
+}
+
+/** Also emitted when the signal or a route changes. */
+export interface WifiStateEvent extends WifiState {
+  readonly type: "wifi_state";
+}
+
+/** A request that has ended, also one that never left the board. */
+export interface WifiHttpEvent {
+  readonly type: "wifi_http";
+  readonly request: HttpRequest;
+  readonly result: Result<HttpResponse, WifiError>;
+}
+
+export interface BleStateEvent extends BleSnapshot {
+  readonly type: "ble_state";
+}
+
+/** The app or the central has written a characteristic. */
+export interface BleCharEvent extends Pick<BleCharSnapshot, "uuid" | "value" | "notifyCount"> {
+  readonly type: "ble_char";
+  readonly charId: number;
+  /** The write has reached a central as a notification. */
+  readonly notified: boolean;
+}
+
 export type SimEventBody =
   | PinChangeEvent
   | PwmChangeEvent
@@ -271,7 +355,11 @@ export type SimEventBody =
   | UartLogEvent
   | DeviceAttachedEvent
   | SensorChangeEvent
-  | ClockStateEvent;
+  | ClockStateEvent
+  | WifiStateEvent
+  | WifiHttpEvent
+  | BleStateEvent
+  | BleCharEvent;
 
 interface EventTime {
   /** Virtual `nowMs()`. */
@@ -301,6 +389,25 @@ export interface UartSnapshot {
   readonly tx: readonly number[];
 }
 
+export type WifiExchange = Omit<WifiHttpEvent, "type"> & EventTime;
+
+export interface WifiSnapshot extends WifiState {
+  /** The last 50 requests. */
+  readonly exchanges: readonly WifiExchange[];
+}
+
+export interface BleCharSnapshot extends BleCharSpec {
+  readonly value: BleValue;
+  readonly notifyCount: number;
+}
+
+export interface BleSnapshot {
+  readonly name: string;
+  readonly advertising: boolean;
+  readonly connected: boolean;
+  readonly characteristics: readonly BleCharSnapshot[];
+}
+
 export type BoardSnapshot = Pick<BoardSpec, "id" | "name" | "mcu" | "hal" | "cores">;
 
 /** Plain JSON: survives `JSON.stringify` unchanged. */
@@ -314,6 +421,9 @@ export interface SimSnapshot {
   readonly sensors: readonly SensorSnapshot[];
   readonly uarts: readonly UartSnapshot[];
   readonly logs: readonly UartLogLine[];
+  /** Radios are absent on boards without them. */
+  readonly wifi?: WifiSnapshot;
+  readonly ble?: BleSnapshot;
 }
 
 /** `SimEvent` as plain JSON, with `pixels` like in `SimSnapshot`. */
@@ -359,7 +469,7 @@ export interface SimServerOptions extends SimRunnerOptions {
 
 export type BoardInfo = Pick<
   BoardSpec,
-  "id" | "name" | "mcu" | "hal" | "cores" | "sramBytes" | "flashBytes"
+  "id" | "name" | "mcu" | "hal" | "cores" | "sramBytes" | "flashBytes" | "wireless"
 > & {
   readonly ledPinId: number | null;
   readonly adcPinIds: readonly number[];

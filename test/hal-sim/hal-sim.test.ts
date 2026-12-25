@@ -1,14 +1,25 @@
 import { describe, expect, test } from "bun:test";
 
-import { type BoardHandle, type BoardId, type GpioEdge, hz, ok, us } from "@0xp/panio/hal";
+import {
+  type BoardHandle,
+  type BoardId,
+  type GpioEdge,
+  type WifiError,
+  err,
+  hz,
+  ok,
+  us,
+} from "@0xp/panio/hal";
 import {
   type SimController,
   type SimEvent,
   VirtualBME280,
   VirtualSSD1306,
   VirtualST7789,
+  type VirtualWifiOptions,
   createSimBoard,
 } from "@0xp/panio/hal-sim";
+import { Ble } from "@0xp/panio/std/ble";
 import { Program, log, ms, sleep } from "@0xp/panio/std/core";
 import { BME280 } from "@0xp/panio/std/drivers/bme280";
 import { SSD1306 } from "@0xp/panio/std/drivers/ssd1306";
@@ -16,6 +27,7 @@ import { ST7789 } from "@0xp/panio/std/drivers/st7789";
 import { Canvas, rgb565 } from "@0xp/panio/std/gfx";
 import { Button } from "@0xp/panio/std/input";
 import { Led, NeoPixel } from "@0xp/panio/std/led";
+import { Wifi, type WifiOptions } from "@0xp/panio/std/wifi";
 
 import { BOARDS, BOARD_IDS } from "#boards";
 
@@ -463,6 +475,255 @@ describe("buses", () => {
       { busId: 1, tx: [7, 8] },
     ]);
   });
+});
+
+describe("radios", () => {
+  test.each(["esp32-c3", "esp32-s3", "picow", "pico2w"] as const)("%s has both", (boardId) => {
+    const { board, sim } = createSimBoard(boardId);
+    expect(board).toMatchObject({ wifi: { __kind: "wifi" }, ble: { __kind: "ble" } });
+    expect(sim.snapshot().wifi).toEqual({
+      connected: false,
+      ssid: null,
+      ip: "192.168.4.2",
+      rssi: -48,
+      routes: [],
+      exchanges: [],
+    });
+    expect(sim.snapshot().ble).toEqual({
+      name: "",
+      advertising: false,
+      connected: false,
+      characteristics: [],
+    });
+  });
+
+  test.each(["pico", "arduino-nano"] as const)("%s has none", (boardId) => {
+    const { board, sim } = createSimBoard(boardId);
+    for (const owner of [board, board.hal, sim.snapshot()]) {
+      expect(owner).not.toContainAnyKeys(["wifi", "ble"]);
+    }
+    expect(() => sim.dropWifi()).toThrow(`${boardId} has no Wi-Fi`);
+    expect(() => sim.bleConnect()).toThrow(`${boardId} has no BLE`);
+  });
+});
+
+describe("Wi-Fi", () => {
+  const API = "http://api.local/";
+
+  function join(simOptions: VirtualWifiOptions = {}, options: WifiOptions = {}) {
+    const { board, sim } = createSimBoard("esp32-c3", { wifi: simOptions });
+    const program = new Program(board, { devices: { wifi: new Wifi(board.wifi, options) } });
+    const { wifi } = program.devices;
+    const links: string[] = [];
+    program.on(wifi.connected, () => void links.push(`connected ${wifi.ip()}`));
+    program.on(wifi.disconnected, () => void links.push(`disconnected ${wifi.ip()}`));
+    return { sim, wifi, links };
+  }
+
+  test("joins, talks to mocked servers and stays offline once the link drops", async () => {
+    const { sim, wifi, links } = join({}, { rxBufferSize: 8 });
+    const states = record(sim, "wifi_state");
+    const exchanges = record(sim, "wifi_http");
+    sim.setWifiRoute("GET", API, { status: 404, body: "" });
+    sim.setWifiRoute("GET", `${API}temp`, { status: 200, body: "21 °C" });
+    sim.setWifiRoute("POST", API, { status: 201, body: "ok" });
+
+    expect(await wifi.httpGet(`${API}temp`)).toEqual(err("disconnected"));
+    expect(await wifi.connect("home", "secret")).toEqual(ok({ ip: "192.168.4.2", rssi: -48 }));
+    expect([wifi.isConnected(), wifi.rssi(), wifi.ip()]).toEqual([true, -48, "192.168.4.2"]);
+    expect(await wifi.httpGet(`${API}temp?unit=c`)).toEqual(
+      ok({ status: 200, body: "21 °C", length: 6 }),
+    );
+    expect(await wifi.httpGet(`${API}other`)).toEqual(ok({ status: 404, body: "", length: 0 }));
+    expect(await wifi.httpPost(`${API}log`, "hi")).toEqual(
+      ok({ status: 201, body: "ok", length: 2 }),
+    );
+
+    sim.dropWifi();
+    sim.dropWifi();
+    await sim.advance(60_000);
+    expect([wifi.isConnected(), wifi.rssi(), wifi.ip()]).toEqual([false, 0, "0.0.0.0"]);
+    await wifi.disconnect();
+    expect(links).toEqual(["connected 192.168.4.2", "disconnected 0.0.0.0"]);
+    expect(states.slice(-2)).toMatchObject([
+      { connected: true, ssid: "home" },
+      { connected: false, ssid: null },
+    ]);
+
+    const snapshot = sim.snapshot();
+    expect(JSON.parse(JSON.stringify(snapshot))).toEqual(snapshot);
+    expect(snapshot.wifi?.exchanges.map(({ result }) => result)).toEqual(
+      exchanges.map(({ result }) => result),
+    );
+    expect(exchanges.at(-1)).toMatchObject({
+      request: { method: "POST", url: `${API}log`, body: "hi", contentType: "text/plain" },
+      result: { ok: true },
+    });
+  });
+
+  test("limits response bodies by their UTF-8 bytes", async () => {
+    const { sim, wifi } = join({}, { rxBufferSize: 6 });
+    await wifi.connect("home");
+    sim.setWifiRoute("GET", API, { status: 200, body: "ääa€" });
+    expect(await wifi.httpGet(API)).toEqual(err("buffer_overflow"));
+    sim.setWifiRoute("GET", API, { status: 200, body: "aä€" });
+    expect(await wifi.httpGet(API)).toEqual(ok({ status: 200, body: "aä€", length: 6 }));
+  });
+
+  test("does one thing at a time", async () => {
+    const { sim, wifi, links } = join();
+    sim.setWifiRoute("GET", API, { status: 200, body: "" });
+    const joining = [wifi.connect("home"), wifi.connect("home"), wifi.httpGet(API)];
+    expect(await Promise.all(joining)).toMatchObject([{ ok: true }, err("busy"), err("busy")]);
+    const requests = [wifi.httpGet(API), wifi.httpGet(API), wifi.connect("other")];
+    expect(await Promise.all(requests)).toMatchObject([{ ok: true }, err("busy"), err("busy")]);
+    const cutOff = wifi.httpGet(API);
+    sim.dropWifi();
+    expect(await cutOff).toEqual(err("disconnected"));
+    expect(links).toHaveLength(2);
+  });
+
+  test("fails and reports the signal as configured", async () => {
+    const { sim, wifi, links } = join({ joinError: "auth_failed", ip: "10.0.0.7", rssi: -80 });
+    expect(await wifi.connect("home", "wrong")).toEqual(err("auth_failed"));
+    expect(links).toEqual([]);
+    sim.configureWifi({ joinError: undefined });
+    expect(await wifi.connect("home", "right")).toEqual(ok({ ip: "10.0.0.7", rssi: -80 }));
+    sim.configureWifi({ rssi: -30 });
+    expect(wifi.rssi()).toBe(-30);
+
+    expect(await wifi.httpGet(API)).toEqual(err("dns_failed"));
+    for (const error of ["dns_failed", "timeout", "connect_failed"] satisfies WifiError[]) {
+      sim.setWifiRoute("GET", API, error);
+      expect(await wifi.httpGet(API)).toEqual(err(error));
+    }
+  });
+
+  test("reaches real servers only when asked to", async () => {
+    using server = Bun.serve({
+      port: 0,
+      fetch: async (request) =>
+        new Response(`${request.headers.get("content-type")} ${await request.text()}`, {
+          status: 202,
+        }),
+    });
+    const { sim, wifi } = join();
+    await wifi.connect("home");
+    const url = server.url.href;
+    expect(await wifi.httpPost(url, "hi")).toEqual(err("dns_failed"));
+    sim.configureWifi({ allowRealFetch: true });
+    expect(await wifi.httpPost(url, "hi")).toEqual(
+      ok({ status: 202, body: "text/plain hi", length: 13 }),
+    );
+    await server.stop(true);
+    expect(await wifi.httpGet(url)).toEqual(err("connect_failed"));
+  });
+});
+
+describe("BLE", () => {
+  function advertise(service: string) {
+    const { board, sim } = createSimBoard("pico2w");
+    const program = new Program(board, {
+      devices: {
+        ble: new Ble(board.ble, {
+          name: "panio",
+          service,
+          characteristics: {
+            led: { uuid: "ff01", type: "bool", write: true },
+            temp: { uuid: "2a6e", type: "f32", notify: true },
+            label: { uuid: "FF03", type: "text", write: true, maxLength: 4 },
+            count: { uuid: "ff04", type: "u32", write: true },
+          },
+        }),
+      },
+    });
+    return { sim, program, ble: program.devices.ble };
+  }
+
+  function radio(sim: SimController) {
+    const { advertising, connected } = sim.snapshot().ble ?? {};
+    return { advertising, connected };
+  }
+
+  test("serves a central and advertises again until the app stops it", async () => {
+    const { sim, program, ble } = advertise("4fafc201-1fb5-459e-8fcc-c5c9c331914b");
+    const { led, temp } = ble.chars;
+    const events: string[] = [];
+    program.on(ble.connected, () => void events.push("connected"));
+    program.on(ble.disconnected, () => void events.push("disconnected"));
+    program.on(led.write, (on) => {
+      events.push(`led ${on} ${led.get()}`);
+      temp.set(24.5);
+    });
+    expect([led.get(), temp.get(), ble.chars.label.get()]).toEqual([false, 0, ""]);
+    expect(() => sim.bleConnect()).toThrow("not advertising");
+    temp.set(20);
+
+    expect(await ble.startAdvertising()).toEqual(ok(undefined));
+    expect(radio(sim)).toEqual({ advertising: true, connected: false });
+    expect(() => sim.bleWrite("ff01", true)).toThrow("no central");
+    sim.bleConnect();
+    expect(radio(sim)).toEqual({ advertising: false, connected: true });
+    expect(ble.isConnected()).toBe(true);
+
+    const writes = record(sim, "ble_char");
+    sim.bleWrite("FF01", true);
+    expect(writes).toMatchObject([
+      { charId: 0, uuid: "ff01", value: true, notified: false, notifyCount: 0 },
+      { charId: 1, uuid: "2a6e", value: 24.5, notified: true, notifyCount: 1 },
+    ]);
+    expect(sim.snapshot().ble?.characteristics[1]).toEqual({
+      id: 1,
+      serviceUuid: "4fafc201-1fb5-459e-8fcc-c5c9c331914b",
+      uuid: "2a6e",
+      type: "f32",
+      maxLength: 4,
+      read: true,
+      write: false,
+      notify: true,
+      value: 24.5,
+      notifyCount: 1,
+    });
+
+    sim.bleDisconnect();
+    sim.bleDisconnect();
+    expect(radio(sim)).toEqual({ advertising: true, connected: false });
+    sim.bleConnect();
+    ble.stopAdvertising();
+    sim.bleDisconnect();
+    expect(radio(sim)).toEqual({ advertising: false, connected: false });
+    expect(events).toEqual([
+      "connected",
+      "led true true",
+      "disconnected",
+      "connected",
+      "disconnected",
+    ]);
+  });
+
+  test("stores only what a characteristic can hold", async () => {
+    const { sim, ble } = advertise("181a");
+    const { label, count } = ble.chars;
+    label.set("a€€");
+    expect(label.get()).toBe("a€");
+    await ble.startAdvertising();
+    sim.bleConnect();
+    sim.bleWrite(2, "ääkkö");
+    sim.bleWrite("ff04", -1);
+    expect([label.get(), count.get()]).toEqual(["ää", 0]);
+    expect(() => sim.bleWrite("2a6e", 1)).toThrow("2a6e is not writable");
+    expect(() => sim.bleWrite("ff01", 1)).toThrow("ff01 is bool, got 1");
+    expect(() => sim.bleWrite(9, 1)).toThrow("no characteristic 9");
+  });
+
+  test.each(["181", "181g", "4fafc2011fb5459e8fccc5c9c331914b"])(
+    "refuses to advertise the service %s",
+    async (service) => {
+      const { sim, ble } = advertise(service);
+      expect(await ble.startAdvertising()).toEqual(err("invalid_uuid"));
+      expect(radio(sim)).toEqual({ advertising: false, connected: false });
+    },
+  );
 });
 
 describe("clock", () => {

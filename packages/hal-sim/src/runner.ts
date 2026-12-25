@@ -3,7 +3,7 @@ import path from "node:path";
 import type { BoardId } from "#boards";
 
 import { ProjectWatcher } from "./project-watcher.ts";
-import type { SimProject, SimRunnerOptions, SimSnapshot } from "./types.ts";
+import type { SimProject, SimRunnerOptions, SimSnapshot, WifiRoute } from "./types.ts";
 import type {
   AppErrorMessage,
   HostMessage,
@@ -36,6 +36,8 @@ export class SimRunner {
   /** A reload passes the unanswered ones on to the next worker. */
   readonly #requests = new Map<number, SnapshotRequest>();
   #lastRequestId = 0;
+  /** Outlast reloads, so that they also answer what the app requests while it starts. */
+  readonly #wifiRoutes = new Map<string, WifiRoute>();
   /** Wins over the board in the config. */
   #board: BoardId | undefined;
   #project: SimProject | undefined;
@@ -110,6 +112,9 @@ export class SimRunner {
     } else if (command.type === "switchBoard") {
       await this.switchBoard(command.boardId);
     } else {
+      if (command.type === "wifiMockHttp") {
+        this.#keepRoute(command);
+      }
       this.#post(command);
     }
   }
@@ -121,6 +126,10 @@ export class SimRunner {
     this.#terminate();
     this.#rejectRequests("the simulation was stopped");
     this.#listeners.clear();
+  }
+
+  #keepRoute({ method, url, status, body }: SimCommand<"wifiMockHttp">): void {
+    this.#wifiRoutes.set(`${method} ${url}`, { method, url, reply: { status, body } });
   }
 
   async #launch(): Promise<void> {
@@ -186,6 +195,7 @@ export class SimRunner {
       projectRoot: this.#projectRoot,
       clock,
       autoDevices,
+      wifiRoutes: [...this.#wifiRoutes.values()],
       ...(board !== undefined && { board }),
       ...(entry !== undefined && { entry }),
       ...(fallbackBoard !== undefined && { fallbackBoard }),
