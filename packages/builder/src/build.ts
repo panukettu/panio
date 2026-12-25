@@ -6,6 +6,7 @@ import { getBoard } from "#boards";
 
 import { defaultSearch } from "./cache.ts";
 import { parseElf32 } from "./elf.ts";
+import { requireRadios } from "./flags.ts";
 import { planAvr } from "./plan-avr.ts";
 import { planEsp32 } from "./plan-esp32.ts";
 import { planHost } from "./plan-host.ts";
@@ -153,13 +154,14 @@ async function produceArtifact(job: Job, elfPath: string): Promise<Artifact> {
 }
 
 async function prepare(options: BuildOptions): Promise<Job> {
-  const { board, search = defaultSearch() } = options;
+  const { board, features = {}, search = defaultSearch() } = options;
+  requireRadios(getBoard(board), features);
   const runtimeDir = options.runtimeDir ?? (await resolveRuntimeDir(search.cacheDir));
   const outDir = path.resolve(options.outDir);
   await mkdir(outDir, { recursive: true });
   return {
     options,
-    plan: await planFor(options, { board, runtimeDir, search }),
+    plan: await planFor(options, { board, features, runtimeDir, search }),
     cacheDir: search.cacheDir,
     outDir,
     emit: (event) => options.onEvent?.(event),

@@ -4,7 +4,7 @@ import path from "node:path";
 
 import type { HalFamily } from "#boards";
 
-import type { NamedBlob } from "./types.ts";
+import type { BuildFeatures, NamedBlob } from "./types.ts";
 
 const BUNDLED_RUNTIME = path.join(import.meta.dir, "..", "..", "..", "runtime");
 const EMBEDDED_ROOT = "runtime";
@@ -93,12 +93,23 @@ export async function executorFiles(runtimeDir: string): Promise<HalFiles> {
   return { inputs, sources: inputs.filter((file) => file.endsWith(".c")) };
 }
 
-/** The executor and one family's HAL, which are archived together. */
-export async function halFiles(runtimeDir: string, family: HalFamily): Promise<HalFiles> {
+function isEnabled(file: string, { wifi = false, ble = false }: BuildFeatures): boolean {
+  if (file.endsWith("_wifi.c")) {
+    return wifi;
+  }
+  return ble || !file.endsWith("_ble.c");
+}
+
+/** The executor and one family's HAL with the requested radios, which are archived together. */
+export async function halFiles(
+  runtimeDir: string,
+  family: HalFamily,
+  features: BuildFeatures = {},
+): Promise<HalFiles> {
   const [executor, hal] = await Promise.all([
     executorFiles(runtimeDir),
     filesIn(path.join(runtimeDir, `hal-${family}`)),
   ]);
-  const inputs = [...executor.inputs, ...hal];
+  const inputs = [...executor.inputs, ...hal.filter((file) => isEnabled(file, features))];
   return { inputs, sources: inputs.filter((file) => file.endsWith(".c")) };
 }

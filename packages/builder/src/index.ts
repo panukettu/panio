@@ -13,6 +13,7 @@ export type {
   BoardReadiness,
   BuildEvent,
   BuildEventListener,
+  BuildFeatures,
   BuildOptions,
   BuildResult,
   Bytes,

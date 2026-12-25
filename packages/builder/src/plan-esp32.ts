@@ -9,6 +9,7 @@ import { COMMON_FLAGS, boardFlags } from "./flags.ts";
 import { SDKS, TOOLCHAINS } from "./registry.ts";
 import { halFiles, runtimeIncludes } from "./runtime.ts";
 import type {
+  BuildFeatures,
   BuildPlan,
   Elf32,
   Esp32BoardId,
@@ -31,14 +32,17 @@ const HAL_DEFINES = [
   "-Dtypeof=__typeof__",
 ] as const;
 
-/** ESP-IDF components whose headers the HAL can reach. */
-const HEADER_COMPONENTS =
-  /^(?:esp_adc|esp_common|esp_driver_\w+|esp_hw_support|esp_pm|esp_ringbuf|esp_rom|esp_system|esp_timer|freertos|hal|heap|log|newlib|riscv|soc|xtensa)\//u;
+/** ESP-IDF components: directories below `include/` and archives, as far as a chip has them. */
+interface ComponentSet {
+  readonly headers: RegExp;
+  readonly libraries: readonly string[];
+}
 
-/** ESP-IDF components behind the HAL and the start-up code, as far as a chip has them. Radio and
- * protocol stacks stay out. */
-const LIBRARIES = new Set(
-  [
+/** What the wired HAL and the start-up code need. */
+const WIRED: ComponentSet = {
+  headers:
+    /^(?:esp_adc|esp_common|esp_driver_\w+|esp_hw_support|esp_pm|esp_ringbuf|esp_rom|esp_system|esp_timer|freertos|hal|heap|log|newlib|riscv|soc|xtensa)\//u,
+  libraries: [
     "app_update",
     "bootloader_support",
     "coexist",
@@ -80,12 +84,62 @@ const LIBRARIES = new Set(
     "vfs",
     "xt_hal",
     "xtensa",
-  ].map((name) => `-l${name}`),
-);
+  ],
+};
+
+/** Shared by Wi-Fi and BLE. */
+const RADIO: ComponentSet = {
+  headers: /^(?:esp_coex|esp_event|esp_partition|esp_phy|mbedtls|nvs_flash|wpa_supplicant)\//u,
+  libraries: [
+    "btbb",
+    "esp_event",
+    "esp_phy",
+    "everest",
+    "mbedcrypto",
+    "mbedtls",
+    "mbedtls_2",
+    "mbedx509",
+    "nvs_flash",
+    "p256m",
+    "phy",
+    "stdc++",
+  ],
+};
+
+const WIFI: ComponentSet = {
+  headers:
+    /^(?:esp-tls|esp_http_client|esp_netif|esp_wifi|http_parser|lwip|tcp_transport)(?:\/|$)/u,
+  libraries: [
+    "core",
+    "esp-tls",
+    "esp_http_client",
+    "esp_netif",
+    "esp_wifi",
+    "espnow",
+    "http_parser",
+    "lwip",
+    "mesh",
+    "net80211",
+    "pp",
+    "smartconfig",
+    "tcp_transport",
+    "wapi",
+    "wpa_supplicant",
+  ],
+};
+
+/** The controller is `btdm_app` on C3 and S3, `ble_app` on C5 and C6. */
+const BLE: ComponentSet = {
+  headers: /^bt\/(?!esp_ble_mesh\/)/u,
+  libraries: ["ble_app", "bt", "btdm_app"],
+};
 
 /** Start-up hooks requested by name for components that are not linked, and by Arduino. */
 const UNUSED_ROOTS =
-  /^(?:_Z5setupv|_Z4loopv|nvs_sec_provider_\w+|include_esp_phy_override|esp_system_include_coredump_init|__ubsan_include|__cx\w+_dummy)$/u;
+  /^(?:_Z5setupv|_Z4loopv|nvs_sec_provider_\w+|esp_system_include_coredump_init|__ubsan_include|__cx\w+_dummy)$/u;
+
+/** Linker options that only make sense with the `RADIO` libraries. */
+const RADIO_OPTIONS = /mbedtls|^include_esp_phy_override$/u;
 
 interface Esp32Context {
   readonly board: Esp32BoardId;
@@ -94,6 +148,11 @@ interface Esp32Context {
   readonly chipDir: string;
   readonly cpu: readonly string[];
   readonly defines: readonly string[];
+  readonly components: readonly ComponentSet[];
+}
+
+function componentSets({ wifi = false, ble = false }: BuildFeatures): readonly ComponentSet[] {
+  return [WIRED, ...(wifi || ble ? [RADIO] : []), ...(wifi ? [WIFI] : []), ...(ble ? [BLE] : [])];
 }
 
 function isEsp32Board(board: string): board is Esp32BoardId {
@@ -110,13 +169,11 @@ async function readFlags({ chipDir }: Esp32Context, name: string): Promise<strin
 async function halSources(
   context: Esp32Context,
   runtimeDir: string,
+  sources: readonly string[],
 ): Promise<readonly SourceGroup[]> {
-  const [{ sources }, includes] = await Promise.all([
-    halFiles(runtimeDir, "esp32"),
-    readFlags(context, "includes"),
-  ]);
+  const includes = await readFlags(context, "includes");
   const headers = includes
-    .filter((directory) => HEADER_COMPONENTS.test(directory))
+    .filter((directory) => context.components.some(({ headers }) => headers.test(directory)))
     .map((directory) => path.join(context.chipDir, "include", directory));
   const system = [path.join(context.chipDir, FLASH_VARIANT, "include"), ...headers];
   return [
@@ -137,12 +194,13 @@ async function halSources(
 /* ---- Link ---- */
 
 /** Keeps `-u <symbol>` pairs and linker options, minus those for components left out. */
-function linkOptions(flags: readonly string[]): string[] {
+function linkOptions(flags: readonly string[], hasRadio: boolean): string[] {
+  const isWanted = (flag: string): boolean => hasRadio || !RADIO_OPTIONS.test(flag);
   const roots = flags
     .filter((_, index) => flags[index - 1] === "-u")
-    .filter((symbol) => !UNUSED_ROOTS.test(symbol));
+    .filter((symbol) => !UNUSED_ROOTS.test(symbol) && isWanted(symbol));
   const options = flags.filter(
-    (flag) => flag.startsWith("-Wl,") && !flag.includes("--cref") && !flag.includes("mbedtls"),
+    (flag) => flag.startsWith("-Wl,") && !flag.includes("--cref") && isWanted(flag),
   );
   return [...options, ...roots.flatMap((symbol) => ["-u", symbol])];
 }
@@ -151,7 +209,8 @@ async function linkEsp32(
   context: Esp32Context,
   { appObject, archive, output }: LinkInput,
 ): Promise<readonly string[]> {
-  const { chipDir, cpu } = context;
+  const { chipDir, components, cpu } = context;
+  const libraries = components.flatMap(({ libraries }) => libraries.map((name) => `-l${name}`));
   const [flags, scripts, available] = await Promise.all([
     readFlags(context, "ld_flags"),
     readFlags(context, "ld_scripts"),
@@ -160,7 +219,7 @@ async function linkEsp32(
   return [
     ...cpu,
     "-nostartfiles",
-    ...linkOptions(flags),
+    ...linkOptions(flags, components.includes(RADIO)),
     `-L${path.join(chipDir, FLASH_VARIANT)}`,
     `-L${path.join(chipDir, "ld")}`,
     `-L${path.join(chipDir, "lib")}`,
@@ -168,7 +227,7 @@ async function linkEsp32(
     appObject,
     "-Wl,--start-group",
     archive,
-    ...LIBRARIES.intersection(new Set(available)),
+    ...new Set(libraries).intersection(new Set(available)),
     "-lc",
     "-lm",
     "-lgcc",
@@ -191,24 +250,30 @@ async function mergedImage(context: Esp32Context, application: Elf32): Promise<U
   });
 }
 
-function createContext(board: BoardId, sdk: string): Esp32Context {
+function createContext(board: BoardId, sdk: string, features: BuildFeatures): Esp32Context {
   if (!isEsp32Board(board)) {
     throw new Error(`${board} is not an ESP32 board`);
   }
   const manifest = getBoard(board);
-  const { cpu, defines } = boardFlags(manifest);
+  const { cpu, defines } = boardFlags(manifest, features);
   const { flashBytes, mcu } = manifest;
-  return { board, flashBytes, chipDir: path.join(sdk, mcu), cpu, defines };
+  const components = componentSets(features);
+  return { board, flashBytes, chipDir: path.join(sdk, mcu), cpu, defines, components };
 }
 
-export async function planEsp32({ board, runtimeDir, search }: PlanContext): Promise<BuildPlan> {
+export async function planEsp32({
+  board,
+  features = {},
+  runtimeDir,
+  search,
+}: PlanContext): Promise<BuildPlan> {
   const { toolPrefix, version, id } = TOOLCHAINS[getBoard(board).toolchain];
-  const [toolchain, sdk, { inputs }] = await Promise.all([
+  const [toolchain, sdk, { inputs, sources }] = await Promise.all([
     requirePackage(id, search),
     requirePackage("esp-idf", search),
-    halFiles(runtimeDir, "esp32"),
+    halFiles(runtimeDir, "esp32", features),
   ]);
-  const context = createContext(board, sdk);
+  const context = createContext(board, sdk, features);
   const shared = [...COMMON_FLAGS, ...context.cpu, ...context.defines];
   return {
     compiler: path.join(toolchain, "bin", `${toolPrefix}gcc`),
@@ -216,7 +281,7 @@ export async function planEsp32({ board, runtimeDir, search }: PlanContext): Pro
     appFlags: [...shared, ...runtimeIncludes(runtimeDir)],
     hashedFiles: inputs,
     hashedText: [version, toolchain, SDKS["esp-idf"].version, sdk, ...shared, ...HAL_DEFINES],
-    halSources: async () => halSources(context, runtimeDir),
+    halSources: async () => halSources(context, runtimeDir, sources),
     linkArguments: async (input) => linkEsp32(context, input),
     artifactFormat: "bin",
     convert: async (elf) => mergedImage(context, elf),

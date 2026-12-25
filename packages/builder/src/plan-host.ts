@@ -8,14 +8,14 @@ import type { BuildPlan, PlanContext } from "./types.ts";
 
 /** Builds with this machine's compiler: same executor configuration, other HAL. */
 export async function planHost(
-  { board, runtimeDir }: PlanContext,
+  { board, features, runtimeDir }: PlanContext,
   halSources: readonly string[],
 ): Promise<BuildPlan> {
   const executor = await executorFiles(runtimeDir);
   const halIncludes = new Set(halSources.map((file) => `-I${path.dirname(file)}`));
   const flags = [
     ...COMMON_FLAGS,
-    ...boardFlags(getBoard(board)).defines,
+    ...boardFlags(getBoard(board), features).defines,
     ...runtimeIncludes(runtimeDir),
     ...halIncludes,
   ];

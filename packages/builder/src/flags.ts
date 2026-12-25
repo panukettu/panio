@@ -1,6 +1,6 @@
 import type { BoardManifest } from "#boards";
 
-import type { BoardFlags } from "./types.ts";
+import type { BoardFlags, BuildFeatures } from "./types.ts";
 
 /** Applied to every C file of the runtime and the application. */
 export const COMMON_FLAGS = ["-std=c11", "-Os", "-ffunction-sections", "-fdata-sections"] as const;
@@ -43,6 +43,19 @@ function hardwareDefines(board: BoardManifest): readonly string[] {
   }
 }
 
+/** Fails when a feature needs a radio that the board does not have. */
+export function requireRadios({ name, wireless }: BoardManifest, features: BuildFeatures): void {
+  for (const radio of ["wifi", "ble"] as const) {
+    if (features[radio] === true && !wireless.includes(radio)) {
+      throw new Error(`${name} has no ${radio} radio`);
+    }
+  }
+}
+
+function radioDefines({ wifi = false, ble = false }: BuildFeatures): readonly string[] {
+  return [...(wifi ? ["-DPANIO_USE_WIFI=1"] : []), ...(ble ? ["-DPANIO_USE_BLE=1"] : [])];
+}
+
 function riscvArch({ mcu }: BoardManifest): string {
   return mcu === "esp32c3" ? "rv32imc_zicsr_zifencei" : "rv32imac_zicsr_zifencei";
 }
@@ -78,9 +91,9 @@ const BOOT_SECTION_LINK = [
   "-Wl,--undefined=panio_reset",
 ];
 
-export function boardFlags(board: BoardManifest): BoardFlags {
+export function boardFlags(board: BoardManifest, features: BuildFeatures = {}): BoardFlags {
   return {
-    defines: [...executorDefines(board), ...hardwareDefines(board)],
+    defines: [...executorDefines(board), ...hardwareDefines(board), ...radioDefines(features)],
     cpu: cpuFlags(board),
     link: ["-Wl,--gc-sections", ...(board.mcu === "atmega4809" ? BOOT_SECTION_LINK : [])],
   };

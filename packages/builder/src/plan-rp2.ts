@@ -8,7 +8,14 @@ import { COMMON_FLAGS, boardFlags } from "./flags.ts";
 import { run } from "./process.ts";
 import { SDKS, TOOLCHAINS } from "./registry.ts";
 import { halFiles, runtimeIncludes } from "./runtime.ts";
-import type { Bytes, BuildPlan, LinkInput, PlanContext, SourceGroup } from "./types.ts";
+import type {
+  BuildFeatures,
+  BuildPlan,
+  Bytes,
+  LinkInput,
+  PlanContext,
+  SourceGroup,
+} from "./types.ts";
 import { elfToUf2 } from "./uf2.ts";
 
 /* Pico SDK sources behind the HAL. The linker drops whatever a program does not reach. */
@@ -86,6 +93,76 @@ const WIRELESS_SOURCES = [
   "lib/cyw43-driver/src/cyw43_stats.c",
 ] as const;
 
+/** IPv4 with DHCP, DNS and raw TCP. */
+const WIFI_SOURCES = [
+  "src/rp2_common/pico_lwip/lwip_nosys.c",
+  "src/rp2_common/pico_rand/rand.c",
+  "lib/lwip/src/core/def.c",
+  "lib/lwip/src/core/dns.c",
+  "lib/lwip/src/core/inet_chksum.c",
+  "lib/lwip/src/core/init.c",
+  "lib/lwip/src/core/ip.c",
+  "lib/lwip/src/core/ipv4/dhcp.c",
+  "lib/lwip/src/core/ipv4/etharp.c",
+  "lib/lwip/src/core/ipv4/icmp.c",
+  "lib/lwip/src/core/ipv4/ip4.c",
+  "lib/lwip/src/core/ipv4/ip4_addr.c",
+  "lib/lwip/src/core/mem.c",
+  "lib/lwip/src/core/memp.c",
+  "lib/lwip/src/core/netif.c",
+  "lib/lwip/src/core/pbuf.c",
+  "lib/lwip/src/core/tcp.c",
+  "lib/lwip/src/core/tcp_in.c",
+  "lib/lwip/src/core/tcp_out.c",
+  "lib/lwip/src/core/timeouts.c",
+  "lib/lwip/src/core/udp.c",
+  "lib/lwip/src/netif/ethernet.c",
+] as const;
+
+/** A GATT server without classic Bluetooth. The SDK's btstack_cyw43.c stays out, because it keeps
+ * bonds in flash; hal_rp2_ble.c takes its place. */
+const BLE_SOURCES = [
+  "src/rp2_common/pico_btstack/btstack_run_loop_async_context.c",
+  "src/rp2_common/pico_cyw43_driver/btstack_chipset_cyw43.c",
+  "src/rp2_common/pico_cyw43_driver/btstack_hci_transport_cyw43.c",
+  "src/rp2_common/pico_cyw43_driver/cybt_shared_bus/cybt_shared_bus.c",
+  "src/rp2_common/pico_cyw43_driver/cybt_shared_bus/cybt_shared_bus_driver.c",
+  "lib/btstack/3rd-party/rijndael/rijndael.c",
+  "lib/btstack/src/ad_parser.c",
+  "lib/btstack/src/ble/att_db.c",
+  "lib/btstack/src/ble/att_db_util.c",
+  "lib/btstack/src/ble/att_dispatch.c",
+  "lib/btstack/src/ble/att_server.c",
+  "lib/btstack/src/ble/le_device_db_memory.c",
+  "lib/btstack/src/ble/sm.c",
+  "lib/btstack/src/btstack_crypto.c",
+  "lib/btstack/src/btstack_linked_list.c",
+  "lib/btstack/src/btstack_memory.c",
+  "lib/btstack/src/btstack_memory_pool.c",
+  "lib/btstack/src/btstack_run_loop.c",
+  "lib/btstack/src/btstack_run_loop_base.c",
+  "lib/btstack/src/btstack_tlv.c",
+  "lib/btstack/src/btstack_tlv_none.c",
+  "lib/btstack/src/btstack_util.c",
+  "lib/btstack/src/hci.c",
+  "lib/btstack/src/hci_cmd.c",
+  "lib/btstack/src/hci_dump.c",
+  "lib/btstack/src/hci_event.c",
+  "lib/btstack/src/hci_event_builder.c",
+  "lib/btstack/src/l2cap.c",
+  "lib/btstack/src/l2cap_signaling.c",
+] as const;
+
+const WIFI_INCLUDES = ["lib/lwip/src/include"] as const;
+
+const BLE_INCLUDES = [
+  "src/rp2_common/pico_cyw43_driver/cybt_shared_bus",
+  "lib/btstack/src",
+  "lib/btstack/3rd-party/micro-ecc",
+  "lib/btstack/3rd-party/rijndael",
+  "lib/btstack/platform/embedded",
+] as const;
+
 const SDK_DEFINES = [
   "-DNDEBUG",
   "-DPICO_ON_DEVICE=1",
@@ -106,8 +183,6 @@ const SDK_DEFINES = [
   "-DCFG_TUSB_DEBUG=0",
 ];
 
-const WIRELESS_DEFINES = ["-DCYW43_LWIP=0", "-DPICO_CYW43_ARCH_THREADSAFE_BACKGROUND=1"];
-
 const BOOT2_PAYLOAD_BYTES = 252;
 const NANO_LIBC = ["--specs=nano.specs", "--specs=nosys.specs"];
 
@@ -116,6 +191,7 @@ interface Rp2Context {
   readonly compiler: string;
   readonly chip: "rp2040" | "rp2350";
   readonly board: BoardManifest;
+  readonly features: BuildFeatures;
   /** CPU, executor and SDK configuration flags, without include paths. */
   readonly flags: readonly string[];
 }
@@ -125,19 +201,31 @@ function sdkBoardName({ id }: BoardManifest): string {
   return id.endsWith("w") ? `${id.slice(0, -1)}_w` : id;
 }
 
-function sdkFlags(board: BoardManifest): readonly string[] {
-  const wireless = board.wireless.length > 0;
+function wirelessDefines({ wifi = false, ble = false }: BuildFeatures): readonly string[] {
+  return [
+    `-DCYW43_LWIP=${wifi ? 1 : 0}`,
+    "-DPICO_CYW43_ARCH_THREADSAFE_BACKGROUND=1",
+    ...(ble ? ["-DCYW43_ENABLE_BLUETOOTH=1", "-DENABLE_BLE=1"] : []),
+  ];
+}
+
+function sdkFlags(board: BoardManifest, features: BuildFeatures): readonly string[] {
   return [
     `-DPICO_${board.mcu.toUpperCase()}=1`,
     `-DPICO_BOARD="${sdkBoardName(board)}"`,
     ...SDK_DEFINES,
-    ...(wireless ? WIRELESS_DEFINES : []),
+    ...(board.wireless.length > 0 ? wirelessDefines(features) : []),
   ];
 }
 
 /* ---- HAL archive ---- */
 
-async function sdkIncludes({ sdk, chip }: Rp2Context, generated: string): Promise<string[]> {
+function radioIncludes({ wifi = false, ble = false }: BuildFeatures): readonly string[] {
+  return [...(wifi ? WIFI_INCLUDES : []), ...(ble ? BLE_INCLUDES : [])];
+}
+
+async function sdkIncludes(context: Rp2Context, generated: string): Promise<string[]> {
+  const { sdk, chip, features } = context;
   const src = path.join(sdk, "src");
   const glob = new Bun.Glob(`{common,rp2_common,${chip}}/*/include`);
   const components = await Array.fromAsync(glob.scan({ cwd: src, onlyFiles: false }));
@@ -153,6 +241,7 @@ async function sdkIncludes({ sdk, chip }: Rp2Context, generated: string): Promis
     path.join(sdk, "lib", "tinyusb", "src"),
     path.join(sdk, "lib", "cyw43-driver", "src"),
     path.join(sdk, "lib", "cyw43-driver", "firmware"),
+    ...radioIncludes(features).map((directory) => path.join(sdk, directory)),
   ].map((directory) => `-I${directory}`);
 }
 
@@ -225,7 +314,11 @@ async function buildBoot2(
   return source;
 }
 
-function sdkFiles({ sdk, chip, board }: Rp2Context): readonly string[] {
+function radioSources({ wifi = false, ble = false }: BuildFeatures): readonly string[] {
+  return [...(wifi ? WIFI_SOURCES : []), ...(ble ? BLE_SOURCES : [])];
+}
+
+function sdkFiles({ sdk, chip, board, features }: Rp2Context): readonly string[] {
   const int64 = chip === "rp2040" ? ["src/rp2_common/pico_int64_ops/pico_int64_ops_aeabi.S"] : [];
   return [
     ...SDK_SOURCES.map((file) => `src/${file}`),
@@ -233,6 +326,7 @@ function sdkFiles({ sdk, chip, board }: Rp2Context): readonly string[] {
     ...int64,
     ...TINYUSB_SOURCES.map((file) => `lib/tinyusb/src/${file}`),
     ...(board.wireless.length > 0 ? WIRELESS_SOURCES : []),
+    ...radioSources(features),
   ].map((file) => path.join(sdk, file));
 }
 
@@ -243,7 +337,7 @@ async function rp2Sources(
 ): Promise<readonly SourceGroup[]> {
   const generated = path.join(workDir, "generated");
   await writeGeneratedHeaders(context, generated);
-  const { sources } = await halFiles(runtimeDir, "rp2");
+  const { sources } = await halFiles(runtimeDir, "rp2", context.features);
   const includes = await sdkIncludes(context, generated);
   const boot2 = context.chip === "rp2040" ? [await buildBoot2(context, includes, workDir)] : [];
   const halIncludes = [...runtimeIncludes(runtimeDir), `-I${path.join(runtimeDir, "hal-rp2")}`];
@@ -299,19 +393,24 @@ async function linkRp2(
   ];
 }
 
-export async function planRp2({ board, runtimeDir, search }: PlanContext): Promise<BuildPlan> {
+export async function planRp2({
+  board,
+  features = {},
+  runtimeDir,
+  search,
+}: PlanContext): Promise<BuildPlan> {
   const [toolchain, sdk, { inputs }] = await Promise.all([
     requirePackage("arm-none-eabi-gcc", search),
     requirePackage("pico-sdk", search),
-    halFiles(runtimeDir, "rp2"),
+    halFiles(runtimeDir, "rp2", features),
   ]);
   const { toolPrefix, version } = TOOLCHAINS["arm-none-eabi-gcc"];
   const manifest = getBoard(board);
-  const { cpu, defines } = boardFlags(manifest);
+  const { cpu, defines } = boardFlags(manifest, features);
   const chip = manifest.mcu === "rp2040" ? "rp2040" : "rp2350";
   const compiler = path.join(toolchain, "bin", `${toolPrefix}gcc`);
-  const flags = [...cpu, ...defines, ...sdkFlags(manifest)];
-  const context: Rp2Context = { sdk, compiler, chip, board: manifest, flags };
+  const flags = [...cpu, ...defines, ...sdkFlags(manifest, features)];
+  const context: Rp2Context = { sdk, compiler, chip, board: manifest, features, flags };
   return {
     compiler,
     archiver: path.join(toolchain, "bin", `${toolPrefix}gcc-ar`),

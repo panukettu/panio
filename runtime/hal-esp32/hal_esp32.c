@@ -5,7 +5,7 @@
  * the driver splits transfers, bounces unaligned buffers and reports errors there. Tasks and driver
  * objects are created once, when a peripheral is configured. */
 
-#include "panio_hal.h"
+#include "hal_esp32_internal.h"
 
 #include <stdio.h>
 
@@ -24,6 +24,11 @@
 #include "freertos/task.h"
 #include "soc/gpio_sig_map.h"
 #include "soc/soc_caps.h"
+
+#if (defined(PANIO_USE_WIFI) && PANIO_USE_WIFI) || (defined(PANIO_USE_BLE) && PANIO_USE_BLE)
+#include "esp_event.h"
+#include "nvs_flash.h"
+#endif
 
 #define I2C_BUSES SOC_HP_I2C_NUM
 #define SPI_BUSES (SOC_SPI_PERIPH_NUM - 1) /* SPI1 serves the flash */
@@ -92,7 +97,7 @@ static void notify(uint8_t core) {
   portYIELD_FROM_ISR(switch_task);
 }
 
-static void push(uint8_t core, panio_isr_event_t event) {
+void panio_esp32_push(uint8_t core, panio_isr_event_t event) {
   uint32_t irq = panio_hal_irq_save();
   uint8_t self = (uint8_t)xPortGetCoreID();
   posing_as[self] = core;
@@ -113,7 +118,7 @@ static void complete(operation_t *op, panio_err_t err) {
   uint8_t task_id = (uint8_t)(op->owner - 1);
   if (op->out_err != NULL) *op->out_err = err;
   op->owner = 0;
-  push(core, (panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = task_id});
+  panio_esp32_push(core, (panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = task_id});
 }
 
 static bool start_worker(TaskHandle_t *task, TaskFunction_t entry, void *context) {
@@ -458,10 +463,10 @@ static bool edge_level(uint8_t pin) {
 
 static void on_gpio_edge(void *context) {
   uint8_t pin = (uint8_t)(uintptr_t)context;
-  push(watches[pin].core, (panio_isr_event_t){.type = PANIO_EVENT_GPIO_EDGE,
-                                              .id = pin,
-                                              .arg0 = edge_level(pin),
-                                              .arg1 = (uint16_t)panio_hal_now_ms()});
+  panio_esp32_push(watches[pin].core, (panio_isr_event_t){.type = PANIO_EVENT_GPIO_EDGE,
+                                                          .id = pin,
+                                                          .arg0 = edge_level(pin),
+                                                          .arg1 = (uint16_t)panio_hal_now_ms()});
 }
 
 static gpio_int_type_t gpio_edge_of(panio_gpio_edge_t edge) {
@@ -523,7 +528,8 @@ panio_err_t panio_hal_adc_read_async(uint8_t pin, uint8_t task_id, uint16_t *out
   int raw;
   if (adc_oneshot_read(units[unit], channel, &raw) != ESP_OK) return PANIO_ERR_BUSY;
   *out_value = (uint16_t)(raw << 4 | raw >> 8);
-  push(panio_hal_core_id(), (panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = task_id});
+  panio_esp32_push(panio_hal_core_id(),
+                   (panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = task_id});
   return PANIO_OK;
 }
 
@@ -884,6 +890,24 @@ void panio_hal_uart_log(const char *msg) {
   puts(msg);
   fflush(stdout);
 }
+
+/* ---- Services shared by the radios ---- */
+
+#if (defined(PANIO_USE_WIFI) && PANIO_USE_WIFI) || (defined(PANIO_USE_BLE) && PANIO_USE_BLE)
+
+esp_err_t panio_esp32_nvs_init(void) {
+  esp_err_t err = nvs_flash_init();
+  if (err != ESP_ERR_NVS_NO_FREE_PAGES && err != ESP_ERR_NVS_NEW_VERSION_FOUND) return err;
+  err = nvs_flash_erase();
+  return err == ESP_OK ? nvs_flash_init() : err;
+}
+
+esp_err_t panio_esp32_event_loop_init(void) {
+  esp_err_t err = esp_event_loop_create_default();
+  return err == ESP_ERR_INVALID_STATE ? ESP_OK : err;
+}
+
+#endif
 
 /* ---- Lifecycle & dual-core ---- */
 

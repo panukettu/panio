@@ -3,7 +3,7 @@
  * Every transfer completes on the core that started it: its interrupt is enabled there when the
  * operation starts, so panio_rt_isr_push reaches the right executor. */
 
-#include "panio_hal.h"
+#include "hal_rp2_internal.h"
 
 #include <string.h>
 
@@ -207,8 +207,8 @@ static bool is_gpio(uint8_t pin) { return pin < NUM_BANK0_GPIOS && pin < 32; }
 
 #ifdef PANIO_BOARD_CYW43
 
-/* The first use loads the CYW43 firmware, which takes a few hundred milliseconds. */
-static bool wireless_ready(void) {
+/* The first use of the chip loads its firmware, which takes a few hundred milliseconds. */
+bool panio_rp2_cyw43_init(void) {
   static bool attempted, ready;
   if (!attempted) {
     attempted = true;
@@ -219,10 +219,10 @@ static bool wireless_ready(void) {
 
 static bool wireless_pin(uint8_t pin) { return pin == WIRELESS_LED_PIN; }
 static bool wireless_read(void) {
-  return wireless_ready() && cyw43_arch_gpio_get(CYW43_WL_GPIO_LED_PIN);
+  return panio_rp2_cyw43_init() && cyw43_arch_gpio_get(CYW43_WL_GPIO_LED_PIN);
 }
 static void wireless_write(bool level) {
-  if (wireless_ready()) cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, level);
+  if (panio_rp2_cyw43_init()) cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, level);
 }
 
 #else
@@ -911,6 +911,9 @@ void panio_hal_uart_log(const char *msg) {
 void panio_hal_init(void) {
   stdio_usb_init();
   claim_core_alarm();
+#if (defined(PANIO_USE_WIFI) && PANIO_USE_WIFI) || (defined(PANIO_USE_BLE) && PANIO_USE_BLE)
+  panio_rp2_cyw43_init();
+#endif
 }
 
 #if PANIO_CORES > 1

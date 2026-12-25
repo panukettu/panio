@@ -116,8 +116,15 @@ export interface BoardFlags {
   readonly link: readonly string[];
 }
 
+/** Radio stacks to compile and link. What is left out costs neither flash nor SRAM. */
+export interface BuildFeatures {
+  readonly wifi?: boolean;
+  readonly ble?: boolean;
+}
+
 interface BaseBuildOptions {
   readonly board: BoardId;
+  readonly features?: BuildFeatures;
   /** The generated `app.c`, which defines `int main(void)`. */
   readonly appSource: string;
   readonly outDir: string;
@@ -197,6 +204,7 @@ export interface BuildPlan {
 
 export interface PlanContext {
   readonly board: BoardId;
+  readonly features?: BuildFeatures;
   readonly runtimeDir: string;
   readonly search: SearchPaths;
 }

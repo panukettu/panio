@@ -154,6 +154,16 @@ const PICO_SDK_DOWNLOADS: readonly Download[] = [
     sha256: "43de020475e71d56e4fe966958e5ca52d10143d3a507859760481943ceebd56a",
     into: "lib/cyw43-driver",
   },
+  {
+    url: "https://github.com/lwip-tcpip/lwip/archive/77dcd25a72509eb83f72b033d219b1d40cd8eb95.tar.gz",
+    sha256: "85a09ebe68c260d4876e800220588e5a0b624266c994cc25da978210c2813f14",
+    into: "lib/lwip",
+  },
+  {
+    url: "https://github.com/bluekitchen/btstack/archive/eb0bb8b5ea6d234ccb940313b47f7a5c3b4e20ec.tar.gz",
+    sha256: "17e15f0b2ef959b5805b02348fc751fc42b33abe8f37f26799e4a6584c7ec97c",
+    into: "lib/btstack",
+  },
 ];
 
 export const SDKS: Readonly<Record<SdkId, PackageSpec>> = {
@@ -171,6 +181,8 @@ export const SDKS: Readonly<Record<SdkId, PackageSpec>> = {
       "src/rp2_common/pico_crt0/crt0.S",
       "lib/tinyusb/src/tusb.c",
       "lib/cyw43-driver/src/cyw43.h",
+      "lib/lwip/src/core/init.c",
+      "lib/btstack/src/btstack.h",
     ],
     fallbacks: [],
     downloads: { any: PICO_SDK_DOWNLOADS },

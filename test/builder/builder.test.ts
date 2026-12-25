@@ -7,6 +7,7 @@ import path from "node:path";
 import { BOARD_IDS, type BoardId, getBoard } from "#boards";
 import {
   type BuildEvent,
+  type BuildFeatures,
   type BuildResult,
   type Bytes,
   type Esp32BoardId,
@@ -194,6 +195,195 @@ test.skipIf(readyBoards.length === 0).each(readyBoards)(
     expect(warm.durationMs).toBeLessThan(1500);
   },
   60_000,
+);
+
+/* ---- Radios ---- */
+
+const RADIO_MODES: Record<"wifi" | "ble" | "both", BuildFeatures> = {
+  wifi: { wifi: true },
+  ble: { ble: true },
+  both: { wifi: true, ble: true },
+};
+
+/** Flash and SRAM of `radioApp` without radios, measured before the HALs had any. */
+const WIRED_BYTES: Partial<Record<BoardId, [flash: number, sram: number]>> = {
+  "esp32-c3": [209_072, 62_176],
+  "esp32-s3": [232_683, 80_607],
+  "esp32-c6": [184_600, 61_862],
+  "esp32-c5": [215_452, 65_506],
+  picow: [264_272, 11_148],
+  pico2w: [263_696, 10_760],
+};
+const RADIO_BOARDS = BOARD_IDS.filter((id) => WIRED_BYTES[id] !== undefined);
+const readyRadioBoards = readyBoards.filter((id) => RADIO_BOARDS.includes(id));
+
+/** Reaches every radio function of the HAL, so that the linker has to resolve all of them. */
+const RADIO_TASKS = `#include "panio_rt.h"
+
+#if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
+static panio_poll_t wifi_task(void *frame, const panio_ctx_t *ctx) {
+  static panio_wifi_err_t err;
+  static uint16_t status, len;
+  static char rx[512];
+  uint8_t *step = frame;
+  switch ((*step)++) {
+    case 0:
+      panio_hal_wifi_connect_async("ssid", "password", ctx->task_id, &err);
+      return PANIO_POLL_PENDING;
+    case 1:
+      panio_hal_wifi_http_async(PANIO_HTTP_POST, "http://example.com/", "{}", "application/json", rx,
+                                sizeof rx, &status, &len, ctx->task_id, &err);
+      return PANIO_POLL_PENDING;
+    default:
+      if (panio_hal_wifi_is_connected() && panio_hal_wifi_rssi() < 0) panio_hal_uart_log(rx);
+      panio_hal_uart_log(panio_hal_wifi_ip());
+      panio_hal_wifi_disconnect();
+      return PANIO_POLL_READY;
+  }
+}
+#endif
+
+#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
+static const panio_ble_char_def_t chars[] = {
+    {"180f", "2a19", PANIO_BLE_PROP_READ | PANIO_BLE_PROP_NOTIFY, 1},
+    {"12345678-1234-5678-1234-56789abcdef0", "12345678-1234-5678-1234-56789abcdef1",
+     PANIO_BLE_PROP_READ | PANIO_BLE_PROP_WRITE, 20},
+};
+
+static panio_poll_t ble_task(void *frame, const panio_ctx_t *ctx) {
+  static panio_ble_err_t err;
+  uint8_t *step = frame;
+  if ((*step)++ > 0) return PANIO_POLL_READY;
+  panio_hal_ble_start_adv_async(ctx->task_id, &err);
+  return PANIO_POLL_PENDING;
+}
+
+static void on_ble_write(const panio_isr_event_t *event, void *ctx) {
+  (void)ctx;
+  uint8_t value[20];
+  uint16_t len = panio_hal_ble_char_read(event->id, value, sizeof value);
+  panio_hal_ble_char_write(0, value, len, true);
+  if (!panio_hal_ble_is_connected()) panio_hal_ble_stop_adv();
+}
+#endif
+
+static void start_radios(panio_rt_t *rt) {
+  static uint8_t steps[2];
+  (void)rt, (void)steps;
+#if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
+  panio_rt_spawn(rt, wifi_task, &steps[0]);
+#endif
+#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
+  panio_hal_ble_configure("panio", chars, 2);
+  panio_rt_on_event(rt, PANIO_EVENT_BLE_WRITE, 1, on_ble_write, NULL);
+  panio_rt_spawn(rt, ble_task, &steps[1]);
+#endif
+}
+`;
+
+function radioApp(led: number): string {
+  return RADIO_TASKS + firmwareApp(led).replace("panio_rt_run(&rt);", "start_radios(&rt);\n  $&");
+}
+
+test.skipIf(readyRadioBoards.length === 0).each(readyRadioBoards)(
+  "%s links radios only when asked to",
+  async (board) => {
+    const { pinAliases, hal, flashBytes, sramBytes } = getBoard(board);
+    const appSource = path.join(workDir, `${board}-radio.c`);
+    await Bun.write(appSource, radioApp(pinAliases["LED"] ?? 0));
+    const build = async (mode: string, features?: BuildFeatures) => {
+      const outDir = path.join(workDir, `${board}-${mode}`);
+      const result = await buildFirmware({
+        board,
+        appSource,
+        outDir,
+        ...(features && { features }),
+      });
+      console.log(`${board} ${mode}: flash ${result.flashBytes} B, sram ${result.sramBytes} B`);
+      const image = await Bun.file(result.artifactPath).bytes();
+      const magic =
+        hal === "esp32" ? image[0x1_0000] : new DataView(image.buffer).getUint32(0, true);
+      expect(magic).toBe(hal === "esp32" ? 0xe9 : 0x0a32_4655);
+      expect(parseElf32(await Bun.file(result.elfPath).bytes()).flashBytes).toBe(result.flashBytes);
+      expect(result.flashBytes).toBeLessThan(flashBytes);
+      expect(result.sramBytes).toBeLessThan(sramBytes);
+      return result;
+    };
+    const wired = await build("wired");
+    const off = await build("off", { wifi: false, ble: false });
+    const wifi = await build("wifi", RADIO_MODES.wifi);
+    const ble = await build("ble", RADIO_MODES.ble);
+    const both = await build("both", RADIO_MODES.both);
+
+    const [flash = 0, sram = 0] = WIRED_BYTES[board] ?? [];
+    expect(wired.flashBytes).toBeLessThan(flash + 1024);
+    expect(wired.sramBytes).toBeLessThan(sram + 256);
+    expect(off.halArchive).toBe(wired.halArchive);
+    expect(new Set([wired, wifi, ble, both].map(({ halArchive }) => halArchive)).size).toBe(4);
+    for (const one of [wifi, ble]) {
+      expect(one.flashBytes).toBeGreaterThan(wired.flashBytes);
+      expect(one.sramBytes).toBeGreaterThan(wired.sramBytes);
+      expect(both.flashBytes).toBeGreaterThan(one.flashBytes);
+      expect(both.sramBytes).toBeGreaterThan(one.sramBytes);
+    }
+  },
+  120_000,
+);
+
+const RADIO_HOST_APP = `#include <stdio.h>
+#include "mock_hal.h"
+
+static panio_rt_t rt;
+
+static panio_poll_t join(void *frame, const panio_ctx_t *ctx) {
+  static panio_wifi_err_t err;
+  uint8_t *step = frame;
+  if ((*step)++ > 0) return printf("%d %s\\n", err, panio_hal_wifi_ip()), PANIO_POLL_READY;
+  panio_hal_wifi_connect_async("ssid", "", ctx->task_id, &err);
+  return PANIO_POLL_PENDING;
+}
+
+int main(void) {
+  static const panio_ble_char_def_t chars[] = {{"180f", "2a19", PANIO_BLE_PROP_WRITE, 4}};
+  uint8_t step = 0, value[4];
+  mock_reset(0);
+  panio_rt_init(&rt);
+  panio_hal_ble_configure("panio", chars, 1);
+  mock_ble_link(true);
+  mock_ble_write(0, "abc", 3);
+  panio_rt_spawn(&rt, join, &step);
+  mock_run_for(&rt, 1000);
+  printf("%d\\n", panio_hal_ble_char_read(0, value, sizeof value));
+  return 0;
+}
+`;
+
+test("host apps with both radios run against the mock HAL", async () => {
+  const outDir = path.join(workDir, "radio-host");
+  const appSource = path.join(outDir, "app.c");
+  await Bun.write(appSource, RADIO_HOST_APP);
+  const { elfPath } = await buildFirmware({
+    board: "picow",
+    target: "host",
+    features: RADIO_MODES.both,
+    appSource,
+    outDir,
+    halSources: [MOCK_HAL],
+  });
+  const { stdout } = Bun.spawnSync([elfPath], { timeout: 5000 });
+  expect(stdout.toString()).toBe("0 192.168.4.2\n3\n");
+}, 30_000);
+
+test.each(BOARD_IDS.filter((id) => !RADIO_BOARDS.includes(id)))(
+  "%s builds reject radios",
+  async (board) => {
+    const options = { board, appSource: "unused.c", outDir: path.join(workDir, "rejected") };
+    const { name } = getBoard(board);
+    for (const radio of ["wifi", "ble"] as const) {
+      const build = buildFirmware({ ...options, features: { [radio]: true } });
+      await expect(build).rejects.toThrow(`${name} has no ${radio} radio`);
+    }
+  },
 );
 
 /* ---- Math library ---- */
@@ -506,6 +696,18 @@ test.each(BOARD_IDS)("%s flags", (id) => {
   expect(flags.link.includes("-Wl,-Ttext=0x200")).toBe(id === "arduino-uno-v2");
 });
 
+test.each([
+  [{}, []],
+  [{ wifi: false, ble: false }, []],
+  [{ wifi: true }, ["-DPANIO_USE_WIFI=1"]],
+  [{ ble: true }, ["-DPANIO_USE_BLE=1"]],
+  [{ wifi: true, ble: true }, ["-DPANIO_USE_WIFI=1", "-DPANIO_USE_BLE=1"]],
+])("radio flags for %j", (features, added) => {
+  const board = getBoard("picow");
+  const { defines } = boardFlags(board, features);
+  expect(defines).toEqual([...boardFlags(board).defines, ...added]);
+});
+
 describe("doctor", () => {
   function isolated(cacheDir: string): SearchPaths {
     return { cacheDir: path.join(workDir, cacheDir), path: "", fallbackRoots: [] };
@@ -540,5 +742,19 @@ describe("doctor", () => {
     });
     const nano = await doctor({ boards: ["arduino-nano"], search });
     expect(nano.ok).toBe(true);
+  });
+
+  test("a Pico SDK installed before the radio stacks were added is downloaded again", async () => {
+    const search = isolated("old-pico-sdk");
+    const root = path.join(search.cacheDir, "sdks", "pico-sdk-2.3.1");
+    const old = ["src/rp2_common/pico_crt0/crt0.S", "lib/tinyusb/src/tusb.c"];
+    const added = ["lib/lwip/src/core/init.c", "lib/btstack/src/btstack.h"];
+    const located = async (files: string[]) => {
+      await Promise.all(files.map(async (file) => Bun.write(path.join(root, file), "")));
+      const { sdks } = await doctor({ search });
+      return sdks.find(({ id }) => id === "pico-sdk")?.installed;
+    };
+    expect(await located([...old, "lib/cyw43-driver/src/cyw43.h"])).toBeNull();
+    expect(await located(added)).toEqual({ root, origin: "cache" });
   });
 });
