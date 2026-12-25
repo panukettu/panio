@@ -2,7 +2,7 @@
 
 - Bun automatically loads `.env`; don't use `dotenv`.
 - Use `bun install` instead of `npm` / `yarn` / `pnpm`.
-- Use `bun run check` instead of `tsc --noEmit`.
+- Use `bun check` (or `bun run typecheck`) instead of `tsc --noEmit`.
 - Use `bun build` instead of `webpack` or `esbuild`.
 - Use `bun <file>` instead of `node` / `ts-node`.
 - Use `bun run <script>` and `bunx <pkg>` instead of `npm run` / `npx`.
@@ -12,18 +12,18 @@
 
 Strict unidirectional dependency graph enforced by `oxlint.config.mts`. Never weaken `no-restricted-imports` or bypass package entries with relative paths or `@panio/<pkg>/src/...` deep imports.
 
-| Package | Owns | Allowed `@panio/*` Deps | Forbidden |
-|---|---|---|---|
-| `packages/hal` | Pure HAL contracts, sized primitives, fixed containers | *(none)* | `node:*`, `bun:*`, all other packages |
-| `packages/boards` | Declarative board pinouts, capabilities, memory/SDK metadata | `hal` | `node:*`, `bun:*`, compiler/builder/flasher/core/cli/std |
-| `packages/std` | Portable embedded TS stdlib (GFX, displays, sensors, inputs, LEDs) | `hal` | `node:*`, `bun:*`, boards/compiler/builder/flasher/core/cli |
-| `packages/compiler` | Static Panio TS validator, async→C11 lowering, RAM analyzer, `board.d.ts` gen | `hal`, `boards` | `node:child_process`, `bun:ffi`, builder/flasher/core/cli/std |
-| `packages/builder` | Toolchain/SDK cache, HAL `.a` build, GCC compile & link | `boards` | `bun:ffi`, compiler/flasher/core/cli/std/hal |
-| `packages/flasher` | TS wrapper over Rust `native/flasher` (detect, flash, serial) | `boards` | compiler/builder/core/cli/std/hal |
-| `packages/core` | Headless orchestrator, config loader, typed event stream | `hal`, `boards`, `compiler`, `builder`, `flasher` | `bun:ffi`, cli/std/desktop/hal-sim |
-| `packages/cli` | Thin terminal UI only (zero business logic) | `core` | `node:child_process`, `bun:ffi`, all lower packages directly |
-| `packages/hal-sim` *(v1)* | Virtual Bun HAL for simulator | `hal`, `boards` | compiler/builder/flasher/core/cli/std/desktop |
-| `desktop/` *(v1)* | Electrobun 2 desktop UI | `core`, `hal-sim` | `node:child_process`, `bun:ffi`, compiler/builder/flasher/cli |
+| Package                   | Owns                                                                          | Allowed `@panio/*` Deps                           | Forbidden                                                     |
+| ------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------- |
+| `packages/hal`            | Pure HAL contracts, sized primitives, fixed containers                        | _(none)_                                          | `node:*`, `bun:*`, all other packages                         |
+| `packages/boards`         | Declarative board pinouts, capabilities, memory/SDK metadata                  | `hal`                                             | `node:*`, `bun:*`, compiler/builder/flasher/core/cli/std      |
+| `packages/std`            | Portable embedded TS stdlib (GFX, displays, sensors, inputs, LEDs)            | `hal`                                             | `node:*`, `bun:*`, boards/compiler/builder/flasher/core/cli   |
+| `packages/compiler`       | Static Panio TS validator, async→C11 lowering, RAM analyzer, `board.d.ts` gen | `hal`, `boards`                                   | `node:child_process`, `bun:ffi`, builder/flasher/core/cli/std |
+| `packages/builder`        | Toolchain/SDK cache, HAL `.a` build, GCC compile & link                       | `boards`                                          | `bun:ffi`, compiler/flasher/core/cli/std/hal                  |
+| `packages/flasher`        | TS wrapper over Rust `native/flasher` (detect, flash, serial)                 | `boards`                                          | compiler/builder/core/cli/std/hal                             |
+| `packages/core`           | Headless orchestrator, config loader, typed event stream                      | `hal`, `boards`, `compiler`, `builder`, `flasher` | `bun:ffi`, cli/std/desktop/hal-sim                            |
+| `packages/cli`            | Thin terminal UI only (zero business logic)                                   | `core`                                            | `node:child_process`, `bun:ffi`, all lower packages directly  |
+| `packages/hal-sim` _(v1)_ | Virtual Bun HAL for simulator                                                 | `hal`, `boards`                                   | compiler/builder/flasher/core/cli/std/desktop                 |
+| `desktop/` _(v1)_         | Electrobun 2 desktop UI                                                       | `core`, `hal-sim`                                 | `node:child_process`, `bun:ffi`, compiler/builder/flasher/cli |
 
 - **Native layers**: `runtime/` is pure C11 (`-std=c11 -Os`, zero C++, zero Arduino Core). `native/flasher/` is Rust. **Zero Python anywhere.**
 - **Public boundaries**: Cross-package imports must target `@panio/<pkg>` (or declared package exports). Never import `@panio/<pkg>/src/...` or traverse `../../<other-pkg>/...`.
