@@ -1,0 +1,162 @@
+# Panio Architecture
+
+Event-driven, zero-`loop()`, zero-GC TypeScript toolchain and runtime for 8-bit AVR and 32-bit ARM/RISC-V/Xtensa microcontrollers.
+
+## 1. Design Goals & Non-Goals
+
+**Goals**
+- **No `loop()` paradigm**: `async`/`await`, concurrent static tasks, timers, and hardware-IRQ events across every board.
+- **Unified across MCU tiers**: Same language, stdlib, and async model from ATmega328P (2 KB SRAM) to ESP32-S3 / Pico 2 W (512 KB SRAM).
+- **Zero GC, deterministic memory**: Stackless AOT state machines; static SRAM usage known at compile time.
+- **Zero Python**: Bun (TypeScript) host + Rust native flasher/serial + C11 device runtime.
+- **Native VS Code DX**: Standard TypeScript LSP provides typed pin autocomplete and compile-time pin capability checks without a custom IDE.
+- **Tiny HAL, TS-native stdlib**: Drivers (GFX, displays, sensors, inputs) are written once in Panio TS against `@panio/hal`.
+- **Headless core**: CLI wraps programmatic APIs so Electrobun 2 desktop UI and a Bun-based virtual simulator plug in later without architectural rework.
+
+**Non-Goals**
+- Running arbitrary dynamic JavaScript or untyped npm packages on MCUs.
+- Arduino Core / C++ library compatibility (e.g. Adafruit GFX, FastLED).
+- On-device bytecode VM / live REPL in v0.
+
+---
+
+## 2. System Overview
+
+```mermaid
+flowchart LR
+  User["User TS + panio.config.ts"] --> Compiler["@panio/compiler (Bun TS)"]
+  Std["@panio/std (TS)"] --> Compiler
+  Boards["@panio/boards (TS)"] --> Compiler
+  Compiler -->|"app.c + RAM report"| Builder["@panio/builder (Bun TS)"]
+  Cache["Prebuilt HAL .a + GCC Toolchains"] --> Builder
+  Builder -->|"ELF / BIN / UF2 / HEX"| Flasher["@panio/flasher (Rust)"]
+  Flasher -->|"USB / Serial / UF2 / UPDI"| MCU["MCU: panio-rt + hal-{avr,rp2,esp32} (C11)"]
+```
+
+### Monorepo Layout
+
+| Path | Language | Responsibility |
+|---|---|---|
+| `packages/core` | TypeScript (Bun) | Headless API (check, compile, build, flash, monitor, structured event/diagnostic stream). Shared by CLI and future Electrobun 2 app. |
+| `packages/cli` | TypeScript (Bun) | Thin CLI wrapper over `@panio/core`. |
+| `packages/compiler` | TypeScript (Bun) | TS AST loader, static-TS validator, async state-machine lowering, C11 emitter, static RAM/task analyzer. |
+| `packages/hal` | TypeScript | Typed `@panio/hal` interfaces + `.panio/board.d.ts` generator (compile-time pin capability checks; future simulator swap seam). |
+| `packages/std` | TypeScript | Portable stdlib built purely on `@panio/hal` (time, input, LEDs, GFX framebuffer, display/sensor drivers). |
+| `packages/boards` | TypeScript | Declarative specs for all target boards (MCU arch, pin map, capabilities, memory limits, SDK/flasher config). |
+| `runtime/rt` | C11 | Cooperative executor, timer queue, lock-free ISR event ring buffer, static sleep/wake loop (~300–500 LOC). |
+| `runtime/hal-avr` | C11 | Bare-register HAL over `avr-libc` (ATmega328P, ATmega32U4, ATmega4809). |
+| `runtime/hal-rp2` | C11 | HAL over Pico SDK + PIO/DMA (RP2040, RP2350). |
+| `runtime/hal-esp32` | C11 | HAL over ESP-IDF C components + DMA/RMT (ESP32-S3, C3, C6, C5). |
+| `native/flasher` | Rust | Port discovery, board reset/bootloader entry, flashing, and serial streaming (`bun:ffi` cdylib or bundled binary). |
+
+---
+
+## 3. Language Model ("Static Panio TS")
+
+Panio compiles a strict, statically analyzable TypeScript subset so standard TS tooling works in VS Code while codegen stays predictable and zero-GC.
+
+### Supported Constructs
+- **Sized primitives**: `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `f32`, `bool` (branded TS number types mapping 1:1 to C11 `uint8_t`..`float`; plain `number` literals coerce via contextual typing).
+- **Value types**: `interface` / `type` plain structs, discriminated unions (compiled to C11 tagged `struct { enum; union; }`), `Result<T, E>`.
+- **Fixed-capacity containers**: `Bytes<N>`, `FixedArray<T, N>`, `FixedString<N>`, string literals (stored in flash/PROGMEM on AVR).
+- **Concurrency**: `async function`, `await`, `spawn(...)`, `on(event, handler)`, `sleep(ms)`, `every(ms)`.
+- **Modules**: Static ES `import`/`export` across project files, `@panio/std`, and `@panio/hal`.
+
+### Disallowed (Hard Compile Errors with Source Spans)
+- `any`, dynamic property access/mutation, prototypes, `eval`, runtime reflection.
+- Unbounded heap allocation (`Array.push` growth, arbitrary closures escaping stack/task frame).
+- Exceptions (`try`/`catch`/`throw`) — use explicit `Result<T, E>`.
+- Recursion in `async` functions (prohibits static frame sizing).
+
+---
+
+## 4. Async Lowering & C11 Executor (`panio-rt`)
+
+Panio lowers `async` TypeScript into **explicit C11 `switch (state)` stackless state machines** (not C++20 `co_await`), ensuring identical, zero-heap compilation across `avr-gcc`, `arm-none-eabi-gcc`, `xtensa-esp32s3-elf-gcc`, and `riscv32-esp-elf-gcc`.
+
+### Lowering Shape
+Each `async function` compiles to:
+1. A flat frame `struct` containing `uint8_t state`, locals live across `await` points, and a `union` of awaited child frames.
+2. A poll function `panio_poll_t fn_poll(fn_frame_t *f, panio_ctx_t *ctx)` returning `PANIO_PENDING` or `PANIO_READY`.
+3. Top-level `spawn(...)` and `on(...)` registrations emit statically allocated frames in BSS.
+
+### Static Memory Budget
+Because all task frames and `Bytes<N>` / `FixedArray<T, N>` buffers are statically sized, `@panio/compiler` computes and reports exact static SRAM usage (tasks + stdlib buffers + HAL overhead) against the board's SRAM limit **before** invoking GCC.
+
+### Cooperative Executor Loop
+```
+boot -> hal_init() -> register static tasks -> loop forever:
+  1. Drain lock-free SPSC ISR ring buffer (GPIO edges, timer expiry, DMA/UART/I2C/SPI IRQs)
+  2. Mark waiting tasks runnable via bitmask
+  3. Poll runnable tasks until no task makes progress
+  4. Arm next hardware timer wakeup
+  5. Enter MCU sleep until next IRQ (AVR sleep_cpu / RP2 __WFI / ESP32 light-sleep or FreeRTOS notify)
+```
+
+### Hard Real-Time Boundary
+Timing-critical waveforms never execute in user TS:
+- Hardware timers, PWM, WS2812/NeoPixel bit-timing (RP2 PIO, ESP32 RMT, AVR cycle-accurate C/asm), and SPI/I2C DMA live inside `runtime/hal-*`.
+- User TS only initiates transfers and `await`s IRQ completion.
+
+---
+
+## 5. HAL Boundary (`@panio/hal` ↔ `panio_hal_*`)
+
+Every MCU family implements the same minimal async C11 surface:
+
+| Primitive | Async / IRQ Mechanism |
+|---|---|
+| `clock` | Monotonic `u32` ms/us tick + one-shot hardware alarm IRQ |
+| `gpio` | Digital in/out, pull-up/down, edge-triggered IRQ (`rise`/`fall`/`both`) |
+| `pwm` | Duty cycle & frequency via HW timer/PWM slices |
+| `adc` | Single-shot async sample (IRQ/DMA completion) |
+| `i2c` | Async master `write`, `read`, `writeRead` (IRQ/DMA) |
+| `spi` | Async master `transfer` / `write` (DMA on RP2/ESP32, IRQ on AVR) |
+| `uart` | Ring-buffered async TX/RX + structured `log()` sink |
+| `neopixel` *(opt primitive)* | Raw RGB/RGBW buffer transmit via PIO / RMT / AVR asm |
+| `wifi` / `ble` *(v1, capability-gated)* | Async socket / GATT primitives on wireless boards only |
+
+### Compile-Time Pin Safety
+`@panio/boards` defines each board's physical pins with capability intersections (e.g., `Pin<26, "gpio" | "adc" | "pwm">`). Running `panio init` or modifying `panio.config.ts` regenerates `.panio/board.d.ts`, so invalid pin assignments (e.g. reading ADC from a digital-only pin) surface immediately as TS errors in VS Code.
+
+---
+
+## 6. Build, Toolchain & Cache Architecture
+
+Zero reliance on Python, SCons, or PlatformIO Core.
+
+- **Cache root**: `~/.panio/cache/`
+  - `toolchains/`: Managed prebuilt GCC archives (`avr-gcc`, `arm-none-eabi-gcc`, `xtensa-esp32s3-elf-gcc`, `riscv32-esp-elf-gcc`).
+  - `sdks/`: Pinned `avr-libc`, `pico-sdk`, and prebuilt `esp-idf` static component archives.
+  - `hal/`: Content-hash cached static libraries (`libpanio_hal_<board>_<hash>.a`).
+- **Incremental build path**:
+  1. Parse & check user TS → emit single `build/app.c` + `build/panio_gen.h`.
+  2. Compile only `app.c` with target GCC (`-std=c11 -Os -ffunction-sections -fdata-sections`).
+  3. Link against cached `libpanio_hal_<board>_<hash>.a` (`--gc-sections`).
+  4. Convert ELF to target artifact (`.uf2` for RP2, `.bin` image for ESP32, `.hex` for AVR).
+  - Target incremental compile+link time: **< 1.5 s**.
+
+---
+
+## 7. Flashing & Serial (`native/flasher`, Rust)
+
+Single Rust library/binary handles all USB/Serial/bootloader protocols without Python (`esptool.py` is never used):
+
+| Family | Protocol / Crate | Auto-Reset / Bootloader Entry |
+|---|---|---|
+| **ESP32 (S3, C3, C6, C5)** | `espflash` crate | DTR/RTS or USB-Serial-JTAG reset |
+| **RP2040 / RP2350** | UF2 copy + PICOBOOT USB (`nusb`) | 1200-baud touch or PICOBOOT reset to BOOTSEL |
+| **Arduino Nano (328P)** | STK500v1 over UART | DTR pulse |
+| **Arduino Micro (32U4)** | AVR109 / Caterina | 1200-baud open/close touch + wait for bootloader port |
+| **Arduino Uno v2 (4809)** | UPDI / jtag2updi | Native mEDBG / UPDI handshake |
+
+Serial monitor shares the same Rust port layer to release/reacquire ports cleanly across `panio dev` flash cycles.
+
+---
+
+## 8. Future Extension Seams (Not Built in v0)
+
+Two strict boundaries are enforced from day 1 so later phases require zero core rewrites:
+
+1. **Electrobun 2 Desktop App**: Imports `@panio/core` directly. All compiler diagnostics, RAM/flash breakdowns, build progress, flash progress, and serial frames are typed structured events — never scraped from CLI stdout.
+2. **Virtual Hardware Simulator**: Because `@panio/std` and user apps depend only on `@panio/hal`, a future Bun runtime package (`@panio/hal-sim`) implements the same TS interfaces against virtual GPIO states, virtual I2C/SPI devices, and an Electrobun 2 display canvas, executing the exact same user TS in < 50 ms.
