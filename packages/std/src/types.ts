@@ -14,7 +14,7 @@ import type {
   i8,
   u16,
   u8,
-} from "@panio/hal";
+} from "@0xp/panio/hal";
 
 export interface HalDevice {
   readonly attachHal: (hal: Hal) => void;

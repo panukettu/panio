@@ -7,7 +7,7 @@ import {
   type MemoryReport,
   type SerialDataEvent,
   describeBoard,
-} from "@panio/core";
+} from "@0xp/panio";
 
 import { formatDoctorReport } from "./doctor-report.ts";
 import { displayPath, formatBytes, formatPercent, formatTable } from "./text.ts";

@@ -9,7 +9,7 @@ import type {
   MonitorOptions,
   PanioEvent,
   SearchPaths,
-} from "@panio/core";
+} from "@0xp/panio";
 
 /* ---- Runtime ---- */
 
@@ -93,7 +93,7 @@ export type CliRequest = VersionRequest | HelpRequest | CommandRequest;
 
 /* ---- Commands ---- */
 
-/** Accepted by every operation of `@panio/core`. */
+/** Accepted by every operation of `@0xp/panio`. */
 export interface CommandOptions extends FlashOptions, MonitorOptions {
   readonly install: boolean;
 }

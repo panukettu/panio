@@ -8,7 +8,7 @@ Enable authoring, typechecking, building, flashing, and monitoring event-driven 
 
 ## 2. Target Board Matrix
 
-All 11 boards are modeled in `@panio/boards` across 3 C11 HALs. Bring-up is split into two phases so the full pipeline is proven end-to-end before expanding variants.
+All 11 boards are modeled in `#boards` across 3 C11 HALs. Bring-up is split into two phases so the full pipeline is proven end-to-end before expanding variants.
 
 | Phase          | Board ID         | MCU / Arch            | SRAM   | Flash | HAL         | Flash Protocol      |
 | -------------- | ---------------- | --------------------- | ------ | ----- | ----------- | ------------------- |
@@ -35,7 +35,7 @@ _Wireless radios on `picow`, `pico2w`, and `esp32-*` are deferred to v1; in v0 t
 ```
 my-project/
 ├── panio.config.ts        # or panio.config.json
-├── tsconfig.json          # extends @panio/core/tsconfig.base.json
+├── tsconfig.json          # extends @0xp/panio/tsconfig.base.json
 ├── .panio/
 │   └── board.d.ts         # auto-generated from active board in panio.config
 └── src/
@@ -45,7 +45,7 @@ my-project/
 ### Configuration (`panio.config.ts` or `panio.config.json`)
 
 ```ts
-import { defineConfig } from "@panio/core";
+import { defineConfig } from "@0xp/panio";
 
 export default defineConfig({
   board: "pico",
@@ -59,11 +59,11 @@ export default defineConfig({
 ### Example User App (`src/main.ts` — Declarative `Program`, No `loop()`)
 
 ```ts
-import { board } from "@panio/board";
-import { Program, log, ms, sleep } from "@panio/std/core";
-import { SSD1306 } from "@panio/std/drivers/ssd1306";
-import { Button } from "@panio/std/input";
-import { Led } from "@panio/std/led";
+import { board } from "@0xp/panio/board";
+import { Program, log, ms, sleep } from "@0xp/panio/std/core";
+import { SSD1306 } from "@0xp/panio/std/drivers/ssd1306";
+import { Button } from "@0xp/panio/std/input";
+import { Led } from "@0xp/panio/std/led";
 
 const program = new Program(board, {
   state: {
@@ -132,7 +132,7 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 
 - Every command except `boards` takes `--dir <path>` (default: working directory).
 - Global flags, before or after the command: `--json`, `-h` / `--help`, `-v` / `--version`.
-- `--json` prints one JSON object per line on stdout: the `PanioEvent`s of `@panio/core`, or one `BoardManifest` per board for `boards`. Failures are `{ "type": "error", "code", "message" }`; wrong usage has code `INVALID_ARGS`. Compile failures are reported by the `diagnostics` event alone, without an `error` record. `--help` and `--version` print `{ "type": "help", "text" }` and `{ "type": "version", "version" }`.
+- `--json` prints one JSON object per line on stdout: the `PanioEvent`s of `@0xp/panio`, or one `BoardManifest` per board for `boards`. Failures are `{ "type": "error", "code", "message" }`; wrong usage has code `INVALID_ARGS`. Compile failures are reported by the `diagnostics` event alone, without an `error` record. `--help` and `--version` print `{ "type": "help", "text" }` and `{ "type": "version", "version" }`.
 - Exit codes: `0` success, `1` failure, `2` wrong usage. Ctrl-C ends `monitor` and `dev` with `0` and interrupts every other command.
 
 ---
@@ -145,7 +145,7 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 - Declarative `new Program(board, { state, devices })` lowering: flat `panio_state_t` + 1-bit dirty flags for `program.watch(...)`, static device table, compile-time pin collision & cross-core peripheral ownership checks.
 - Sized primitives (`u8`..`i32`, `f32`, `bool`), zero-cost duration helpers (`us`, `ms`, `sec`, `hz`), structs, `Result<T, E>`, `Channel<T, N>`, flash-resident string literals.
 - Discriminated unions, `Bytes<N>`, `FixedArray<T, N>`, `FixedString<N>` — _not lowered yet: `UNSUPPORTED` / `DYNAMIC_ALLOC` diagnostics (see `specs/architecture.md` §3)_.
-- Static module bundling across `src/`; `@panio/std` and `@panio/hal` APIs lower as intrinsics.
+- Static module bundling across `src/`; `@0xp/panio/std` and `@0xp/panio/hal` APIs lower as intrinsics.
 - `async function` / `await` lowering to flat C11 `switch (state)` frames.
 - `program.spawn(...)`, `program.spawn1(...)` (dual-core boards with automatic `_Atomic` state promotion), `program.on(event, ...)`, `program.watch(key, ...)`, `program.every(duration, ...)`, `sleep(duration)`.
 - Compile-time static SRAM budget check against target board limit.
@@ -172,9 +172,9 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 - `uart`: async `write`/`read` + `log(...)`
 - `neopixel`: raw RGB/RGBW buffer write (PIO on RP2, RMT on ESP32, cycle-timed C/asm on AVR)
 
-### Portable Stdlib (`@panio/std`, Pure Panio TS)
+### Portable Stdlib (`@0xp/panio/std`, Pure Panio TS)
 
-- `core`: `Program`, `Channel<T, N>`, `us`, `ms`, `sec`, `hz`, `sleep`, `timeout`, `log`, `Result` (`ok`, `err`, `isOk`, `isErr`). `timeout` is _not lowered by `@panio/compiler` yet (see `specs/architecture.md` §3)_.
+- `core`: `Program`, `Channel<T, N>`, `us`, `ms`, `sec`, `hz`, `sleep`, `timeout`, `log`, `Result` (`ok`, `err`, `isOk`, `isErr`). `timeout` is _not lowered by `#compiler` yet (see `specs/architecture.md` §3)_.
 - `input`: `Button` (debounced `press`, `release`, `change`, `longPress`)
 - `led`: `Led` (on/off/toggle/PWM brightness), `NeoPixel<N>` (RGB/HSV helpers)
 - `gfx`: `Canvas<W, H, Format>` (`mono1`, `rgb565`) — `clear`, `pixel`, `line`, `rect`, `fillRect`, `circle`, `text`, `blit`, built-in 5×7 bitmap font
@@ -187,7 +187,7 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 
 ## 7. Explicitly Out of Scope for v0 (Planned for v1+)
 
-- Electrobun 2 desktop IDE / pinout inspector / visual profiler. The virtual hardware simulator (`@panio/hal-sim`) and its browser workbench are already implemented: `bun run sim`, `dist/panio-sim`.
+- Electrobun 2 desktop IDE / pinout inspector / visual profiler. The virtual hardware simulator (`@0xp/panio/hal-sim`) and its browser workbench are already implemented: `bun run sim`, `dist/panio-sim`.
 - Wireless networking (`wifi`, `ble`, `zigbee`, `thread`, OTA flashing).
 - Custom VS Code extension / TS Language Service plugin.
 - SWD/JTAG step debugging (`probe-rs`).

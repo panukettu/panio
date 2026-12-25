@@ -27,10 +27,10 @@ Greenfield specs and guardrails are committed and synced on `main`:
    - `flasher` → `boards`
    - `core` → `hal`, `boards`, `compiler`, `builder`, `flasher` (no `bun:ffi`)
    - `cli` → `core` ONLY (no `node:child_process`, no `bun:ffi`)
-   - Never bypass `@panio/<pkg>` public entries with `/src`, `/dist`, or relative `../../` imports.
+   - Never bypass `@0xp/panio/<pkg>` public entries with `/src`, `/dist`, or relative `../../` imports.
 5. **Keep v1 seams intact** (do not build Electrobun 2, simulator, or Wi-Fi/BLE in v0):
-   - All CLI/build/flash/monitor operations emit structured typed events from `@panio/core`.
-   - `@panio/std` depends strictly on `@panio/hal`.
+   - All CLI/build/flash/monitor operations emit structured typed events from `@0xp/panio`.
+   - `@0xp/panio/std` depends strictly on `@0xp/panio/hal`.
 6. **Before any handoff/merge**: `bun run lint`, `bun run fmt`, drift-check `specs/architecture.md` & `specs/spec-v0.md`, targeted `bun test <file>...`.
 
 ---
@@ -63,7 +63,7 @@ Execute in staged waves so contracts freeze before fan-out:
   - Rust workspace crate implementing `detect`, `flash`, `monitor`, `reset` for P1 protocols: UF2/PICOBOOT (`pico`), `espflash` (`esp32-c3`), STK500v1 (`arduino-nano`), plus clean serial reconnect.
   - Expose via `packages/flasher` (`bun:ffi` cdylib or bundled Rust binary with JSON-line protocol — pick simplest reliable cross-platform path and document in `specs/architecture.md`).
 - **Worker 2D (`packages/std`)**:
-  - Pure Panio TS stdlib on `@panio/hal`: `Program`, `Button` (debounced `press`/`release`/`change`/`longPress`), `Led`, `NeoPixel<N>`, `Canvas<W, H, Format>` (`mono1`, `rgb565`, 5×7 font), `SSD1306`, `ST7789`, `BME280`.
+  - Pure Panio TS stdlib on `@0xp/panio/hal`: `Program`, `Button` (debounced `press`/`release`/`change`/`longPress`), `Led`, `NeoPixel<N>`, `Canvas<W, H, Format>` (`mono1`, `rgb565`, 5×7 font), `SSD1306`, `ST7789`, `BME280`.
 
 ### Wave 3 — Core, CLI & P1 End-to-End Integration *(1–2 workers after Wave 2)*
 - Build `packages/core` (`panio.config.ts`/`.json` loader, orchestrator wiring `compiler` + `builder` + `flasher`, typed event stream) and thin `packages/cli` (`init`, `boards`, `check`, `build`, `flash`, `monitor`, `dev`, `doctor`).

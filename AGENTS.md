@@ -10,9 +10,9 @@
 
 # Architecture & Package Boundaries
 
-Strict unidirectional dependency graph enforced by `oxlint.config.mts`. Never weaken `no-restricted-imports` or bypass package entries with relative paths or `@panio/<pkg>/src/...` deep imports.
+Strict unidirectional dependency graph enforced by `oxlint.config.mts`. Never weaken `no-restricted-imports` or bypass package entries with relative paths or `@0xp/panio/<pkg>/src/...` deep imports.
 
-| Package                   | Owns                                                                          | Allowed `@panio/*` Deps                           | Forbidden                                                     |
+| Package                   | Owns                                                                          | Allowed Package Deps                              | Forbidden                                                     |
 | ------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------- |
 | `packages/hal`            | Pure HAL contracts, sized primitives, fixed containers                        | _(none)_                                          | `node:*`, `bun:*`, all other packages                         |
 | `packages/boards`         | Declarative board pinouts, capabilities, memory/SDK metadata                  | `hal`                                             | `node:*`, `bun:*`, compiler/builder/flasher/core/cli/std      |
@@ -26,7 +26,7 @@ Strict unidirectional dependency graph enforced by `oxlint.config.mts`. Never we
 | `desktop/` _(v1)_         | Electrobun 2 desktop UI                                                       | `core`, `hal-sim`                                 | `node:child_process`, `bun:ffi`, compiler/builder/flasher/cli |
 
 - **Native layers**: `runtime/` is pure C11 (`-std=c11 -Os`, zero C++, zero Arduino Core). `native/flasher/` is Rust. **Zero Python anywhere.**
-- **Public boundaries**: Cross-package imports must target `@panio/<pkg>` (or declared package exports). Never import `@panio/<pkg>/src/...` or traverse `../../<other-pkg>/...`.
+- **Public boundaries**: Everything is one npm package, `@0xp/panio`; the root `package.json` is the only manifest. Cross-package imports must target its `exports` (`@0xp/panio` = `packages/core`, `@0xp/panio/hal`, `@0xp/panio/std`, `@0xp/panio/hal-sim`) or its internal `imports` (`#boards`, `#builder`, `#cli`, `#compiler`, `#flasher`). Never import `@0xp/panio/<pkg>/src/...` or traverse `../../<other-pkg>/...`.
 
 # Code Style, Rules and Tests
 

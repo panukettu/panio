@@ -8,8 +8,8 @@ import {
   MissingPackageError,
   buildFirmware,
   defaultSearch,
-} from "@panio/builder";
-import { type CompileOutput, type Diagnostic, compileProject } from "@panio/compiler";
+} from "#builder";
+import { type CompileOutput, type Diagnostic, compileProject } from "#compiler";
 
 import { discardEvent, emitFailure } from "./events.ts";
 import {

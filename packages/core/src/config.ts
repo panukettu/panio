@@ -1,7 +1,7 @@
 import { stat } from "node:fs/promises";
 import path from "node:path";
 
-import { BOARD_IDS, type BoardId, isBoardId } from "@panio/boards";
+import { BOARD_IDS, type BoardId, isBoardId } from "#boards";
 
 import type { ResolvedPanioConfig } from "./define-config.ts";
 import type { ConfigErrorCode } from "./types.ts";

@@ -1,6 +1,6 @@
 import path from "node:path";
 
-import { type BoardId, getBoard } from "@panio/boards";
+import { type BoardId, getBoard } from "#boards";
 
 import { requirePackage } from "./cache.ts";
 import { parseElf32 } from "./elf.ts";

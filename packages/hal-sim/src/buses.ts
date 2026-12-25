@@ -1,4 +1,3 @@
-import type { BoardManifest } from "@panio/boards";
 import {
   type BusKind,
   type I2cError,
@@ -10,7 +9,9 @@ import {
   type u32,
   err,
   ok,
-} from "@panio/hal";
+} from "@0xp/panio/hal";
+
+import type { BoardManifest } from "#boards";
 
 import { AttachedDevices } from "./attached-devices.ts";
 import type { PinBank } from "./pins.ts";

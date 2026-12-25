@@ -1,4 +1,4 @@
-import type { BoardSpec, BusKind, BusSignal, HalFamily, PinCapability } from "@panio/hal";
+import type { BoardSpec, BusKind, BusSignal, HalFamily, PinCapability } from "@0xp/panio/hal";
 
 export type SdkId = "avr-libc" | "pico-sdk" | "esp-idf";
 export type BoardPhase = 1 | 2;

@@ -79,7 +79,7 @@ function providePackages(packagesDir: string): void {
   Bun.plugin({
     name: "panio-packages",
     setup: (build) => {
-      build.onResolve({ filter: /^@panio\/(?!board$|core$)/ }, ({ path, resolveDir }) => ({
+      build.onResolve({ filter: /^@0xp\/panio\/(?!board$)/ }, ({ path, resolveDir }) => ({
         path: resolvePackage(path, resolveDir, packagesDir),
       }));
     },
@@ -114,7 +114,7 @@ async function planLaunch(request: StartRequest): Promise<LaunchPlan> {
 }
 
 async function simulate(request: StartRequest): Promise<Simulated> {
-  provideModule("@panio/core", { defineConfig: (config: unknown) => config });
+  provideModule("@0xp/panio", { defineConfig: (config: unknown) => config });
   providePackages(await resolvePackagesDir());
   const { boardId, entry } = await planLaunch(request);
   const autoDevices = new AutoDevices();
@@ -125,7 +125,7 @@ async function simulate(request: StartRequest): Promise<Simulated> {
     request.autoDevices ? { clock, onUnmatchedI2c, onUnmatchedSpi } : { clock },
   );
   sim.subscribe((event) => post(toJsonEvent(event)));
-  provideModule("@panio/board", { board: { ...board, pins: requirePins(board) } });
+  provideModule("@0xp/panio/board", { board: { ...board, pins: requirePins(board) } });
   return { sim, autoDevices, entry };
 }
 

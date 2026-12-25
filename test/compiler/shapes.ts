@@ -1,4 +1,4 @@
-import type { i32 } from "@panio/hal";
+import type { i32 } from "@0xp/panio/hal";
 
 export interface Point {
   x: i32;

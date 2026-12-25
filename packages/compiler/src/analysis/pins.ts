@@ -1,4 +1,4 @@
-import type { PinDefinition } from "@panio/hal";
+import type { PinDefinition } from "@0xp/panio/hal";
 
 import type { Analysis, BusRef, Device, I2cSettings, PinClaim, PinRole } from "../types.ts";
 

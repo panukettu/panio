@@ -15,5 +15,5 @@ export type {
   McuArch,
   ToolchainId,
   UsbVidPid,
-} from "@panio/hal";
+} from "@0xp/panio/hal";
 export type { BoardFilter, BoardManifest, BoardPhase, SdkId } from "./types.ts";

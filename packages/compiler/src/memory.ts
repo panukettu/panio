@@ -1,4 +1,4 @@
-import type { BoardManifest } from "@panio/boards";
+import type { BoardManifest } from "#boards";
 
 import { abiOf, layoutOf } from "./ctypes.ts";
 import type { MemoryBreakdownItem, MemoryCategory, MemoryReport, StaticObject } from "./types.ts";

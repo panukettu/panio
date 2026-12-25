@@ -20,7 +20,7 @@ import {
   createPin,
   err,
   ok,
-} from "@panio/hal";
+} from "@0xp/panio/hal";
 
 interface Alarm {
   readonly atUs: number;

@@ -1,4 +1,4 @@
-import type { SdkId, ToolchainId } from "@panio/boards";
+import type { SdkId, ToolchainId } from "#boards";
 
 import type { Download, PackageSpec, ToolchainSpec } from "./types.ts";
 
