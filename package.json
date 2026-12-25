@@ -1,8 +1,8 @@
 {
   "name": "panio",
   "version": "0.1.0",
-  "private": true,
   "description": "Write microcontroller firmware in TypeScript, compiled to C11",
+  "license": "MIT",
   "bin": {
     "panio": "./packages/cli/src/index.ts",
     "panio-sim": "./packages/hal-sim/src/cli.ts"
