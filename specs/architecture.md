@@ -35,19 +35,23 @@ flowchart LR
 
 ### Monorepo Layout
 
-| Path | Language | Responsibility |
-|---|---|---|
-| `packages/core` | TypeScript (Bun) | Headless API (check, compile, build, flash, monitor, structured event/diagnostic stream). Shared by CLI and future Electrobun 2 app. |
-| `packages/cli` | TypeScript (Bun) | Thin CLI wrapper over `@panio/core`. |
-| `packages/compiler` | TypeScript (Bun) | TS AST loader, static-TS validator, async state-machine lowering, C11 emitter, static RAM/task analyzer. |
-| `packages/hal` | TypeScript | Typed `@panio/hal` interfaces + `.panio/board.d.ts` generator (compile-time pin capability checks; future simulator swap seam). |
-| `packages/std` | TypeScript | Portable stdlib built purely on `@panio/hal` (time, input, LEDs, GFX framebuffer, display/sensor drivers). |
-| `packages/boards` | TypeScript | Declarative specs for all target boards (MCU arch, pin map, capabilities, memory limits, SDK/flasher config). |
-| `runtime/rt` | C11 | Cooperative executor, timer queue, lock-free ISR event ring buffer, static sleep/wake loop (~300–500 LOC). |
-| `runtime/hal-avr` | C11 | Bare-register HAL over `avr-libc` (ATmega328P, ATmega32U4, ATmega4809). |
-| `runtime/hal-rp2` | C11 | HAL over Pico SDK + PIO/DMA (RP2040, RP2350). |
-| `runtime/hal-esp32` | C11 | HAL over ESP-IDF C components + DMA/RMT (ESP32-S3, C3, C6, C5). |
-| `native/flasher` | Rust | Port discovery, board reset/bootloader entry, flashing, and serial streaming (`bun:ffi` cdylib or bundled binary). |
+| Path | Language | Allowed `@panio/*` Deps | Responsibility |
+|---|---|---|---|
+| `packages/hal` | TypeScript | *(none)* | Typed `@panio/hal` contracts, sized primitives, fixed containers (pure leaf; simulator swap seam). |
+| `packages/boards` | TypeScript | `hal` | Declarative specs for all target boards (MCU arch, pin map, capabilities, memory limits, SDK/flasher config). |
+| `packages/std` | TypeScript | `hal` | Portable embedded stdlib built purely on `@panio/hal` (time, input, LEDs, GFX framebuffer, display/sensor drivers). |
+| `packages/compiler` | TypeScript (Bun) | `hal`, `boards` | TS AST loader, static-TS validator, async state-machine lowering, C11 emitter, static RAM/task analyzer, `.panio/board.d.ts` gen. |
+| `packages/builder` | TypeScript (Bun) | `boards` | Managed toolchain/SDK cache, HAL `.a` compilation, incremental GCC compile & link. |
+| `packages/flasher` | TypeScript (Bun) | `boards` | Thin TS FFI/IPC wrapper over Rust `native/flasher` (port detection, flashing, serial stream). |
+| `packages/core` | TypeScript (Bun) | `hal`, `boards`, `compiler`, `builder`, `flasher` | Headless orchestrator & public API (config loader, typed event/diagnostic stream). Shared by CLI and future Electrobun 2 app. |
+| `packages/cli` | TypeScript (Bun) | `core` | Thin CLI wrapper over `@panio/core` (zero business logic). |
+| `runtime/rt` | C11 | — | Cooperative executor, timer queue, lock-free ISR event ring buffer, static sleep/wake loop (~300–500 LOC). |
+| `runtime/hal-avr` | C11 | — | Bare-register HAL over `avr-libc` (ATmega328P, ATmega32U4, ATmega4809). |
+| `runtime/hal-rp2` | C11 | — | HAL over Pico SDK + PIO/DMA (RP2040, RP2350). |
+| `runtime/hal-esp32` | C11 | — | HAL over ESP-IDF C components + DMA/RMT (ESP32-S3, C3, C6, C5). |
+| `native/flasher` | Rust | — | Port discovery, board reset/bootloader entry, flashing, and serial streaming (`bun:ffi` cdylib or bundled binary). |
+
+Package boundaries are enforced mechanically via `no-restricted-imports` overrides in `oxlint.config.mts` (blocking forbidden package deps, deep `/src` or `/dist` imports, relative cross-package escapes, and `node:*`/`bun:*` in pure packages).
 
 ---
 
