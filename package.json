@@ -37,6 +37,8 @@
     "./std/input": "./packages/std/src/input.ts",
     "./std/led": "./packages/std/src/led.ts",
     "./std/gfx": "./packages/std/src/gfx.ts",
+    "./std/wifi": "./packages/std/src/wifi.ts",
+    "./std/ble": "./packages/std/src/ble.ts",
     "./std/drivers/ssd1306": "./packages/std/src/drivers/ssd1306.ts",
     "./std/drivers/st7789": "./packages/std/src/drivers/st7789.ts",
     "./std/drivers/bme280": "./packages/std/src/drivers/bme280.ts",

@@ -1,4 +1,10 @@
 import {
+  type BleConfig,
+  type BleError,
+  type BleHal,
+  type BleRef,
+  type BleValue,
+  type BleWriteEvent,
   type BoardHandle,
   type Duration,
   type EventEmitter,
@@ -6,6 +12,8 @@ import {
   type GpioMode,
   type GpioPull,
   type Hal,
+  type HttpRequest,
+  type HttpResponse,
   type I2cBusRef,
   type I2cConfig,
   type I2cError,
@@ -15,9 +23,15 @@ import {
   type SpiBusRef,
   type SpiConfig,
   type SpiError,
+  type WifiConnection,
+  type WifiError,
+  type WifiHal,
+  type WifiRef,
   type bool,
+  createBleRef,
   createEventSource,
   createPin,
+  createWifiRef,
   err,
   ok,
 } from "@0xp/panio/hal";
@@ -50,6 +64,16 @@ interface NeoPixelWrite {
   readonly order: NeoPixelOrder;
 }
 
+interface WifiJoin {
+  readonly ssid: string;
+  readonly password: string;
+}
+
+interface BleNotification {
+  readonly id: number;
+  readonly value: BleValue;
+}
+
 type GpioPin = Pin<number, "gpio">;
 
 const U32_RANGE = 2 ** 32;
@@ -58,6 +82,109 @@ async function settle(): Promise<void> {
   await new Promise<void>((resolve) => {
     setImmediate(resolve);
   });
+}
+
+class MockWifi {
+  readonly joins: WifiJoin[] = [];
+  readonly requests: HttpRequest[] = [];
+  fault: WifiError | undefined;
+  reply: HttpResponse = { status: 200, body: "ok", length: 2 };
+  readonly hal: WifiHal;
+  readonly #connected = createEventSource("mock.wifi.connected");
+  readonly #disconnected = createEventSource("mock.wifi.disconnected");
+  #online = false;
+
+  constructor() {
+    this.hal = {
+      connect: async (ssid, password) => this.#connect({ ssid, password }),
+      disconnect: async () => this.setLink(false),
+      isConnected: () => this.#online,
+      rssi: () => (this.#online ? -50 : 0),
+      ip: () => (this.#online ? "192.168.4.2" : "0.0.0.0"),
+      http: async (request) => this.#http(request),
+      connected: this.#connected.source,
+      disconnected: this.#disconnected.source,
+    };
+  }
+
+  async setLink(online: bool): Promise<void> {
+    if (this.#online !== online) {
+      this.#online = online;
+      await (online ? this.#connected : this.#disconnected).emit();
+    }
+  }
+
+  async #connect(join: WifiJoin): Promise<Result<WifiConnection, WifiError>> {
+    this.joins.push(join);
+    if (this.fault !== undefined) {
+      return err(this.fault);
+    }
+    await this.setLink(true);
+    return ok({ ip: this.hal.ip(), rssi: this.hal.rssi() });
+  }
+
+  #http(request: HttpRequest): Result<HttpResponse, WifiError> {
+    this.requests.push(request);
+    if (this.fault !== undefined) {
+      return err(this.fault);
+    }
+    return this.reply.length > request.maxResponseBytes ? err("buffer_overflow") : ok(this.reply);
+  }
+}
+
+class MockBle {
+  readonly configs: BleConfig[] = [];
+  readonly notifications: BleNotification[] = [];
+  advertising = false;
+  fault: BleError | undefined;
+  readonly hal: BleHal;
+  readonly #values = new Map<number, BleValue>();
+  readonly #connected = createEventSource("mock.ble.connected");
+  readonly #disconnected = createEventSource("mock.ble.disconnected");
+  readonly #charWrite = createEventSource<BleWriteEvent>("mock.ble.charWrite");
+  #linked = false;
+
+  constructor() {
+    this.hal = {
+      configure: (config) => {
+        this.configs.push(config);
+      },
+      startAdvertising: async () => this.#startAdvertising(),
+      stopAdvertising: () => {
+        this.advertising = false;
+      },
+      isConnected: () => this.#linked,
+      setCharValue: (id, value, notify) => {
+        this.#values.set(id, value);
+        if (notify && this.#linked) {
+          this.notifications.push({ id, value });
+        }
+      },
+      getCharValue: (id) => this.#values.get(id) ?? 0,
+      connected: this.#connected.source,
+      disconnected: this.#disconnected.source,
+      charWrite: this.#charWrite.source,
+    };
+  }
+
+  async setLink(linked: bool): Promise<void> {
+    this.#linked = linked;
+    await (linked ? this.#connected : this.#disconnected).emit();
+  }
+
+  /** The central writes a characteristic. */
+  async write(id: number, value: BleValue): Promise<void> {
+    this.#values.set(id, value);
+    await this.#charWrite.emit({ id, value });
+  }
+
+  #startAdvertising(): Result<void, BleError> {
+    if (this.fault !== undefined) {
+      return err(this.fault);
+    }
+    this.advertising = true;
+    return ok(undefined);
+  }
 }
 
 export class MockHal {
@@ -72,6 +199,8 @@ export class MockHal {
   readonly spiConfigs: SpiConfig[] = [];
   readonly spiWrites: SpiWrite[] = [];
   readonly neopixelWrites: NeoPixelWrite[] = [];
+  readonly wifi = new MockWifi();
+  readonly ble = new MockBle();
   i2cFault: I2cError | undefined;
   spiFault: SpiError | undefined;
   readonly hal: Hal;
@@ -136,6 +265,8 @@ export class MockHal {
           this.neopixelWrites.push({ pinId: pin.id, pixels: [...pixels], order });
         },
       },
+      wifi: this.wifi.hal,
+      ble: this.ble.hal,
     };
   }
 
@@ -241,9 +372,20 @@ const pins = {
 interface MockBoard<Cores extends 1 | 2> extends BoardHandle<Cores> {
   readonly i2c0: I2cBusRef<0>;
   readonly spi0: SpiBusRef<0>;
+  readonly wifi: WifiRef;
+  readonly ble: BleRef;
   readonly pins: typeof pins;
 }
 
 export function createBoard<Cores extends 1 | 2>(hal: Hal, cores: Cores): MockBoard<Cores> {
-  return { id: "pico", cores, hal, i2c0, spi0, pins };
+  return {
+    id: "pico",
+    cores,
+    hal,
+    i2c0,
+    spi0,
+    wifi: createWifiRef(),
+    ble: createBleRef(),
+    pins,
+  };
 }

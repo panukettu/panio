@@ -188,7 +188,7 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 ## 7. Explicitly Out of Scope for v0 (Planned for v1+)
 
 - Electrobun 2 desktop IDE / pinout inspector / visual profiler. The virtual hardware simulator (`@0xp/panio/hal-sim`) and its browser workbench are already implemented: `bun run sim`, `dist/panio-sim`.
-- Wireless networking (`wifi`, `ble`, `zigbee`, `thread`, OTA flashing).
+- Wireless networking (`wifi`, `ble`, `zigbee`, `thread`, OTA flashing). Only the `wifi` / `ble` contracts and `@0xp/panio/std/{wifi,ble}` exist (see `specs/architecture.md` §5).
 - Custom VS Code extension / TS Language Service plugin.
 - SWD/JTAG step debugging (`probe-rs`).
 

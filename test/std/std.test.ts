@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import type { Hal, Pin } from "@0xp/panio/hal";
+import { Ble } from "@0xp/panio/std/ble";
 import { Program, type Result, err, hz, log, ms, ok, sleep, timeout } from "@0xp/panio/std/core";
 import { BME280 } from "@0xp/panio/std/drivers/bme280";
 import { SSD1306 } from "@0xp/panio/std/drivers/ssd1306";
@@ -8,6 +9,7 @@ import { ST7789 } from "@0xp/panio/std/drivers/st7789";
 import { Canvas, type PixelFormat, rgb565 } from "@0xp/panio/std/gfx";
 import { Button, type ButtonOptions } from "@0xp/panio/std/input";
 import { Led, NeoPixel } from "@0xp/panio/std/led";
+import { Wifi, type WifiOptions } from "@0xp/panio/std/wifi";
 
 import { MockHal, createBoard } from "./mock-hal.ts";
 
@@ -714,6 +716,223 @@ describe("BME280", () => {
     expect(await sensor.init()).toEqual(err("nack"));
     program.stop();
   });
+});
+
+/** The same board without radios, like every wired board. */
+function wiredHal({ wifi: _wifi, ble: _ble, ...wired }: Hal): Hal {
+  return wired;
+}
+
+describe("Wifi", () => {
+  function attach(options?: WifiOptions) {
+    const { mock, board } = boot();
+    const program = new Program(board, { devices: { wifi: new Wifi(board.wifi, options) } });
+    const { wifi } = program.devices;
+    const events: string[] = [];
+    program.on(wifi.connected, () => void events.push("connected"));
+    program.on(wifi.disconnected, () => void events.push("disconnected"));
+    return { mock, program, wifi, events };
+  }
+
+  test("joins, reports the link, and leaves", async () => {
+    const { mock, program, wifi, events } = attach();
+    expect([wifi.isConnected(), wifi.rssi(), wifi.ip()]).toEqual([false, 0, "0.0.0.0"]);
+
+    expect(await wifi.connect("home", "secret")).toEqual(ok({ ip: "192.168.4.2", rssi: -50 }));
+    expect([wifi.isConnected(), wifi.rssi(), wifi.ip()]).toEqual([true, -50, "192.168.4.2"]);
+    await wifi.disconnect();
+    expect(wifi.isConnected()).toBe(false);
+    await wifi.connect("open");
+    await mock.wifi.setLink(false);
+
+    expect(mock.wifi.joins).toEqual([
+      { ssid: "home", password: "secret" },
+      { ssid: "open", password: "" },
+    ]);
+    expect(events).toEqual(["connected", "disconnected", "connected", "disconnected"]);
+    program.stop();
+    await mock.wifi.setLink(true);
+    expect(events).toHaveLength(4);
+  });
+
+  test("sends GET and POST requests", async () => {
+    const { mock, program, wifi } = attach({ rxBufferSize: 64 });
+    mock.wifi.reply = { status: 404, body: "gone", length: 4 };
+    expect(await wifi.httpGet("http://api.local/a")).toEqual(ok(mock.wifi.reply));
+    await wifi.httpPost("http://api.local/b", "21.5");
+    await wifi.httpPost("http://api.local/b", "{}", "application/json");
+    const post = { method: "POST", url: "http://api.local/b", maxResponseBytes: 64 } as const;
+    expect(mock.wifi.requests).toEqual([
+      { method: "GET", url: "http://api.local/a", maxResponseBytes: 64 },
+      { ...post, body: "21.5", contentType: "text/plain" },
+      { ...post, body: "{}", contentType: "application/json" },
+    ]);
+    program.stop();
+  });
+
+  test("rejects texts that exceed the static buffers", async () => {
+    const { mock, program, wifi } = attach({ urlBufferSize: 10, txBufferSize: 3, rxBufferSize: 2 });
+    const overflow = err("buffer_overflow" as const);
+    expect(await wifi.httpGet("http://a/bc")).toEqual(overflow);
+    expect(await wifi.httpPost("http://a/b", "é€")).toEqual(overflow);
+    expect(mock.wifi.requests).toEqual([]);
+    expect(await wifi.httpPost("http://a/b", "abc")).toEqual(ok(mock.wifi.reply));
+    mock.wifi.reply = { status: 200, body: "abc", length: 3 };
+    expect(await wifi.httpGet("http://a/b")).toEqual(overflow);
+    program.stop();
+  });
+
+  test("returns radio errors, also without a radio", async () => {
+    const { mock, program, wifi, events } = attach();
+    mock.wifi.fault = "auth_failed";
+    expect(await wifi.connect("home", "wrong")).toEqual(err("auth_failed"));
+    mock.wifi.fault = "dns_failed";
+    expect(await wifi.httpGet("http://nowhere")).toEqual(err("dns_failed"));
+    expect(events).toEqual([]);
+    program.stop();
+
+    wifi.attachHal(wiredHal(mock.hal));
+    expect(await wifi.connect("home")).toEqual(err("io_error"));
+    expect(await wifi.httpGet("http://a")).toEqual(err("io_error"));
+    await wifi.disconnect();
+    expect([wifi.isConnected(), wifi.rssi(), wifi.ip()]).toEqual([false, 0, "0.0.0.0"]);
+  });
+});
+
+describe("Ble", () => {
+  function attach() {
+    const { mock, board } = boot();
+    const ble = new Ble(board.ble, {
+      name: "panio",
+      service: "181a",
+      characteristics: {
+        led: { uuid: "ff01", type: "bool", write: true },
+        uptime: { uuid: "ff02", type: "u32" },
+        offset: { uuid: "ff03", type: "i32", write: true, read: false },
+        temp: { uuid: "2a6e", type: "f32", notify: true },
+        label: { uuid: "ff04", type: "text", service: "180a", write: true, maxLength: 32 },
+        note: { uuid: "ff05", type: "text" },
+      },
+    });
+    const program = new Program(board, { devices: { ble } });
+    return { mock, program, ble: program.devices.ble };
+  }
+
+  test("declares its characteristics to the radio", () => {
+    const { mock, program } = attach();
+    const base = { serviceUuid: "181a", read: true, write: false, notify: false };
+    expect(mock.ble.configs).toEqual([
+      {
+        name: "panio",
+        characteristics: [
+          { ...base, id: 0, uuid: "ff01", type: "bool", maxLength: 1, write: true },
+          { ...base, id: 1, uuid: "ff02", type: "u32", maxLength: 4 },
+          { ...base, id: 2, uuid: "ff03", type: "i32", maxLength: 4, write: true, read: false },
+          { ...base, id: 3, uuid: "2a6e", type: "f32", maxLength: 4, notify: true },
+          {
+            ...base,
+            id: 4,
+            uuid: "ff04",
+            type: "text",
+            maxLength: 32,
+            write: true,
+            serviceUuid: "180a",
+          },
+          { ...base, id: 5, uuid: "ff05", type: "text", maxLength: 20 },
+        ],
+      },
+    ]);
+    program.stop();
+  });
+
+  test("advertises and reports the link", async () => {
+    const { mock, program, ble } = attach();
+    const events: string[] = [];
+    program.on(ble.connected, () => void events.push("connected"));
+    program.on(ble.disconnected, () => void events.push("disconnected"));
+    expect(await ble.startAdvertising()).toEqual(ok(undefined));
+    expect(mock.ble.advertising).toBe(true);
+    ble.stopAdvertising();
+    expect(mock.ble.advertising).toBe(false);
+
+    await mock.ble.setLink(true);
+    expect(ble.isConnected()).toBe(true);
+    await mock.ble.setLink(false);
+    expect(ble.isConnected()).toBe(false);
+    program.stop();
+    await mock.ble.setLink(true);
+    expect(events).toEqual(["connected", "disconnected"]);
+  });
+
+  test("stores typed values and notifies only where declared", async () => {
+    const { mock, program, ble } = attach();
+    const { led, uptime, offset, temp, label } = ble.chars;
+    expect([led.get(), uptime.get(), label.get()]).toEqual([false, 0, ""]);
+
+    await mock.ble.setLink(true);
+    led.set(true);
+    uptime.set(4_000_000_000);
+    offset.set(-7);
+    temp.set(24.5);
+    label.set("desk");
+    const on: boolean = led.get();
+    const text: string = label.get();
+    const numbers: number[] = [uptime.get(), offset.get(), temp.get()];
+    expect([on, text, ...numbers]).toEqual([true, "desk", 4_000_000_000, -7, 24.5]);
+    expect(mock.ble.notifications).toEqual([{ id: 3, value: 24.5 }]);
+    program.stop();
+
+    // @ts-expect-error a bool characteristic takes no number
+    const setLed = (): void => led.set(1);
+    // @ts-expect-error unknown characteristic
+    expect(ble.chars.missing).toBeUndefined();
+    expect(setLed).not.toThrow();
+  });
+
+  test("delivers writes by the central to that characteristic only", async () => {
+    const { mock, program, ble } = attach();
+    const { led, offset, label } = ble.chars;
+    const seen: [boolean, boolean][] = [];
+    const offsets: number[] = [];
+    const labels: string[] = [];
+    program.on(led.write, (on) => void seen.push([on, led.get()]));
+    program.on(offset.write, (value) => void offsets.push(value));
+    program.on(label.write, (value) => void labels.push(value));
+    await mock.ble.write(0, true);
+    await mock.ble.write(0, false);
+    await mock.ble.write(2, -40);
+    await mock.ble.write(4, "shelf");
+    expect(seen).toEqual([
+      [true, true],
+      [false, false],
+    ]);
+    expect([offsets, labels]).toEqual([[-40], ["shelf"]]);
+    program.stop();
+    await mock.ble.write(0, true);
+    expect(seen).toHaveLength(2);
+  });
+
+  test("returns radio errors, also without a radio", async () => {
+    const { mock, program, ble } = attach();
+    mock.ble.fault = "invalid_uuid";
+    expect(await ble.startAdvertising()).toEqual(err("invalid_uuid"));
+    program.stop();
+
+    ble.attachHal(wiredHal(mock.hal));
+    expect(await ble.startAdvertising()).toEqual(err("init_failed"));
+    ble.stopAdvertising();
+    ble.chars.temp.set(1);
+    expect([ble.isConnected(), ble.chars.temp.get()]).toEqual([false, 0]);
+  });
+});
+
+test("the radio devices take only their own radio", () => {
+  const { board } = boot();
+  const gatt = { name: "panio", service: "181a", characteristics: {} };
+  // @ts-expect-error a BLE radio is not a Wi-Fi radio
+  expect(new Wifi(board.ble)).toBeInstanceOf(Wifi);
+  // @ts-expect-error a Wi-Fi radio is not a BLE radio
+  expect(new Ble(board.wifi, gatt)).toBeInstanceOf(Ble);
 });
 
 test("drivers reject pins without the required capability", () => {

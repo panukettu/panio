@@ -8,6 +8,9 @@ export interface BoardManifest extends BoardSpec {
   readonly sdk: SdkId;
   /** Static SRAM reserved by the runtime and HAL before any user state. */
   readonly halOverheadBytes: number;
+  /** Estimated extra SRAM of each radio stack, taken only when the app uses it. */
+  readonly wifiOverheadBytes?: number;
+  readonly bleOverheadBytes?: number;
   /** Absent when the protocol auto-probes or has no configurable baud rate. */
   readonly flashBaud?: number;
   readonly pinAliases: Readonly<Record<string, number>>;

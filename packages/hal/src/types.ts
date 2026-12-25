@@ -66,6 +66,14 @@ export type I2cBusRef<Id extends number = number> = BusRef<"i2c", Id>;
 export type SpiBusRef<Id extends number = number> = BusRef<"spi", Id>;
 export type UartBusRef<Id extends number = number> = BusRef<"uart", Id>;
 
+export interface WifiRef {
+  readonly __kind: "wifi";
+}
+
+export interface BleRef {
+  readonly __kind: "ble";
+}
+
 export type EventHandler<T> = (payload: T) => void | Promise<void>;
 
 export interface EventSource<T = void> {
@@ -251,6 +259,118 @@ export interface NeoPixelHal {
   ) => Promise<void>;
 }
 
+export type WifiError =
+  | "auth_failed"
+  | "not_found"
+  | "timeout"
+  | "disconnected"
+  | "dns_failed"
+  | "connect_failed"
+  | "tls_unsupported"
+  | "buffer_overflow"
+  | "busy"
+  | "io_error";
+
+export type HttpMethod = "GET" | "POST";
+
+export interface HttpResponse {
+  readonly status: u16;
+  readonly body: string;
+  /** UTF-8 bytes in `body`. */
+  readonly length: u16;
+}
+
+export interface WifiConnection {
+  readonly ip: string;
+  readonly rssi: i8;
+}
+
+export interface HttpRequest {
+  readonly method: HttpMethod;
+  readonly url: string;
+  readonly body?: string;
+  readonly contentType?: string;
+  /** A longer response body fails with `buffer_overflow`. */
+  readonly maxResponseBytes: u16;
+}
+
+export interface WifiHal {
+  readonly connect: (ssid: string, password: string) => Promise<Result<WifiConnection, WifiError>>;
+  readonly disconnect: () => Promise<void>;
+  readonly isConnected: () => bool;
+  /** In dBm; 0 while disconnected. */
+  readonly rssi: () => i8;
+  /** `"0.0.0.0"` while disconnected. */
+  readonly ip: () => string;
+  /**
+   * Any HTTP status is a success. Fails with `disconnected` without a link, and with `busy` while
+   * another request or `connect` runs.
+   */
+  readonly http: (request: HttpRequest) => Promise<Result<HttpResponse, WifiError>>;
+  readonly connected: EventSource;
+  readonly disconnected: EventSource;
+}
+
+export type BleError =
+  | "init_failed"
+  | "busy"
+  | "not_connected"
+  | "invalid_uuid"
+  | "buffer_overflow"
+  | "io_error";
+
+export type BleValueType = "bool" | "u32" | "i32" | "f32" | "text";
+
+export type BleValueOf<T extends BleValueType> = T extends "bool"
+  ? bool
+  : T extends "u32"
+    ? u32
+    : T extends "i32"
+      ? i32
+      : T extends "f32"
+        ? f32
+        : string;
+
+export type BleValue = BleValueOf<BleValueType>;
+
+/** On the wire `bool` is one byte, numbers are 4 bytes little-endian and `text` is bare UTF-8. */
+export interface BleCharSpec {
+  /** Index in `BleConfig.characteristics`. */
+  readonly id: u8;
+  readonly serviceUuid: string;
+  readonly uuid: string;
+  readonly type: BleValueType;
+  readonly maxLength: u16;
+  readonly read: bool;
+  readonly write: bool;
+  readonly notify: bool;
+}
+
+export interface BleConfig {
+  readonly name: string;
+  readonly characteristics: readonly BleCharSpec[];
+}
+
+export interface BleWriteEvent {
+  readonly id: u8;
+  readonly value: BleValue;
+}
+
+export interface BleHal {
+  /** Resets every value to zero. A rejected configuration fails `startAdvertising`. */
+  readonly configure: (config: BleConfig) => void;
+  readonly startAdvertising: () => Promise<Result<void, BleError>>;
+  readonly stopAdvertising: () => void;
+  readonly isConnected: () => bool;
+  /** Cuts text at `maxLength`. `notify` reaches a central only once it has subscribed. */
+  readonly setCharValue: (id: u8, value: BleValue, notify: bool) => void;
+  readonly getCharValue: (id: u8) => BleValue;
+  readonly connected: EventSource;
+  readonly disconnected: EventSource;
+  /** Writes by the central; `getCharValue` already returns the new value. */
+  readonly charWrite: EventSource<BleWriteEvent>;
+}
+
 export interface Hal {
   readonly clock: ClockHal;
   readonly gpio: GpioHal;
@@ -260,4 +380,7 @@ export interface Hal {
   readonly spi: SpiHal;
   readonly uart: UartHal;
   readonly neopixel: NeoPixelHal;
+  /** Radios are absent on boards without the capability. */
+  readonly wifi?: WifiHal;
+  readonly ble?: BleHal;
 }

@@ -29,6 +29,8 @@ const ESP32_BASE = {
   flashProtocol: "espflash",
   flashBaud: 460_800,
   halOverheadBytes: 65_536,
+  wifiOverheadBytes: 65_536,
+  bleOverheadBytes: 49_152,
   // USB-Serial-JTAG, CP210x UART bridge
   usb: [
     { vid: 0x30_3a, pid: 0x10_01 },

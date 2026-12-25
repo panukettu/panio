@@ -12,6 +12,48 @@ typedef struct {
   uint16_t len;
 } mock_capture_t;
 
+#if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
+#define MOCK_TEXT 256
+
+typedef struct {
+  /* Outcome of upcoming operations. mock_reset sets success, status 200, body "ok", -50 dBm. */
+  panio_wifi_err_t connect_result;
+  panio_wifi_err_t http_result;
+  uint16_t http_status;
+  const char *http_body;
+  int8_t rssi;
+  /* The link and the latest arguments; a NULL string is recorded as "". */
+  bool connected;
+  char ssid[MOCK_TEXT];
+  char password[MOCK_TEXT];
+  panio_http_method_t method;
+  char url[MOCK_TEXT];
+  char body[MOCK_TEXT];
+  char content_type[MOCK_TEXT];
+} mock_wifi_t;
+#endif
+
+#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
+#define MOCK_BLE_CHARS 16
+#define MOCK_BLE_VALUE 256
+
+typedef struct {
+  uint8_t bytes[MOCK_BLE_VALUE];
+  uint16_t len;
+  uint16_t notified; /* notifications sent while a central was connected */
+} mock_ble_char_t;
+
+typedef struct {
+  panio_ble_err_t start_result; /* outcome of upcoming start_adv calls */
+  const char *name;
+  const panio_ble_char_def_t *defs;
+  uint8_t char_count;
+  bool advertising;
+  bool connected;
+  mock_ble_char_t chars[MOCK_BLE_CHARS];
+} mock_ble_t;
+#endif
+
 typedef struct {
   uint32_t now_ms;
   bool levels[MOCK_PINS];
@@ -26,6 +68,12 @@ typedef struct {
   mock_capture_t uart_rx;
   mock_capture_t neopixel_tx;
   mock_capture_t log;
+#if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
+  mock_wifi_t wifi;
+#endif
+#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
+  mock_ble_t ble;
+#endif
 } mock_hal_t;
 
 extern mock_hal_t mock;
@@ -42,6 +90,18 @@ void mock_gpio_edge(uint8_t pin, bool level);
 void mock_gpio_edge_at(uint32_t at_ms, uint8_t pin, bool level);
 /* Fires after the executor has gone idle but before it masks IRQs to sleep. */
 void mock_gpio_edge_before_sleep(uint8_t pin, bool level);
+
+#if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
+/* Gains or loses the access point. */
+void mock_wifi_link(bool connected);
+#endif
+
+#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
+/* A central connects or disconnects. */
+void mock_ble_link(bool connected);
+/* The connected central writes a characteristic; the write must be one the GATT table allows. */
+void mock_ble_write(uint8_t char_id, const void *data, uint16_t len);
+#endif
 
 #if PANIO_CORES > 1
 extern _Thread_local uint8_t mock_core;

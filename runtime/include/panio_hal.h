@@ -45,7 +45,10 @@ typedef enum {
 
 typedef enum {
   PANIO_EVENT_TASK_WAKE = 0, /* id = task_id of the async operation that completed */
-  PANIO_EVENT_GPIO_EDGE      /* id = pin, arg0 = level, arg1 = low 16 bits of now_ms at the edge */
+  PANIO_EVENT_GPIO_EDGE,     /* id = pin, arg0 = level, arg1 = low 16 bits of now_ms at the edge */
+  PANIO_EVENT_WIFI,          /* id = 0, arg0 = 1 connected, 0 disconnected */
+  PANIO_EVENT_BLE,           /* id = 0, arg0 = 1 connected, 0 disconnected */
+  PANIO_EVENT_BLE_WRITE      /* id = characteristic index, arg0 = byte length of the new value */
 } panio_event_type_t;
 
 typedef struct {
@@ -135,6 +138,89 @@ void panio_hal_uart_log_p(PGM_P msg);
 
 panio_err_t panio_hal_neopixel_write_async(uint8_t pin, const uint8_t *buf, uint16_t len,
                                            panio_neopixel_order_t order, uint8_t task_id);
+
+/* ---- Wi-Fi station & HTTP client ----
+ * One connect or request is in flight at a time; starting another returns PANIO_ERR_BUSY. A request
+ * without a link completes with PANIO_WIFI_DISCONNECTED. Every link change pushes one
+ * PANIO_EVENT_WIFI. */
+
+#if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
+typedef enum {
+  PANIO_WIFI_OK = 0,
+  PANIO_WIFI_AUTH_FAILED,
+  PANIO_WIFI_NOT_FOUND,
+  PANIO_WIFI_TIMEOUT,
+  PANIO_WIFI_DISCONNECTED,
+  PANIO_WIFI_DNS_FAILED,
+  PANIO_WIFI_CONNECT_FAILED,
+  PANIO_WIFI_TLS_UNSUPPORTED,
+  PANIO_WIFI_BUFFER_OVERFLOW,
+  PANIO_WIFI_BUSY,
+  PANIO_WIFI_IO_ERROR
+} panio_wifi_err_t;
+
+typedef enum { PANIO_HTTP_GET = 0, PANIO_HTTP_POST = 1 } panio_http_method_t;
+
+/* An empty password joins an open network. */
+panio_err_t panio_hal_wifi_connect_async(const char *ssid, const char *password, uint8_t task_id,
+                                         panio_wifi_err_t *out_err);
+void panio_hal_wifi_disconnect(void);
+bool panio_hal_wifi_is_connected(void);
+/* In dBm; 0 while disconnected. */
+int8_t panio_hal_wifi_rssi(void);
+/* Static NUL-terminated "x.x.x.x"; "0.0.0.0" while disconnected. */
+const char *panio_hal_wifi_ip(void);
+
+/* body and content_type may be NULL. rx_cap is at least 1 and includes the NUL that always ends
+ * rx_buf; out_len does not. A longer body is cut and completes with PANIO_WIFI_BUFFER_OVERFLOW.
+ * Without a response, out_status and out_len are 0. */
+panio_err_t panio_hal_wifi_http_async(panio_http_method_t method, const char *url, const char *body,
+                                      const char *content_type, char *rx_buf, uint16_t rx_cap,
+                                      uint16_t *out_status, uint16_t *out_len, uint8_t task_id,
+                                      panio_wifi_err_t *out_err);
+#endif
+
+/* ---- BLE GATT server ----
+ * The HAL owns the characteristic values, initially empty. Every link change pushes one
+ * PANIO_EVENT_BLE; a write by the central stores the value, then pushes PANIO_EVENT_BLE_WRITE. */
+
+#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
+typedef enum {
+  PANIO_BLE_OK = 0,
+  PANIO_BLE_INIT_FAILED,
+  PANIO_BLE_BUSY,
+  PANIO_BLE_NOT_CONNECTED,
+  PANIO_BLE_INVALID_UUID,
+  PANIO_BLE_BUFFER_OVERFLOW,
+  PANIO_BLE_IO_ERROR
+} panio_ble_err_t;
+
+typedef enum {
+  PANIO_BLE_PROP_READ = 1,
+  PANIO_BLE_PROP_WRITE = 2,
+  PANIO_BLE_PROP_NOTIFY = 4
+} panio_ble_prop_t;
+
+typedef struct {
+  const char *service_uuid;
+  const char *uuid;
+  uint8_t props; /* panio_ble_prop_t bits */
+  uint16_t max_len;
+} panio_ble_char_def_t;
+
+/* A characteristic's id is its index in chars. name and chars must stay valid for good. A rejected
+ * configuration is reported by panio_hal_ble_start_adv_async. */
+void panio_hal_ble_configure(const char *name, const panio_ble_char_def_t *chars,
+                             uint8_t char_count);
+panio_err_t panio_hal_ble_start_adv_async(uint8_t task_id, panio_ble_err_t *out_err);
+void panio_hal_ble_stop_adv(void);
+bool panio_hal_ble_is_connected(void);
+
+/* Both copy with IRQs masked. write cuts data at max_len and, with notify, notifies a subscribed
+ * central. read returns the number of bytes stored in out, at most cap, without a NUL. */
+void panio_hal_ble_char_write(uint8_t char_id, const uint8_t *data, uint16_t len, bool notify);
+uint16_t panio_hal_ble_char_read(uint8_t char_id, uint8_t *out, uint16_t cap);
+#endif
 
 /* ---- Dual-core ---- */
 

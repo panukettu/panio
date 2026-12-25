@@ -1,6 +1,11 @@
 import type {
+  BleHal,
+  BleValue,
+  BleValueOf,
+  BleValueType,
   Duration,
   EventEmitter,
+  EventSource,
   Frequency,
   GpioPull,
   Hal,
@@ -150,4 +155,57 @@ export interface Bme280Calibration {
   readonly h4: i16;
   readonly h5: i16;
   readonly h6: i8;
+}
+
+/** Capacities of the static buffers, in UTF-8 bytes. Longer texts fail with `buffer_overflow`. */
+export interface WifiOptions {
+  /** Response body; 512 by default. */
+  readonly rxBufferSize?: number;
+  /** Request body; 256 by default. */
+  readonly txBufferSize?: number;
+  /** 256 by default. */
+  readonly urlBufferSize?: number;
+}
+
+export interface BleCharConfig<T extends BleValueType = BleValueType> {
+  readonly uuid: string;
+  readonly type: T;
+  /** Defaults to the service of the device. */
+  readonly service?: string;
+  /** What the central may do. Only `read` is on by default. */
+  readonly read?: bool;
+  readonly write?: bool;
+  readonly notify?: bool;
+  /** UTF-8 bytes of a `text`, 20 by default: what one notification carries at the default MTU. */
+  readonly maxLength?: number;
+}
+
+export type BleCharConfigs = Readonly<Record<string, BleCharConfig>>;
+
+export interface BleOptions<C extends BleCharConfigs> {
+  readonly name: string;
+  readonly service: string;
+  readonly characteristics: C;
+}
+
+export interface BleCharacteristic<T extends BleValueType> {
+  readonly get: () => BleValueOf<T>;
+  /** Also notifies the central when the characteristic has `notify`. */
+  readonly set: (value: BleValueOf<T>) => void;
+  /** Writes by the central. */
+  readonly write: EventSource<BleValueOf<T>>;
+}
+
+export type BleChars<C extends BleCharConfigs> = {
+  readonly [K in keyof C]: BleCharacteristic<C[K]["type"]>;
+};
+
+/** Shared by a `Ble` and its characteristics; `hal` is set while a radio is attached. */
+export interface BleLink {
+  hal: BleHal | undefined;
+}
+
+export interface BoundBleChar<T extends BleValueType> {
+  readonly characteristic: BleCharacteristic<T>;
+  readonly receive: (value: BleValue) => Promise<void>;
 }

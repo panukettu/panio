@@ -1,4 +1,5 @@
 import type {
+  BleRef,
   CapabilityFlags,
   Duration,
   EventEmitter,
@@ -6,6 +7,7 @@ import type {
   Frequency,
   Pin,
   PinCapability,
+  WifiRef,
   f32,
   i16,
   i32,
@@ -80,6 +82,14 @@ export function createPin<Id extends number, Caps extends PinCapability>(
   const caps = {};
   grantCapabilities(caps, capabilities);
   return { id, name, caps };
+}
+
+export function createWifiRef(): WifiRef {
+  return { __kind: "wifi" };
+}
+
+export function createBleRef(): BleRef {
+  return { __kind: "ble" };
 }
 
 export function createEventSource<T = void>(id: string): EventEmitter<T> {

@@ -125,6 +125,14 @@ const RP2350_BASE = {
   ],
 } as const;
 
+const CYW43_BASE = {
+  halOverheadBytes: 12_288,
+  wifiOverheadBytes: 49_152,
+  bleOverheadBytes: 32_768,
+  wireless: ["wifi", "ble"],
+  pinAliases: { LED: WIRELESS_LED.id },
+} as const;
+
 export const PICO: BoardManifest = {
   ...RP2040_BASE,
   ...gpioLedPins(RP2040_BUSES),
@@ -137,13 +145,11 @@ export const PICO: BoardManifest = {
 
 export const PICO_W: BoardManifest = {
   ...RP2040_BASE,
+  ...CYW43_BASE,
   ...wirelessLedPins(RP2040_BUSES),
   id: "picow",
   name: "Raspberry Pi Pico W",
   phase: 2,
-  halOverheadBytes: 12_288,
-  wireless: ["wifi", "ble"],
-  pinAliases: { LED: WIRELESS_LED.id },
 };
 
 export const PICO_2: BoardManifest = {
@@ -158,11 +164,9 @@ export const PICO_2: BoardManifest = {
 
 export const PICO_2_W: BoardManifest = {
   ...RP2350_BASE,
+  ...CYW43_BASE,
   ...wirelessLedPins(RP2350_BUSES),
   id: "pico2w",
   name: "Raspberry Pi Pico 2 W",
   phase: 2,
-  halOverheadBytes: 12_288,
-  wireless: ["wifi", "ble"],
-  pinAliases: { LED: WIRELESS_LED.id },
 };

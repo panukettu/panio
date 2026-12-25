@@ -327,6 +327,136 @@ static void test_channel_blocks_and_wakes_both_ends(void) {
   CHECK(strstr(trace, "6@44 ") != NULL);
 }
 
+/* ---- Wi-Fi ---- */
+
+#if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
+typedef struct {
+  uint8_t state;
+  panio_wifi_err_t err;
+  uint16_t status;
+  uint16_t len;
+  char rx[8];
+} fetch_frame_t;
+
+static panio_poll_t fetch_poll(void *frame, const panio_ctx_t *ctx) {
+  fetch_frame_t *f = frame;
+  switch (f->state) {
+    case 0:
+      f->state = 1;
+      panio_hal_wifi_connect_async("home", "secret", ctx->task_id, &f->err);
+      return PANIO_POLL_PENDING;
+    case 1:
+      tracef("join=%d/%s/%d ", (int)f->err, panio_hal_wifi_ip(), panio_hal_wifi_rssi());
+      f->state = 2;
+      panio_hal_wifi_http_async(PANIO_HTTP_POST, "http://api.local/v1", "{}", "application/json",
+                                f->rx, sizeof f->rx, &f->status, &f->len, ctx->task_id, &f->err);
+      return PANIO_POLL_PENDING;
+    default:
+      tracef("http=%d/%u/%u/%s ", (int)f->err, f->status, f->len, f->rx);
+      return PANIO_POLL_READY;
+  }
+}
+
+static void test_wifi_link_and_http(void) {
+  boot(0);
+  mock.wifi.http_body = "created";
+  mock.wifi.http_status = 201;
+  fetch_frame_t fetch = {0};
+  panio_rt_on_event(&rt, PANIO_EVENT_WIFI, 0, trace_edge, "link");
+  panio_rt_spawn(&rt, fetch_poll, &fetch);
+  mock_run_for(&rt, 10);
+  CHECK(strcmp(mock.wifi.ssid, "home") == 0 && strcmp(mock.wifi.password, "secret") == 0);
+  CHECK(mock.wifi.method == PANIO_HTTP_POST && strcmp(mock.wifi.url, "http://api.local/v1") == 0);
+  CHECK(strcmp(mock.wifi.body, "{}") == 0);
+  CHECK(strcmp(mock.wifi.content_type, "application/json") == 0);
+  panio_hal_wifi_disconnect();
+  mock_run_for(&rt, 10);
+  CHECK_TRACE("link:0=1@0 join=0/192.168.4.2/-50 http=0/201/7/created link:0=0@0 ");
+}
+
+static void test_wifi_errors_reach_the_task(void) {
+  boot(0);
+  mock.wifi.connect_result = PANIO_WIFI_AUTH_FAILED;
+  fetch_frame_t rejected = {0};
+  panio_rt_spawn(&rt, fetch_poll, &rejected);
+  panio_rt_step(&rt);
+  panio_wifi_err_t untouched = PANIO_WIFI_OK;
+  CHECK(panio_hal_wifi_connect_async("home", "", 1, &untouched) == PANIO_ERR_BUSY);
+  mock_run_for(&rt, 10);
+  CHECK_TRACE("join=1/0.0.0.0/0 http=4/0/0/ ");
+
+  boot(0);
+  mock.wifi.http_body = "too long";
+  fetch_frame_t cut = {0};
+  panio_rt_spawn(&rt, fetch_poll, &cut);
+  mock_run_for(&rt, 10);
+  CHECK_TRACE("join=0/192.168.4.2/-50 http=8/200/7/too lon ");
+}
+#endif
+
+/* ---- BLE ---- */
+
+#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
+enum { CHAR_TEMP, CHAR_LED };
+
+static const panio_ble_char_def_t ble_chars[] = {
+    {"181a", "2a6e", PANIO_BLE_PROP_READ | PANIO_BLE_PROP_NOTIFY, 4},
+    {"181a", "ff01", PANIO_BLE_PROP_READ | PANIO_BLE_PROP_WRITE, 1},
+};
+
+typedef struct {
+  bool started;
+  panio_ble_err_t err;
+} advertise_frame_t;
+
+static panio_poll_t advertise_poll(void *frame, const panio_ctx_t *ctx) {
+  advertise_frame_t *f = frame;
+  if (!f->started) {
+    f->started = true;
+    panio_hal_ble_start_adv_async(ctx->task_id, &f->err);
+    return PANIO_POLL_PENDING;
+  }
+  tracef("adv=%d ", (int)f->err);
+  return PANIO_POLL_READY;
+}
+
+static void trace_led_write(const panio_isr_event_t *event, void *user_ctx) {
+  (void)user_ctx;
+  uint8_t value = 0;
+  uint16_t len = panio_hal_ble_char_read(event->id, &value, sizeof value);
+  tracef("led=%u len=%u/%u ", value, len, event->arg0);
+}
+
+static void test_ble_advertises_and_exchanges_values(void) {
+  boot(0);
+  panio_hal_ble_configure("panio", ble_chars, 2);
+  advertise_frame_t advertise = {0};
+  panio_rt_on_event(&rt, PANIO_EVENT_BLE, 0, trace_edge, "link");
+  panio_rt_on_event(&rt, PANIO_EVENT_BLE_WRITE, CHAR_LED, trace_led_write, NULL);
+  panio_rt_spawn(&rt, advertise_poll, &advertise);
+  mock_run_for(&rt, 5);
+  CHECK(mock.ble.advertising);
+
+  const uint8_t reading[] = {1, 2, 3, 4, 5};
+  panio_hal_ble_char_write(CHAR_TEMP, reading, sizeof reading, true);
+  mock_ble_link(true);
+  mock_ble_write(CHAR_LED, &(uint8_t){1}, 1);
+  mock_run_for(&rt, 5);
+  panio_hal_ble_char_write(CHAR_TEMP, reading, 4, true);
+  panio_hal_ble_char_write(CHAR_TEMP, reading, 4, false);
+  CHECK(mock.ble.chars[CHAR_TEMP].notified == 1);
+  uint8_t stored[8];
+  CHECK(panio_hal_ble_char_read(CHAR_TEMP, stored, sizeof stored) == 4);
+  CHECK(memcmp(stored, reading, 4) == 0);
+
+  mock_ble_link(false);
+  panio_hal_ble_stop_adv();
+  mock_run_for(&rt, 5);
+  CHECK(!mock.ble.advertising && !panio_hal_ble_is_connected());
+  CHECK_TRACE("adv=0 link:0=1@0 led=1 len=1/1 link:0=0@0 ");
+}
+#endif
+
 /* ---- dual-core ---- */
 
 #if PANIO_CORES > 1
@@ -432,6 +562,13 @@ int main(void) {
   RUN(async_hal_completion_wakes_task);
   RUN(edge_storm_does_not_drop_task_wakes);
   RUN(channel_blocks_and_wakes_both_ends);
+#if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
+  RUN(wifi_link_and_http);
+  RUN(wifi_errors_reach_the_task);
+#endif
+#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
+  RUN(ble_advertises_and_exchanges_values);
+#endif
 #if PANIO_CORES > 1
   RUN(dirty_bit_crosses_cores);
   RUN(channel_streams_across_cores);

@@ -1,3 +1,14 @@
+export { Ble } from "./ble.ts";
+export type {
+  BleCharConfig,
+  BleCharConfigs,
+  BleCharacteristic,
+  BleChars,
+  BleError,
+  BleOptions,
+  BleValueOf,
+  BleValueType,
+} from "./ble.ts";
 export {
   Channel,
   Program,
@@ -35,3 +46,5 @@ export { Button } from "./input.ts";
 export type { ButtonOptions } from "./input.ts";
 export { Led, NeoPixel } from "./led.ts";
 export type { LedOptions, NeoPixelOptions } from "./led.ts";
+export { Wifi } from "./wifi.ts";
+export type { HttpResponse, WifiConnection, WifiError, WifiOptions } from "./wifi.ts";

@@ -123,13 +123,29 @@ describe.each(Object.values(BOARDS))("$id manifest", (board) => {
     expect(getPinByName(board, "constructor")).toBeUndefined();
   });
 
-  test("fits hal overhead in sram and never sets flashBaud to undefined", () => {
-    expect(board.halOverheadBytes).toBeLessThan(board.sramBytes / 2);
+  test("fits hal and radio overhead in sram and never sets a field to undefined", () => {
+    const { halOverheadBytes, wifiOverheadBytes = 0, bleOverheadBytes = 0, sramBytes } = board;
+    expect(halOverheadBytes + wifiOverheadBytes + bleOverheadBytes).toBeLessThan(sramBytes / 2);
     expect(Object.values(board)).not.toContain(undefined);
   });
 });
 
 describe("hardware facts", () => {
+  test("only boards with a usable radio reserve wifi and ble memory", () => {
+    const reserved = Object.values(BOARDS).flatMap(
+      ({ id, wifiOverheadBytes: wifi, bleOverheadBytes: ble }) =>
+        wifi === undefined && ble === undefined ? [] : [{ id, wifi, ble }],
+    );
+    expect(reserved.toSorted((a, b) => a.id.localeCompare(b.id))).toEqual([
+      { id: "esp32-c3", wifi: 65_536, ble: 49_152 },
+      { id: "esp32-c5", wifi: 65_536, ble: 49_152 },
+      { id: "esp32-c6", wifi: 65_536, ble: 49_152 },
+      { id: "esp32-s3", wifi: 65_536, ble: 49_152 },
+      { id: "pico2w", wifi: 49_152, ble: 32_768 },
+      { id: "picow", wifi: 49_152, ble: 32_768 },
+    ]);
+  });
+
   test("arduino-nano", () => {
     expect(capabilitiesOf("arduino-nano", "D13")).toEqual(["gpio", "spi_sck", "led"]);
     expect(capabilitiesOf("arduino-nano", "A6")).toEqual(["adc"]);

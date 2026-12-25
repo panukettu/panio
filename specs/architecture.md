@@ -43,7 +43,7 @@ Everything ships as one npm package, `@0xp/panio`, whose only manifest is the ro
 | ------------------- | ---------------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `packages/hal`      | TypeScript       | _(none)_                                          | Typed `@0xp/panio/hal` contracts, sized primitives, fixed containers (pure leaf; simulator swap seam).                                                   |
 | `packages/boards`   | TypeScript       | `hal`                                             | Declarative specs for all target boards (MCU arch, pin map, capabilities, memory limits, SDK/flasher config).                                            |
-| `packages/std`      | TypeScript       | `hal`                                             | Portable embedded stdlib built purely on `@0xp/panio/hal` (time, input, LEDs, GFX framebuffer, display/sensor drivers).                                  |
+| `packages/std`      | TypeScript       | `hal`                                             | Portable embedded stdlib built purely on `@0xp/panio/hal` (time, input, LEDs, GFX framebuffer, display/sensor drivers, Wi-Fi, BLE).                      |
 | `packages/compiler` | TypeScript (Bun) | `hal`, `boards`                                   | TS AST loader, static-TS validator, async state-machine lowering, C11 emitter + device drivers, static RAM/task analyzer, `.panio/board.d.ts` gen.       |
 | `packages/builder`  | TypeScript (Bun) | `boards`                                          | Managed toolchain/SDK cache, HAL `.a` compilation, incremental GCC compile & link.                                                                       |
 | `packages/flasher`  | TypeScript (Bun) | `boards`                                          | Thin TS wrapper spawning Rust `native/flasher` (NDJSON over stdio) (port detection, flashing, serial stream).                                            |
@@ -151,17 +151,25 @@ Timing-critical waveforms never execute in user TS:
 
 Every MCU family implements the same minimal async C11 surface:
 
-| Primitive                               | Async / IRQ Mechanism                                                   |
-| --------------------------------------- | ----------------------------------------------------------------------- |
-| `clock`                                 | Monotonic `u32` ms/us tick + one-shot hardware alarm IRQ                |
-| `gpio`                                  | Digital in/out, pull-up/down, edge-triggered IRQ (`rise`/`fall`/`both`) |
-| `pwm`                                   | Duty cycle & frequency via HW timer/PWM slices                          |
-| `adc`                                   | Single-shot async sample (IRQ/DMA completion)                           |
-| `i2c`                                   | Async master `write`, `read`, `writeRead` (IRQ/DMA)                     |
-| `spi`                                   | Async master `transfer` / `write` (DMA on RP2/ESP32, IRQ on AVR)        |
-| `uart`                                  | Ring-buffered async TX/RX + structured `log()` sink                     |
-| `neopixel` _(opt primitive)_            | Raw RGB/RGBW buffer transmit via PIO / RMT / AVR asm                    |
-| `wifi` / `ble` _(v1, capability-gated)_ | Async socket / GATT primitives on wireless boards only                  |
+| Primitive                       | Async / IRQ Mechanism                                                   |
+| ------------------------------- | ----------------------------------------------------------------------- |
+| `clock`                         | Monotonic `u32` ms/us tick + one-shot hardware alarm IRQ                |
+| `gpio`                          | Digital in/out, pull-up/down, edge-triggered IRQ (`rise`/`fall`/`both`) |
+| `pwm`                           | Duty cycle & frequency via HW timer/PWM slices                          |
+| `adc`                           | Single-shot async sample (IRQ/DMA completion)                           |
+| `i2c`                           | Async master `write`, `read`, `writeRead` (IRQ/DMA)                     |
+| `spi`                           | Async master `transfer` / `write` (DMA on RP2/ESP32, IRQ on AVR)        |
+| `uart`                          | Ring-buffered async TX/RX + structured `log()` sink                     |
+| `neopixel` _(opt primitive)_    | Raw RGB/RGBW buffer transmit via PIO / RMT / AVR asm                    |
+| `wifi` _(v1, capability-gated)_ | Station join, link events, one HTTP GET/POST at a time                  |
+| `ble` _(v1, capability-gated)_  | GATT server with a static characteristic table, notify, write events    |
+
+The radio contracts exist, their `hal-rp2` / `hal-esp32` implementations, `#compiler` lowering and `hal-sim` support do not:
+
+- `Hal.wifi` and `Hal.ble` are optional. `WifiRef` and `BleRef` are distinct types, so `new Wifi(...)` and `new Ble(...)` take only their own radio.
+- The C11 functions sit behind `PANIO_USE_WIFI` and `PANIO_USE_BLE`. Link changes arrive as `PANIO_EVENT_WIFI` / `PANIO_EVENT_BLE`, writes by a central as `PANIO_EVENT_BLE_WRITE`; none of them changes `sizeof(panio_rt_t)`.
+- The HAL owns the characteristic values: `bool` is one byte, numbers are 4 bytes little-endian, `text` is UTF-8 without a NUL.
+- `wifiOverheadBytes` and `bleOverheadBytes` in `BoardManifest` estimate the SRAM of each stack. Boards without a usable radio omit them.
 
 `log()` ends every message with a line break and writes to USART0 on Nano, USART1 (D0/D1) on Micro, USART3 behind the mEDBG bridge on Uno WiFi Rev2, USB CDC on RP2, and UART0 plus USB-Serial-JTAG on ESP32. RP2 firmware also accepts the 1200-baud reset into BOOTSEL on its USB port; Micro firmware has no USB stack.
 

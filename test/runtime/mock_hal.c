@@ -13,6 +13,7 @@ typedef struct {
   panio_err_t err;
   uint16_t *out_value;
   uint16_t value;
+  void (*finish)(void); /* writes the results of a radio operation */
 } mock_irq_t;
 
 mock_hal_t mock;
@@ -39,6 +40,30 @@ static void capture(mock_capture_t *into, const uint8_t *bytes, size_t len) {
   memcpy(&into->bytes[into->len], bytes, len);
   into->len = (uint16_t)(into->len + len);
 }
+
+/* ---- Radio operations in flight ---- */
+
+#if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
+static struct {
+  bool pending;
+  char *rx_buf;
+  uint16_t rx_cap;
+  uint16_t *out_status;
+  uint16_t *out_len;
+  panio_wifi_err_t *out_err;
+} wifi_op;
+
+static void reset_wifi(void) {
+  wifi_op.pending = false;
+  mock.wifi.http_status = 200;
+  mock.wifi.http_body = "ok";
+  mock.wifi.rssi = -50;
+}
+#endif
+
+#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
+static panio_ble_err_t *start_adv_out_err; /* NULL while no start is in flight */
+#endif
 
 /* ---- Virtual time & IRQs ---- */
 
@@ -78,6 +103,7 @@ static void raise_irq(mock_irq_t *irq) {
   }
   if (irq->out_err != NULL) *irq->out_err = irq->err;
   if (irq->out_value != NULL) *irq->out_value = irq->value;
+  if (irq->finish != NULL) irq->finish();
   require(panio_rt_isr_push(irq->event), "task wake dropped");
 }
 
@@ -105,6 +131,12 @@ void mock_reset(uint32_t now_ms) {
   alarm_armed = false;
   irq_depth = 0;
   mock.now_ms = now_ms;
+#if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
+  reset_wifi();
+#endif
+#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
+  start_adv_out_err = NULL;
+#endif
 }
 
 void mock_run_for(panio_rt_t *rt, uint32_t ms) {
@@ -249,6 +281,157 @@ panio_err_t panio_hal_neopixel_write_async(uint8_t pin, const uint8_t *buf, uint
   capture(&mock.neopixel_tx, buf, len);
   return complete(task_id, NULL, PANIO_OK);
 }
+
+/* ---- Wi-Fi ---- */
+
+#if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
+static void copy_text(char into[MOCK_TEXT], const char *text) {
+  size_t len = text == NULL ? 0 : strlen(text);
+  require(len < MOCK_TEXT, "text longer than MOCK_TEXT");
+  if (len > 0) memcpy(into, text, len);
+  into[len] = '\0';
+}
+
+void mock_wifi_link(bool connected) {
+  if (mock.wifi.connected == connected) return;
+  mock.wifi.connected = connected;
+  panio_rt_isr_push((panio_isr_event_t){.type = PANIO_EVENT_WIFI, .arg0 = connected});
+}
+
+static void finish_connect(void) {
+  wifi_op.pending = false;
+  *wifi_op.out_err = mock.wifi.connect_result;
+  if (mock.wifi.connect_result == PANIO_WIFI_OK) mock_wifi_link(true);
+}
+
+static void finish_http(void) {
+  panio_wifi_err_t err = mock.wifi.connected ? mock.wifi.http_result : PANIO_WIFI_DISCONNECTED;
+  bool answered = err == PANIO_WIFI_OK;
+  size_t room = wifi_op.rx_cap - 1u;
+  size_t len = answered ? strlen(mock.wifi.http_body) : 0;
+  if (len > room) {
+    len = room;
+    err = PANIO_WIFI_BUFFER_OVERFLOW;
+  }
+  wifi_op.pending = false;
+  memcpy(wifi_op.rx_buf, mock.wifi.http_body, len);
+  wifi_op.rx_buf[len] = '\0';
+  *wifi_op.out_len = (uint16_t)len;
+  *wifi_op.out_status = answered ? mock.wifi.http_status : 0;
+  *wifi_op.out_err = err;
+}
+
+static void start_wifi_op(uint8_t task_id, void (*finish)(void)) {
+  wifi_op.pending = true;
+  schedule((mock_irq_t){.at_ms = mock.now_ms + 1,
+                        .event = {.type = PANIO_EVENT_TASK_WAKE, .id = task_id},
+                        .finish = finish});
+}
+
+panio_err_t panio_hal_wifi_connect_async(const char *ssid, const char *password, uint8_t task_id,
+                                         panio_wifi_err_t *out_err) {
+  if (wifi_op.pending) return PANIO_ERR_BUSY;
+  copy_text(mock.wifi.ssid, ssid);
+  copy_text(mock.wifi.password, password);
+  wifi_op.out_err = out_err;
+  start_wifi_op(task_id, finish_connect);
+  return PANIO_OK;
+}
+
+void panio_hal_wifi_disconnect(void) { mock_wifi_link(false); }
+bool panio_hal_wifi_is_connected(void) { return mock.wifi.connected; }
+int8_t panio_hal_wifi_rssi(void) { return mock.wifi.connected ? mock.wifi.rssi : 0; }
+const char *panio_hal_wifi_ip(void) { return mock.wifi.connected ? "192.168.4.2" : "0.0.0.0"; }
+
+panio_err_t panio_hal_wifi_http_async(panio_http_method_t method, const char *url, const char *body,
+                                      const char *content_type, char *rx_buf, uint16_t rx_cap,
+                                      uint16_t *out_status, uint16_t *out_len, uint8_t task_id,
+                                      panio_wifi_err_t *out_err) {
+  if (rx_cap == 0) return PANIO_ERR_INVALID;
+  if (wifi_op.pending) return PANIO_ERR_BUSY;
+  mock.wifi.method = method;
+  copy_text(mock.wifi.url, url);
+  copy_text(mock.wifi.body, body);
+  copy_text(mock.wifi.content_type, content_type);
+  wifi_op.rx_buf = rx_buf;
+  wifi_op.rx_cap = rx_cap;
+  wifi_op.out_status = out_status;
+  wifi_op.out_len = out_len;
+  wifi_op.out_err = out_err;
+  start_wifi_op(task_id, finish_http);
+  return PANIO_OK;
+}
+#endif
+
+/* ---- BLE ---- */
+
+#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
+void mock_ble_link(bool connected) {
+  if (mock.ble.connected == connected) return;
+  mock.ble.connected = connected;
+  panio_rt_isr_push((panio_isr_event_t){.type = PANIO_EVENT_BLE, .arg0 = connected});
+}
+
+static uint16_t store_ble_value(uint8_t char_id, const void *data, uint16_t len) {
+  require(char_id < mock.ble.char_count, "unknown BLE characteristic");
+  uint16_t max_len = mock.ble.defs[char_id].max_len;
+  mock_ble_char_t *stored = &mock.ble.chars[char_id];
+  stored->len = len < max_len ? len : max_len;
+  if (stored->len > 0) memcpy(stored->bytes, data, stored->len);
+  return stored->len;
+}
+
+void mock_ble_write(uint8_t char_id, const void *data, uint16_t len) {
+  require(mock.ble.connected, "BLE write without a central");
+  require(store_ble_value(char_id, data, len) == len, "BLE write longer than max_len");
+  require((mock.ble.defs[char_id].props & PANIO_BLE_PROP_WRITE) != 0, "BLE write not allowed");
+  panio_rt_isr_push(
+      (panio_isr_event_t){.type = PANIO_EVENT_BLE_WRITE, .id = char_id, .arg0 = len});
+}
+
+void panio_hal_ble_configure(const char *name, const panio_ble_char_def_t *chars,
+                             uint8_t char_count) {
+  require(char_count <= MOCK_BLE_CHARS, "more than MOCK_BLE_CHARS characteristics");
+  for (uint8_t i = 0; i < char_count; i++) {
+    require(chars[i].max_len <= MOCK_BLE_VALUE, "max_len above MOCK_BLE_VALUE");
+  }
+  mock.ble.name = name;
+  mock.ble.defs = chars;
+  mock.ble.char_count = char_count;
+  memset(mock.ble.chars, 0, sizeof mock.ble.chars);
+}
+
+static void finish_start_adv(void) {
+  *start_adv_out_err = mock.ble.start_result;
+  start_adv_out_err = NULL;
+  mock.ble.advertising = mock.ble.start_result == PANIO_BLE_OK;
+}
+
+panio_err_t panio_hal_ble_start_adv_async(uint8_t task_id, panio_ble_err_t *out_err) {
+  if (start_adv_out_err != NULL) return PANIO_ERR_BUSY;
+  start_adv_out_err = out_err;
+  schedule((mock_irq_t){.at_ms = mock.now_ms + 1,
+                        .event = {.type = PANIO_EVENT_TASK_WAKE, .id = task_id},
+                        .finish = finish_start_adv});
+  return PANIO_OK;
+}
+
+void panio_hal_ble_stop_adv(void) { mock.ble.advertising = false; }
+bool panio_hal_ble_is_connected(void) { return mock.ble.connected; }
+
+void panio_hal_ble_char_write(uint8_t char_id, const uint8_t *data, uint16_t len, bool notify) {
+  store_ble_value(char_id, data, len);
+  if (notify && mock.ble.connected) mock.ble.chars[char_id].notified++;
+}
+
+uint16_t panio_hal_ble_char_read(uint8_t char_id, uint8_t *out, uint16_t cap) {
+  require(char_id < mock.ble.char_count, "unknown BLE characteristic");
+  const mock_ble_char_t *stored = &mock.ble.chars[char_id];
+  uint16_t len = stored->len < cap ? stored->len : cap;
+  if (len > 0) memcpy(out, stored->bytes, len);
+  return len;
+}
+#endif
 
 /* ---- Dual-core: core 1 is a real host thread ---- */
 

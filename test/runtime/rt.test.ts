@@ -8,6 +8,8 @@ interface Build {
   defines: string[];
   tests: string[];
   cores: number;
+  /** `sizeof(panio_rt_t)` on a 64-bit host. The same layout is 313 B on AVR, 916 B on 32-bit MCUs. */
+  rtBytes: number;
 }
 
 const ROOT = join(import.meta.dir, "../..");
@@ -30,9 +32,21 @@ const SINGLE_CORE_TESTS = [
   "fits_avr_sram",
 ];
 const DUAL_CORE_TESTS = ["dirty_bit_crosses_cores", "channel_streams_across_cores"];
+const RADIO_TESTS = [
+  "wifi_link_and_http",
+  "wifi_errors_reach_the_task",
+  "ble_advertises_and_exchanges_values",
+];
 
 const BUILDS: Build[] = [
-  { name: "default", defines: [], tests: SINGLE_CORE_TESTS, cores: 1 },
+  { name: "default", defines: [], tests: SINGLE_CORE_TESTS, cores: 1, rtBytes: 1560 },
+  {
+    name: "radio",
+    defines: ["-DPANIO_USE_WIFI=1", "-DPANIO_USE_BLE=1"],
+    tests: [...SINGLE_CORE_TESTS, ...RADIO_TESTS],
+    cores: 1,
+    rtBytes: 1560,
+  },
   {
     name: "avr-sized",
     defines: [
@@ -45,12 +59,14 @@ const BUILDS: Build[] = [
     ],
     tests: SINGLE_CORE_TESTS,
     cores: 1,
+    rtBytes: 792,
   },
   {
     name: "dual-core",
     defines: ["-DPANIO_CORES=2"],
     tests: [...SINGLE_CORE_TESTS, ...DUAL_CORE_TESTS],
     cores: 2,
+    rtBytes: 1560,
   },
 ];
 
@@ -71,7 +87,7 @@ function run(cmd: string[]) {
 
 test.each(BUILDS)(
   "panio-rt smoke: $name",
-  ({ name, defines, tests, cores }) => {
+  ({ name, defines, tests, cores, rtBytes }) => {
     const binary = join(outDir, name);
     const compiled = run(["cc", ...FLAGS, ...defines, ...INCLUDES, ...SOURCES, "-o", binary]);
     expect(compiled).toEqual({ exitCode: 0, stdout: "", stderr: "" });
@@ -80,7 +96,7 @@ test.each(BUILDS)(
     console.log(`[${name}]\n${stdout}`);
     expect(stdout).not.toContain("FAIL");
     for (const passed of tests) expect(stdout).toContain(`ok ${passed}\n`);
-    expect(stdout).toMatch(/^sizeof\(panio_rt_t\)=\d+ avr<=\d+$/m);
+    expect(stdout).toContain(`\nsizeof(panio_rt_t)=${rtBytes} avr<=`);
     expect(stdout).toEndWith(`PASS cores=${cores}\n`);
     expect(exitCode).toBe(0);
   },
