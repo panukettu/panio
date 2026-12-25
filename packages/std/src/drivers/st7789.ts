@@ -11,7 +11,7 @@ import {
   hz,
   ms,
   ok,
-} from "@panio/hal";
+} from "@0xp/panio/hal";
 
 import { Canvas } from "../gfx.ts";
 import type { HalDevice, PanelCommand, ST7789Options } from "../types.ts";

@@ -1,6 +1,6 @@
 import path from "node:path";
 
-import { type BoardId, type BoardManifest, getBoard } from "@panio/boards";
+import { type BoardId, type BoardManifest, getBoard } from "#boards";
 
 import { DEFAULT_ENTRY, findConfig, loadConfig } from "./config.ts";
 import { discardEvent } from "./events.ts";
@@ -9,7 +9,7 @@ import type { EventSink, InitFile, InitOptions, InitResult } from "./types.ts";
 
 const DEFAULT_BOARD: BoardId = "pico";
 const TSCONFIG = `{
-  "extends": "@panio/core/tsconfig.base.json"
+  "extends": "@0xp/panio/tsconfig.base.json"
 }
 `;
 
@@ -20,7 +20,7 @@ interface ProjectPlan {
 }
 
 function configSource({ id }: BoardManifest): string {
-  return `import { defineConfig } from "@panio/core";
+  return `import { defineConfig } from "@0xp/panio";
 
 export default defineConfig({
   board: "${id}",
@@ -29,9 +29,9 @@ export default defineConfig({
 }
 
 function mainSource({ name }: BoardManifest): string {
-  return `import { board } from "@panio/board";
-import { Program, log, ms } from "@panio/std/core";
-import { Led } from "@panio/std/led";
+  return `import { board } from "@0xp/panio/board";
+import { Program, log, ms } from "@0xp/panio/std/core";
+import { Led } from "@0xp/panio/std/led";
 
 const program = new Program(board, {
   state: { ledOn: false },
@@ -65,7 +65,7 @@ async function scaffold(file: string, content: string, onEvent: EventSink): Prom
   return { path: file, created };
 }
 
-/** A new config is not loaded: `@panio/core` may not be installed in the project yet. */
+/** A new config is not loaded: `@0xp/panio` may not be installed in the project yet. */
 async function planProject(root: string, board: BoardId): Promise<ProjectPlan> {
   const configFile = await findConfig(root);
   if (configFile === undefined) {

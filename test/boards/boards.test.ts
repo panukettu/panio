@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
+import type { BoardId } from "@0xp/panio/hal";
+
 import {
   BOARDS,
   BOARD_IDS,
@@ -10,8 +12,7 @@ import {
   isBoardId,
   isDualCore,
   listBoards,
-} from "@panio/boards";
-import type { BoardId } from "@panio/hal";
+} from "#boards";
 
 const ALL_IDS: BoardId[] = [
   "arduino-micro",

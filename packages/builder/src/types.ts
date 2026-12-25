@@ -1,4 +1,4 @@
-import type { BoardId, SdkId, ToolchainId } from "@panio/boards";
+import type { BoardId, SdkId, ToolchainId } from "#boards";
 
 export type PackageId = ToolchainId | SdkId;
 export type ArtifactFormat = "uf2" | "bin" | "hex" | "executable";

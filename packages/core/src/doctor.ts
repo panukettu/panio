@@ -1,4 +1,4 @@
-import type { BoardId } from "@panio/boards";
+import type { BoardId } from "#boards";
 import {
   type BuildEvent,
   type DoctorReport,
@@ -6,8 +6,8 @@ import {
   defaultSearch,
   installPackage,
   doctor as inspectToolchains,
-} from "@panio/builder";
-import { resolveFlasherBinary } from "@panio/flasher";
+} from "#builder";
+import { resolveFlasherBinary } from "#flasher";
 
 import { loadConfig } from "./config.ts";
 import { discardEvent } from "./events.ts";

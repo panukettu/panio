@@ -42,7 +42,7 @@ function specifiersOf(file: SourceFile): readonly StringLiteral[] {
   });
 }
 
-/** Only the project's own modules are compiled; packages other than `@panio/*` have no C code. */
+/** Only the project's own modules are compiled; packages other than `@0xp/panio/*` have no C code. */
 async function resolveImport(
   loader: Loader,
   specifier: StringLiteral,
@@ -51,7 +51,7 @@ async function resolveImport(
   const resolved = await program.getResolvedModuleFromModuleSpecifier(specifier);
   const isOwn = specifier.text.startsWith(".");
   if (!isOwn) {
-    const message = `\`${specifier.text}\` cannot be compiled; import from @panio/* or project files`;
+    const message = `\`${specifier.text}\` cannot be compiled; import from @0xp/panio/* or project files`;
     reporter.error(specifier, "MODULE_NOT_FOUND", message);
   }
   return isOwn ? resolved?.resolvedFileName : undefined;

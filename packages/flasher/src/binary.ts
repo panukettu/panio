@@ -20,10 +20,12 @@ const REPO_BINARY = path.join(
   BINARY_FILE,
 );
 
+const PLATFORM_PACKAGE = `@0xp/panio-flasher-${process.platform}-${process.arch}`;
+
 /** Where Bun mounts the files of `Bun.embeddedFiles`. */
 const EMBEDDED_ROOT = process.platform === "win32" ? String.raw`B:\~BUN\root` : "/$bunfs/root";
 
-/** The cache root is the one of `@panio/builder`. */
+/** The cache root is the one of `#builder`. */
 function cachedBinary(): string {
   const cacheDir = process.env["PANIO_CACHE_DIR"] ?? path.join(homedir(), ".panio", "cache");
   return path.join(cacheDir, "bin", BINARY_FILE);
@@ -66,9 +68,19 @@ function extractEmbedded(): string | undefined {
   return target;
 }
 
+/** npm installs only the optional dependency that matches the platform. */
+function installedBinary(): readonly string[] {
+  try {
+    const manifest = Bun.resolveSync(`${PLATFORM_PACKAGE}/package.json`, import.meta.dir);
+    return [path.join(path.dirname(manifest), "bin", BINARY_FILE)];
+  } catch {
+    return [];
+  }
+}
+
 function discoveryCandidates(): readonly string[] {
   if (!Bun.isStandaloneExecutable) {
-    return [REPO_BINARY, cachedBinary(), BINARY_NAME];
+    return [REPO_BINARY, ...installedBinary(), cachedBinary(), BINARY_NAME];
   }
   const embedded = extractEmbedded();
   const sibling = path.join(path.dirname(process.execPath), BINARY_FILE);

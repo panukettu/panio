@@ -1,4 +1,4 @@
-import type { BoardId } from "@panio/boards";
+import type { BoardId } from "#boards";
 
 export interface SerialConfig {
   /** Default: `115_200`. */

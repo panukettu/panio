@@ -1,4 +1,4 @@
-import { type BoardId, isBoardId } from "@panio/boards";
+import { type BoardId, isBoardId } from "#boards";
 
 import {
   type DetectedPort,

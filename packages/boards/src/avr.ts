@@ -1,4 +1,4 @@
-import { hz } from "@panio/hal";
+import { hz } from "@0xp/panio/hal";
 
 import { definePins, labelPins, range } from "./layout.ts";
 import type { BoardManifest } from "./types.ts";

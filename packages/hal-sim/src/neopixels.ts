@@ -1,4 +1,4 @@
-import type { NeoPixelOrder } from "@panio/hal";
+import type { NeoPixelOrder } from "@0xp/panio/hal";
 
 import type { PinBank } from "./pins.ts";
 import type { EmitEvent, NeoPixelSnapshot, NeoPixelStrip } from "./types.ts";

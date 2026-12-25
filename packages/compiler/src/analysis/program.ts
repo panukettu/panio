@@ -323,7 +323,7 @@ function findPrograms(analysis: Analysis): readonly NewExpression[] {
 function checkBoardArgument(analysis: Analysis, program: NewExpression): void {
   const [board] = program.arguments ?? [];
   if (board === undefined || resolveRef(analysis, board)?.kind !== "board") {
-    const message = "the first argument must be `board` from `@panio/board`";
+    const message = "the first argument must be `board` from `@0xp/panio/board`";
     analysis.reporter.error(program, "PROGRAM_SHAPE", message);
   }
 }

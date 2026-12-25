@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import path from "node:path";
 
-import { getBoard } from "@panio/boards";
+import { getBoard } from "#boards";
 
 import { defaultSearch } from "./cache.ts";
 import { parseElf32 } from "./elf.ts";

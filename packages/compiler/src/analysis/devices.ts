@@ -1,4 +1,4 @@
-import type { NeoPixelOrder, PinDefinition } from "@panio/hal";
+import type { NeoPixelOrder, PinDefinition } from "@0xp/panio/hal";
 import type { NewExpression, Node } from "typescript/ast";
 
 import { cIdentifier } from "../ctypes.ts";
@@ -300,7 +300,7 @@ export function buildDevice(
 ): Device | undefined {
   const builder = BUILDERS[className];
   if (builder === undefined) {
-    const message = `\`${className}\` is not a device from @panio/std`;
+    const message = `\`${className}\` is not a device from @0xp/panio/std`;
     analysis.reporter.error(node, "PROGRAM_SHAPE", message);
   }
   return builder?.({ analysis, name, node });

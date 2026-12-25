@@ -1,4 +1,4 @@
-import { type BoardId, getBoard } from "@panio/boards";
+import { type BoardId, getBoard } from "#boards";
 
 import { isEvent } from "./protocol.ts";
 import { type FlasherProcess, spawnFlasher } from "./transport.ts";

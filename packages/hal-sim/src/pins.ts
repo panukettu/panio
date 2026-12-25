@@ -1,4 +1,3 @@
-import type { BoardManifest } from "@panio/boards";
 import {
   type BusKind,
   type EventEmitter,
@@ -6,7 +5,9 @@ import {
   type GpioPull,
   type bool,
   createEventSource,
-} from "@panio/hal";
+} from "@0xp/panio/hal";
+
+import type { BoardManifest } from "#boards";
 
 import type { EmitEvent, PinHandle, PinSnapshot, PinState } from "./types.ts";
 

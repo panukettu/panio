@@ -1,4 +1,4 @@
-import type { PinCapability } from "@panio/hal";
+import type { PinCapability } from "@0xp/panio/hal";
 
 import type { PinLabel, PinLayout, PinMap } from "./types.ts";
 

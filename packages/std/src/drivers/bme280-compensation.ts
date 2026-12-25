@@ -1,4 +1,4 @@
-import { type Bytes, asF32 } from "@panio/hal";
+import { type Bytes, asF32 } from "@0xp/panio/hal";
 
 import type { Bme280Calibration, Bme280Reading, Bme280Samples } from "../types.ts";
 
