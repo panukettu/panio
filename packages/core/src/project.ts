@@ -1,0 +1,60 @@
+import { createHash } from "node:crypto";
+import path from "node:path";
+
+import { type BoardManifest, getBoard } from "@panio/boards";
+import {
+  type CheckResult,
+  type ProjectOptions as CompilerOptions,
+  generateBoardDts,
+} from "@panio/compiler";
+
+import { loadConfig } from "./config.ts";
+import type { EventSink, Project, ProjectOptions } from "./types.ts";
+
+const SOURCE_PATTERNS = ["panio.config.{ts,json}", "src/**/*.ts"];
+
+export async function openProject({ projectRoot, board }: ProjectOptions): Promise<Project> {
+  const root = path.resolve(projectRoot);
+  const config = await loadConfig(root);
+  return { root, config, board: getBoard(board ?? config.board) };
+}
+
+export async function writeBoardDts(
+  root: string,
+  board: BoardManifest,
+  onEvent: EventSink,
+): Promise<void> {
+  const file = path.join(root, ".panio", "board.d.ts");
+  await Bun.write(file, generateBoardDts(board));
+  onEvent({ type: "board_dts_written", path: file, board: board.id });
+}
+
+export function compilerOptions({ root, config, board }: Project): CompilerOptions {
+  return { board, entry: config.entry, projectRoot: root };
+}
+
+export function emitAnalysis(
+  { board }: Project,
+  { diagnostics, memory }: CheckResult,
+  onEvent: EventSink,
+): void {
+  onEvent({ type: "diagnostics", diagnostics });
+  if (memory !== undefined) {
+    onEvent({ type: "memory_report", board: board.id, report: memory });
+  }
+}
+
+/** Hash of the config and everything in `src/`. */
+export async function fingerprint(projectRoot: string): Promise<string> {
+  const scans = SOURCE_PATTERNS.map(async (pattern) =>
+    Array.fromAsync(new Bun.Glob(pattern).scan({ cwd: projectRoot })),
+  );
+  const groups = await Promise.all(scans);
+  const names = groups.flat().toSorted((a, b) => a.localeCompare(b));
+  const hash = createHash("sha256");
+  for (const name of names) {
+    const content = await Bun.file(path.join(projectRoot, name)).bytes();
+    hash.update(`${name}\0${content.byteLength}\0`).update(content);
+  }
+  return hash.digest("hex");
+}

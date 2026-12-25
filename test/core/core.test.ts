@@ -1,0 +1,738 @@
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { chmod, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import {
+  BOARD_IDS,
+  type BoardId,
+  type CoreDevHandle,
+  type FlasherClientOptions,
+  type PanioEvent,
+  type SearchPaths,
+  build,
+  check,
+  describeBoard,
+  dev,
+  doctor,
+  flash,
+  initProject,
+  loadConfig,
+  monitor,
+} from "@panio/core";
+
+const ROOT = path.join(import.meta.dir, "../..");
+const SERIAL_PORT = "/dev/cu.usbmodem101";
+const NO_TOOLCHAINS: SearchPaths = { cacheDir: "/nonexistent", path: "", fallbackRoots: [] };
+
+type Files = Readonly<Record<string, string>>;
+type EventOf<T extends PanioEvent["type"]> = Extract<PanioEvent, { readonly type: T }>;
+
+const { boards: readiness } = await doctor({ projectRoot: ROOT, boards: BOARD_IDS });
+const readyBoards = new Set(readiness.filter(({ ready }) => ready).map(({ board }) => board));
+const testOn = (...boards: BoardId[]) => test.skipIf(boards.some((id) => !readyBoards.has(id)));
+
+let workDir: string;
+const savedCacheDir = process.env["PANIO_CACHE_DIR"];
+
+beforeAll(async () => {
+  workDir = await mkdtemp(path.join(tmpdir(), "panio-core-"));
+  process.env["PANIO_CACHE_DIR"] = path.join(workDir, "cache");
+});
+
+afterAll(async () => {
+  if (savedCacheDir === undefined) delete process.env["PANIO_CACHE_DIR"];
+  else process.env["PANIO_CACHE_DIR"] = savedCacheDir;
+  await rm(workDir, { recursive: true });
+});
+
+/* ---- Helpers ---- */
+
+async function write(root: string, files: Files): Promise<void> {
+  for (const [name, content] of Object.entries(files)) {
+    await Bun.write(path.join(root, name), content);
+  }
+}
+
+async function createProject(files: Files = {}): Promise<string> {
+  const root = await mkdtemp(path.join(workDir, "project-"));
+  await symlink(path.join(ROOT, "node_modules"), path.join(root, "node_modules"));
+  await write(root, files);
+  return root;
+}
+
+function configFor(board: BoardId, extra = ""): string {
+  return `import { defineConfig } from "@panio/core";
+export default defineConfig({ board: "${board}", ${extra} });
+`;
+}
+
+/** Concurrent blink, debounced button and serial log: exit criterion 1 of spec v0. */
+function slice(button: string, extra = ""): string {
+  return `import { board } from "@panio/board";
+import { Program, log, ms, sleep } from "@panio/std/core";
+import { Button } from "@panio/std/input";
+import { Led } from "@panio/std/led";
+
+const program = new Program(board, {
+  state: { blinking: true },
+  devices: {
+    led: new Led(board.pins.LED),
+    btn: new Button(board.pins.${button}, { pull: "up", debounceMs: 25 }),
+  },
+});
+
+program.spawn(async () => {
+  log("ready");
+  while (true) {
+    if (program.state.blinking) program.devices.led.toggle();
+    await sleep(ms(250));
+  }
+});
+
+program.on(program.devices.btn.press, () => {
+  program.state.blinking = !program.state.blinking;
+  log("pressed");
+});
+${extra}`;
+}
+
+function recorder() {
+  const events: PanioEvent[] = [];
+  return {
+    events,
+    onEvent: (event: PanioEvent) => void events.push(event),
+    all: <T extends PanioEvent["type"]>(type: T) =>
+      events.filter((event): event is EventOf<T> => event.type === type),
+    /** Bounded by the timeout of the test. */
+    until: async (condition: () => boolean) => {
+      while (!condition()) await Bun.sleep(5);
+    },
+  };
+}
+
+function fakeFlasher(root: string, env: Record<string, string> = {}): FlasherClientOptions {
+  return {
+    binaryPath: process.execPath,
+    args: ["run", path.join(ROOT, "test/flasher/fake-flasher.ts")],
+    env: { FAKE_FLASHER_LOG: path.join(root, "commands.ndjson"), ...env },
+  };
+}
+
+async function sentCommands(root: string): Promise<Record<string, unknown>[]> {
+  const log = await Bun.file(path.join(root, "commands.ndjson")).text();
+  return log
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+}
+
+async function commandNames(root: string): Promise<unknown[]> {
+  return (await sentCommands(root)).map(({ cmd }) => cmd);
+}
+
+function typecheck(root: string) {
+  const tsc = path.join(ROOT, "node_modules/.bin/tsc");
+  const { exitCode, stdout } = Bun.spawnSync([tsc, "--noEmit"], { cwd: root });
+  return { exitCode, stdout: stdout.toString() };
+}
+
+/* ---- Config ---- */
+
+describe("loadConfig", () => {
+  test("applies defaults and picks up edits of panio.config.ts", async () => {
+    const root = await createProject({ "panio.config.ts": configFor("arduino-nano") });
+    expect(await loadConfig(root)).toEqual({
+      board: "arduino-nano",
+      entry: "src/main.ts",
+      serial: { baud: 115_200 },
+      targets: ["arduino-nano"],
+    });
+
+    await write(root, { "panio.config.ts": configFor("esp32-c3", "serial: { baud: 9600 }") });
+    expect(await loadConfig(root)).toMatchObject({ board: "esp32-c3", serial: { baud: 9600 } });
+  });
+
+  test("reads panio.config.json", async () => {
+    const config = { board: "pico", entry: "src/app.ts", targets: ["esp32-c3", "pico"] };
+    const root = await createProject({ "panio.config.json": JSON.stringify(config) });
+    expect(await loadConfig(root)).toEqual({
+      board: "pico",
+      entry: "src/app.ts",
+      serial: { baud: 115_200 },
+      targets: ["pico", "esp32-c3"],
+    });
+  });
+
+  test.each([
+    ["an unknown board", `{ "board": "uno" }`, `"board" is "uno", expected one of pico, `],
+    ["an unknown target", `{ "board": "pico", "targets": ["uno"] }`, `"targets[0]" is "uno"`],
+    ["an entry outside src/", `{ "board": "pico", "entry": "src/../main.ts" }`, `"entry" is`],
+    ["a baud rate in text", `{ "board": "pico", "serial": { "baud": "fast" } }`, `"serial.baud"`],
+    ["malformed JSON", `{ "board": `, "panio.config.json: "],
+  ])("rejects %s", async (_, json, message) => {
+    const root = await createProject({ "panio.config.json": json });
+    const loading = loadConfig(root);
+    await expect(loading).rejects.toMatchObject({ name: "ConfigError", code: "CONFIG_INVALID" });
+    await expect(loading).rejects.toThrow(message);
+  });
+
+  test("rejects a module without a config, a syntax error and a missing file", async () => {
+    const code = "CONFIG_INVALID";
+    const empty = await createProject({ "panio.config.ts": "export const board = 1;\n" });
+    await expect(loadConfig(empty)).rejects.toMatchObject({ code });
+    const broken = await createProject({ "panio.config.ts": "export default {{;\n" });
+    await expect(loadConfig(broken)).rejects.toMatchObject({ code });
+    const missing = loadConfig(await createProject());
+    await expect(missing).rejects.toMatchObject({ code: "CONFIG_NOT_FOUND" });
+  });
+});
+
+/* ---- init and check ---- */
+
+describe("initProject", () => {
+  test.each([...BOARD_IDS])(
+    "scaffolds a project that typechecks and passes check: %s",
+    async (board) => {
+      const root = await createProject();
+      const { events, onEvent } = recorder();
+      const result = await initProject({ projectRoot: root, board }, onEvent);
+      const names = ["panio.config.ts", "tsconfig.json", "src/main.ts"];
+      const files = names.map((name) => ({ path: path.join(root, name), created: true }));
+      expect(result).toEqual({ board, files });
+      expect(events).toEqual([
+        ...files.map((file) => ({ type: "init_file" as const, ...file })),
+        { type: "board_dts_written", path: path.join(root, ".panio/board.d.ts"), board },
+      ]);
+      expect(typecheck(root)).toEqual({ exitCode: 0, stdout: "" });
+
+      const checked = await check({ projectRoot: root });
+      expect(checked).toMatchObject({ ok: true, board, diagnostics: [], memory: { fits: true } });
+    },
+  );
+
+  test("keeps existing files and the configured board", async () => {
+    const source = "// mine\n";
+    const root = await createProject({
+      "panio.config.json": `{ "board": "esp32-c3" }`,
+      "src/main.ts": source,
+    });
+    const { board, files } = await initProject({ projectRoot: root, board: "pico" });
+    expect(board).toBe("esp32-c3");
+    expect(files.map(({ created }) => created)).toEqual([false, true, false]);
+    expect(await Bun.file(path.join(root, "src/main.ts")).text()).toBe(source);
+    expect(await Bun.file(path.join(root, "panio.config.ts")).exists()).toBe(false);
+  });
+
+  test("the editor reports an unknown board in panio.config.ts and nothing else", async () => {
+    const root = await createProject();
+    await initProject({ projectRoot: root });
+    await write(root, { "panio.config.ts": configFor("pica" as BoardId) });
+    const { exitCode, stdout } = typecheck(root);
+    expect(exitCode).not.toBe(0);
+    expect(stdout.match(/error TS/gu)).toHaveLength(1);
+    expect(stdout).toStartWith("panio.config.ts(2,");
+  });
+});
+
+test("check reports the target board's memory and source positions", async () => {
+  const root = await createProject({
+    "panio.config.ts": configFor("pico"),
+    "src/main.ts": slice("D2"),
+  });
+  const { events, onEvent } = recorder();
+  const nano = await check({ projectRoot: root, board: "arduino-nano" }, onEvent);
+  expect(nano).toMatchObject({ ok: true, board: "arduino-nano", diagnostics: [] });
+  expect(events.map(({ type }) => type)).toEqual([
+    "board_dts_written",
+    "diagnostics",
+    "memory_report",
+  ]);
+
+  const pico = await check({ projectRoot: root });
+  expect(pico.ok).toBe(false);
+  expect(pico.diagnostics).toContainEqual(
+    expect.objectContaining({ file: "src/main.ts", line: 10, code: "TS2339" }),
+  );
+});
+
+/* ---- build ---- */
+
+describe("build", () => {
+  testOn("arduino-nano")(
+    "arduino-nano meets the footprint and rebuild targets",
+    async () => {
+      const root = await createProject({
+        "panio.config.ts": configFor("arduino-nano"),
+        "src/main.ts": slice("D2"),
+      });
+      const { onEvent, all } = recorder();
+      const cold = await build({ projectRoot: root }, onEvent);
+      if (!cold.ok) throw new Error(cold.message);
+      const { firmware } = cold;
+      expect(firmware.artifactPath).toBe(path.join(root, "build/arduino-nano/arduino-nano.hex"));
+      expect(await Bun.file(firmware.artifactPath).text()).toEndWith(":00000001FF\n");
+      expect(firmware.sramBytes).toBeLessThan(1024);
+      expect(firmware.flashBytes).toBeLessThan(8192);
+      expect(all("build_event").map(({ event }) => event.type)).toContain("artifact_ready");
+      expect(all("build_complete")).toEqual([
+        { type: "build_complete", board: "arduino-nano", result: firmware },
+      ]);
+
+      await write(root, { "src/main.ts": slice("D2").replace("ms(250)", "ms(125)") });
+      const startedAt = performance.now();
+      const warm = await build({ projectRoot: root });
+      const warmMs = performance.now() - startedAt;
+      expect(warm).toMatchObject({ ok: true, firmware: { halCacheHit: true } });
+      expect(warmMs).toBeLessThan(1500);
+      const estimate = cold.memory?.totalSramBytes;
+      console.log(
+        `arduino-nano: sram ${firmware.sramBytes} B (estimate ${estimate} B), ` +
+          `flash ${firmware.flashBytes} B, warm build() ${warmMs.toFixed(0)} ms`,
+      );
+    },
+    60_000,
+  );
+
+  const SPAWN1 = `program.spawn1(async () => { while (true) { log("core 1"); await sleep(ms(1000)); } });\n`;
+  const BOARDS: readonly (readonly [BoardId, string, string])[] = [
+    ["esp32-c3", "GPIO9", ""],
+    ["esp32-s3", "GPIO0", SPAWN1],
+    ["arduino-micro", "D2", ""],
+    ["arduino-uno-v2", "D2", ""],
+  ];
+
+  testOn(...BOARDS.map(([board]) => board))(
+    "builds every target into its own directory",
+    async () => {
+      const targets = BOARDS.map(([board]) => board);
+      const root = await createProject({
+        "panio.config.ts": configFor("esp32-c3", `targets: ${JSON.stringify(targets)}`),
+      });
+      for (const [board, button, extra] of BOARDS) {
+        await write(root, { "src/main.ts": slice(button, extra) });
+        const cold = await build({ projectRoot: root, board });
+        if (!cold.ok) throw new Error(cold.message);
+        const startedAt = performance.now();
+        const warm = await build({ projectRoot: root, board });
+        const warmMs = performance.now() - startedAt;
+        const { sramBytes, flashBytes, artifactPath, durationMs } = cold.firmware;
+        expect(warm).toMatchObject({ ok: true, firmware: { halCacheHit: true } });
+        expect(path.dirname(artifactPath)).toBe(path.join(root, "build", board));
+        expect(sramBytes).toBeLessThan(describeBoard(board).sramBytes);
+        expect(flashBytes).toBeLessThan(describeBoard(board).flashBytes);
+        console.log(
+          `${board}: sram ${sramBytes} B, flash ${flashBytes} B, ` +
+            `cold ${durationMs.toFixed(0)} ms, warm build() ${warmMs.toFixed(0)} ms`,
+        );
+      }
+      const built = await readdir(path.join(root, "build"));
+      expect(built.toSorted()).toEqual(targets.toSorted());
+      const sources = targets.map((board) =>
+        Bun.file(path.join(root, "build", board, "app.c")).text(),
+      );
+      expect(new Set(await Promise.all(sources)).size).toBe(targets.length);
+    },
+    120_000,
+  );
+
+  test("builds pico for this machine, which flash does not mistake for firmware", async () => {
+    const root = await createProject({
+      "panio.config.ts": configFor("pico"),
+      "src/main.ts": slice("GP15", SPAWN1),
+    });
+    const hostHalSources = [path.join(ROOT, "test/runtime/mock_hal.c")];
+    const result = await build({ projectRoot: root, target: "host", hostHalSources });
+    expect(result).toMatchObject({
+      ok: true,
+      firmware: { artifactFormat: "executable", artifactPath: path.join(root, "build/pico/pico") },
+    });
+
+    const flashed = await flash({ projectRoot: root, search: NO_TOOLCHAINS });
+    expect(flashed).toMatchObject({ ok: false, code: "TOOLCHAIN_MISSING" });
+  }, 30_000);
+
+  test("does not run GCC on a program with errors", async () => {
+    const root = await createProject({
+      "panio.config.ts": configFor("arduino-nano"),
+      "src/main.ts": slice("D99"),
+    });
+    const { events, onEvent } = recorder();
+    const result = await build({ projectRoot: root }, onEvent);
+    expect(result).toMatchObject({ ok: false, code: "COMPILE_FAILED", board: "arduino-nano" });
+    expect(result.diagnostics[0]).toMatchObject({ file: "src/main.ts", severity: "error" });
+    expect(events.map(({ type }) => type)).toEqual(["board_dts_written", "diagnostics"]);
+    expect(await readdir(root)).not.toContain("build");
+  });
+
+  test("reports a missing toolchain", async () => {
+    const root = await createProject();
+    await initProject({ projectRoot: root, board: "arduino-nano" });
+    const { onEvent, all } = recorder();
+    const result = await build({ projectRoot: root, search: NO_TOOLCHAINS }, onEvent);
+    expect(result).toMatchObject({ ok: false, code: "TOOLCHAIN_MISSING" });
+    expect(all("error")).toMatchObject([
+      { code: "TOOLCHAIN_MISSING", message: expect.stringContaining("avr-gcc") },
+    ]);
+  });
+});
+
+/* ---- flash ---- */
+
+testOn("arduino-nano")(
+  "flash builds only when the project changed",
+  async () => {
+    const root = await createProject({
+      "panio.config.ts": configFor("arduino-nano"),
+      "src/main.ts": slice("D2"),
+    });
+    const { events, onEvent, all } = recorder();
+    const options = { projectRoot: root, flasherOptions: fakeFlasher(root) };
+    const artifactPath = path.join(root, "build/arduino-nano/arduino-nano.hex");
+    const flashAgain = async (extra = {}) => {
+      events.length = 0;
+      const result = await flash({ ...options, ...extra }, onEvent);
+      if (!result.ok) throw new Error(result.message);
+      return result.rebuilt;
+    };
+
+    const first = await flash(options, onEvent);
+    const completed = { type: "flash_complete", bytes: 4096, durationMs: 1200, port: "/dev/auto" };
+    const board = "arduino-nano";
+    expect(first).toEqual({
+      ok: true,
+      board,
+      artifactPath,
+      rebuilt: true,
+      completed,
+    } as typeof first);
+    expect(all("build_complete")).toHaveLength(1);
+    expect(all("flash_progress").map(({ event }) => event.stage)).toEqual([
+      "connect",
+      "write",
+      "write",
+      "verify",
+    ]);
+    expect(events.at(-1)).toEqual({
+      type: "flash_complete",
+      board,
+      event: completed,
+    } as PanioEvent);
+
+    expect(await flashAgain({ port: "/dev/ttyUSB0" })).toBe(false);
+    expect(new Set(events.map(({ type }) => type))).toEqual(
+      new Set(["flash_progress", "flash_complete"]),
+    );
+    expect((await sentCommands(root)).at(-1)).toMatchObject({
+      cmd: "flash",
+      artifact: artifactPath,
+      port: "/dev/ttyUSB0",
+    });
+
+    expect(await flashAgain({ forceBuild: true })).toBe(true);
+    await write(root, { "src/main.ts": slice("D3") });
+    expect(await flashAgain()).toBe(true);
+    expect(await flashAgain()).toBe(false);
+    await write(root, { "src/unrelated.ts": "export const x = 1;\n" });
+    expect(await flashAgain()).toBe(true);
+    await rm(artifactPath);
+    expect(await flashAgain()).toBe(true);
+
+    const missing = await flash({ ...options, port: "/dev/missing" }, onEvent);
+    expect(missing).toMatchObject({ ok: false, code: "PORT_NOT_FOUND" });
+    expect(events.at(-1)).toMatchObject({ type: "error", code: "PORT_NOT_FOUND" });
+  },
+  60_000,
+);
+
+/* ---- monitor ---- */
+
+describe("monitor", () => {
+  async function monitored(board: BoardId, env?: Record<string, string>) {
+    const config = { "panio.config.ts": configFor(board, "serial: { baud: 57600 }") };
+    const root = await createProject(config);
+    return { projectRoot: root, flasherOptions: fakeFlasher(root, env) };
+  }
+
+  test("finds the serial port, streams and stops", async () => {
+    const options = await monitored("esp32-c3");
+    const { events, onEvent, all, until } = recorder();
+    const session = await monitor(options, onEvent);
+    await until(() => all("serial_data").some(({ event }) => event.line === "back"));
+    expect(events[0]).toEqual({
+      type: "serial_state",
+      event: { type: "serial_state", connected: true, port: SERIAL_PORT },
+    });
+
+    await session.stop();
+    expect(await session.done).toEqual({ ok: true, value: undefined });
+    expect(all("serial_state").at(-1)?.event.connected).toBe(false);
+    expect(await sentCommands(options.projectRoot)).toEqual([
+      { cmd: "detect", board: "esp32-c3" },
+      { cmd: "monitor", port: SERIAL_PORT, baud: 57_600, reconnect: true },
+      { cmd: "stop" },
+    ]);
+  });
+
+  test("stops on an AbortSignal", async () => {
+    const options = await monitored("arduino-nano");
+    const { onEvent, all, until } = recorder();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const session = await monitor({ ...options, port: "/dev/ttyUSB0", signal }, onEvent);
+    await until(() => all("serial_data").length > 0);
+    controller.abort();
+    expect(await session.done).toEqual({ ok: true, value: undefined });
+
+    const late = await monitor({ ...options, port: "/dev/ttyUSB0", signal });
+    expect(await late.done).toEqual({ ok: true, value: undefined });
+  });
+
+  test("lists the candidates when several ports match, and fails when none does", async () => {
+    const other = "/dev/cu.usbmodem102";
+    const { onEvent, all } = recorder();
+    const two = await monitored("esp32-c3", { FAKE_FLASHER_EXTRA_PORT: other });
+    const ambiguous = await monitor(two, onEvent);
+    expect(await ambiguous.done).toMatchObject({
+      ok: false,
+      code: "PORT_AMBIGUOUS",
+      candidates: [{ port: SERIAL_PORT }, { port: other }],
+    });
+    expect(all("error")).toMatchObject([{ code: "PORT_AMBIGUOUS" }]);
+
+    const none = await monitor(await monitored("pico"));
+    expect(await none.done).toMatchObject({ ok: false, code: "PORT_NOT_FOUND" });
+  });
+});
+
+/* ---- dev ---- */
+
+describe("dev", () => {
+  /** Longer than the debounce and a whole cycle. */
+  const SETTLE_MS = 800;
+  let handle: CoreDevHandle | undefined;
+
+  afterEach(async () => {
+    await handle?.stop();
+    handle = undefined;
+  });
+
+  async function startDev(board: BoardId, button: string, extra = {}) {
+    const root = await createProject({
+      "panio.config.ts": configFor(board),
+      "src/main.ts": slice(button),
+    });
+    const events = recorder();
+    const options = { projectRoot: root, flasherOptions: fakeFlasher(root), ...extra };
+    const session = await dev(options, events.onEvent);
+    handle = session;
+    const stages = () => events.all("dev_cycle").map(({ cycle, stage }) => `${cycle} ${stage}`);
+    const reached = async (stage: string) => events.until(() => stages().includes(stage));
+    return { root, session, stages, reached, ...events };
+  }
+
+  testOn("arduino-nano")(
+    "keeps the monitor through a broken edit and reflashes a good one",
+    async () => {
+      const { root, session, stages, reached, events, all, until } = await startDev(
+        "arduino-nano",
+        "D2",
+      );
+      await reached("1 watching");
+      expect(stages()).toEqual(["1 rebuilding", "1 flashing", "1 monitoring", "1 watching"]);
+      await until(() => all("serial_data").some(({ event }) => event.line === "back"));
+
+      await write(root, { "src/main.ts": slice("D99") });
+      await reached("2 watching");
+      expect(stages().slice(4)).toEqual(["2 rebuilding", "2 error", "2 watching"]);
+      expect(all("diagnostics").at(-1)?.diagnostics[0]).toMatchObject({ file: "src/main.ts" });
+      expect(await commandNames(root)).toEqual(["flash", "monitor"]);
+
+      await write(root, { "panio.config.ts": configFor("uno" as BoardId) });
+      await reached("3 watching");
+      expect(all("error").at(-1)).toMatchObject({ code: "CONFIG_INVALID" });
+      expect(await commandNames(root)).toEqual(["flash", "monitor"]);
+
+      await write(root, {
+        "panio.config.ts": configFor("arduino-nano"),
+        "src/main.ts": slice("D3"),
+      });
+      await reached("4 watching");
+      expect(stages().slice(-4)).toEqual([
+        "4 rebuilding",
+        "4 flashing",
+        "4 monitoring",
+        "4 watching",
+      ]);
+      const built = events.findLastIndex(({ type }) => type === "build_complete");
+      const disconnected = events.findLastIndex(
+        (event) => event.type === "serial_data" && event.event.line === "unfinished",
+      );
+      expect(built).toBeGreaterThan(0);
+      expect(disconnected).toBeGreaterThan(built);
+
+      await session.stop();
+      await session.done;
+      expect(await sentCommands(root)).toMatchObject([
+        { cmd: "flash", port: null },
+        { cmd: "monitor", port: "/dev/auto", baud: 115_200 },
+        { cmd: "stop" },
+        { cmd: "flash", port: "/dev/auto" },
+        { cmd: "monitor", port: "/dev/auto" },
+        { cmd: "stop" },
+      ]);
+    },
+    60_000,
+  );
+
+  testOn("arduino-nano")(
+    "merges edits made during a cycle and ignores saves without changes",
+    async () => {
+      const controller = new AbortController();
+      const { signal } = controller;
+      const { root, session, stages, reached } = await startDev("arduino-nano", "D2", { signal });
+      await reached("1 rebuilding");
+      await write(root, { "src/main.ts": slice("D3") });
+      await write(root, { "src/main.ts": slice("D4") });
+      await reached("2 watching");
+      const app = await Bun.file(path.join(root, "build/arduino-nano/app.c")).text();
+      expect(app).toContain(".pin = 4,");
+      await write(root, { "src/main.ts": slice("D4") });
+      await Bun.sleep(SETTLE_MS);
+      expect(stages().at(-1)).toBe("2 watching");
+
+      controller.abort();
+      await session.done;
+      expect((await commandNames(root)).at(-1)).toBe("stop");
+    },
+    60_000,
+  );
+
+  testOn("esp32-c3")(
+    "looks for the serial port after flashing a USB drive",
+    async () => {
+      const port = "/Volumes/RPI-RP2";
+      const { root, session, reached } = await startDev("esp32-c3", "GPIO9", { port });
+      await reached("1 watching");
+      await write(root, { "src/main.ts": slice("GPIO3") });
+      await reached("2 watching");
+      await session.stop();
+      expect(await sentCommands(root)).toMatchObject([
+        { cmd: "flash", port },
+        { cmd: "detect", board: "esp32-c3" },
+        { cmd: "monitor", port: SERIAL_PORT },
+        { cmd: "stop" },
+        { cmd: "flash", port: SERIAL_PORT },
+        { cmd: "monitor", port: SERIAL_PORT },
+        { cmd: "stop" },
+      ]);
+    },
+    60_000,
+  );
+
+  testOn("arduino-nano")(
+    "retries after a failed flash",
+    async () => {
+      const port = "/dev/missing";
+      const { root, stages, reached, all } = await startDev("arduino-nano", "D2", { port });
+      await reached("1 watching");
+      await Bun.sleep(SETTLE_MS);
+      const { length } = all("error");
+      expect(all("error")[0]).toMatchObject({ code: "PORT_NOT_FOUND" });
+      await write(root, { "src/main.ts": slice("D2") });
+      await reached(`${length + 1} error`);
+      expect(stages()).not.toContain("1 monitoring");
+    },
+    60_000,
+  );
+});
+
+/* ---- doctor ---- */
+
+describe("doctor", () => {
+  test("reports configured boards and a missing flasher binary", async () => {
+    const targets = `targets: ["arduino-nano", "arduino-micro"]`;
+    const root = await createProject({ "panio.config.ts": configFor("arduino-nano", targets) });
+    const { events, onEvent } = recorder();
+    const binaryPath = path.join(root, "panio-flasher");
+    const options = { projectRoot: root, flasherOptions: { binaryPath } };
+    const report = await doctor({ ...options, search: NO_TOOLCHAINS }, onEvent);
+    const missing = ["avr-gcc", "avr-libc"];
+    expect(report).toMatchObject({
+      ok: false,
+      boards: [
+        { board: "arduino-nano", ready: false, missing },
+        { board: "arduino-micro", ready: false, missing },
+      ],
+      flasher: { ok: false, code: "BINARY_NOT_FOUND" },
+    });
+    expect(events).toEqual([{ type: "doctor_report", report }]);
+  });
+
+  test("install downloads avr-gcc before avr-libc", async () => {
+    const root = await createProject();
+    const search = { ...NO_TOOLCHAINS, cacheDir: path.join(root, "cache") };
+    const offline = async () => new Response(null, { status: 503 });
+    const fetching = spyOn(globalThis, "fetch").mockImplementation(
+      offline as unknown as typeof fetch,
+    );
+    const { events, onEvent } = recorder();
+    try {
+      const boards: BoardId[] = ["arduino-nano", "arduino-micro"];
+      const installing = doctor({ projectRoot: root, boards, install: true, search }, onEvent);
+      await expect(installing).rejects.toThrow("answered 503");
+    } finally {
+      fetching.mockRestore();
+    }
+    expect(events).toMatchObject([
+      {
+        type: "build_event",
+        board: "arduino-nano",
+        event: { type: "install_start", id: "avr-gcc" },
+      },
+    ]);
+  });
+});
+
+/* ---- Zero Python ---- */
+
+testOn("arduino-nano")(
+  "doctor, build and flash never start Python",
+  async () => {
+    const root = await createProject({
+      "panio.config.ts": configFor("arduino-nano"),
+      "src/main.ts": slice("D2"),
+      "run.ts": `import { build, doctor, flash } from "@panio/core";
+const flasherOptions = ${JSON.stringify(fakeFlasher(workDir))};
+const projectRoot = import.meta.dir;
+const { ok: ready } = await doctor({ projectRoot, flasherOptions });
+const built = await build({ projectRoot });
+const flashed = await flash({ projectRoot, flasherOptions, forceBuild: true });
+console.log(JSON.stringify({ ready, built: built.ok, flashed: flashed.ok, python: Bun.which("python3") }));
+`,
+    });
+    const poison = path.join(root, "poison");
+    const marker = path.join(root, "python-was-started");
+    for (const name of ["python", "python3"]) {
+      const file = path.join(poison, name);
+      await Bun.write(file, `#!/bin/sh\necho "$0 $*" >> "${marker}"\nexit 99\n`);
+      await chmod(file, 0o755);
+    }
+    const child = Bun.spawnSync([process.execPath, path.join(root, "run.ts")], {
+      env: {
+        ...process.env,
+        PATH: `${poison}:${process.env["PATH"]}`,
+        PANIO_CACHE_DIR: path.join(root, "cache"),
+      },
+    });
+    expect(child.stderr.toString()).toBe("");
+    expect(JSON.parse(child.stdout.toString())).toEqual({
+      ready: true,
+      built: true,
+      flashed: true,
+      python: path.join(poison, "python3"),
+    });
+    expect(await Bun.file(marker).exists()).toBe(false);
+  },
+  60_000,
+);
