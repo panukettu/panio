@@ -10,27 +10,28 @@ Enable authoring, typechecking, building, flashing, and monitoring event-driven 
 
 All 11 boards are modeled in `@panio/boards` across 3 C11 HALs. Bring-up is split into two phases so the full pipeline is proven end-to-end before expanding variants.
 
-| Phase | Board ID | MCU / Arch | SRAM | Flash | HAL | Flash Protocol |
-|---|---|---|---|---|---|---|
-| **P1 (Slice)** | `pico` | RP2040 (Cortex-M0+) | 264 KB | 2 MB | `hal-rp2` | UF2 / PICOBOOT |
-| **P1 (Slice)** | `esp32-c3` | ESP32-C3 (RISC-V) | 400 KB | 4 MB | `hal-esp32` | `espflash` |
-| **P1 (Slice)** | `arduino-nano` | ATmega328P (AVR) | 2 KB | 32 KB | `hal-avr` | STK500v1 |
-| **P2** | `picow` | RP2040 + CYW43 | 264 KB | 2 MB | `hal-rp2` | UF2 / PICOBOOT |
-| **P2** | `pico2` | RP2350 (Cortex-M33) | 520 KB | 4 MB | `hal-rp2` | UF2 / PICOBOOT |
-| **P2** | `pico2w` | RP2350 + CYW43 | 520 KB | 4 MB | `hal-rp2` | UF2 / PICOBOOT |
-| **P2** | `esp32-s3` | ESP32-S3 (Xtensa LX7) | 512 KB | 8 MB | `hal-esp32` | `espflash` |
-| **P2** | `esp32-c6` | ESP32-C6 (RISC-V) | 512 KB | 4 MB | `hal-esp32` | `espflash` |
-| **P2** | `esp32-c5` | ESP32-C5 (RISC-V) | 384 KB | 4 MB | `hal-esp32` | `espflash` |
-| **P2** | `arduino-micro` | ATmega32U4 (AVR) | 2.5 KB | 32 KB | `hal-avr` | AVR109 (1200-touch) |
-| **P2** | `arduino-uno-v2` | ATmega4809 (megaAVR) | 6 KB | 48 KB | `hal-avr` | UPDI / jtag2updi |
+| Phase          | Board ID         | MCU / Arch            | SRAM   | Flash | HAL         | Flash Protocol      |
+| -------------- | ---------------- | --------------------- | ------ | ----- | ----------- | ------------------- |
+| **P1 (Slice)** | `pico`           | RP2040 (Cortex-M0+)   | 264 KB | 2 MB  | `hal-rp2`   | UF2 / PICOBOOT      |
+| **P1 (Slice)** | `esp32-c3`       | ESP32-C3 (RISC-V)     | 400 KB | 4 MB  | `hal-esp32` | `espflash`          |
+| **P1 (Slice)** | `arduino-nano`   | ATmega328P (AVR)      | 2 KB   | 32 KB | `hal-avr`   | STK500v1            |
+| **P2**         | `picow`          | RP2040 + CYW43        | 264 KB | 2 MB  | `hal-rp2`   | UF2 / PICOBOOT      |
+| **P2**         | `pico2`          | RP2350 (Cortex-M33)   | 520 KB | 4 MB  | `hal-rp2`   | UF2 / PICOBOOT      |
+| **P2**         | `pico2w`         | RP2350 + CYW43        | 520 KB | 4 MB  | `hal-rp2`   | UF2 / PICOBOOT      |
+| **P2**         | `esp32-s3`       | ESP32-S3 (Xtensa LX7) | 512 KB | 8 MB  | `hal-esp32` | `espflash`          |
+| **P2**         | `esp32-c6`       | ESP32-C6 (RISC-V)     | 512 KB | 4 MB  | `hal-esp32` | `espflash`          |
+| **P2**         | `esp32-c5`       | ESP32-C5 (RISC-V)     | 384 KB | 4 MB  | `hal-esp32` | `espflash`          |
+| **P2**         | `arduino-micro`  | ATmega32U4 (AVR)      | 2.5 KB | 32 KB | `hal-avr`   | AVR109 (1200-touch) |
+| **P2**         | `arduino-uno-v2` | ATmega4809 (megaAVR)  | 6 KB   | 48 KB | `hal-avr`   | UPDI / jtag2updi    |
 
-*Wireless radios on `picow`, `pico2w`, and `esp32-*` are deferred to v1; in v0 these boards run full wired/peripheral workloads.*
+_Wireless radios on `picow`, `pico2w`, and `esp32-*` are deferred to v1; in v0 these boards run full wired/peripheral workloads._
 
 ---
 
 ## 3. Developer Experience (VS Code + Project Format)
 
 ### Project Layout
+
 ```
 my-project/
 ├── panio.config.ts        # or panio.config.json
@@ -42,12 +43,13 @@ my-project/
 ```
 
 ### Configuration (`panio.config.ts` or `panio.config.json`)
+
 ```ts
 import { defineConfig } from "@panio/core";
 
 export default defineConfig({
   board: "pico",
-  entry: "src/main.ts",
+  entry: "src/main.ts", // must be in src/
   serial: { baud: 115200 },
   // optional multi-board targets for `panio build --board esp32-c3`
   targets: ["pico", "esp32-c3", "arduino-nano"],
@@ -55,6 +57,7 @@ export default defineConfig({
 ```
 
 ### Example User App (`src/main.ts` — Declarative `Program`, No `loop()`)
+
 ```ts
 import { board } from "@panio/board";
 import { Program, log, ms, sleep } from "@panio/std/core";
@@ -105,9 +108,10 @@ program.spawn(async () => {
 });
 ```
 
-*(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `program.spawn1(async () => { ... })` is also available and type-gated by `.panio/board.d.ts`.)*
+_(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `program.spawn1(async () => { ... })` is also available and type-gated by `.panio/board.d.ts`.)_
 
 ### VS Code Integration (v0)
+
 - Standard TypeScript LSP handles autocomplete, pin capability type errors, hover docs, and go-to-definition via `tsconfig.json` + `.panio/board.d.ts`.
 - Running `panio check` or `panio build` emits VS Code-clickable `file:line:col` diagnostics for subset rules (e.g. disallowed dynamic alloc, recursion in `async`, SRAM overflow).
 
@@ -115,31 +119,39 @@ program.spawn(async () => {
 
 ## 4. CLI Commands (v0)
 
-| Command | Behavior |
-|---|---|
-| `panio init [board]` | Scaffolds project (`panio.config.ts`, `tsconfig.json`, `src/main.ts`, `.panio/board.d.ts`). |
-| `panio boards [id]` | Lists supported boards or prints detailed pinout/capabilities for one board. |
-| `panio check [--board <id>]` | Validates Panio TS subset, generates `.panio/board.d.ts`, reports static SRAM estimate (no GCC required). |
-| `panio build [--board <id>]` | Transpiles TS → C11, compiles `app.c`, links cached HAL `.a`, outputs firmware + exact SRAM/Flash usage table. |
-| `panio flash [--board <id>] [--port <p>]` | Builds if stale, auto-detects connected board, flashes via Rust flasher. |
-| `panio monitor [--port <p>]` | Streams serial logs with timestamps and clean auto-reconnect across resets. |
-| `panio dev [--board <id>] [--port <p>]` | Watches `src/` + config → incremental build → flash → serial monitor. |
-| `panio doctor` | Checks/downloads required GCC toolchains and cached SDK archives for configured boards. |
+| Command                                                  | Behavior                                                                                                                                                                                                                                  |
+| -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `panio init [board]`                                     | Scaffolds project (`panio.config.ts`, `tsconfig.json`, `src/main.ts`, `.panio/board.d.ts`). Default board: `pico`; existing files are kept.                                                                                               |
+| `panio boards [id]`                                      | Lists supported boards or prints detailed pinout/capabilities for one board.                                                                                                                                                              |
+| `panio check [--board <id>]`                             | Validates Panio TS subset, generates `.panio/board.d.ts`, reports static SRAM estimate (no GCC required).                                                                                                                                 |
+| `panio build [--board <id>]`                             | Transpiles TS → C11, compiles `app.c`, links cached HAL `.a`, outputs firmware + exact SRAM/Flash usage table.                                                                                                                            |
+| `panio flash [--board <id>] [--port <p>] [--force]`      | Builds if stale (always with `--force`), auto-detects connected board, flashes via Rust flasher.                                                                                                                                          |
+| `panio monitor [--board <id>] [--port <p>] [--baud <n>]` | Streams serial logs with UTC timestamps and clean auto-reconnect across resets.                                                                                                                                                           |
+| `panio dev [--board <id>] [--port <p>]`                  | Watches `src/` + config → incremental build → flash → serial monitor.                                                                                                                                                                     |
+| `panio doctor [--board <id>] [--install]`                | Checks required GCC toolchains, SDK archives and the flasher for configured boards (all boards outside a project). `--install` downloads missing toolchains and SDKs, not the flasher binary, and requires a project config or `--board`. |
+
+- Every command except `boards` takes `--dir <path>` (default: working directory).
+- Global flags, before or after the command: `--json`, `-h` / `--help`, `-v` / `--version`.
+- `--json` prints one JSON object per line on stdout: the `PanioEvent`s of `@panio/core`, or one `BoardManifest` per board for `boards`. Failures are `{ "type": "error", "code", "message" }`; wrong usage has code `INVALID_ARGS`. Compile failures are reported by the `diagnostics` event alone, without an `error` record. `--help` and `--version` print `{ "type": "help", "text" }` and `{ "type": "version", "version" }`.
+- Exit codes: `0` success, `1` failure, `2` wrong usage. Ctrl-C ends `monitor` and `dev` with `0` and interrupts every other command.
 
 ---
 
 ## 5. Compiler v0 Feature Set
 
 **Included in v0**
+
 - Typechecking & subset enforcement with source-mapped error diagnostics.
 - Declarative `new Program(board, { state, devices })` lowering: flat `panio_state_t` + 1-bit dirty flags for `program.watch(...)`, static device table, compile-time pin collision & cross-core peripheral ownership checks.
-- Sized primitives (`u8`..`i32`, `f32`, `bool`), zero-cost duration helpers (`ms`, `sec`, `hz`), structs, discriminated unions, `Result<T, E>`, `Bytes<N>`, `FixedArray<T, N>`, `FixedString<N>`, `Channel<T, N>`, flash-resident string literals.
-- Static module bundling across `src/`, `@panio/std`, and `@panio/hal`.
+- Sized primitives (`u8`..`i32`, `f32`, `bool`), zero-cost duration helpers (`us`, `ms`, `sec`, `hz`), structs, `Result<T, E>`, `Channel<T, N>`, flash-resident string literals.
+- Discriminated unions, `Bytes<N>`, `FixedArray<T, N>`, `FixedString<N>` — _not lowered yet: `UNSUPPORTED` / `DYNAMIC_ALLOC` diagnostics (see `specs/architecture.md` §3)_.
+- Static module bundling across `src/`; `@panio/std` and `@panio/hal` APIs lower as intrinsics.
 - `async function` / `await` lowering to flat C11 `switch (state)` frames.
 - `program.spawn(...)`, `program.spawn1(...)` (dual-core boards with automatic `_Atomic` state promotion), `program.on(event, ...)`, `program.watch(key, ...)`, `program.every(duration, ...)`, `sleep(duration)`.
 - Compile-time static SRAM budget check against target board limit.
 
 **Deferred Past v0**
+
 - `select()` / `race()` multi-future combinators (v0.2).
 - Closures capturing mutable outer state across tasks.
 - Arbitrary user-defined generic classes/functions beyond built-in fixed containers.
@@ -150,7 +162,8 @@ program.spawn(async () => {
 ## 6. HAL & Stdlib v0 Scope
 
 ### HAL Primitives (All 3 C11 HALs)
-- `clock`: `nowMs()`, `nowUs()`, `sleep(ms)`
+
+- `clock`: `nowMs()`, `nowUs()`, `sleep(duration)`
 - `gpio`: `input`, `output`, pull resistors, async edge IRQ (`rise`/`fall`/`both`)
 - `pwm`: frequency + duty (`u16` / `0..1` `f32`)
 - `adc`: async single-channel read
@@ -160,7 +173,8 @@ program.spawn(async () => {
 - `neopixel`: raw RGB/RGBW buffer write (PIO on RP2, RMT on ESP32, cycle-timed C/asm on AVR)
 
 ### Portable Stdlib (`@panio/std`, Pure Panio TS)
-- `core`: `Program`, `Channel<T, N>`, `ms`, `sec`, `hz`, `sleep`, `timeout`, `log`, `Result`
+
+- `core`: `Program`, `Channel<T, N>`, `us`, `ms`, `sec`, `hz`, `sleep`, `timeout`, `log`, `Result` (`ok`, `err`, `isOk`, `isErr`). `timeout` is _not lowered by `@panio/compiler` yet (see `specs/architecture.md` §3)_.
 - `input`: `Button` (debounced `press`, `release`, `change`, `longPress`)
 - `led`: `Led` (on/off/toggle/PWM brightness), `NeoPixel<N>` (RGB/HSV helpers)
 - `gfx`: `Canvas<W, H, Format>` (`mono1`, `rgb565`) — `clear`, `pixel`, `line`, `rect`, `fillRect`, `circle`, `text`, `blit`, built-in 5×7 bitmap font
@@ -173,8 +187,7 @@ program.spawn(async () => {
 
 ## 7. Explicitly Out of Scope for v0 (Planned for v1+)
 
-- Electrobun 2 desktop IDE / pinout inspector / visual profiler.
-- Bun-based virtual hardware simulator (`@panio/hal-sim`).
+- Electrobun 2 desktop IDE / pinout inspector / visual profiler. The virtual hardware simulator (`@panio/hal-sim`) and its browser workbench are already implemented: `bun run sim`, `dist/panio-sim`.
 - Wireless networking (`wifi`, `ble`, `zigbee`, `thread`, OTA flashing).
 - Custom VS Code extension / TS Language Service plugin.
 - SWD/JTAG step debugging (`probe-rs`).
