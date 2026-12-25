@@ -1,0 +1,246 @@
+import type { Node } from "typescript/ast";
+
+import {
+  BOOL,
+  DURATION,
+  F32,
+  I32,
+  STRING,
+  U32,
+  VOID,
+  cIdentifier,
+  intOf,
+  intRange,
+  isNumeric,
+  isScalar,
+  spell,
+} from "../ctypes.ts";
+import type {
+  CType,
+  Codegen,
+  Constant,
+  Expr,
+  FunctionScope,
+  IntName,
+  ScalarType,
+} from "../types.ts";
+
+/** Stands in for code that could not be generated; an error has been reported. */
+export const INVALID: Expr = { code: "0", type: VOID };
+
+export function fail(scope: FunctionScope, node: Node, message: string): Expr {
+  scope.codegen.analysis.reporter.error(node, "UNSUPPORTED", message);
+  return INVALID;
+}
+
+/** Requests a driver or helper function and returns its name. */
+export function use(codegen: Codegen, snippet: string): string {
+  codegen.snippets.add(snippet);
+  return snippet;
+}
+
+export function symbolName(codegen: Codegen, literal: string): string {
+  const known = codegen.symbols.get(literal);
+  if (known !== undefined) {
+    return known;
+  }
+  const taken = new Set(codegen.symbols.values());
+  const base = `PANIO_SYM_${cIdentifier(literal)}`;
+  let name = base;
+  for (let index = 2; taken.has(name); index += 1) {
+    name = `${base}_${index}`;
+  }
+  codegen.symbols.set(literal, name);
+  return name;
+}
+
+function escapeByte(byte: number): string {
+  const char = String.fromCodePoint(byte);
+  if (char === '"' || char === "\\" || char === "?") {
+    return `\\${char}`;
+  }
+  const isPrintable = byte >= 0x20 && byte < 0x7f;
+  return isPrintable ? char : `\\${byte.toString(8).padStart(3, "0")}`;
+}
+
+/** Escapes are octal because C reads any number of digits after `\x`. */
+export function stringLiteral(text: string): string {
+  return `"${[...new TextEncoder().encode(text)].map(escapeByte).join("")}"`;
+}
+
+function intLiteral(value: number, name: IntName): string {
+  if (name === "u32") {
+    return `UINT32_C(${value >>> 0})`;
+  }
+  if (value === -0x80_00_00_00) {
+    return "INT32_MIN";
+  }
+  return value < 0 ? `(${value})` : String(value);
+}
+
+export function floatLiteral(value: number): string {
+  const text = String(value);
+  const code = /[.e]/u.test(text) ? `${text}f` : `${text}.0f`;
+  return value < 0 ? `(${code})` : code;
+}
+
+function constantNumberType(value: number): ScalarType {
+  if (!Number.isInteger(value) || value < intRange("i32")[0] || value > intRange("u32")[1]) {
+    return F32;
+  }
+  return value > intRange("i32")[1] ? U32 : I32;
+}
+
+function numberExpr(value: number): Expr {
+  const type = constantNumberType(value);
+  const name = intOf(type);
+  const code = name === undefined ? floatLiteral(value) : intLiteral(value, name);
+  return { code, type, constant: value };
+}
+
+export function constantExpr(scope: FunctionScope, value: Constant): Expr {
+  if (typeof value === "number") {
+    return numberExpr(value);
+  }
+  if (typeof value === "boolean") {
+    return { code: String(value), type: BOOL, constant: value };
+  }
+  if (typeof value === "string") {
+    const code = `PANIO_STR(${stringLiteral(value)})`;
+    return { code, type: STRING, constant: value };
+  }
+  if (value.kind === "duration") {
+    return { code: `${Math.ceil(value.us / 1000)}u`, type: DURATION, constant: value };
+  }
+  return fail(scope, scope.unit?.node ?? scope.codegen.model.node, "a frequency is not a value");
+}
+
+export function cast(expr: Expr, type: ScalarType): string {
+  const { constant } = expr;
+  const name = intOf(type);
+  if (typeof constant === "number") {
+    return name === undefined ? floatLiteral(constant) : intLiteral(constant, name);
+  }
+  return isScalar(expr.type, type.name) ? expr.code : `(${spell(type)})${group(expr.code)}`;
+}
+
+/** Whether the parenthesis opened by the first character closes at the last one. */
+function isGrouped(code: string): boolean {
+  let depth = 0;
+  for (const { 0: paren, index } of code.matchAll(/[()]/gu)) {
+    depth += paren === "(" ? 1 : -1;
+    if (depth === 0) {
+      return code.startsWith("(") && index === code.length - 1;
+    }
+  }
+  return false;
+}
+
+export function group(code: string): string {
+  return /^(?:f->)?[\w.]+$/u.test(code) || isGrouped(code) ? code : `(${code})`;
+}
+
+/** Compilers warn about `if ((a == b))`. */
+export function ungroup(code: string): string {
+  return isGrouped(code) && !code.includes('"') ? code.slice(1, -1) : code;
+}
+
+function describe(type: CType): string {
+  return type.kind === "scalar" ? `\`${type.name}\`` : `\`${spell(type)}\``;
+}
+
+function coerceConstant(
+  scope: FunctionScope,
+  node: Node,
+  value: number,
+  target: ScalarType,
+): string {
+  const name = intOf(target);
+  if (name === undefined) {
+    return floatLiteral(value);
+  }
+  const { reporter } = scope.codegen.analysis;
+  if (!Number.isInteger(value)) {
+    reportLossy(scope, node, target);
+    return "0";
+  }
+  const [min, max] = intRange(name);
+  if (value < min || value > max) {
+    reporter.error(node, "NUMBER_RANGE", `${value} does not fit \`${name}\` (${min}..${max})`);
+  }
+  return intLiteral(value, name);
+}
+
+function reportLossy({ codegen }: FunctionScope, node: Node, target: ScalarType): void {
+  const message = `a fractional value would lose precision as \`${target.name}\`; declare the target as \`f32\` or use \`Math.round\``;
+  codegen.analysis.reporter.error(node, "LOSSY_NUMBER", message);
+}
+
+function coerceNumber(scope: FunctionScope, node: Node, expr: Expr, target: ScalarType): string {
+  if (typeof expr.constant === "number") {
+    return coerceConstant(scope, node, expr.constant, target);
+  }
+  if (isScalar(expr.type, "f32") && intOf(target) !== undefined) {
+    reportLossy(scope, node, target);
+  }
+  return cast(expr, target);
+}
+
+function coerceText(scope: FunctionScope, expr: Expr, target: ScalarType): string | undefined {
+  if (target.name === "symbol" && typeof expr.constant === "string") {
+    return symbolName(scope.codegen, expr.constant);
+  }
+  const isNamed = target.name === "string" && isScalar(expr.type, "symbol");
+  return isNamed ? `${use(scope.codegen, "panio_symbol_name")}(${expr.code})` : undefined;
+}
+
+/** Converts a value to the type of the place it is stored in. */
+export function coerce(scope: FunctionScope, node: Node, expr: Expr, target: CType): string {
+  if (expr === INVALID) {
+    return expr.code;
+  }
+  if (target.kind === "scalar") {
+    if (isNumeric(target) && isNumeric(expr.type)) {
+      return coerceNumber(scope, node, expr, target);
+    }
+    const text = coerceText(scope, expr, target);
+    if (text !== undefined) {
+      return text;
+    }
+  }
+  const isSame = spell(target) === spell(expr.type) && !isMixedScalar(target, expr.type);
+  return isSame
+    ? expr.code
+    : fail(scope, node, `${describe(expr.type)} cannot be used as ${describe(target)}`).code;
+}
+
+/** Distinct scalars can share a C spelling, e.g. `u8` and `symbol`. */
+function isMixedScalar(a: CType, b: CType): boolean {
+  return a.kind === "scalar" && b.kind === "scalar" && a.name !== b.name;
+}
+
+/** The value of a variable declared without one. */
+export function zeroOf(type: CType): string {
+  return type.kind === "struct" ? `(${type.name}){0}` : "0";
+}
+
+export function localName(scope: FunctionScope, name: string): string {
+  const base = `v_${cIdentifier(name)}`;
+  let candidate = base;
+  for (let index = 2; scope.localNames.has(candidate); index += 1) {
+    candidate = `${base}_${index}`;
+  }
+  scope.localNames.add(candidate);
+  return candidate;
+}
+
+/** A C name for a function or static object; names from different modules can collide. */
+export function uniqueName({ cNames }: Codegen, prefix: string, name: string): string {
+  const base = `${prefix}_${cIdentifier(name)}`;
+  let candidate = base;
+  for (let index = 2; cNames.has(candidate); index += 1) {
+    candidate = `${base}_${index}`;
+  }
+  cNames.add(candidate);
+  return candidate;
+}

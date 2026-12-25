@@ -1,0 +1,129 @@
+import {
+  type CallExpression,
+  type Node,
+  SyntaxKind,
+  isBinaryExpression,
+  isCallExpression,
+  isPropertyAccessExpression,
+  isTemplateExpression,
+} from "typescript/ast";
+
+import { evaluate } from "../analysis/constants.ts";
+import { unwrap } from "../ast.ts";
+import { F32, I32, STRING, U32, VOID, intOf, isNumeric, isScalar } from "../ctypes.ts";
+import type { Expr, FunctionScope, TextPart, TextSink } from "../types.ts";
+import { lowerExpression } from "./expressions.ts";
+import { INVALID, cast, coerce, fail, stringLiteral, use } from "./values.ts";
+
+const MAX_DECIMALS = 6;
+
+function flashPart(text: string): readonly TextPart[] {
+  const args = `PANIO_STR(${stringLiteral(text)})`;
+  return text === "" ? [] : [{ helper: "panio_text_flash", args }];
+}
+
+function valuePart(scope: FunctionScope, node: Node, expr: Expr): TextPart {
+  const { type, code } = expr;
+  if (isScalar(type, "string") || isScalar(type, "symbol")) {
+    return { helper: "panio_text_flash", args: coerce(scope, node, expr, STRING) };
+  }
+  if (isScalar(type, "bool")) {
+    return { helper: "panio_text_bool", args: code };
+  }
+  if (isScalar(type, "f32")) {
+    return { helper: "panio_text_f32", args: `${code}, 3, true` };
+  }
+  if (intOf(type) === undefined && expr !== INVALID) {
+    fail(scope, node, "only strings, numbers and booleans can be formatted");
+  }
+  return isScalar(type, "u32")
+    ? { helper: "panio_text_u32", args: cast(expr, U32) }
+    : { helper: "panio_text_i32", args: cast(expr, I32) };
+}
+
+/** The constant `digits` of `toFixed(digits)`, if the text helper supports it. */
+function digitsOf(scope: FunctionScope, argument: Node | undefined): number | undefined {
+  const digits = argument === undefined ? 0 : evaluate(scope.codegen.analysis, argument);
+  const isValid = typeof digits === "number" && digits >= 0 && digits <= MAX_DECIMALS;
+  return isValid ? digits : undefined;
+}
+
+function toFixedPart(scope: FunctionScope, node: Node): TextPart | undefined {
+  if (!isCallExpression(node) || !isPropertyAccessExpression(node.expression)) {
+    return undefined;
+  }
+  const { name, expression } = node.expression;
+  if (name.text !== "toFixed") {
+    return undefined;
+  }
+  const digits = digitsOf(scope, node.arguments[0]);
+  const value = lowerExpression(scope, expression);
+  if (digits === undefined || !isNumeric(value.type)) {
+    fail(scope, node, `\`toFixed\` takes a constant number of digits in 0..${MAX_DECIMALS}`);
+  }
+  return { helper: "panio_text_f32", args: `${cast(value, F32)}, ${digits ?? 0}, false` };
+}
+
+/** Whether `+` concatenates here, judged by syntax: some operand is written as a string. */
+function isTextual(scope: FunctionScope, node: Node): boolean {
+  const target = unwrap(node);
+  if (isBinaryExpression(target) && target.operatorToken.kind === SyntaxKind.PlusToken) {
+    return isTextual(scope, target.left) || isTextual(scope, target.right);
+  }
+  const isConstant = typeof evaluate(scope.codegen.analysis, target) === "string";
+  return isConstant || isTemplateExpression(target);
+}
+
+function textParts(scope: FunctionScope, node: Node): readonly TextPart[] {
+  const target = unwrap(node);
+  const constant = evaluate(scope.codegen.analysis, target);
+  if (typeof constant === "string") {
+    return flashPart(constant);
+  }
+  if (isTemplateExpression(target)) {
+    const spans = target.templateSpans.flatMap(({ expression, literal }) => [
+      ...textParts(scope, expression),
+      ...flashPart(literal.text),
+    ]);
+    return [...flashPart(target.head.text), ...spans];
+  }
+  if (isBinaryExpression(target) && isTextual(scope, target)) {
+    return [target.left, target.right].flatMap((side) => textParts(scope, side));
+  }
+  const fixed = toFixedPart(scope, target);
+  return [fixed ?? valuePart(scope, target, lowerExpression(scope, target))];
+}
+
+/** Strings that are not in flash are formatted into a stack buffer around the call. */
+export function lowerText(scope: FunctionScope, node: Node, sink: TextSink): Expr {
+  const parts = textParts(scope, node);
+  const [first] = parts;
+  if (parts.length === 1 && first?.helper === "panio_text_flash") {
+    return { code: sink.flash(first.args), type: VOID };
+  }
+  const appends = parts.map(({ helper, args }) => `${use(scope.codegen, helper)}(&text, ${args});`);
+  scope.lines.push(
+    "{",
+    "panio_text_t text;",
+    `${use(scope.codegen, "panio_text_begin")}(&text);`,
+    ...appends,
+    `${sink.ram("text.chars")};`,
+    "}",
+  );
+  return { code: "", type: VOID };
+}
+
+export function lowerLog(
+  scope: FunctionScope,
+  node: CallExpression,
+  [message = node]: readonly Node[],
+): Expr {
+  const constant = evaluate(scope.codegen.analysis, message);
+  if (typeof constant === "string") {
+    return { code: `PANIO_LOG_LIT(${stringLiteral(constant)})`, type: VOID };
+  }
+  return lowerText(scope, message, {
+    flash: (chars) => `PANIO_LOG_FLASH(${chars})`,
+    ram: (chars) => `panio_hal_uart_log(${chars})`,
+  });
+}

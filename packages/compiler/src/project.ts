@@ -1,0 +1,88 @@
+import path from "node:path";
+
+import {
+  type Node,
+  type SourceFile,
+  type Statement,
+  type StringLiteral,
+  SyntaxKind,
+  isExportDeclaration,
+  isImportDeclaration,
+  isStringLiteral,
+} from "typescript/ast";
+import type { Program } from "typescript/async";
+
+import { collectFacts } from "./facts.ts";
+import { isPanioModule } from "./scope.ts";
+import type { Module, Project, ProjectOptions, Reporter, Session } from "./types.ts";
+
+interface Loader {
+  readonly program: Program;
+  readonly reporter: Reporter;
+  readonly visited: Set<string>;
+  /** In evaluation order. */
+  readonly modules: Map<string, Module>;
+}
+
+/** Types are resolved by the checker, so type-only imports load no module. */
+function linkedModule(statement: Statement): Node | undefined {
+  if (isImportDeclaration(statement)) {
+    const isTypeOnly = statement.importClause?.phaseModifier === SyntaxKind.TypeKeyword;
+    return isTypeOnly ? undefined : statement.moduleSpecifier;
+  }
+  return isExportDeclaration(statement) && !statement.isTypeOnly
+    ? statement.moduleSpecifier
+    : undefined;
+}
+
+function specifiersOf(file: SourceFile): readonly StringLiteral[] {
+  return file.statements.flatMap((statement) => {
+    const specifier = linkedModule(statement);
+    return specifier !== undefined && isStringLiteral(specifier) ? [specifier] : [];
+  });
+}
+
+/** Only the project's own modules are compiled; packages other than `@panio/*` have no C code. */
+async function resolveImport(
+  loader: Loader,
+  specifier: StringLiteral,
+): Promise<string | undefined> {
+  const { program, reporter } = loader;
+  const resolved = await program.getResolvedModuleFromModuleSpecifier(specifier);
+  const isOwn = specifier.text.startsWith(".");
+  if (!isOwn) {
+    const message = `\`${specifier.text}\` cannot be compiled; import from @panio/* or project files`;
+    reporter.error(specifier, "MODULE_NOT_FOUND", message);
+  }
+  return isOwn ? resolved?.resolvedFileName : undefined;
+}
+
+async function loadModule(loader: Loader, fileName: string): Promise<void> {
+  const file = await loader.program.getSourceFile(fileName);
+  if (file === undefined || loader.visited.has(fileName)) {
+    return;
+  }
+  loader.visited.add(fileName);
+  const imports = new Map<string, string>();
+  for (const specifier of specifiersOf(file).filter(({ text }) => !isPanioModule(text))) {
+    const target = await resolveImport(loader, specifier);
+    if (target !== undefined) {
+      imports.set(specifier.text, target);
+      await loadModule(loader, target);
+    }
+  }
+  loader.modules.set(fileName, { path: fileName, file, imports });
+}
+
+/** Loads the entry module and everything it imports. */
+export async function loadProject(
+  { program, checker }: Session,
+  { board, entry, projectRoot }: ProjectOptions,
+  reporter: Reporter,
+): Promise<Project> {
+  const loader: Loader = { program, reporter, visited: new Set(), modules: new Map() };
+  await loadModule(loader, path.join(projectRoot, entry));
+  const structs = new Map();
+  const facts = await collectFacts(checker, loader.modules.values(), structs);
+  return { board, root: projectRoot, modules: loader.modules, facts, structs };
+}

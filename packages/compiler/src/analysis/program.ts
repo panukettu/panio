@@ -1,0 +1,352 @@
+import {
+  type CallExpression,
+  type NewExpression,
+  type Node,
+  type ObjectLiteralExpression,
+  type PropertyName,
+  type Statement,
+  SyntaxKind,
+  isCallExpression,
+  isExpressionStatement,
+  isNewExpression,
+  isPropertyAssignment,
+  isShorthandPropertyAssignment,
+  isVariableStatement,
+} from "typescript/ast";
+
+import { descendants, unwrap } from "../ast.ts";
+import { F32, I32, cIdentifier, isIntName } from "../ctypes.ts";
+import type {
+  Analysis,
+  ButtonEvent,
+  Constant,
+  Device,
+  FunctionNode,
+  OnRegistration,
+  ProgramModel,
+  Ref,
+  Registration,
+  ScalarType,
+  StateField,
+  TypeFact,
+} from "../types.ts";
+import { evaluate, isStaticVariable } from "./constants.ts";
+import { buildDevice } from "./devices.ts";
+import { programConfig, propertyKey, resolveInstance, resolveRef } from "./refs.ts";
+
+type Draft = Omit<ProgramModel, "registrations" | "boot">;
+type Registrar = (
+  analysis: Analysis,
+  model: Draft,
+  call: CallExpression,
+  handler: FunctionNode,
+) => Registration | undefined;
+
+const MAX_MS = 2_147_483_647;
+const BUTTON_EVENTS: readonly ButtonEvent[] = ["press", "release", "change", "longPress"];
+
+/** Statements that only declare things and produce no init code. */
+const DECLARATIONS = new Set([
+  SyntaxKind.ImportDeclaration,
+  SyntaxKind.ExportDeclaration,
+  SyntaxKind.InterfaceDeclaration,
+  SyntaxKind.TypeAliasDeclaration,
+  SyntaxKind.FunctionDeclaration,
+  SyntaxKind.EmptyStatement,
+]);
+
+/** Milliseconds rounded up, or `undefined` after reporting an out-of-range duration. */
+export function wholeMs(analysis: Analysis, node: Node, us: number): number | undefined {
+  const ms = Math.ceil(us / 1000);
+  if (us >= 1000 && ms <= MAX_MS) {
+    return ms;
+  }
+  analysis.reporter.error(node, "DURATION_RANGE", `durations must be in 1..${MAX_MS} ms`);
+  return undefined;
+}
+
+/* ---- State ---- */
+
+function stateType(fact: TypeFact | undefined, initial: Constant): ScalarType | undefined {
+  if (fact?.kind === "number") {
+    return Number.isInteger(initial) ? I32 : F32;
+  }
+  const isPrimitive =
+    fact?.kind === "scalar" &&
+    (isIntName(fact.name) || ["bool", "f32", "symbol"].includes(fact.name));
+  return isPrimitive ? fact : undefined;
+}
+
+/** `name: value` or `name` in the object literals passed to `new Program`. */
+interface Entry {
+  readonly node: Node;
+  readonly name: PropertyName;
+  readonly value: Node;
+}
+
+function entryOf(property: Node): Entry | undefined {
+  if (isPropertyAssignment(property)) {
+    return { node: property, name: property.name, value: property.initializer };
+  }
+  return isShorthandPropertyAssignment(property)
+    ? { node: property, name: property.name, value: property.name }
+    : undefined;
+}
+
+function buildStateField(analysis: Analysis, property: Node): StateField | undefined {
+  const entry = entryOf(property);
+  if (entry === undefined) {
+    analysis.reporter.error(property, "STATE_TYPE", "state fields must be listed individually");
+    return undefined;
+  }
+  const initial = evaluate(analysis, entry.value);
+  if (initial === undefined) {
+    const message = "initial state must be a compile-time constant";
+    analysis.reporter.error(entry.value, "NOT_CONSTANT", message);
+    return undefined;
+  }
+  return typedStateField(analysis, entry, initial);
+}
+
+function typedStateField(
+  analysis: Analysis,
+  { node, name }: Entry,
+  initial: Constant,
+): StateField | undefined {
+  const type = stateType(analysis.project.facts.ofNode.get(name), initial);
+  const key = propertyKey(name);
+  if (type === undefined || key === undefined) {
+    const message = "state fields must be booleans, numbers or unions of string literals";
+    analysis.reporter.error(node, "STATE_TYPE", message);
+    return undefined;
+  }
+  return { name: key, cName: cIdentifier(key), type, initial, node };
+}
+
+function buildState(
+  analysis: Analysis,
+  literal: ObjectLiteralExpression | undefined,
+): ReadonlyMap<string, StateField> {
+  const fields = (literal?.properties ?? []).map((property) => buildStateField(analysis, property));
+  return new Map(fields.filter((field) => field !== undefined).map((field) => [field.name, field]));
+}
+
+/* ---- Devices ---- */
+
+function buildDeviceEntry(analysis: Analysis, property: Node): Device | undefined {
+  const entry = entryOf(property);
+  const name = entry && propertyKey(entry.name);
+  const ref = entry && resolveRef(analysis, entry.value);
+  if (name === undefined || ref?.kind !== "instance") {
+    const message = "devices must be listed as `name: new Device(...)`";
+    analysis.reporter.error(property, "PROGRAM_SHAPE", message);
+    return undefined;
+  }
+  return buildDevice(analysis, name, ref.className, ref.node);
+}
+
+function buildDevices(
+  analysis: Analysis,
+  literal: ObjectLiteralExpression | undefined,
+): ReadonlyMap<NewExpression, Device> {
+  const devices = (literal?.properties ?? []).map((property) =>
+    buildDeviceEntry(analysis, property),
+  );
+  return new Map(
+    devices.filter((device) => device !== undefined).map((device) => [device.node, device]),
+  );
+}
+
+/* ---- Registrations ---- */
+
+function buttonEvent(
+  model: Draft,
+  ref: Ref | undefined,
+): Pick<OnRegistration, "device" | "event"> | undefined {
+  if (ref?.kind !== "member" || ref.owner.kind !== "instance") {
+    return undefined;
+  }
+  const device = model.devices.get(ref.owner.node);
+  const event = BUTTON_EVENTS.find((name) => name === ref.name);
+  return device?.kind === "Button" && event !== undefined ? { device, event } : undefined;
+}
+
+function registerOn(
+  analysis: Analysis,
+  model: Draft,
+  call: CallExpression,
+  handler: FunctionNode,
+): Registration | undefined {
+  const [source] = call.arguments;
+  const target = source && buttonEvent(model, resolveRef(analysis, source));
+  if (target === undefined) {
+    const message = "the event must be written as `program.devices.<button>.<event>`";
+    analysis.reporter.error(source ?? call, "PROGRAM_SHAPE", message);
+    return undefined;
+  }
+  return { kind: "on", ...target, handler, node: call };
+}
+
+function registerEvery(
+  analysis: Analysis,
+  _: Draft,
+  call: CallExpression,
+  handler: FunctionNode,
+): Registration | undefined {
+  const [interval = call] = call.arguments;
+  const value = evaluate(analysis, interval);
+  if (typeof value !== "object" || value.kind !== "duration") {
+    const message = "the interval must be a compile-time constant such as `ms(500)`";
+    analysis.reporter.error(interval, "NOT_CONSTANT", message);
+    return undefined;
+  }
+  const periodMs = wholeMs(analysis, interval, value.us);
+  return periodMs === undefined ? undefined : { kind: "every", periodMs, handler, node: call };
+}
+
+function registerWatch(
+  analysis: Analysis,
+  model: Draft,
+  call: CallExpression,
+  handler: FunctionNode,
+): Registration | undefined {
+  const [key = call] = call.arguments;
+  const name = evaluate(analysis, key);
+  const field = typeof name === "string" ? model.state.get(name) : undefined;
+  if (field === undefined) {
+    const message = "the watched key must be the name of a state field, written as a literal";
+    analysis.reporter.error(key, "PROGRAM_SHAPE", message);
+    return undefined;
+  }
+  return { kind: "watch", field, handler, node: call };
+}
+
+function registerSpawn1(
+  { project, reporter }: Analysis,
+  _: Draft,
+  call: CallExpression,
+  handler: FunctionNode,
+): Registration | undefined {
+  if (project.board.cores === 1) {
+    const message = `\`spawn1\` needs a second core, but ${project.board.name} has one; use \`spawn\``;
+    reporter.error(call, "SINGLE_CORE", message);
+    return undefined;
+  }
+  return { kind: "spawn1", handler, node: call };
+}
+
+const REGISTRARS: Readonly<Record<string, Registrar>> = {
+  on: registerOn,
+  every: registerEvery,
+  watch: registerWatch,
+  spawn: (_analysis, _model, call, handler) => ({ kind: "spawn", handler, node: call }),
+  spawn1: registerSpawn1,
+};
+
+/** The registration method a call refers to, e.g. `spawn` for `program.spawn(...)`. */
+export function registrationMethod(analysis: Analysis, node: CallExpression): string | undefined {
+  const callee = resolveRef(analysis, node.expression);
+  const isProgram =
+    callee?.kind === "member" &&
+    callee.owner.kind === "instance" &&
+    callee.owner.className === "Program";
+  return isProgram && Object.hasOwn(REGISTRARS, callee.name) ? callee.name : undefined;
+}
+
+function buildRegistration(
+  analysis: Analysis,
+  model: Draft,
+  method: string,
+  call: CallExpression,
+): Registration | undefined {
+  const argument = call.arguments.at(-1);
+  const handler = argument && resolveRef(analysis, argument);
+  if (handler?.kind !== "function") {
+    const message = "handlers must be function literals or names of declared functions";
+    analysis.reporter.error(argument ?? call, "PROGRAM_SHAPE", message);
+    return undefined;
+  }
+  return REGISTRARS[method]?.(analysis, model, call, handler.node);
+}
+
+/* ---- Module-level statements ---- */
+
+function needsBootCode(analysis: Analysis, statement: Statement): boolean {
+  const isObject =
+    isExpressionStatement(statement) &&
+    resolveRef(analysis, statement.expression)?.kind === "instance";
+  if (DECLARATIONS.has(statement.kind) || isObject) {
+    return false;
+  }
+  return (
+    !isVariableStatement(statement) ||
+    statement.declarationList.declarations.some(
+      (declaration) => !isStaticVariable(analysis, declaration),
+    )
+  );
+}
+
+function registrationCall(statement: Statement): CallExpression | undefined {
+  const expression = isExpressionStatement(statement) ? unwrap(statement.expression) : undefined;
+  return expression && isCallExpression(expression) ? expression : undefined;
+}
+
+function buildStatements(
+  analysis: Analysis,
+  model: Draft,
+): Pick<ProgramModel, "registrations" | "boot"> {
+  const registrations: Registration[] = [];
+  const boot: Node[] = [];
+  const modules = [...analysis.project.modules.values()];
+  for (const statement of modules.flatMap(({ file }) => [...file.statements])) {
+    const call = registrationCall(statement);
+    const method = call && registrationMethod(analysis, call);
+    if (call !== undefined && method !== undefined) {
+      const registration = buildRegistration(analysis, model, method, call);
+      registrations.push(...(registration ? [registration] : []));
+    } else if (needsBootCode(analysis, statement)) {
+      boot.push(statement);
+    }
+  }
+  return { registrations, boot };
+}
+
+/* ---- Program ---- */
+
+function findPrograms(analysis: Analysis): readonly NewExpression[] {
+  return [...analysis.project.modules.values()]
+    .flatMap(({ file }) => descendants(file))
+    .filter(isNewExpression)
+    .filter((node) => resolveInstance(analysis, node, "Program") !== undefined);
+}
+
+function checkBoardArgument(analysis: Analysis, program: NewExpression): void {
+  const [board] = program.arguments ?? [];
+  if (board === undefined || resolveRef(analysis, board)?.kind !== "board") {
+    const message = "the first argument must be `board` from `@panio/board`";
+    analysis.reporter.error(program, "PROGRAM_SHAPE", message);
+  }
+}
+
+/** Collects the single `new Program(...)`, its state, devices and registrations. */
+export function buildModel(analysis: Analysis): ProgramModel | undefined {
+  const [node, ...extra] = findPrograms(analysis);
+  for (const duplicate of extra) {
+    analysis.reporter.error(duplicate, "PROGRAM_SHAPE", "a project has exactly one `Program`");
+  }
+  const entry = [...analysis.project.modules.values()].at(-1);
+  if (node === undefined) {
+    if (entry !== undefined) {
+      const message = "no `new Program(board, { ... })` found";
+      analysis.reporter.error(entry.file, "PROGRAM_SHAPE", message);
+    }
+    return undefined;
+  }
+  checkBoardArgument(analysis, node);
+  const model: Draft = {
+    node,
+    state: buildState(analysis, programConfig(analysis, node, "state")),
+    devices: buildDevices(analysis, programConfig(analysis, node, "devices")),
+  };
+  return { ...model, ...buildStatements(analysis, model) };
+}
