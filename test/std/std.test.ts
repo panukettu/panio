@@ -1,0 +1,752 @@
+import { describe, expect, test } from "bun:test";
+
+import type { Hal, Pin } from "@panio/hal";
+import { Program, type Result, err, hz, log, ms, ok, sleep, timeout } from "@panio/std/core";
+import { BME280 } from "@panio/std/drivers/bme280";
+import { SSD1306 } from "@panio/std/drivers/ssd1306";
+import { ST7789 } from "@panio/std/drivers/st7789";
+import { Canvas, type PixelFormat, rgb565 } from "@panio/std/gfx";
+import { Button, type ButtonOptions } from "@panio/std/input";
+import { Led, NeoPixel } from "@panio/std/led";
+
+import { MockHal, createBoard } from "./mock-hal.ts";
+
+function boot(bootMs = 0) {
+  const mock = new MockHal(bootMs);
+  const board = createBoard(mock.hal, 2);
+  return { mock, board, pins: board.pins };
+}
+
+function render(canvas: Canvas<number, number, PixelFormat>): string[] {
+  return Array.from({ length: canvas.height }, (_row, y) =>
+    Array.from({ length: canvas.width }, (_column, x) =>
+      canvas.getPixel(x, y) === 0 ? "." : "#",
+    ).join(""),
+  );
+}
+
+describe("Program", () => {
+  test("runs the spec-v0 example app", async () => {
+    const { mock, board } = boot();
+    const program = new Program(board, {
+      state: {
+        ledOn: false,
+        blinking: true,
+      },
+      devices: {
+        oled: new SSD1306(board.i2c0, {
+          sda: board.pins.GP4,
+          scl: board.pins.GP5,
+          width: 128,
+          height: 64,
+        }),
+        btn: new Button(board.pins.GP15, { pull: "up", debounceMs: 25 }),
+        led: new Led(board.pins.LED),
+      },
+    });
+    program.on(program.devices.btn.press, () => {
+      program.state.blinking = !program.state.blinking;
+      log("toggled");
+    });
+    program.every(ms(500), () => {
+      if (program.state.blinking) {
+        program.state.ledOn = !program.state.ledOn;
+      }
+    });
+    program.watch("ledOn", (ledOn) => {
+      if (ledOn) program.devices.led.on();
+      else program.devices.led.off();
+    });
+    program.spawn(async () => {
+      const { oled } = program.devices;
+      await oled.init();
+      oled.canvas.clear();
+      oled.canvas.text(8, 28, "Hello world!");
+      await oled.flush();
+      await sleep(ms(100));
+      log("drawn");
+    });
+
+    const ledAfter = async (durationMs: number) => {
+      await mock.advance(durationMs);
+      return mock.level(board.pins.LED);
+    };
+    expect(await ledAfter(99)).toBe(false);
+    expect(mock.logs).toEqual([]);
+    expect(await ledAfter(401)).toBe(true);
+    expect(mock.logs).toEqual(["drawn"]);
+    expect(await ledAfter(500)).toBe(false);
+    expect(await ledAfter(500)).toBe(true);
+
+    await mock.drive(board.pins.GP15, false);
+    expect(await ledAfter(5000)).toBe(true);
+    expect(mock.logs).toEqual(["drawn", "toggled"]);
+
+    const frame = mock.i2cWrites.filter(({ data }) => data[0] === 0x40);
+    expect(frame.flatMap(({ data }) => data.slice(1))).toEqual([
+      ...program.devices.oled.canvas.raw(),
+    ]);
+    program.stop();
+  });
+
+  test("watch reports changes once per cycle with the previous value", async () => {
+    interface Climate {
+      target: number;
+      heating: boolean;
+    }
+    const { board } = boot();
+    const state: Climate = { target: 20, heating: false };
+    const program = new Program(board, { state });
+    const seen: [number, number][] = [];
+    const unwatch = program.watch("target", (value, prev) => {
+      seen.push([value, prev]);
+    });
+
+    program.state.target = 21;
+    program.state.target = 22;
+    program.state.heating = true;
+    await program.waitIdle();
+    program.state.target = 22;
+    await program.waitIdle();
+    program.state.target = 19;
+    await program.waitIdle();
+    expect(seen).toEqual([
+      [22, 20],
+      [19, 22],
+    ]);
+
+    unwatch();
+    program.state.target = 5;
+    await program.waitIdle();
+    expect(seen).toHaveLength(2);
+    program.stop();
+  });
+
+  test("a watcher can trigger another watcher", async () => {
+    const { board } = boot();
+    const program = new Program(board, { state: { presses: 0, armed: false } });
+    const armed: boolean[] = [];
+    program.watch("armed", (value) => {
+      armed.push(value);
+    });
+    program.watch("presses", (presses) => {
+      program.state.armed = presses >= 2;
+    });
+    program.state.presses = 1;
+    await program.waitIdle();
+    program.state.presses = 2;
+    await program.waitIdle();
+    expect(armed).toEqual([true]);
+    program.stop();
+  });
+
+  test("every keeps its period when the handler takes time, until cancelled", async () => {
+    const { mock, board } = boot();
+    const program = new Program(board);
+    const ticks: number[] = [];
+    const cancel = program.every(ms(10), async () => {
+      ticks.push(mock.hal.clock.nowMs());
+      await sleep(ms(3));
+    });
+    await mock.advance(35);
+    expect(ticks).toEqual([10, 20, 30]);
+    cancel();
+    await mock.advance(50);
+    expect(ticks).toHaveLength(3);
+    program.stop();
+  });
+
+  test("on delivers events until that handler is cancelled", async () => {
+    const { mock, board, pins } = boot();
+    const program = new Program(board, { devices: { btn: new Button(pins.GP15) } });
+    const seen: string[] = [];
+    const cancel = program.on(program.devices.btn.press, () => void seen.push("cancelled"));
+    program.on(program.devices.btn.press, () => void seen.push("kept"));
+    cancel();
+    await mock.drive(pins.GP15, true);
+    expect(seen).toEqual(["kept"]);
+    program.stop();
+  });
+
+  test("stop halts tasks, timers, handlers, and devices", async () => {
+    const { mock, board, pins } = boot();
+    const program = new Program(board, {
+      state: { count: 0 },
+      devices: { btn: new Button(pins.GP15, { pull: "up" }), led: new Led(pins.LED) },
+    });
+    const trace: string[] = [];
+    program.on(program.devices.btn.press, () => void trace.push("press"));
+    program.watch("count", () => void trace.push("watch"));
+    program.every(ms(10), () => void trace.push("tick"));
+    program.spawn(async () => {
+      for (;;) {
+        await sleep(ms(4));
+        trace.push("task");
+      }
+    });
+    await mock.advance(10);
+    expect(trace).toEqual(["task", "task", "tick"]);
+
+    program.stop();
+    program.state.count = 1;
+    program.devices.led.on();
+    log("ignored");
+    await mock.drive(pins.GP15, false);
+    await mock.advance(100);
+    await program.waitIdle();
+    expect(trace).toHaveLength(3);
+    expect(mock.level(pins.LED)).toBe(false);
+    expect(mock.logs).toEqual([]);
+  });
+
+  test("spawn1 exists only on dual-core boards", async () => {
+    const { hal } = new MockHal();
+    const ran: string[] = [];
+    const dual = new Program(createBoard(hal, 2), { state: { level: 0 } });
+    dual.spawn1(async () => void ran.push("core1"));
+    await dual.waitIdle();
+    dual.stop();
+    expect(ran).toEqual(["core1"]);
+
+    const single = new Program(createBoard(hal, 1));
+    // @ts-expect-error single-core boards have no core 1
+    single.spawn1(async () => {});
+    // @ts-expect-error unknown state key
+    single.watch("missing", () => {});
+    single.stop();
+  });
+});
+
+test("timeout yields the task's value or a timeout error", async () => {
+  const { mock, board } = boot();
+  const program = new Program(board);
+  const results: Result<string, "timeout">[] = [];
+  const race = async (taskMs: number) => {
+    const result = await timeout(ms(50), async () => {
+      await sleep(ms(taskMs));
+      return `took ${taskMs}`;
+    });
+    results.push(result);
+  };
+  program.spawn(async () => race(20));
+  program.spawn(async () => race(80));
+  await mock.advance(49);
+  expect(results).toEqual([ok("took 20")]);
+  await mock.advance(1);
+  expect(results).toEqual([ok("took 20"), err("timeout")]);
+  program.stop();
+});
+
+describe("Button", () => {
+  function press(options: ButtonOptions, bootMs = 0) {
+    const { mock, board, pins } = boot(bootMs);
+    const program = new Program(board, { devices: { btn: new Button(pins.GP15, options) } });
+    const { btn } = program.devices;
+    const events: string[] = [];
+    program.on(btn.press, () => void events.push("press"));
+    program.on(btn.release, () => void events.push("release"));
+    program.on(btn.change, (pressed) => void events.push(`change:${pressed}`));
+    program.on(btn.longPress, () => void events.push("longPress"));
+    return {
+      mock,
+      program,
+      btn,
+      events,
+      set: async (high: boolean) => mock.drive(pins.GP15, high),
+    };
+  }
+
+  test("reports a press at t = 0 and ignores the bounces around it", async () => {
+    const { mock, btn, events, set } = press({ pull: "up", debounceMs: 25 });
+    expect(btn.isPressed()).toBe(false);
+    for (const level of [false, true, false]) {
+      await set(level);
+      await mock.advance(1);
+    }
+    await mock.advance(100);
+    expect(events).toEqual(["press", "change:true"]);
+    expect(btn.isPressed()).toBe(true);
+
+    for (const level of [true, false, true]) {
+      await set(level);
+      await mock.advance(1);
+    }
+    await mock.advance(100);
+    expect(events).toEqual(["press", "change:true", "release", "change:false"]);
+    expect(btn.isPressed()).toBe(false);
+  });
+
+  test("still reports the release of a tap shorter than the debounce window", async () => {
+    const { mock, btn, events, set } = press({ pull: "up", debounceMs: 25 });
+    await set(false);
+    await mock.advance(10);
+    await set(true);
+    expect(events).toEqual(["press", "change:true"]);
+    await mock.advance(15);
+    expect(events).toEqual(["press", "change:true", "release", "change:false"]);
+    expect(btn.isPressed()).toBe(false);
+  });
+
+  test("fires longPress once per hold, and not after an early release", async () => {
+    const { mock, program, events, set } = press({ pull: "down", longPressMs: 300 });
+    await set(true);
+    await mock.advance(299);
+    await set(false);
+    await mock.advance(1000);
+    expect(events).not.toContain("longPress");
+
+    await set(true);
+    await mock.advance(300);
+    expect(events.filter((event) => event === "longPress")).toHaveLength(1);
+    await mock.advance(1000);
+    await set(false);
+    await mock.advance(1000);
+    await set(true);
+    program.stop();
+    await mock.advance(1000);
+    expect(events.filter((event) => event === "longPress")).toHaveLength(1);
+  });
+
+  test("detaching cancels a pending long press", async () => {
+    const { mock, program, btn, set } = press({ pull: "up", longPressMs: 300 });
+    let longPresses = 0;
+    btn.longPress.subscribe(() => {
+      longPresses += 1;
+    });
+    await set(false);
+    program.stop();
+    await mock.advance(1000);
+    expect(longPresses).toBe(0);
+  });
+
+  test("debounces across the u32 millisecond wraparound", async () => {
+    const { mock, events, set } = press({ pull: "up", debounceMs: 25 }, 2 ** 32 - 10);
+    await set(false);
+    await mock.advance(50);
+    await set(true);
+    expect(events).toEqual(["press", "change:true", "release", "change:false"]);
+  });
+});
+
+describe("Led", () => {
+  test("switches between digital output and PWM brightness", () => {
+    const { mock, board, pins } = boot();
+    const led = new Led(pins.LED, { pwmFrequency: hz(2000) });
+    const program = new Program(board, { devices: { led } });
+    led.toggle();
+    expect([led.isOn(), mock.level(pins.LED)]).toEqual([true, true]);
+    led.toggle();
+    expect([led.isOn(), mock.level(pins.LED)]).toEqual([false, false]);
+
+    led.setBrightness(0.25);
+    expect(mock.pwmFrequencies.get(pins.LED.id)).toBe(2000);
+    expect([led.isOn(), mock.pwmDuties.get(pins.LED.id)]).toEqual([true, 0.25]);
+    led.setBrightness(7);
+    expect(mock.pwmDuties.get(pins.LED.id)).toBe(1);
+
+    mock.gpioModes.clear();
+    led.on();
+    expect(mock.gpioModes.get(pins.LED.id)).toBe("output");
+    expect(mock.level(pins.LED)).toBe(true);
+    program.stop();
+  });
+
+  test("inverts levels and duty when active low", () => {
+    const { mock, board, pins } = boot();
+    const led = new Led(pins.LED, { activeLow: true });
+    const program = new Program(board, { devices: { led } });
+    expect([led.isOn(), mock.level(pins.LED)]).toEqual([false, true]);
+    led.on();
+    expect(mock.level(pins.LED)).toBe(false);
+    led.setBrightness(0.25);
+    expect(mock.pwmDuties.get(pins.LED.id)).toBe(0.75);
+    program.stop();
+  });
+
+  test("setBrightness needs a PWM pin", () => {
+    const { pins } = boot();
+    const led = new Led(pins.D13);
+    led.on();
+    // @ts-expect-error D13 has no pwm capability
+    led.setBrightness(0.5);
+    expect(led.pin.name).toBe("D13");
+  });
+});
+
+describe("NeoPixel", () => {
+  test("sends RGB pixels with the wire order alongside", async () => {
+    const { mock, board, pins } = boot();
+    const strip = new NeoPixel(pins.GP16, 3);
+    const program = new Program(board, { devices: { strip } });
+    strip.fill(1, 2, 3);
+    strip.setPixel(1, 10, 20, 30);
+    strip.setPixel(3, 99, 99, 99);
+    strip.setPixel(-1, 99, 99, 99);
+    await strip.show();
+    strip.clear();
+    await strip.show();
+    expect(mock.neopixelWrites).toEqual([
+      { pinId: 16, pixels: [1, 2, 3, 10, 20, 30, 1, 2, 3], order: "grb" },
+      { pinId: 16, pixels: Array.from({ length: 9 }, () => 0), order: "grb" },
+    ]);
+    program.stop();
+  });
+
+  test("adds a white channel for RGBW strips", async () => {
+    const { mock, board, pins } = boot();
+    const strip = new NeoPixel(pins.GP16, 2, { rgbw: true });
+    const program = new Program(board, { devices: { strip } });
+    strip.setPixel(0, 1, 2, 3, 4);
+    strip.setPixel(1, 5, 6, 7);
+    await strip.show();
+    expect(mock.neopixelWrites).toEqual([
+      { pinId: 16, pixels: [1, 2, 3, 4, 5, 6, 7, 0], order: "grbw" },
+    ]);
+    program.stop();
+  });
+
+  test.each([
+    [0, 1, 1, [255, 0, 0]],
+    [60, 1, 1, [255, 255, 0]],
+    [120, 1, 1, [0, 255, 0]],
+    [210, 1, 1, [0, 128, 255]],
+    [240, 1, 0.5, [0, 0, 128]],
+    [-60, 1, 1, [255, 0, 255]],
+    [360, 0.5, 1, [255, 128, 128]],
+    [77, 0, 2, [255, 255, 255]],
+  ])("converts hsv(%p, %p, %p)", (h, s, v, rgb) => {
+    const strip = new NeoPixel(boot().pins.GP16, 1);
+    strip.setHsv(0, h, s, v);
+    expect([...strip.raw()]).toEqual(rgb);
+  });
+});
+
+describe("Canvas", () => {
+  test("lays out mono1 in SSD1306 pages and rgb565 in big-endian rows", () => {
+    const mono = new Canvas(4, 16, "mono1");
+    mono.pixel(1, 10);
+    mono.pixel(3, 0);
+    expect([...mono.raw()]).toEqual([0, 0, 0, 1, 0, 4, 0, 0]);
+    mono.pixel(1, 10, 0);
+    expect(mono.getPixel(1, 10)).toBe(0);
+
+    const color = new Canvas(2, 2, "rgb565");
+    color.clear(rgb565(255, 0, 0));
+    color.pixel(1, 1, rgb565(0, 255, 0));
+    color.pixel(0, 1);
+    expect([...color.raw()]).toEqual([0xf8, 0, 0xf8, 0, 0xff, 0xff, 0x07, 0xe0]);
+    expect(color.getPixel(1, 1)).toBe(0x07e0);
+    expect(rgb565(0, 0, 255)).toBe(0x001f);
+  });
+
+  test("draws lines, rectangles, and circles", () => {
+    const lines = new Canvas(7, 4, "mono1");
+    lines.line(0, 0, 6, 3);
+    expect(render(lines)).toEqual(["##.....", "..##...", "....##.", "......#"]);
+    lines.clear();
+    lines.line(1, 3, 1, 0);
+    lines.line(6, 2, 3, 2);
+    expect(render(lines)).toEqual([".#.....", ".#.....", ".#.####", ".#....."]);
+
+    const boxes = new Canvas(9, 4, "rgb565");
+    boxes.rect(0, 0, 4, 4);
+    boxes.fillRect(5, 1, 3, 2);
+    boxes.rect(8, 0, 0, 4);
+    expect(render(boxes)).toEqual(["####.....", "#..#.###.", "#..#.###.", "####....."]);
+
+    const round = new Canvas(7, 7, "mono1");
+    round.circle(3, 3, 3);
+    expect(render(round)).toEqual([
+      "..###..",
+      ".#...#.",
+      "#.....#",
+      "#.....#",
+      "#.....#",
+      ".#...#.",
+      "..###..",
+    ]);
+  });
+
+  test("renders text with a one-column gap and ? for unknown characters", () => {
+    const canvas = new Canvas(17, 7, "mono1");
+    canvas.text(0, 0, "Hié");
+    expect(render(canvas)).toEqual([
+      "#...#...#....###.",
+      "#...#.......#...#",
+      "#...#..##.......#",
+      "#####...#......#.",
+      "#...#...#.....#..",
+      "#...#...#........",
+      "#...#..###....#..",
+    ]);
+  });
+
+  test("blits opaque sprites of the same format", () => {
+    const sprite = new Canvas(2, 2, "mono1");
+    sprite.pixel(0, 0);
+    sprite.pixel(1, 1);
+    const canvas = new Canvas(4, 3, "mono1");
+    canvas.clear(1);
+    canvas.blit(sprite, 1, 1);
+    canvas.blit(sprite, 3, -1);
+    expect(render(canvas)).toEqual(["###.", "##.#", "#.##"]);
+    // @ts-expect-error formats must match
+    new Canvas(4, 3, "rgb565").blit(sprite, 0, 0);
+  });
+
+  test.each(["mono1", "rgb565"] as const)("clips %s drawing at the edges", (format) => {
+    const canvas = new Canvas(5, 5, format);
+    canvas.pixel(-1, 0);
+    canvas.pixel(5, 0);
+    canvas.pixel(0, 5);
+    canvas.fillRect(-10, -10, 5, 5);
+    canvas.fillRect(0, 0, -3, 4);
+    canvas.text(-20, 2, "abc");
+    canvas.text(2, 40, "abc");
+    expect(render(canvas).join("")).not.toContain("#");
+    expect(canvas.getPixel(-1, 9)).toBe(0);
+
+    canvas.line(-3, 2, Number.POSITIVE_INFINITY, 2);
+    canvas.fillRect(3, 3, 100, 100);
+    canvas.circle(0, 0, 1);
+    canvas.fillRect(-2, 1, 3, 1);
+    expect(render(canvas)).toEqual([".#...", "#....", "#####", "...##", "...##"]);
+  });
+});
+
+describe("SSD1306", () => {
+  function attach(width: number, height: number) {
+    const { mock, board, pins } = boot();
+    const options = { sda: pins.GP4, scl: pins.GP5, width, height };
+    const program = new Program(board, { devices: { oled: new SSD1306(board.i2c0, options) } });
+    return { mock, program, oled: program.devices.oled };
+  }
+
+  test("initializes the panel and flushes every page", async () => {
+    const { mock, program, oled } = attach(128, 64);
+    expect(mock.i2cConfigs.map(({ frequency }) => frequency)).toEqual([hz(400_000)]);
+    expect(await oled.init()).toEqual(ok(undefined));
+    const [init] = mock.i2cWrites.splice(0);
+    expect(init?.address).toBe(0x3c);
+    expect(init?.data.slice(0, 2)).toEqual([0x00, 0xae]);
+    expect(init?.data.at(-1)).toBe(0xaf);
+    expect(init?.data).toEqual(expect.arrayContaining([0xa8, 63, 0xda, 0x12]));
+
+    oled.canvas.pixel(127, 63);
+    expect(await oled.flush()).toEqual(ok(undefined));
+    const [window, ...pages] = mock.i2cWrites.splice(0).map(({ data }) => data);
+    expect(window).toEqual([0x00, 0x21, 0, 127, 0x22, 0, 7]);
+    expect(pages.map((page) => [page.length, page[0]])).toEqual(
+      Array.from({ length: 8 }, () => [129, 0x40]),
+    );
+    expect(pages.at(-1)?.at(-1)).toBe(0x80);
+
+    await oled.setContrast(0x7f);
+    await oled.setDisplayOn(false);
+    await oled.setDisplayOn(true);
+    expect(mock.i2cWrites.map(({ data }) => data)).toEqual([
+      [0x00, 0x81, 0x7f],
+      [0x00, 0xae],
+      [0x00, 0xaf],
+    ]);
+    program.stop();
+  });
+
+  test("centers panels narrower than the controller", async () => {
+    const { mock, program, oled } = attach(64, 48);
+    await oled.flush();
+    expect(mock.i2cWrites[0]?.data).toEqual([0x00, 0x21, 32, 95, 0x22, 0, 5]);
+    program.stop();
+  });
+
+  test("returns bus errors instead of throwing", async () => {
+    const { mock, program, oled } = attach(128, 32);
+    mock.i2cFault = "nack";
+    expect(await oled.init()).toEqual(err("nack"));
+    expect(await oled.flush()).toEqual(err("nack"));
+    mock.i2cFault = undefined;
+    program.stop();
+    expect(await oled.flush()).toEqual(err("bus_error"));
+  });
+});
+
+describe("ST7789", () => {
+  test("resets, initializes, and streams frames with DC framing", async () => {
+    const { mock, board, pins } = boot();
+    const tft = new ST7789(board.spi0, {
+      sck: pins.GP2,
+      mosi: pins.GP3,
+      cs: pins.GP5,
+      dc: pins.GP6,
+      rst: pins.GP7,
+      bl: pins.GP8,
+      width: 4,
+      height: 2,
+      xOffset: 300,
+      yOffset: 20,
+    });
+    const program = new Program(board, { devices: { tft } });
+    const commands = () =>
+      mock.spiWrites.splice(0).map(({ data, levels }) => [levels.get(6) ? "data" : "cmd", ...data]);
+
+    const init = tft.init();
+    expect(mock.level(pins.GP7)).toBe(false);
+    await mock.advance(10);
+    expect(mock.level(pins.GP7)).toBe(true);
+    expect(mock.spiWrites).toEqual([]);
+    await mock.advance(500);
+    expect(await init).toEqual(ok(undefined));
+    expect(mock.level(pins.GP8)).toBe(true);
+    expect(commands()).toEqual([
+      ["cmd", 0x01],
+      ["cmd", 0x11],
+      ["cmd", 0x3a],
+      ["data", 0x55],
+      ["cmd", 0x36],
+      ["data", 0x00],
+      ["cmd", 0x21],
+      ["cmd", 0x13],
+      ["cmd", 0x29],
+    ]);
+
+    tft.canvas.pixel(3, 1, 0x1234);
+    expect(await tft.flush()).toEqual(ok(undefined));
+    expect(commands()).toEqual([
+      ["cmd", 0x2a],
+      ["data", 0x01, 0x2c, 0x01, 0x2f],
+      ["cmd", 0x2b],
+      ["data", 0x00, 20, 0x00, 21],
+      ["cmd", 0x2c],
+      ["data", ...Array.from({ length: 14 }, () => 0), 0x12, 0x34],
+    ]);
+    tft.setBacklight(false);
+    expect(mock.level(pins.GP8)).toBe(false);
+    program.stop();
+  });
+
+  test("works without optional pins and returns bus errors", async () => {
+    const { mock, board, pins } = boot();
+    const options = { sck: pins.GP2, mosi: pins.GP3, dc: pins.GP6, width: 240, height: 240 };
+    const tft = new ST7789(board.spi0, options);
+    const program = new Program(board, { devices: { tft } });
+    expect(mock.spiConfigs[0]).not.toHaveProperty("cs");
+    expect(await tft.flush()).toEqual(ok(undefined));
+    expect(mock.spiWrites.at(-1)?.data).toHaveLength(115_200);
+    mock.spiFault = "timeout";
+    expect(await tft.init()).toEqual(err("timeout"));
+    program.stop();
+  });
+});
+
+describe("BME280", () => {
+  interface Vector {
+    /** dig_T1..T3 followed by dig_P1..P9. */
+    readonly words: readonly number[];
+    /** Registers 0xa1 and 0xe1..0xe7. */
+    readonly humidity: readonly number[];
+    /** Registers 0xf7..0xfe. */
+    readonly samples: readonly number[];
+  }
+
+  /** Worked example from the Bosch BMP280 datasheet, whose T/P formulas the BME280 shares. */
+  const BOSCH: Vector = {
+    words: [27504, 26435, -1000, 36477, -10685, 3024, 2855, 140, -7, 15500, -14600, 6000],
+    humidity: [0, 0, 0, 0, 0, 0, 0, 0],
+    samples: [0x65, 0x5a, 0xc0, 0x7e, 0xed, 0x00, 0x80, 0x00],
+  };
+
+  /** Device calibration and results from the pimoroni/bme280-python test suite. */
+  const PIMORONI: Vector = {
+    words: [28009, 25654, 50, 39145, -10750, 3024, 5667, -120, -7, 15500, -14600, 6000],
+    humidity: [75, 0x78, 0x01, 0, 0x11, 0x2e, 0x03, 30],
+    samples: [0x4f, 0xca, 0x00, 0x81, 0x32, 0x70, 0x76, 0x49],
+  };
+
+  function attach({ words, humidity, samples }: Vector) {
+    const { mock, board, pins } = boot();
+    const [h1 = 0, ...h2ToH6] = humidity;
+    const registers = mock.i2cRegisters;
+    registers[0xd0] = 0x60;
+    registers.set(new Uint8Array(Int16Array.from(words).buffer), 0x88);
+    registers[0xa1] = h1;
+    registers.set(h2ToH6, 0xe1);
+    registers.set(samples, 0xf7);
+    const sensor = new BME280(board.i2c0, { sda: pins.GP4, scl: pins.GP5 });
+    const program = new Program(board, { devices: { sensor } });
+    return { mock, program, sensor };
+  }
+
+  async function measure(vector: Vector) {
+    const { mock, program, sensor } = attach(vector);
+    const init = sensor.init();
+    await mock.advance(20);
+    expect(await init).toEqual(ok(undefined));
+    const reading = await sensor.read();
+    program.stop();
+    if (!reading.ok) {
+      throw new Error(reading.error);
+    }
+    return { mock, reading: reading.value };
+  }
+
+  test("matches the Bosch datasheet example", async () => {
+    const { mock, reading } = await measure(BOSCH);
+    expect(reading.temperatureC).toBeCloseTo(25.08, 2);
+    expect(reading.pressurePa).toBeCloseTo(100_653.27, 1);
+    expect(mock.i2cWrites).toEqual([
+      { address: 0x76, data: [0xf4, 0x00, 0xf2, 0x01, 0xf5, 0x40, 0xf4, 0x27] },
+    ]);
+  });
+
+  test("matches a reference reading with humidity", async () => {
+    const { reading } = await measure(PIMORONI);
+    expect(reading.temperatureC).toBeCloseTo(24.7894877676, 4);
+    expect(reading.pressurePa).toBeCloseTo(100_661.517564, 1);
+    expect(reading.humidityPct).toBeCloseTo(68.66996648709039, 4);
+  });
+
+  test("returns errors for a missing init, a wrong chip, and bus faults", async () => {
+    const { mock, program, sensor } = attach(BOSCH);
+    expect(await sensor.read()).toEqual(err("not_initialized"));
+    mock.i2cRegisters[0xd0] = 0x58;
+    expect(await sensor.init()).toEqual(err("wrong_chip_id"));
+    mock.i2cFault = "nack";
+    expect(await sensor.init()).toEqual(err("nack"));
+    program.stop();
+  });
+});
+
+test("drivers reject pins without the required capability", () => {
+  const { board, pins } = boot();
+  const size = { width: 128, height: 64 } as const;
+  const spi = { sck: pins.GP2, mosi: pins.GP3, dc: pins.GP6 };
+  const rejected = [
+    // @ts-expect-error GP15 has no i2c_sda capability
+    new SSD1306(board.i2c0, { sda: pins.GP15, scl: pins.GP5, ...size }),
+    // @ts-expect-error GP15 has no i2c_scl capability
+    new BME280(board.i2c0, { sda: pins.GP4, scl: pins.GP15 }),
+    // @ts-expect-error GP15 has no spi_sck capability
+    new ST7789(board.spi0, { ...spi, sck: pins.GP15, ...size }),
+    // @ts-expect-error GP15 has no spi_cs capability
+    new ST7789(board.spi0, { ...spi, cs: pins.GP15, ...size }),
+    // @ts-expect-error an SPI bus is not an I2C bus
+    new SSD1306(board.spi0, { sda: pins.GP4, scl: pins.GP5, ...size }),
+    // @ts-expect-error GP15 has no neopixel capability
+    new NeoPixel(pins.GP15, 8),
+  ];
+  expect(rejected).toHaveLength(6);
+});
+
+test("custom devices attach without a detach hook", () => {
+  const { mock, board, pins } = boot();
+  class Relay {
+    readonly #pin: Pin<number, "gpio"> = pins.GP6;
+    attachHal(hal: Hal): void {
+      hal.gpio.write(this.#pin, true);
+    }
+  }
+  const program = new Program(board, { devices: { relay: new Relay(), label: "pump" } });
+  expect(mock.level(pins.GP6)).toBe(true);
+  program.stop();
+  expect(program.devices.label).toBe("pump");
+});
