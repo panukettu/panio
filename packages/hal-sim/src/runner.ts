@@ -1,6 +1,6 @@
 import path from "node:path";
 
-import type { BoardId } from "@panio/boards";
+import type { BoardId } from "#boards";
 
 import { ProjectWatcher } from "./project-watcher.ts";
 import type { SimProject, SimRunnerOptions, SimSnapshot } from "./types.ts";

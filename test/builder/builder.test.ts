@@ -4,7 +4,7 @@ import { appendFile, cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { BOARD_IDS, type BoardId, getBoard } from "@panio/boards";
+import { BOARD_IDS, type BoardId, getBoard } from "#boards";
 import {
   type BuildEvent,
   type BuildResult,
@@ -20,7 +20,7 @@ import {
   elfToUf2,
   packEsp32MergedImage,
   parseElf32,
-} from "@panio/builder";
+} from "#builder";
 
 const ROOT = path.join(import.meta.dir, "../..");
 const MOCK_HAL = path.join(ROOT, "test/runtime/mock_hal.c");

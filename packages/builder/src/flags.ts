@@ -1,4 +1,4 @@
-import type { BoardManifest } from "@panio/boards";
+import type { BoardManifest } from "#boards";
 
 import type { BoardFlags } from "./types.ts";
 
@@ -13,7 +13,7 @@ const RP2350_CPU = [
   "-mcmse",
 ];
 
-/** Capacities of `panio_rt_t`; `@panio/compiler` sizes its SRAM report with the same numbers. */
+/** Capacities of `panio_rt_t`; `#compiler` sizes its SRAM report with the same numbers. */
 function executorDefines({ hal, cores }: BoardManifest): readonly string[] {
   const tiny = hal === "avr";
   return [

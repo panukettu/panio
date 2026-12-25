@@ -1,4 +1,4 @@
-import { checkProject } from "@panio/compiler";
+import { checkProject } from "#compiler";
 
 import { discardEvent } from "./events.ts";
 import { compilerOptions, emitAnalysis, openProject, writeBoardDts } from "./project.ts";

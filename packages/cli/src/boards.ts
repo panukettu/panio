@@ -1,4 +1,4 @@
-import { type BoardManifest, getPinById } from "@panio/core";
+import { type BoardManifest, getPinById } from "panio";
 
 import { formatBytes, formatTable } from "./text.ts";
 import type { Lines } from "./types.ts";

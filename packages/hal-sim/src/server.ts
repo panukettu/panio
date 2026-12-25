@@ -1,4 +1,4 @@
-import { listBoards } from "@panio/boards";
+import { listBoards } from "#boards";
 
 import workbench from "../ui/index.html" with { type: "text" };
 import { type SimRunner, startSimProject } from "./runner.ts";

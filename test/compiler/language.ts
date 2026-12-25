@@ -1,9 +1,9 @@
-// @ts-nocheck `@panio/board` only exists inside compiler.test.ts, which typechecks this file.
-import { board } from "@panio/board";
-import { type f32, type i32, type u16, type u32, type u8, asI16, asU32, asU8 } from "@panio/hal";
-import { type Result, err, isErr, isOk, log, ms, ok, sleep } from "@panio/std";
-import { Channel, Program } from "@panio/std/core";
-import { Button } from "@panio/std/input";
+// @ts-nocheck `panio/board` only exists inside compiler.test.ts, which typechecks this file.
+import { board } from "panio/board";
+import { type f32, type i32, type u16, type u32, type u8, asI16, asU32, asU8 } from "panio/hal";
+import { type Result, err, isErr, isOk, log, ms, ok, sleep } from "panio/std";
+import { Channel, Program } from "panio/std/core";
+import { Button } from "panio/std/input";
 
 import { LIMITS, type Point, add } from "./shapes.ts";
 

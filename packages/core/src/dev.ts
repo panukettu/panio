@@ -1,5 +1,5 @@
-import type { BoardId, BoardManifest } from "@panio/boards";
-import { FlasherClient, type MonitorSession } from "@panio/flasher";
+import type { BoardId, BoardManifest } from "#boards";
+import { FlasherClient, type MonitorSession } from "#flasher";
 
 import { build } from "./build.ts";
 import { ConfigError } from "./config.ts";

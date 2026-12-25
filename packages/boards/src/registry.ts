@@ -1,4 +1,4 @@
-import type { BoardId, BoardSpec, PinDefinition } from "@panio/hal";
+import type { BoardId, BoardSpec, PinDefinition } from "panio/hal";
 
 import { ARDUINO_MICRO, ARDUINO_NANO, ARDUINO_UNO_V2 } from "./avr.ts";
 import { ESP32_C3, ESP32_C5, ESP32_C6, ESP32_S3 } from "./esp32.ts";

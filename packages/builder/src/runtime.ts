@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import path from "node:path";
 
-import type { HalFamily } from "@panio/boards";
+import type { HalFamily } from "#boards";
 
 import type { NamedBlob } from "./types.ts";
 

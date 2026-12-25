@@ -1,9 +1,9 @@
 #!/usr/bin/env bun
 import path from "node:path";
 
-import { ConfigError } from "@panio/core";
+import { ConfigError } from "panio";
+import pkg from "panio/package.json" with { type: "json" };
 
-import pkg from "../package.json" with { type: "json" };
 import { UsageError, parseCommandLine } from "./command-line.ts";
 import { EXIT_FAILURE, EXIT_INTERRUPTED, EXIT_OK, EXIT_USAGE, runCommand } from "./commands.ts";
 import { createProgress } from "./events.ts";

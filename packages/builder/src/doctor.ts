@@ -1,4 +1,4 @@
-import { BOARD_IDS, type BoardId, getBoard } from "@panio/boards";
+import { BOARD_IDS, type BoardId, getBoard } from "#boards";
 
 import { defaultSearch, locatePackage, packageSpec } from "./cache.ts";
 import { downloadsFor } from "./registry.ts";

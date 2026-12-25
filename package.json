@@ -1,10 +1,44 @@
 {
   "name": "panio",
+  "version": "0.1.0",
   "private": true,
-  "workspaces": [
-    "packages/*"
+  "description": "Write microcontroller firmware in TypeScript, compiled to C11",
+  "bin": {
+    "panio": "./packages/cli/src/index.ts",
+    "panio-sim": "./packages/hal-sim/src/cli.ts"
+  },
+  "files": [
+    "packages/*/src/**",
+    "packages/core/tsconfig.base.json",
+    "packages/hal-sim/ui",
+    "runtime"
   ],
   "type": "module",
+  "imports": {
+    "#boards": "./packages/boards/src/index.ts",
+    "#builder": "./packages/builder/src/index.ts",
+    "#cli": "./packages/cli/src/index.ts",
+    "#compiler": "./packages/compiler/src/index.ts",
+    "#flasher": "./packages/flasher/src/index.ts"
+  },
+  "exports": {
+    ".": {
+      "panio-user": "./packages/core/src/define-config.ts",
+      "default": "./packages/core/src/index.ts"
+    },
+    "./hal": "./packages/hal/src/index.ts",
+    "./hal-sim": "./packages/hal-sim/src/index.ts",
+    "./std": "./packages/std/src/index.ts",
+    "./std/core": "./packages/std/src/core.ts",
+    "./std/input": "./packages/std/src/input.ts",
+    "./std/led": "./packages/std/src/led.ts",
+    "./std/gfx": "./packages/std/src/gfx.ts",
+    "./std/drivers/ssd1306": "./packages/std/src/drivers/ssd1306.ts",
+    "./std/drivers/st7789": "./packages/std/src/drivers/st7789.ts",
+    "./std/drivers/bme280": "./packages/std/src/drivers/bme280.ts",
+    "./tsconfig.base.json": "./packages/core/tsconfig.base.json",
+    "./package.json": "./package.json"
+  },
   "scripts": {
     "lint": "oxlint",
     "fmt": "oxfmt",
@@ -16,20 +50,16 @@
     "build:sim": "bun scripts/build-aot.ts sim",
     "build:aot": "bun scripts/build-aot.ts all"
   },
+  "dependencies": {
+    "typescript": "^7.1.2"
+  },
   "devDependencies": {
-    "@panio/boards": "workspace:*",
-    "@panio/builder": "workspace:*",
-    "@panio/cli": "workspace:*",
-    "@panio/compiler": "workspace:*",
-    "@panio/core": "workspace:*",
-    "@panio/flasher": "workspace:*",
-    "@panio/hal": "workspace:*",
-    "@panio/hal-sim": "workspace:*",
-    "@panio/std": "workspace:*",
     "@types/bun": "^1.5.0",
     "oxfmt": "^0.84.0",
     "oxlint": "^1.99.0",
-    "oxlint-tsgolint": "^7.1.2000",
-    "typescript": "^7.1.2"
+    "oxlint-tsgolint": "^7.1.2000"
+  },
+  "engines": {
+    "bun": ">=1.5.0"
   }
 }

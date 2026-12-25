@@ -1,5 +1,6 @@
-import type { BoardManifest } from "@panio/boards";
-import { type BusKind, type BusRef, type Hal, createPin } from "@panio/hal";
+import { type BusKind, type BusRef, type Hal, createPin } from "panio/hal";
+
+import type { BoardManifest } from "#boards";
 
 import type { SimBoard, SimPin } from "./types.ts";
 

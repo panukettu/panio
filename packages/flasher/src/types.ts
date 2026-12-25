@@ -1,4 +1,4 @@
-import type { BoardId, FlashProtocol } from "@panio/boards";
+import type { BoardId, FlashProtocol } from "#boards";
 
 export const PROTOCOL_ERROR_CODES = [
   "PORT_NOT_FOUND",

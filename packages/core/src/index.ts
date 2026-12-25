@@ -43,7 +43,7 @@ export type {
   SerialConfig,
 } from "./types.ts";
 
-/* `@panio/cli` and the desktop app may import this package only. */
+/* `#cli` and the desktop app may import this package only. */
 export {
   BOARD_IDS,
   getBoard as describeBoard,
@@ -52,7 +52,7 @@ export {
   isBoardId,
   isDualCore,
   listBoards as listProjectBoards,
-} from "@panio/boards";
+} from "#boards";
 export type {
   BoardFilter,
   BoardId,
@@ -63,8 +63,8 @@ export type {
   McuArch,
   SdkId,
   ToolchainId,
-} from "@panio/boards";
-export type { BusKind, BusPinMapping, PinCapability, PinDefinition } from "@panio/hal";
+} from "#boards";
+export type { BusKind, BusPinMapping, PinCapability, PinDefinition } from "panio/hal";
 export type {
   Diagnostic,
   DiagnosticCode,
@@ -72,7 +72,7 @@ export type {
   MemoryCategory,
   MemoryReport,
   Severity,
-} from "@panio/compiler";
+} from "#compiler";
 export type {
   ArtifactFormat,
   BoardReadiness,
@@ -84,7 +84,7 @@ export type {
   PackageStatus,
   SearchPaths,
   SectionSize,
-} from "@panio/builder";
+} from "#builder";
 export type {
   DetectedPort,
   FlashCompleteEvent,
@@ -96,4 +96,4 @@ export type {
   PortKind,
   SerialDataEvent,
   SerialStateEvent,
-} from "@panio/flasher";
+} from "#flasher";

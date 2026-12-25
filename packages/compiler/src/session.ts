@@ -14,7 +14,7 @@ import { generateBoardDts } from "./board-dts.ts";
 import { resolveTsserverPath } from "./tsgo.ts";
 import type { ProjectOptions, Session } from "./types.ts";
 
-/** Mirrors `@panio/core/tsconfig.base.json`, so the editor and `panio check` agree. */
+/** Mirrors `panio/tsconfig.base.json`, so the editor and `panio check` agree. */
 const COMPILER_OPTIONS = {
   lib: ["lib.esnext.d.ts"],
   target: ScriptTarget.ESNext,

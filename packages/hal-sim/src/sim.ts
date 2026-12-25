@@ -1,5 +1,6 @@
-import { getBoard, getPinById } from "@panio/boards";
-import { type BoardId, asU16 } from "@panio/hal";
+import { type BoardId, asU16 } from "panio/hal";
+
+import { getBoard, getPinById } from "#boards";
 
 import { createBoard } from "./board.ts";
 import { VirtualHardware } from "./hal.ts";

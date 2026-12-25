@@ -1,11 +1,11 @@
-import type { BoardManifest } from "@panio/boards";
+import type { BoardManifest } from "#boards";
 import {
   type DetectedPort,
   type FlasherResult,
   type MonitorSession,
   detectPorts,
   openMonitor,
-} from "@panio/flasher";
+} from "#flasher";
 
 import { discardEvent, emitFailure, forwardSerial, onAbort } from "./events.ts";
 import { openProject } from "./project.ts";

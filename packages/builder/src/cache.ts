@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, realpath, rename, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 
-import type { ToolchainId } from "@panio/boards";
+import type { ToolchainId } from "#boards";
 
 import { run } from "./process.ts";
 import { SDKS, TOOLCHAINS, downloadsFor } from "./registry.ts";

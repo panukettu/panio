@@ -1,4 +1,4 @@
-import type { HalFamily } from "@panio/hal";
+import type { HalFamily } from "panio/hal";
 
 import type {
   Analysis,
@@ -13,7 +13,7 @@ import type {
 const SMALL: ExecutorSizing = { tasks: 8, watchers: 8, events: 8, timers: 4 };
 const LARGE: ExecutorSizing = { tasks: 16, watchers: 16, events: 16, timers: 8 };
 
-/** The `-DPANIO_MAX_*` values @panio/builder compiles the runtime with. */
+/** The `-DPANIO_MAX_*` values #builder compiles the runtime with. */
 const SIZING: Readonly<Record<HalFamily, ExecutorSizing>> = {
   avr: SMALL,
   rp2: LARGE,

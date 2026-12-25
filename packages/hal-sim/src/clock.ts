@@ -1,4 +1,4 @@
-import type { ClockHal } from "@panio/hal";
+import type { ClockHal } from "panio/hal";
 
 import type { Alarm, ClockOptions, ClockState } from "./types.ts";
 
@@ -89,7 +89,7 @@ export class VirtualClock {
     this.#speed = speed;
   }
 
-  /** Pending sleeps never settle: `@panio/std` timers do not handle rejections. */
+  /** Pending sleeps never settle: `panio/std` timers do not handle rejections. */
   dispose(): void {
     this.#disposed = true;
     this.#stopTicking();

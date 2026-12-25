@@ -15,7 +15,7 @@ const EXE = process.platform === "win32" ? ".exe" : "";
 const FLASHER = path.join(ROOT, "native/flasher/target/release", `panio-flasher${EXE}`);
 const USAGE = "usage: bun scripts/build-aot.ts [cli|sim|all] [--explain[=<mode>]]";
 /** What projects import, apart from the modules that the simulator provides itself. */
-const SIM_PACKAGES = ["hal", "boards", "std"];
+const SIM_PACKAGES = ["hal", "std"];
 const AOT_FLAGS = ["--compile", "--aot", "--trim", "--aot-allow-code-from-disk"];
 
 const CLI: Target = {
@@ -55,11 +55,11 @@ async function cliAssets(stagingDir: string): Promise<readonly string[]> {
 /** `packages/hal-sim` extracts these for projects without `node_modules`. */
 async function simAssets(stagingDir: string): Promise<readonly string[]> {
   const root = path.join(stagingDir, "sim-pkgs");
+  const target = path.join(root, "node_modules/panio");
+  await cp(path.join(ROOT, "package.json"), path.join(target, "package.json"));
   for (const name of SIM_PACKAGES) {
-    const source = path.join(ROOT, "packages", name);
-    const target = path.join(root, "node_modules/@panio", name);
-    await cp(path.join(source, "package.json"), path.join(target, "package.json"));
-    await cp(path.join(source, "src"), path.join(target, "src"), { recursive: true });
+    const source = path.join("packages", name, "src");
+    await cp(path.join(ROOT, source), path.join(target, source), { recursive: true });
   }
   return [root];
 }

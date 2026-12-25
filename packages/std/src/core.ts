@@ -6,7 +6,7 @@ import {
   type Result,
   err,
   ok,
-} from "@panio/hal";
+} from "panio/hal";
 
 import type {
   HalDevice,
@@ -19,8 +19,8 @@ import type {
   WatchHandler,
 } from "./types.ts";
 
-export { Channel, err, hz, isErr, isOk, ms, ok, sec, us } from "@panio/hal";
-export type { Duration, Frequency, Result } from "@panio/hal";
+export { Channel, err, hz, isErr, isOk, ms, ok, sec, us } from "panio/hal";
+export type { Duration, Frequency, Result } from "panio/hal";
 export type { HalDevice, ProgramConfig, TaskFn, TickHandler, WatchHandler } from "./types.ts";
 
 let activeSession: ProgramSession | undefined;

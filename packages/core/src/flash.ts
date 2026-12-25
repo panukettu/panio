@@ -1,4 +1,4 @@
-import { type FlashCompleteEvent, FlasherClient } from "@panio/flasher";
+import { type FlashCompleteEvent, FlasherClient } from "#flasher";
 
 import { build, findFreshArtifact } from "./build.ts";
 import { discardEvent, emitFailure } from "./events.ts";

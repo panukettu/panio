@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
-import { chmod, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -19,7 +19,9 @@ import {
   initProject,
   loadConfig,
   monitor,
-} from "@panio/core";
+} from "panio";
+
+import { linkPanio } from "../link-panio.ts";
 
 const ROOT = path.join(import.meta.dir, "../..");
 const SERIAL_PORT = "/dev/cu.usbmodem101";
@@ -56,23 +58,23 @@ async function write(root: string, files: Files): Promise<void> {
 
 async function createProject(files: Files = {}): Promise<string> {
   const root = await mkdtemp(path.join(workDir, "project-"));
-  await symlink(path.join(ROOT, "node_modules"), path.join(root, "node_modules"));
+  await linkPanio(root);
   await write(root, files);
   return root;
 }
 
 function configFor(board: BoardId, extra = ""): string {
-  return `import { defineConfig } from "@panio/core";
+  return `import { defineConfig } from "panio";
 export default defineConfig({ board: "${board}", ${extra} });
 `;
 }
 
 /** Concurrent blink, debounced button and serial log: exit criterion 1 of spec v0. */
 function slice(button: string, extra = ""): string {
-  return `import { board } from "@panio/board";
-import { Program, log, ms, sleep } from "@panio/std/core";
-import { Button } from "@panio/std/input";
-import { Led } from "@panio/std/led";
+  return `import { board } from "panio/board";
+import { Program, log, ms, sleep } from "panio/std/core";
+import { Button } from "panio/std/input";
+import { Led } from "panio/std/led";
 
 const program = new Program(board, {
   state: { blinking: true },
@@ -702,7 +704,7 @@ testOn("arduino-nano")(
     const root = await createProject({
       "panio.config.ts": configFor("arduino-nano"),
       "src/main.ts": slice("D2"),
-      "run.ts": `import { build, doctor, flash } from "@panio/core";
+      "run.ts": `import { build, doctor, flash } from "panio";
 const flasherOptions = ${JSON.stringify(fakeFlasher(workDir))};
 const projectRoot = import.meta.dir;
 const { ok: ready } = await doctor({ projectRoot, flasherOptions });

@@ -1,4 +1,4 @@
-import { Bytes, type i16, type u16, type u8, asI16 } from "@panio/hal";
+import { Bytes, type i16, type u16, type u8, asI16 } from "panio/hal";
 
 import { FONT_5X7, GLYPH_ADVANCE, GLYPH_HEIGHT, GLYPH_WIDTH, glyphOffset } from "./font-5x7.ts";
 import type { LineAxis, PixelFormat } from "./types.ts";

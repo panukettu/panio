@@ -1,9 +1,8 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { BOARD_IDS } from "@panio/boards";
 import {
   type BoardInfo,
   type ServerMessage,
@@ -13,25 +12,29 @@ import {
   type SimSnapshot,
   runSimCli,
   startSimServer,
-} from "@panio/hal-sim";
-import { Canvas, rgb565 } from "@panio/std/gfx";
+} from "panio/hal-sim";
+import { Canvas, rgb565 } from "panio/std/gfx";
+
+import { BOARD_IDS } from "#boards";
+
+import { linkPanio } from "../link-panio.ts";
 
 const ROOT = path.join(import.meta.dir, "../..");
 const CLI = path.join(ROOT, "packages/hal-sim/src/cli.ts");
 
-const CONFIG = `import { defineConfig } from "@panio/core";
+const CONFIG = `import { defineConfig } from "panio";
 
 export default defineConfig({ board: "pico" });
 `;
 
-const APP = `import { board } from "@panio/board";
-import { Program, log, ms } from "@panio/std/core";
-import { BME280 } from "@panio/std/drivers/bme280";
-import { SSD1306 } from "@panio/std/drivers/ssd1306";
-import { ST7789 } from "@panio/std/drivers/st7789";
-import { rgb565 } from "@panio/std/gfx";
-import { Button } from "@panio/std/input";
-import { Led } from "@panio/std/led";
+const APP = `import { board } from "panio/board";
+import { Program, log, ms } from "panio/std/core";
+import { BME280 } from "panio/std/drivers/bme280";
+import { SSD1306 } from "panio/std/drivers/ssd1306";
+import { ST7789 } from "panio/std/drivers/st7789";
+import { rgb565 } from "panio/std/gfx";
+import { Button } from "panio/std/input";
+import { Led } from "panio/std/led";
 
 const i2c = { sda: board.pins.GP4, scl: board.pins.GP5 };
 const program = new Program(board, {
@@ -88,8 +91,8 @@ program.spawn(async () => {
 
 /** An app that says which version of it runs. */
 function versionApp(version: string): string {
-  return `import { board } from "@panio/board";
-import { Program, log, ms } from "@panio/std/core";
+  return `import { board } from "panio/board";
+import { Program, log, ms } from "panio/std/core";
 const program = new Program(board);
 program.every(ms(5), () => log("${version}"));
 `;
@@ -119,13 +122,10 @@ async function createProject(app: string, isInstalled = false): Promise<string> 
   const root = await mkdtemp(path.join(workDir, "project-"));
   await mkdir(path.join(root, "src"));
   await Bun.write(path.join(root, "panio.config.ts"), CONFIG);
-  await Bun.write(
-    path.join(root, "tsconfig.json"),
-    `{ "extends": "@panio/core/tsconfig.base.json" }`,
-  );
+  await Bun.write(path.join(root, "tsconfig.json"), `{ "extends": "panio/tsconfig.base.json" }`);
   await Bun.write(path.join(root, "src/main.ts"), app);
   if (isInstalled) {
-    await symlink(path.join(ROOT, "node_modules"), path.join(root, "node_modules"));
+    await linkPanio(root);
   }
   return root;
 }

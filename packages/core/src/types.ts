@@ -1,6 +1,6 @@
-import type { BoardId, BoardManifest } from "@panio/boards";
-import type { BuildEvent, BuildResult, DoctorReport, SearchPaths } from "@panio/builder";
-import type { CheckResult, Diagnostic, MemoryReport } from "@panio/compiler";
+import type { BoardId, BoardManifest } from "#boards";
+import type { BuildEvent, BuildResult, DoctorReport, SearchPaths } from "#builder";
+import type { CheckResult, Diagnostic, MemoryReport } from "#compiler";
 import type {
   DetectedPort,
   FlashCompleteEvent,
@@ -11,7 +11,7 @@ import type {
   FlasherSuccess,
   SerialDataEvent,
   SerialStateEvent,
-} from "@panio/flasher";
+} from "#flasher";
 
 import type { ResolvedPanioConfig } from "./define-config.ts";
 

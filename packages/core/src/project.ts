@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 
-import { type BoardManifest, getBoard } from "@panio/boards";
+import { type BoardManifest, getBoard } from "#boards";
 import {
   type CheckResult,
   type ProjectOptions as CompilerOptions,
   generateBoardDts,
-} from "@panio/compiler";
+} from "#compiler";
 
 import { loadConfig } from "./config.ts";
 import type { EventSink, Project, ProjectOptions } from "./types.ts";
