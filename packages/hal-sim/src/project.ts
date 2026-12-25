@@ -52,7 +52,7 @@ function toEntry(value: unknown): string {
 
 /**
  * Options win over the config, which may be missing if they name the board. Imports the config, so
- * it needs `panio` and must run in the worker, whose modules are dropped on a reload.
+ * it needs `@0xp/panio` and must run in the worker, whose modules are dropped on a reload.
  */
 export async function resolveProject(
   projectRoot: string,

@@ -12,7 +12,7 @@ import {
   describeBoard,
   doctor,
   listProjectBoards,
-} from "panio";
+} from "@0xp/panio";
 
 import { type CliRuntime, runCli } from "#cli";
 
@@ -46,7 +46,7 @@ afterAll(async () => {
 
 /* ---- Helpers ---- */
 
-/** An empty directory in which `panio/*` resolves. */
+/** An empty directory in which `@0xp/panio/*` resolves. */
 async function createDir(): Promise<string> {
   const root = await mkdtemp(path.join(workDir, "project-"));
   await linkPanio(root);

@@ -1,5 +1,5 @@
 {
-  "name": "panio",
+  "name": "@0xp/panio",
   "version": "0.1.0",
   "description": "Write microcontroller firmware in TypeScript, compiled to C11",
   "license": "MIT",
@@ -38,6 +38,9 @@
     "./std/drivers/bme280": "./packages/std/src/drivers/bme280.ts",
     "./tsconfig.base.json": "./packages/core/tsconfig.base.json",
     "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "lint": "oxlint",

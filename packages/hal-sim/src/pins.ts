@@ -5,7 +5,7 @@ import {
   type GpioPull,
   type bool,
   createEventSource,
-} from "panio/hal";
+} from "@0xp/panio/hal";
 
 import type { BoardManifest } from "#boards";
 

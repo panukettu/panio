@@ -19,7 +19,7 @@ import {
   initProject,
   loadConfig,
   monitor,
-} from "panio";
+} from "@0xp/panio";
 
 import { linkPanio } from "../link-panio.ts";
 
@@ -64,17 +64,17 @@ async function createProject(files: Files = {}): Promise<string> {
 }
 
 function configFor(board: BoardId, extra = ""): string {
-  return `import { defineConfig } from "panio";
+  return `import { defineConfig } from "@0xp/panio";
 export default defineConfig({ board: "${board}", ${extra} });
 `;
 }
 
 /** Concurrent blink, debounced button and serial log: exit criterion 1 of spec v0. */
 function slice(button: string, extra = ""): string {
-  return `import { board } from "panio/board";
-import { Program, log, ms, sleep } from "panio/std/core";
-import { Button } from "panio/std/input";
-import { Led } from "panio/std/led";
+  return `import { board } from "@0xp/panio/board";
+import { Program, log, ms, sleep } from "@0xp/panio/std/core";
+import { Button } from "@0xp/panio/std/input";
+import { Led } from "@0xp/panio/std/led";
 
 const program = new Program(board, {
   state: { blinking: true },
@@ -704,7 +704,7 @@ testOn("arduino-nano")(
     const root = await createProject({
       "panio.config.ts": configFor("arduino-nano"),
       "src/main.ts": slice("D2"),
-      "run.ts": `import { build, doctor, flash } from "panio";
+      "run.ts": `import { build, doctor, flash } from "@0xp/panio";
 const flasherOptions = ${JSON.stringify(fakeFlasher(workDir))};
 const projectRoot = import.meta.dir;
 const { ok: ready } = await doctor({ projectRoot, flasherOptions });

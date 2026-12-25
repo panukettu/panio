@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { type BoardHandle, type BoardId, type GpioEdge, hz, ok, us } from "panio/hal";
+import { type BoardHandle, type BoardId, type GpioEdge, hz, ok, us } from "@0xp/panio/hal";
 import {
   type SimController,
   type SimEvent,
@@ -8,14 +8,14 @@ import {
   VirtualSSD1306,
   VirtualST7789,
   createSimBoard,
-} from "panio/hal-sim";
-import { Program, log, ms, sleep } from "panio/std/core";
-import { BME280 } from "panio/std/drivers/bme280";
-import { SSD1306 } from "panio/std/drivers/ssd1306";
-import { ST7789 } from "panio/std/drivers/st7789";
-import { Canvas, rgb565 } from "panio/std/gfx";
-import { Button } from "panio/std/input";
-import { Led, NeoPixel } from "panio/std/led";
+} from "@0xp/panio/hal-sim";
+import { Program, log, ms, sleep } from "@0xp/panio/std/core";
+import { BME280 } from "@0xp/panio/std/drivers/bme280";
+import { SSD1306 } from "@0xp/panio/std/drivers/ssd1306";
+import { ST7789 } from "@0xp/panio/std/drivers/st7789";
+import { Canvas, rgb565 } from "@0xp/panio/std/gfx";
+import { Button } from "@0xp/panio/std/input";
+import { Led, NeoPixel } from "@0xp/panio/std/led";
 
 import { BOARDS, BOARD_IDS } from "#boards";
 

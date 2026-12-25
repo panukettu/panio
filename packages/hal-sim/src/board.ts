@@ -1,4 +1,4 @@
-import { type BusKind, type BusRef, type Hal, createPin } from "panio/hal";
+import { type BusKind, type BusRef, type Hal, createPin } from "@0xp/panio/hal";
 
 import type { BoardManifest } from "#boards";
 

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import type { BoardId } from "panio/hal";
+import type { BoardId } from "@0xp/panio/hal";
 
 import {
   BOARDS,

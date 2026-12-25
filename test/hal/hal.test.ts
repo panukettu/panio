@@ -22,7 +22,7 @@ import {
   type u16,
   type u8,
   us,
-} from "panio/hal";
+} from "@0xp/panio/hal";
 
 const gp2 = createPin(2, "GP2", ["gpio", "pwm"]);
 const gp26 = createPin(26, "GP26", ["gpio", "adc", "pwm"]);

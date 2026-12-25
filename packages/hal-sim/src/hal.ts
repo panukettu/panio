@@ -1,4 +1,4 @@
-import type { Hal } from "panio/hal";
+import type { Hal } from "@0xp/panio/hal";
 
 import type { BoardManifest } from "#boards";
 

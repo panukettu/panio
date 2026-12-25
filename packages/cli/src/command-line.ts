@@ -1,6 +1,6 @@
 import { type ParseArgsOptionsConfig, parseArgs } from "node:util";
 
-import { BOARD_IDS, type BoardId, isBoardId } from "panio";
+import { BOARD_IDS, type BoardId, isBoardId } from "@0xp/panio";
 
 import type {
   CliRequest,
