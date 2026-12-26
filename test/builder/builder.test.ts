@@ -91,6 +91,14 @@ function compiledFiles(events: BuildEvent[]): string[] {
   );
 }
 
+async function expectNoHeap({ halArchive, elfPath }: BuildResult) {
+  const archive = Buffer.from(await Bun.file(halArchive).arrayBuffer());
+  const executable = Buffer.from(await Bun.file(elfPath).arrayBuffer());
+  expect(archive.includes("panio_heap_init")).toBe(true);
+  expect(executable.includes("panio_rt_init")).toBe(true);
+  expect(executable.includes("panio_heap_")).toBe(false);
+}
+
 test("host build caches the HAL archive and rebuilds only app.c", async () => {
   await cp(path.join(ROOT, "runtime"), path.join(workDir, "runtime"), { recursive: true });
 
@@ -101,7 +109,13 @@ test("host build caches the HAL archive and rebuilds only app.c", async () => {
   expect(path.dirname(cold.result.halArchive)).toBe(path.join(workDir, "cache", "hal"));
   expect(path.basename(cold.result.halArchive)).toMatch(/^libpanio_hal_pico_[0-9a-f]{12}\.a$/);
   expect(await Bun.file(cold.result.halArchive).exists()).toBe(true);
-  expect(compiledFiles(cold.events).toSorted()).toEqual(["app.c", "mock_hal.c", "panio_rt.c"]);
+  expect(compiledFiles(cold.events).toSorted()).toEqual([
+    "app.c",
+    "mock_hal.c",
+    "panio_heap.c",
+    "panio_rt.c",
+  ]);
+  await expectNoHeap(cold.result);
 
   const warm = await buildAndRun(hostApp("v2", 2000));
   expect(warm.output).toBe("v2 ticks=20\n");
@@ -188,6 +202,7 @@ test.skipIf(readyBoards.length === 0).each(readyBoards)(
         `flash ${warm.flashBytes} B, sram ${warm.sramBytes} B`,
     );
     expect([cold.halCacheHit, warm.halCacheHit]).toEqual([false, true]);
+    await expectNoHeap(warm);
     expect(warm.artifactFormat).toBe(FORMATS[hal]);
     expect(Bun.file(warm.artifactPath).size).toBeGreaterThan(0);
     expect(warm.flashBytes).toBeLessThan(board === "arduino-nano" ? 8192 : flashBytes);
