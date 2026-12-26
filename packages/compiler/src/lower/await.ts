@@ -25,6 +25,7 @@ import { type PreparedCall, callFunction, prepareCall } from "./calls.ts";
 import { channelOf } from "./channels.ts";
 import { deviceArgument, deviceSpec, lowerDeviceCall, methodArguments } from "./devices.ts";
 import { lowerAs } from "./expressions.ts";
+import { inputsOf } from "./functions.ts";
 import { isAwaitFirst } from "./order.ts";
 import { isPromiseCall } from "./promises.ts";
 import { INVALID, fail, temporary, use } from "./values.ts";
@@ -73,9 +74,11 @@ function awaitFrame(
   { unit, args }: PreparedCall,
   frame: StructType,
 ): Expr {
-  const { cName, params, returns } = unit;
+  const { cName, returns } = unit;
   const child = childFrame(scope, cName, frame);
-  const copies = params.map(({ name }, index) => `${child}.${name} = ${args[index] ?? "0"};`);
+  const copies = inputsOf(unit).map(
+    ({ name }, index) => `${child}.${name} = ${args[index] ?? "0"};`,
+  );
   scope.lines.push(...copies, `${child}.state = 0;`);
   awaitWhile(scope, call, `poll_${cName}(&${child}, ctx) == PANIO_POLL_PENDING`);
   return { code: returns.kind === "void" ? "" : `${child}.ret`, type: valueType(returns) };

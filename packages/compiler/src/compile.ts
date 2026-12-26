@@ -1,10 +1,13 @@
 import type { Node } from "typescript/ast";
 import type { Program } from "typescript/async";
 
+import { checkComparators } from "./analysis/comparators.ts";
 import { analyzeLengths } from "./analysis/lengths.ts";
 import { checkPins } from "./analysis/pins.ts";
 import { buildModel } from "./analysis/program.ts";
+import { checkReplacements } from "./analysis/replacements.ts";
 import { resizedArrays } from "./analysis/resizes.ts";
+import { checkReturns } from "./analysis/results.ts";
 import { checkSubset } from "./analysis/subset.ts";
 import { analyzeUsage } from "./analysis/usage.ts";
 import { generate } from "./generate.ts";
@@ -19,11 +22,13 @@ import type {
   CompileOutput,
   CompileResult,
   Diagnostic,
+  FunctionNode,
   GeneratedProgram,
   MemoryReport,
   ProgramModel,
   Project,
   ProjectOptions,
+  ReturnedArray,
 } from "./types.ts";
 
 interface Build {
@@ -76,6 +81,7 @@ function createAnalysis(project: Project, reporter: DiagnosticLog): Analysis {
     project,
     reporter,
     resolving: new Set<Node>(),
+    returned: new Map<FunctionNode, ReturnedArray | undefined>(),
     resized: new Set<ArraySource>(),
   };
   return { ...analysis, resized: resizedArrays(analysis) };
@@ -85,12 +91,15 @@ function createAnalysis(project: Project, reporter: DiagnosticLog): Analysis {
 function build(project: Project, log: DiagnosticLog): Build | undefined {
   const analysis = createAnalysis(project, log);
   checkSubset(analysis);
+  checkReturns(analysis);
+  checkComparators(analysis);
   const model = buildModel(analysis);
   if (model === undefined) {
     return undefined;
   }
   checkPins(analysis, [...model.devices.values()]);
   const ownership = analyzeUsage(analysis, model);
+  checkReplacements(analysis, model);
   const capacities = hasErrors(log.diagnostics) ? undefined : analyzeLengths(analysis, model);
   return capacities === undefined || hasErrors(log.diagnostics)
     ? undefined

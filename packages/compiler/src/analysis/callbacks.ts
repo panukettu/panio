@@ -7,7 +7,7 @@ import {
   isPropertyAccessExpression,
 } from "typescript/ast";
 
-import { children, isFunctionNode, outermost } from "../ast.ts";
+import { children, filledArray, isFunctionNode, outermost } from "../ast.ts";
 import type { FunctionNode, Project } from "../types.ts";
 
 /** A call of a method on an array: `xs.find(isHot)`. */
@@ -17,8 +17,18 @@ export interface ArrayCall {
   readonly method: string;
 }
 
+/** Methods that change their array and return it. */
+export const IN_PLACE_METHODS = new Set(["fill", "reverse", "sort"]);
+
+/** Methods whose result is a new array. */
+export const COPYING_METHODS = new Set(["map", "filter", "slice", "concat", "splice"]);
+
+/** `new Array(n).fill(v)` creates an array rather than changing one. */
 export function arrayCallAt({ facts }: Project, node: Node): ArrayCall | undefined {
   if (!isCallExpression(node) || !isPropertyAccessExpression(node.expression)) {
+    return undefined;
+  }
+  if (filledArray(node) !== undefined) {
     return undefined;
   }
   const { expression: receiver, name } = node.expression;

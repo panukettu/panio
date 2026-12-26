@@ -11,7 +11,6 @@ import {
   isIdentifier,
   isImportClause,
   isNewExpression,
-  isPropertyAccessExpression,
   isVariableDeclaration,
   isVariableDeclarationList,
 } from "typescript/ast";
@@ -30,7 +29,6 @@ import { ownerFunction } from "./callbacks.ts";
 import { resolveRef } from "./refs.ts";
 
 const DYNAMIC_CLASSES = new Set(["Array", "Map", "Set", "WeakMap", "WeakSet"]);
-const GROWING_METHODS = new Set(["unshift", "splice"]);
 
 function reject(code: DiagnosticCode, message: string) {
   return ({ reporter }: Analysis, node: Node): void => {
@@ -51,20 +49,6 @@ function checkDynamicCode(analysis: Analysis, node: CallExpression | NewExpressi
   const name = globalName(analysis, node.expression);
   if (name === "eval" || name === "Function") {
     analysis.reporter.error(node, "DYNAMIC_CODE", `\`${name}\` cannot run on the device`);
-  }
-}
-
-function checkCall(analysis: Analysis, node: CallExpression): void {
-  checkDynamicCode(analysis, node);
-  const { expression } = node;
-  if (!isPropertyAccessExpression(expression)) {
-    return;
-  }
-  const { arrays } = analysis.project.facts;
-  if (GROWING_METHODS.has(expression.name.text) && arrays.has(expression.expression)) {
-    const method = `Array.${expression.name.text}`;
-    const message = `\`${method}\` is not supported yet; use \`push\`, \`pop\` or \`shift\``;
-    analysis.reporter.error(node, "DYNAMIC_ALLOC", message);
   }
 }
 
@@ -121,7 +105,7 @@ const RULES: NodeHandlers<Analysis, void> = {
   [SyntaxKind.TryStatement]: reject("EXCEPTION", "exceptions are not supported; return a `Result`"),
   [SyntaxKind.ThrowStatement]: reject("EXCEPTION", "`throw` is not supported; return `err(...)`"),
   [SyntaxKind.DeleteExpression]: reject("DYNAMIC_DELETE", "objects have a fixed layout"),
-  [SyntaxKind.CallExpression]: handle(isCallExpression, checkCall),
+  [SyntaxKind.CallExpression]: handle(isCallExpression, checkDynamicCode),
   [SyntaxKind.NewExpression]: handle(isNewExpression, checkNew),
   [SyntaxKind.Identifier]: handle(isIdentifier, checkCapture),
   [SyntaxKind.VariableDeclarationList]: checkVar,

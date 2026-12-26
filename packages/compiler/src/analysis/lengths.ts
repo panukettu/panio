@@ -15,6 +15,7 @@ import {
   isArrayLiteralExpression,
   isAwaitExpression,
   isBinaryExpression,
+  isBlock,
   isCallExpression,
   isConditionalExpression,
   isDoStatement,
@@ -31,7 +32,6 @@ import {
 
 import {
   type NodeHandlers,
-  arrayElements,
   children,
   filledArray,
   handle,
@@ -61,15 +61,25 @@ import type {
   Registration,
   WhileStep,
 } from "../types.ts";
-import { arrayHome, arraySource, isDefaultValue, resizeAt } from "./arrays.ts";
+import { arrayHome, arraySource, isDefaultValue } from "./arrays.ts";
 import { type ArrayCall, arrayCallAt, isInlineCallback } from "./callbacks.ts";
 import { MAX_ELEMENTS, arrayLength, evaluate } from "./constants.ts";
+import {
+  assignmentSteps,
+  creationSteps,
+  indexOf,
+  methodLengths,
+  resultTerms,
+  returnSteps,
+  termOf,
+} from "./length-arrays.ts";
 import { solveLengths } from "./length-solver.ts";
 import { innerSteps, testedSteps } from "./length-steps.ts";
-import { arrayOwner, resolveRef } from "./refs.ts";
+import { arrayName, resolveRef } from "./refs.ts";
+import { returnedArray } from "./results.ts";
 
 /** What is known so far about the lengths in a program. */
-interface Draft {
+export interface Draft {
   readonly analysis: Analysis;
   readonly arrays: Map<ArrayNode, number>;
   readonly helpers: Map<FunctionNode, number>;
@@ -105,28 +115,14 @@ const MIRRORED: Readonly<Record<LengthOperator, LengthOperator>> = {
   "!==": "!==",
 };
 
-/* ---- Arrays ---- */
-
-function indexOf({ arrays }: Draft, node: ArrayNode): number {
-  const index = arrays.get(node) ?? arrays.size;
-  arrays.set(node, index);
-  return index;
-}
-
-function termOf(draft: Draft, node: Node): ArrayTerm | undefined {
-  const source = arraySource(resolveRef(draft.analysis, node));
-  if (source === undefined || !isParameterDeclaration(source)) {
-    return source && indexOf(draft, source);
-  }
-  const { parent } = source;
-  return isFunctionNode(parent) ? { param: [...parent.parameters].indexOf(source) } : undefined;
-}
+/** Methods that return the new length of their array. */
+const COUNTING_METHODS = new Set(["push", "unshift"]);
 
 function lengthTerm(draft: Draft, node: Node): LengthTerm | undefined {
   const target = unwrap(node);
   const call = arrayCallAt(draft.analysis.project, target);
   if (call !== undefined) {
-    const array = call.method === "push" ? termOf(draft, call.receiver) : undefined;
+    const array = COUNTING_METHODS.has(call.method) ? termOf(draft, call.receiver) : undefined;
     return array === undefined ? undefined : { array, steps: stepsOf(draft, target) };
   }
   const isLength = isPropertyAccessExpression(target) && target.name.text === "length";
@@ -228,7 +224,7 @@ function binarySteps(draft: Draft, node: BinaryExpression): LengthSteps {
       return branchSteps(draft, after(stepsOf(draft, left), UNKNOWN), right, undefined);
     }
     default: {
-      return [...childSteps(draft, node), ...resizeSteps(draft, node)];
+      return [...childSteps(draft, node), ...assignmentSteps(draft, node)];
     }
   }
 }
@@ -311,24 +307,7 @@ function switchSteps(draft: Draft, { expression, caseBlock }: SwitchStatement): 
   return [...stepsOf(draft, expression), ...nest({ kind: "block", body })];
 }
 
-/* ---- Arrays and calls ---- */
-
-function resizeSteps(draft: Draft, node: Node): LengthSteps {
-  const { receiver, keeps = false, added = 0 } = resizeAt(draft.analysis, node) ?? {};
-  const to = receiver && termOf(draft, receiver);
-  return to === undefined
-    ? []
-    : [{ kind: "resize", to, from: keeps ? [to] : [], add: added, node }];
-}
-
-function creationSteps(draft: Draft, node: ArrayNode): LengthSteps {
-  const { analysis } = draft;
-  const elements = arrayElements(node).flatMap((element) => stepsOf(draft, element));
-  const add = arrayLength(analysis, node) ?? 0;
-  return analysis.resized.has(node)
-    ? [...elements, { kind: "resize", to: indexOf(draft, node), from: [], add }]
-    : elements;
-}
+/* ---- Calls ---- */
 
 /** The default values that a call evaluates for the arguments that it leaves out. */
 function defaultSteps(
@@ -340,6 +319,7 @@ function defaultSteps(
 }
 
 function helperOf(draft: Draft, node: FunctionNode): number {
+  const { body } = node;
   const { helpers, bodies } = draft;
   const known = helpers.get(node);
   if (known !== undefined) {
@@ -347,7 +327,8 @@ function helperOf(draft: Draft, node: FunctionNode): number {
   }
   const index = bodies.push([]) - 1;
   helpers.set(node, index);
-  bodies[index] = stepsOf(draft, node.body);
+  const end = body === undefined || isBlock(body) ? [] : returnSteps(draft, body);
+  bodies[index] = [...stepsOf(draft, body), ...end];
   return index;
 }
 
@@ -372,13 +353,17 @@ function callbackSteps(draft: Draft, node: Node): LengthSteps {
     : [{ kind: "call", helper: helperOf(draft, ref.node), args: [], node }];
 }
 
-/** A method first evaluates its arguments, and then calls the function among them. */
-function methodSteps(draft: Draft, { call, receiver }: ArrayCall): LengthSteps {
+/**
+ * A method first evaluates its arguments, and then calls the function among them: once for each
+ * element, or as often as sorting takes.
+ */
+function methodSteps(draft: Draft, method: ArrayCall): LengthSteps {
+  const { call, receiver } = method;
   const body = [...call.arguments].flatMap((argument) => callbackSteps(draft, argument));
-  const over = termOf(draft, receiver);
+  const over = method.method === "sort" ? undefined : termOf(draft, receiver);
   return [
     ...childSteps(draft, call),
-    ...resizeSteps(draft, call),
+    ...methodLengths(draft, method),
     ...nest({ kind: "each", over, body, isCallback: true, node: call }),
   ];
 }
@@ -397,7 +382,10 @@ function callSteps(draft: Draft, node: CallExpression): LengthSteps {
   if (callee?.kind !== "function") {
     return before;
   }
-  const args = argumentTerms(draft, node, callee.node);
+  const args = [
+    ...argumentTerms(draft, node, callee.node),
+    ...resultTerms(draft, callee.node, node),
+  ];
   return [
     ...before,
     ...defaultSteps(draft, node, callee.node),
@@ -434,6 +422,7 @@ const HANDLERS: NodeHandlers<Draft, LengthSteps> = {
   [SyntaxKind.SwitchStatement]: handle(isSwitchStatement, switchSteps),
   [SyntaxKind.ReturnStatement]: handle(isReturnStatement, (draft, node: ReturnStatement) => [
     ...childSteps(draft, node),
+    ...(node.expression ? returnSteps(draft, node.expression) : []),
     { kind: "return" },
   ]),
   [SyntaxKind.BreakStatement]: () => [{ kind: "break" }],
@@ -445,7 +434,7 @@ function childSteps(draft: Draft, node: Node): LengthSteps {
 }
 
 /** What `node` does to lengths, in the order in which it runs. */
-function stepsOf(draft: Draft, node: Node | undefined): LengthSteps {
+export function stepsOf(draft: Draft, node: Node | undefined): LengthSteps {
   if (node === undefined || isFunctionNode(node)) {
     return [];
   }
@@ -454,9 +443,14 @@ function stepsOf(draft: Draft, node: Node | undefined): LengthSteps {
 
 /** Tasks run once; all other handlers can run again. */
 function handlerOf(draft: Draft, registration: Registration): LengthHandler {
-  const { kind, handler } = registration;
+  const { kind, handler, node } = registration;
   const isWatcher = kind === "watch" && registration.field.kind === "array";
-  const args = isWatcher ? [indexOf(draft, registration.field.array)] : [];
+  const watched = isWatcher ? indexOf(draft, registration.field.array) : undefined;
+  const isNew = returnedArray(draft.analysis, handler)?.kind === "new";
+  const args = [
+    ...[...handler.parameters].map((_, index) => (index === 0 ? watched : undefined)),
+    ...(isNew ? [indexOf(draft, node)] : []),
+  ];
   return {
     isRepeated: kind !== "spawn" && kind !== "spawn1",
     body: [{ kind: "call", helper: helperOf(draft, handler), args }],
@@ -487,20 +481,38 @@ function programOf(draft: Draft, model: ProgramModel): LengthProgram {
 
 /* ---- Reports ---- */
 
+const ADDING_METHODS = new Set(["push", "unshift", "splice"]);
+
+function boundMessage(analysis: Analysis, node: Node): string {
+  const { method = "", receiver } = arrayCallAt(analysis.project, node) ?? {};
+  if (receiver !== undefined && ADDING_METHODS.has(method)) {
+    const name = receiver.getText();
+    return `cannot limit the length of \`${name}\` here: no check of \`${name}.length\` before this \`${method}\`. Add one, or set \`memory.heap\` in panio.config.ts`;
+  }
+  return "cannot limit the length of this array: it can hold all elements of one that gets longer every time. Copy a part such as `xs.slice(-32)`, check the length first, or set `memory.heap` in panio.config.ts";
+}
+
 function reportProblem(analysis: Analysis, { step, isTooLong }: LengthProblem): void {
   const { node } = step;
-  if (node === undefined) {
-    return;
-  }
-  const { receiver } = arrayCallAt(analysis.project, node) ?? {};
-  const name = receiver?.getText() ?? "array";
-  if (isTooLong) {
-    const message = `\`${name}\` can get more than ${MAX_ELEMENTS} elements here, the most that an array can have`;
+  if (node !== undefined && isTooLong) {
+    const message = `this array can get more than ${MAX_ELEMENTS} elements here, the most that an array can have`;
     analysis.reporter.error(node, "LIMIT_EXCEEDED", message);
-  } else {
-    const message = `cannot limit the length of \`${name}\` here: no check of \`${name}.length\` before this \`push\`. Add one, or set \`memory.heap\` in panio.config.ts`;
-    analysis.reporter.error(node, "ARRAY_UNBOUNDED", message);
+  } else if (node !== undefined) {
+    analysis.reporter.error(node, "ARRAY_UNBOUNDED", boundMessage(analysis, node));
   }
+}
+
+/** Leaves out arrays that only have no limit because they are made of others without one. */
+function causesOf(problems: ReadonlyMap<number, LengthProblem>): readonly LengthProblem[] {
+  const entries = [...problems];
+  return entries
+    .filter(([array, { from }], index) => {
+      const earlier = new Set(entries.slice(0, index).map(([other]) => other));
+      return !from.some(
+        (source) => source !== undefined && source !== array && earlier.has(source),
+      );
+    })
+    .map(([, problem]) => problem);
 }
 
 function reportConflict(
@@ -511,7 +523,7 @@ function reportConflict(
   if (node === undefined || array === undefined) {
     return;
   }
-  const name = arrayOwner(array)?.name.getText() ?? "array";
+  const name = arrayName(analysis, array);
   const message = isOther
     ? `another handler can change the length of \`${name}\` while this loop waits; loop over its indices instead`
     : `this changes the length of \`${name}\` while a loop runs over it; do it after the loop, or loop over its indices`;
@@ -528,7 +540,7 @@ export function analyzeLengths(
   for (const conflict of conflicts) {
     reportConflict(draft, conflict);
   }
-  for (const problem of problems.values()) {
+  for (const problem of causesOf(problems)) {
     reportProblem(analysis, problem);
   }
   return new Map([...draft.arrays].map(([node, index]) => [node, limits[index] ?? 0]));

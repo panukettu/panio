@@ -146,9 +146,10 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 - Typechecking & subset enforcement with source-mapped error diagnostics.
 - Declarative `new Program(board, { state, devices })` lowering: flat `panio_state_t` + 1-bit dirty flags for `program.watch(...)`, static device table, compile-time pin collision & cross-core peripheral ownership checks.
 - Sized primitives (`u8`..`i32`, `f32`, `bool`), zero-cost duration helpers (`us`, `ms`, `sec`, `hz`), structs, `Result<T, E>`, `Channel<T, N>`, flash-resident string literals.
-- Arrays (`T[]`), `for...of`, `??`, `?.` and object spread. Constant `readonly` arrays stay in flash.
-- Growing arrays with `push`, `pop`, `shift` and `xs.length = 0`. The compiler infers the capacity from length checks and constant loops, and reports `ARRAY_UNBOUNDED` where it cannot.
+- Arrays (`T[]`), `for...of`, `??`, `?.`, object and array spread. Constant `readonly` arrays stay in flash.
+- Growing arrays with `push`, `pop`, `shift`, `unshift`, `splice` and `xs.length = 0`. The compiler infers the capacity from length checks and constant loops, and reports `ARRAY_UNBOUNDED` where it cannot.
 - Arrays as parameters (`xs: number[]` takes arrays of any number type) and in `program.state` with `program.watch(...)`; `at`, `forEach`, `find`, `findIndex`, `some`, `every`, `includes`, `indexOf` and `reduce`, with inline or named callbacks.
+- New arrays from `map`, `filter`, `slice`, `concat` and functions, in memory that the caller reserves; `fill`, `reverse` and `sort` with a comparator. `program.state.xs = [...]` replaces a state array, and `ARRAY_REPLACED` reports code that still uses the old one.
 - Discriminated unions, `Bytes<N>`, `FixedString<N>` — _not lowered yet: `UNSUPPORTED` / `DYNAMIC_ALLOC` diagnostics (see `specs/architecture.md` §3)_.
 - Static module bundling across `src/`; `@0xp/panio/std` and `@0xp/panio/hal` APIs lower as intrinsics.
 - `async function` / `await` lowering to flat C11 `switch (state)` frames.

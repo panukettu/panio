@@ -385,7 +385,26 @@ class Generator {
   }
 
   private block(depth: number, shape: Shape): LengthStep[] {
-    return Array.from({ length: 1 + this.below(3) }, () => this.step(depth, shape));
+    return Array.from({ length: 1 + this.below(3) }, () =>
+      this.below(8) ? [this.step(depth, shape)] : this.results(shape),
+    ).flat();
+  }
+
+  /** `to = from.splice(0, n, ...items)`, or `to = [...from.slice(-n), ...items]`. */
+  private results({ names }: Shape): LengthStep[] {
+    const [to, from] = [this.pick(names), this.pick(names)];
+    const [count, items] = [this.below(4), this.below(3)];
+    const resize = { kind: "resize" } as const;
+    return this.below(2)
+      ? [
+          { ...resize, to, from: [from], add: 0 },
+          { ...resize, to: from, from: [from], add: -count },
+          { ...resize, to: from, from: [from], add: items },
+        ]
+      : [
+          { ...resize, to, from: [from], add: 0, atMost: count + 1 },
+          { ...resize, to, from: [to], add: items },
+        ];
   }
 
   private step(depth: number, shape: Shape): LengthStep {
@@ -593,6 +612,8 @@ const RESULTS: readonly Row[] = [
 const UNBOUNDED = "ARRAY_UNBOUNDED at xs.push(1)";
 const TOO_LONG = "LIMIT_EXCEEDED at xs.push(1)";
 
+const five = "if (ys.length < 5) ys.push(1);";
+
 const PROGRAMS: readonly (readonly [name: string, source: string, room: number | string])[] = [
   [
     "starts from the first elements of a state field",
@@ -748,6 +769,72 @@ const PROGRAMS: readonly (readonly [name: string, source: string, room: number |
     "a case next to `default`",
     every("switch (one.length) { case xs.push(1): default: log(`x`); }"),
     `${UNBOUNDED}: default: log(\`x\`)`,
+  ],
+  ["map", every(`${five} const xs = ys.map((y) => y); log(\`\${xs.length}\`);`), 5],
+  ["filter", every(`${five} const xs = ys.filter((y) => y > 1); log(\`\${xs.length}\`);`), 5],
+  ["the end of an array", every(`${five} const xs = ys.slice(-2); log(\`\${xs.length}\`);`), 2],
+  ["the start of an array", every(`${five} const xs = ys.slice(0, 3); log(\`\${xs.length}\`);`), 3],
+  [
+    "a slice without constants",
+    every(`${five} const xs = ys.slice(-ys.length, ys.length); log(\`\${xs.length}\`);`),
+    5,
+  ],
+  ["concat", every(`${five} const xs = ys.concat(one, 1, ys); log(\`\${xs.length}\`);`), 12],
+  ["spread", every(`${five} const xs = [0, ...ys, ...one]; log(\`\${xs.length}\`);`), 7],
+  [
+    "spread in push and unshift",
+    every("if (xs.length < 4) { xs.push(...one); xs.unshift(1, ...one); }"),
+    6,
+  ],
+  ["unshift without a check", every("xs.unshift(1);"), "ARRAY_UNBOUNDED at xs.unshift(1)"],
+  [
+    "a splice that removes the first elements",
+    every("if (xs.length > 3) xs.splice(0, 2); xs.push(1);"),
+    4,
+  ],
+  ["a splice that may remove nothing", every("if (xs.length < 3) xs.splice(1, 2, 7);"), 3],
+  [
+    "what a splice removed",
+    every(`${five} if (ys.length > 4) { const xs = ys.splice(1); log(\`\${xs.length}\`); }`),
+    4,
+  ],
+  [
+    "a window over the last values of a state field",
+    every("program.state.kept = [...program.state.kept.slice(-7), 1];"),
+    8,
+  ],
+  [
+    "a state field that is replaced by itself and one more",
+    every("program.state.kept = [...program.state.kept, 1];"),
+    "ARRAY_UNBOUNDED at [...program.state.kept, 1]",
+  ],
+  [
+    "a new array that a helper returns",
+    `function make(n: number): u8[] { const made: u8[] = [1]; if (n > 1) made.push(1); return made; }\n${every("const xs = make(1); xs.push(1);")}`,
+    3,
+  ],
+  [
+    "the longest of the arrays that a helper returns",
+    `function make(isAll: boolean): u8[] { if (isAll) return ys.slice(); const few = [...one]; return few; }\n${every(`${five} const xs = make(true); log(\`\${xs.length}\`);`)}`,
+    5,
+  ],
+  [
+    "an array that a helper passes through",
+    `const same = (array: u8[]): u8[] => array;\n${every("if (same(xs).length < 3) same(xs).push(1);")}`,
+    3,
+  ],
+  [
+    "a result that lives on while another handler changes its source",
+    every(
+      "const xs = ys.filter((y) => y > 0); await sleep(ms(1)); log(`${xs.length}`);",
+      "async ",
+    ) + every(five),
+    5,
+  ],
+  [
+    "a returned array that is made in every round",
+    `async function make(): Promise<u8[]> { const made: u8[] = []; for (let i = 0; i < 3; i++) { ${pause} made.push(1); } return made; }\n${task("for (;;) { const xs = await make(); log(`${xs.length}`); }")}`,
+    3,
   ],
 ];
 

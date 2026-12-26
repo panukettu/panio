@@ -13,7 +13,7 @@ import {
 
 import { arraySource, assignedLength } from "../analysis/arrays.ts";
 import { evaluate } from "../analysis/constants.ts";
-import { resolveRef } from "../analysis/refs.ts";
+import { replacedArray, resolveRef } from "../analysis/refs.ts";
 import { containsAwait, containsCall, unwrap } from "../ast.ts";
 import { valueType } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
@@ -23,6 +23,7 @@ import { combineNumbers, lowerAs, lowerCondition, lowerExpression } from "./expr
 import { clear } from "./growth.ts";
 import { outcomeOf, returnsOptional } from "./methods.ts";
 import { checkOperandOrder } from "./order.ts";
+import { lowerArrayEffect, replaceArray } from "./results.ts";
 import { isUnshared } from "./sharing.ts";
 import {
   INVALID,
@@ -130,7 +131,7 @@ function evaluateFirst(scope: FunctionScope, place: Place, value: Expr, source: 
 /** Why an assignment to an array, or to its length, cannot be compiled. */
 function arrayProblem({ codegen }: FunctionScope, node: Node): string | undefined {
   if (arraySource(resolveRef(codegen.analysis, node)) !== undefined) {
-    return "a whole array cannot be replaced yet; assign its elements";
+    return "only `program.state.<field> = ...` can replace a whole array";
   }
   const isLength = isPropertyAccessExpression(node) && node.name.text === "length";
   return isLength && arraySource(resolveRef(codegen.analysis, node.expression)) !== undefined
@@ -205,8 +206,11 @@ function lowerAssignment(scope: FunctionScope, node: BinaryExpression): boolean 
   const operator = COMPOUND[kind];
   const emptied = emptiedArray(scope, node);
   const array = emptied && arrayView(scope, emptied);
+  const replaced = replacedArray(scope.codegen.analysis, node);
   if (array !== undefined) {
     clear(scope, array);
+  } else if (replaced !== undefined) {
+    replaceArray(scope, node.right, replaced);
   } else if (kind === SyntaxKind.EqualsToken) {
     assign(scope, node);
   } else if (operator !== undefined) {
@@ -255,7 +259,7 @@ export function lowerEffect(scope: FunctionScope, node: Node): void {
   const target = unwrap(node);
   const isDone = isBinaryExpression(target)
     ? lowerAssignment(scope, target) || lowerGuarded(scope, target)
-    : lowerStep(scope, target) || lowerOutcome(scope, target);
+    : lowerStep(scope, target) || lowerOutcome(scope, target) || lowerArrayEffect(scope, target);
   if (isDone) {
     return;
   }

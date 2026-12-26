@@ -31,6 +31,14 @@ export function callKey(helper: number, env: Env): string {
   return `${helper}:${env.join(",")}`;
 }
 
+export function sumOf(counts: readonly number[]): number {
+  let sum = 0;
+  for (const count of counts) {
+    sum += count;
+  }
+  return sum;
+}
+
 /** Whether the step can leave its array longer than it was. */
 export function canGrow({ step: { to, from, add }, env }: Reached<ResizeStep>): boolean {
   const target = arrayAt(to, env);
@@ -124,6 +132,42 @@ export function changedArrays(
       step.kind === "resize" ? [arrayAt(step.to, inner)] : [],
     ),
   );
+}
+
+/* ---- Arrays that depend on each other ---- */
+
+type Flow = readonly [to: number, from: readonly number[]];
+
+function flowsIn(program: LengthProgram, body: LengthSteps): readonly Flow[] {
+  return reachedSteps(program, body).flatMap(({ step, env }): readonly Flow[] => {
+    const to = step.kind === "resize" ? arrayAt(step.to, env) : undefined;
+    if (step.kind !== "resize" || to === undefined || !canGrow({ step, env })) {
+      return [];
+    }
+    const sources = step.from.map((source) => arrayAt(source, env));
+    return [[to, sources.filter((source) => source !== undefined)]];
+  });
+}
+
+/** The arrays whose lengths can end up in that of each array; itself too if it can keep growing. */
+export function originsOf(program: LengthProgram): readonly ReadonlySet<number>[] {
+  const origins = program.initial.map(() => new Set<number>());
+  const bodies = [program.boot, ...program.handlers.map(({ body }) => body)];
+  for (const [to, sources] of bodies.flatMap((body) => flowsIn(program, body))) {
+    addAll(origins[to] ?? new Set(), sources);
+  }
+  for (const own of origins) {
+    for (const source of own) {
+      addAll(own, origins[source] ?? []);
+    }
+  }
+  return origins;
+}
+
+function addAll(set: Set<number>, values: Iterable<number>): void {
+  for (const value of values) {
+    set.add(value);
+  }
 }
 
 /* ---- Lengths that change under a loop ---- */

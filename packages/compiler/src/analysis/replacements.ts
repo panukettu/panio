@@ -1,0 +1,414 @@
+import {
+  type BinaryExpression,
+  type CallExpression,
+  type ConditionalExpression,
+  type ForOfStatement,
+  type ForStatement,
+  type Identifier,
+  type IfStatement,
+  type Node,
+  type SwitchStatement,
+  SyntaxKind,
+  type VariableDeclaration,
+  isAwaitExpression,
+  isBinaryExpression,
+  isCallExpression,
+  isConditionalExpression,
+  isDoStatement,
+  isElementAccessExpression,
+  isForOfStatement,
+  isForStatement,
+  isIdentifier,
+  isIfStatement,
+  isSwitchStatement,
+  isVariableDeclaration,
+  isWhileStatement,
+} from "typescript/ast";
+
+import {
+  type NodeHandlers,
+  children,
+  descendants,
+  handle,
+  isFunctionNode,
+  isMemberName,
+  writtenTarget,
+} from "../ast.ts";
+import { resolveBinding } from "../scope.ts";
+import type { Analysis, ArrayNode, FunctionNode, ProgramModel } from "../types.ts";
+import { arraySource } from "./arrays.ts";
+import { arrayCallAt, bodyDescendants, isInlineCallback, ownerFunction } from "./callbacks.ts";
+import { arrayName, replacedArray, resolveRef } from "./refs.ts";
+import { passedArrays, projectNodes } from "./resizes.ts";
+import { type ArrayBindings, arraysFor, bindArrays, calledFunctions, callsAt } from "./usage.ts";
+
+/**
+ * After `program.state.xs = ...`, JavaScript lets old names keep the old array, and C has only one
+ * place for both. So nothing may hold the array of a field while the field is replaced.
+ */
+interface Replacements {
+  readonly analysis: Analysis;
+  /** The arrays that each parameter stands for. */
+  readonly bindings: ArrayBindings;
+  readonly byFunction: Map<FunctionNode, ReadonlySet<ArrayNode>>;
+  /** The arrays of all fields that some code replaces. */
+  readonly all: ReadonlySet<ArrayNode>;
+  /** Those that some handler replaces, and so any `await` can. */
+  readonly byHandlers: ReadonlySet<ArrayNode>;
+}
+
+const NONE: ReadonlySet<ArrayNode> = new Set();
+
+function replacedIn(analysis: Analysis, nodes: readonly Node[]): readonly ArrayNode[] {
+  return nodes.flatMap((node) => replacedArray(analysis, node) ?? []);
+}
+
+/** The arrays that a call of the function can replace. */
+function replacedBy(
+  { analysis, byFunction }: Pick<Replacements, "analysis" | "byFunction">,
+  node: FunctionNode,
+): ReadonlySet<ArrayNode> {
+  const known = byFunction.get(node);
+  if (known !== undefined) {
+    return known;
+  }
+  const replaced = [...calledFunctions(analysis, node)].flatMap((called) =>
+    replacedIn(analysis, bodyDescendants(analysis.project, called)),
+  );
+  const result = new Set(replaced);
+  byFunction.set(node, result);
+  return result;
+}
+
+/** The arrays that `node` itself replaces, after everything in it was evaluated. */
+function replacedAt(replacements: Replacements, node: Node): ReadonlySet<ArrayNode> {
+  const { analysis, byHandlers } = replacements;
+  if (isAwaitExpression(node)) {
+    return byHandlers;
+  }
+  if (isCallExpression(node)) {
+    const calls = callsAt(analysis, node);
+    return new Set(calls.flatMap(({ callee }) => [...replacedBy(replacements, callee)]));
+  }
+  const replaced = replacedArray(analysis, node);
+  return replaced === undefined ? NONE : new Set([replaced]);
+}
+
+/** The replaceable arrays that an expression can stand for. */
+function heldBy({ analysis, bindings, all }: Replacements, node: Node): ReadonlySet<ArrayNode> {
+  const source = arraySource(resolveRef(analysis, node));
+  const arrays = source === undefined ? [] : arraysFor(bindings, source);
+  return new Set(arrays.filter((array) => all.has(array)));
+}
+
+function report({ analysis }: Replacements, node: Node, arrays: ReadonlySet<ArrayNode>): void {
+  const [array] = arrays;
+  const name = array === undefined ? "xs" : arrayName(analysis, array);
+  const message = `\`program.state.${name}\` can be replaced while this still uses the old array; read \`program.state.${name}\` again afterwards`;
+  analysis.reporter.error(node, "ARRAY_REPLACED", message);
+}
+
+/* ---- Expressions and loops that are not done with an array ---- */
+
+/** An array that is still needed after `during` has run. */
+interface Hold {
+  readonly array: Node;
+  readonly during: readonly Node[];
+}
+
+/** A call needs its receiver after all arguments, and each argument after those that follow. */
+function callHolds({ project }: Analysis, node: CallExpression): readonly Hold[] {
+  const values = [...node.arguments];
+  const receiver = arrayCallAt(project, node)?.receiver;
+  return [
+    ...(receiver ? [{ array: receiver, during: values }] : []),
+    ...values.map((array, index) => ({ array, during: values.slice(index + 1) })),
+  ];
+}
+
+function holdsAt(analysis: Analysis, node: Node): readonly Hold[] {
+  if (isCallExpression(node)) {
+    return callHolds(analysis, node);
+  }
+  if (isForOfStatement(node)) {
+    return [{ array: node.expression, during: [node.statement] }];
+  }
+  if (isElementAccessExpression(node)) {
+    return [{ array: node.expression, during: [node.argumentExpression] }];
+  }
+  const target = isBinaryExpression(node) ? writtenTarget(node) : undefined;
+  return isBinaryExpression(node) && target && isElementAccessExpression(target)
+    ? [{ array: target.expression, during: [node.right] }]
+    : [];
+}
+
+/** A named callback runs as a part of the call itself, unlike the arguments before it. */
+function checkCallback(replacements: Replacements, node: Node): void {
+  const receiver = arrayCallAt(replacements.analysis.project, node)?.receiver;
+  const held = receiver === undefined ? NONE : heldBy(replacements, receiver);
+  if (!held.isDisjointFrom(replacedAt(replacements, node))) {
+    report(replacements, node, held);
+  }
+}
+
+function checkHolds(replacements: Replacements, node: Node): void {
+  const { analysis } = replacements;
+  checkCallback(replacements, node);
+  for (const { array, during } of holdsAt(analysis, node)) {
+    const held = heldBy(replacements, array);
+    const nodes = held.size === 0 ? [] : during;
+    const replacement = nodes
+      .flatMap((part) => [part, ...bodyDescendants(analysis.project, part)])
+      .find((part) => !held.isDisjointFrom(replacedAt(replacements, part)));
+    if (replacement !== undefined) {
+      report(replacements, replacement, held);
+    }
+  }
+}
+
+/* ---- Names ---- */
+
+/** Names whose array was replaced since they got it; `undefined` where no code can run. */
+type Stale = ReadonlySet<Node> | undefined;
+
+/** What `break`, `continue` or the `return` of a callback leaves. */
+interface Target {
+  readonly kind: "loop" | "switch" | "callback";
+  /** The stale names at the start of the next round. */
+  next?: Stale;
+  /** The stale names behind it. */
+  end?: Stale;
+}
+
+interface Walk {
+  readonly replacements: Replacements;
+  /** The replaceable arrays behind each name. */
+  readonly names: ReadonlyMap<Node, ReadonlySet<ArrayNode>>;
+  readonly targets: Target[];
+  readonly stale: ReadonlySet<Node>;
+}
+
+function join(a: Stale, b: Stale): Stale {
+  return a && b ? a.union(b) : (a ?? b);
+}
+
+function declarationOf({ project }: Analysis, node: Identifier): Node | undefined {
+  const binding = isMemberName(node) ? undefined : resolveBinding(project, node);
+  return binding?.kind === "declaration" ? binding.node : undefined;
+}
+
+function walkName(walk: Walk, node: Identifier): Stale {
+  const { replacements, names, stale } = walk;
+  const declaration = declarationOf(replacements.analysis, node);
+  const arrays = declaration && names.get(declaration);
+  if (declaration !== undefined && arrays !== undefined && stale.has(declaration)) {
+    report(replacements, node, arrays);
+  }
+  return stale;
+}
+
+/** Walks the nodes one after the other. */
+function follow(walk: Walk, nodes: readonly (Node | undefined)[], start: Stale): Stale {
+  let now = start;
+  for (const node of nodes) {
+    now = now && node ? walkNode({ ...walk, stale: now }, node) : now;
+  }
+  return now;
+}
+
+/** The names get their arrays again when their declaration runs. */
+function walkVariable(walk: Walk, node: VariableDeclaration): Stale {
+  const declared = new Set([node, ...descendants(node.name)]);
+  return follow(walk, [node.initializer], walk.stale)?.difference(declared);
+}
+
+/** Two rounds are enough: a name that the first one leaves alone stays as it is. */
+function repeat(walk: Walk, kind: Target["kind"], parts: readonly (Node | undefined)[]): Stale {
+  let start: Stale = walk.stale;
+  let end: Stale;
+  for (let round = 0; round < 2; round += 1) {
+    const target: Target = { kind };
+    walk.targets.push(target);
+    start = join(start, follow(walk, parts, start));
+    walk.targets.pop();
+    start = join(start, target.next);
+    end = join(end, target.end);
+  }
+  return join(start, end);
+}
+
+function walkBranches(walk: Walk, test: Node, yes: Node | undefined, no: Node | undefined): Stale {
+  const stale = follow(walk, [test], walk.stale);
+  return stale && join(follow(walk, [yes], stale), follow(walk, [no], stale));
+}
+
+const SHORT_CIRCUITS = new Set([
+  SyntaxKind.AmpersandAmpersandToken,
+  SyntaxKind.BarBarToken,
+  SyntaxKind.QuestionQuestionToken,
+]);
+
+function walkBinary(walk: Walk, node: BinaryExpression): Stale {
+  const { left, operatorToken, right } = node;
+  return SHORT_CIRCUITS.has(operatorToken.kind)
+    ? walkBranches(walk, left, right, undefined)
+    : walkParts(walk, node);
+}
+
+/** Every clause can be the first that runs, or follow the one before it. */
+function walkSwitch(walk: Walk, { expression, caseBlock }: SwitchStatement): Stale {
+  const start = follow(walk, [expression], walk.stale);
+  const target: Target = { kind: "switch" };
+  let stale = start;
+  walk.targets.push(target);
+  for (const clause of caseBlock.clauses) {
+    stale = follow(walk, children(clause), join(start, stale));
+  }
+  walk.targets.pop();
+  return join(join(start, stale), target.end);
+}
+
+function leave(kinds: readonly Target["kind"][], part: "next" | "end") {
+  return ({ targets, stale }: Walk): Stale => {
+    const target = targets.findLast(({ kind }) => kinds.includes(kind));
+    if (target !== undefined) {
+      target[part] = join(target[part], stale);
+    }
+    return undefined;
+  };
+}
+
+const returnFrom = leave(["callback"], "next");
+
+function walkReturn(walk: Walk, node: Node): Stale {
+  const stale = follow(walk, children(node), walk.stale);
+  return stale && returnFrom({ ...walk, stale });
+}
+
+function walkFor(walk: Walk, node: ForStatement): Stale {
+  const { initializer, condition, statement, incrementor } = node;
+  const stale = follow(walk, [initializer], walk.stale);
+  return stale && repeat({ ...walk, stale }, "loop", [condition, statement, incrementor]);
+}
+
+function walkForOf(walk: Walk, { expression, statement }: ForOfStatement): Stale {
+  const stale = follow(walk, [expression], walk.stale);
+  return stale && repeat({ ...walk, stale }, "loop", [statement]);
+}
+
+const HANDLERS: NodeHandlers<Walk, Stale> = {
+  [SyntaxKind.Identifier]: handle(isIdentifier, walkName),
+  [SyntaxKind.VariableDeclaration]: handle(isVariableDeclaration, walkVariable),
+  [SyntaxKind.BinaryExpression]: handle(isBinaryExpression, walkBinary),
+  [SyntaxKind.ConditionalExpression]: handle(
+    isConditionalExpression,
+    (walk, { condition, whenTrue, whenFalse }: ConditionalExpression) =>
+      walkBranches(walk, condition, whenTrue, whenFalse),
+  ),
+  [SyntaxKind.IfStatement]: handle(
+    isIfStatement,
+    (walk, { expression, thenStatement, elseStatement }: IfStatement) =>
+      walkBranches(walk, expression, thenStatement, elseStatement),
+  ),
+  [SyntaxKind.SwitchStatement]: handle(isSwitchStatement, walkSwitch),
+  [SyntaxKind.ForStatement]: handle(isForStatement, walkFor),
+  [SyntaxKind.ForOfStatement]: handle(isForOfStatement, walkForOf),
+  [SyntaxKind.WhileStatement]: handle(isWhileStatement, (walk, { expression, statement }) =>
+    repeat(walk, "loop", [expression, statement]),
+  ),
+  [SyntaxKind.DoStatement]: handle(isDoStatement, (walk, { expression, statement }) =>
+    repeat(walk, "loop", [statement, expression]),
+  ),
+  [SyntaxKind.ReturnStatement]: walkReturn,
+  [SyntaxKind.BreakStatement]: leave(["loop", "switch"], "end"),
+  [SyntaxKind.ContinueStatement]: leave(["loop"], "next"),
+};
+
+/** Walks everything in `node`, and then makes the names of all arrays stale that it replaces. */
+function walkParts(walk: Walk, node: Node): Stale {
+  const { replacements, names } = walk;
+  const stale = follow(walk, children(node), walk.stale);
+  const replaced = replacedAt(replacements, node);
+  if (stale === undefined || replaced.size === 0) {
+    return stale;
+  }
+  const changed = [...names].filter(([, arrays]) => !arrays.isDisjointFrom(replaced));
+  return stale.union(new Set(changed.map(([name]) => name)));
+}
+
+function walkNode(walk: Walk, node: Node): Stale {
+  if (isFunctionNode(node)) {
+    const isInline = isInlineCallback(walk.replacements.analysis.project, node);
+    return isInline ? repeat(walk, "callback", [node.body]) : walk.stale;
+  }
+  const handler = HANDLERS[node.kind];
+  return handler === undefined ? walkParts(walk, node) : handler(walk, node);
+}
+
+function namesIn(
+  replacements: Replacements,
+  nodes: readonly Node[],
+): ReadonlyMap<Node, ReadonlySet<ArrayNode>> {
+  const entries = nodes.filter(isIdentifier).flatMap((node) => {
+    const declaration = declarationOf(replacements.analysis, node);
+    const arrays = heldBy(replacements, node);
+    return declaration === undefined || arrays.size === 0 ? [] : [[declaration, arrays] as const];
+  });
+  return new Map(entries);
+}
+
+/** Names from outside a function are stale from the start: nobody knows when it runs. */
+function checkNames(
+  replacements: Replacements,
+  home: FunctionNode | undefined,
+  parts: readonly Node[],
+): void {
+  const { project } = replacements.analysis;
+  const nodes = parts.flatMap((part) => [part, ...bodyDescendants(project, part)]);
+  const names = namesIn(replacements, nodes);
+  const outer = [...names.keys()].filter((name) => ownerFunction(project, name) !== home);
+  const stale = new Set(outer);
+  follow({ replacements, names, targets: [], stale }, parts, stale);
+}
+
+function findReplacements(
+  analysis: Analysis,
+  { registrations }: ProgramModel,
+  nodes: readonly Node[],
+): Replacements {
+  const byFunction = new Map<FunctionNode, ReadonlySet<ArrayNode>>();
+  const passed = passedArrays(analysis, nodes).flatMap((arrays) => [...arrays]);
+  const byHandlers = registrations.flatMap(({ handler }) => [
+    ...replacedBy({ analysis, byFunction }, handler),
+  ]);
+  return {
+    analysis,
+    byFunction,
+    bindings: bindArrays(passed),
+    all: new Set(replacedIn(analysis, nodes)),
+    byHandlers: new Set(byHandlers),
+  };
+}
+
+/** An inline callback is checked as a part of the function around it. */
+function ownsNames({ project }: Analysis, node: FunctionNode): boolean {
+  return !isInlineCallback(project, node);
+}
+
+export function checkReplacements(analysis: Analysis, model: ProgramModel): void {
+  const nodes = projectNodes(analysis);
+  const replacements = findReplacements(analysis, model, nodes);
+  if (replacements.all.size === 0) {
+    return;
+  }
+  for (const node of nodes) {
+    checkHolds(replacements, node);
+  }
+  for (const node of nodes.filter(isFunctionNode)) {
+    const { body } = node;
+    if (body !== undefined && ownsNames(analysis, node)) {
+      checkNames(replacements, node, [body]);
+    }
+  }
+  checkNames(replacements, undefined, model.boot);
+}

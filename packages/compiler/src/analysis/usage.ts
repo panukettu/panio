@@ -31,13 +31,14 @@ import {
   arrayHome,
   arraySource,
   arrayStorage,
+  hasOwnSlot,
   isDefaultValue,
   isSharedSlot,
   recordArray,
 } from "./arrays.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback } from "./callbacks.ts";
 import { isRadioDevice } from "./radios.ts";
-import { arrayOwner, bindingElementRef, resolveRef, rootOf } from "./refs.ts";
+import { arrayName, bindingElementRef, resolveRef, rootOf } from "./refs.ts";
 
 /** One independently scheduled piece of code: a registration, or the boot statements. */
 interface Root {
@@ -54,7 +55,7 @@ interface UsageDraft {
   readonly arrays: Map<ArraySource, ArrayUse>;
 }
 
-type ArrayBindings = Map<ParameterDeclaration, Set<ArrayNode>>;
+export type ArrayBindings = Map<ParameterDeclaration, Set<ArrayNode>>;
 
 /** An array argument, and the parameter that gets it. */
 export type PassedArray = readonly [parameter: ParameterDeclaration, source: ArraySource];
@@ -113,6 +114,18 @@ export function callsAt(analysis: Analysis, node: CallExpression): readonly Call
   return ref?.kind === "function"
     ? [{ callee: ref.node, node, arrays: passedArrays(analysis, node, ref.node) }]
     : [];
+}
+
+/** The function and all that it calls, also through others. */
+export function calledFunctions(analysis: Analysis, node: FunctionNode): ReadonlySet<FunctionNode> {
+  const found = new Set([node]);
+  for (const called of found) {
+    const calls = bodyDescendants(analysis.project, called).filter(isCallExpression);
+    for (const { callee } of calls.flatMap((call) => callsAt(analysis, call))) {
+      found.add(callee);
+    }
+  }
+  return found;
 }
 
 function recordChannel(analysis: Analysis, draft: UsageDraft, node: CallExpression): void {
@@ -326,10 +339,6 @@ function checkChannels(analysis: Analysis, roots: readonly Root[]): void {
 
 /* ---- Arrays ---- */
 
-function arrayName(node: ArrayNode): string {
-  return arrayOwner(node)?.name.getText() ?? "array";
-}
-
 export function arraysFor(bindings: ArrayBindings, source: ArraySource): readonly ArrayNode[] {
   return isParameterDeclaration(source) ? [...(bindings.get(source) ?? [])] : [source];
 }
@@ -387,7 +396,7 @@ function checkArrayRecursion(
       .filter((source) => !isParameterDeclaration(source))
       .find((array) => isSharedSlot(analysis, array) && isCreatedBy(analysis, node, array));
     if (isRecursive && slot !== undefined) {
-      const message = `this function calls itself, and all its runs would share \`${arrayName(slot)}\`; keep the values in variables, or the array at module level`;
+      const message = `this function calls itself, and all its runs would share \`${arrayName(analysis, slot)}\`; keep the values in variables, or the array at module level`;
       analysis.reporter.error(slot, "ARRAY_RECURSION", message);
     }
   }
@@ -401,12 +410,14 @@ function checkSharedArrays(analysis: Analysis, roots: readonly Root[]): void {
   const running = roots.filter(({ isBoot }) => isBoot !== true);
   const uses = running
     .flatMap(arrayUses)
-    .filter(({ array }) => arrayStorage(analysis, array) !== "frame");
+    .filter(
+      ({ array }) => hasOwnSlot(analysis, array) && arrayStorage(analysis, array) !== "frame",
+    );
   for (const [array, group] of Map.groupBy(uses, (use) => use.array)) {
     const isChanged = group.some(({ isWritten }) => isWritten) || isSharedSlot(analysis, array);
     const other = group.find(({ core }) => core === 1);
     if (isChanged && other !== undefined && group.some(({ core }) => core === 0)) {
-      const message = `both cores use \`${arrayName(array)}\`, which changes; send its values through a \`Channel\``;
+      const message = `both cores use \`${arrayName(analysis, array)}\`, which changes; send its values through a \`Channel\``;
       const node = isSharedSlot(analysis, array) ? array : other.node;
       analysis.reporter.error(node, "CROSS_CORE_ARRAY", message);
     }

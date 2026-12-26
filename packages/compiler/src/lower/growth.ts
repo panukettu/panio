@@ -1,35 +1,26 @@
-import { type CallExpression, type Expression, type Node, isSpreadElement } from "typescript/ast";
+import { type CallExpression, type Expression, isSpreadElement } from "typescript/ast";
 
 import { evaluate } from "../analysis/constants.ts";
 import { U16, valueType } from "../ctypes.ts";
-import { positionOf } from "../reporter.ts";
 import type { ArrayView, Expr, FunctionScope, OptionalExpr } from "../types.ts";
-import { namedText } from "./arrays.ts";
-import { capacityOf, lengthOf, markChange, placeAt } from "./elements.ts";
+import { lengthOf, markChange, placeAt } from "./elements.ts";
 import { lowerAs } from "./expressions.ts";
-import { checkOperandOrder } from "./order.ts";
-import { fail, temporary, use } from "./values.ts";
+import { appendItem, growCall, markAdded, storedItems } from "./items.ts";
+import { checkLateReads, checkOperandOrder } from "./order.ts";
+import { temporary } from "./values.ts";
 
 function sequence(parts: readonly string[]): string {
   return `(${parts.filter((part) => part !== "").join(", ")})`;
 }
 
-/** Reserves the slots that `node` fills, or resets the device if there are none left. */
-function growCall(scope: FunctionScope, node: Node, array: ArrayView, count: number): string {
-  const { codegen } = scope;
-  const { file, line } = positionOf(codegen.analysis.project.root, node);
-  const place = `${namedText(codegen, file)}, ${line}`;
-  const grow = use(codegen, "panio_arr_grow");
-  return `${grow}(&${lengthOf(array)}, ${capacityOf(array)}, ${count}, ${place})`;
-}
-
-interface Item {
+/** An element that `push` adds as a part of an expression. */
+interface PushedItem {
   readonly code: string;
   /** Evaluates the item, unless it is a constant. */
   readonly setup: string;
 }
 
-function lowerItem(scope: FunctionScope, node: Expression, { element }: ArrayView): Item {
+function lowerItem(scope: FunctionScope, node: Expression, { element }: ArrayView): PushedItem {
   const code = lowerAs(scope, node, element);
   if (evaluate(scope.codegen.analysis, node) !== undefined) {
     return { code, setup: "" };
@@ -38,13 +29,23 @@ function lowerItem(scope: FunctionScope, node: Expression, { element }: ArrayVie
   return { code: item, setup: `${item} = ${code}` };
 }
 
+/** `xs.push(...ys)`, where `ys` can be `xs` itself. */
+function pushArrays(scope: FunctionScope, call: CallExpression, array: ArrayView): void {
+  checkLateReads(scope, call, [...call.arguments]);
+  const items = storedItems(scope, [...call.arguments], array);
+  for (const item of items) {
+    appendItem(scope, call, array, item);
+  }
+  markAdded(scope, array, items);
+}
+
 /** Evaluates all items before it looks at the length, which they can read and change. */
 export function push(scope: FunctionScope, call: CallExpression, array: ArrayView): Expr {
   const nodes = [...call.arguments];
   const length = { code: lengthOf(array), type: U16 };
-  const spread = nodes.find(isSpreadElement);
-  if (spread !== undefined) {
-    return fail(scope, spread, "push elements one by one; spread is not supported yet");
+  if (nodes.some(isSpreadElement)) {
+    pushArrays(scope, call, array);
+    return length;
   }
   if (nodes.length === 0) {
     return length;
@@ -54,7 +55,7 @@ export function push(scope: FunctionScope, call: CallExpression, array: ArrayVie
   const at = temporary(scope, "at", U16);
   const code = sequence([
     ...items.map(({ setup }) => setup),
-    `${at} = ${growCall(scope, call, array, items.length)}`,
+    `${at} = ${growCall(scope, call, array, String(items.length))}`,
     ...items.map((item, index) => `${placeAt(array, `${at} + ${index}`)} = ${item.code}`),
     markChange(scope, array),
     length.code,

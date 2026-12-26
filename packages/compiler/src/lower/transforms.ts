@@ -1,0 +1,400 @@
+import type { CallExpression, Expression, Node } from "typescript/ast";
+
+import { arraySource } from "../analysis/arrays.ts";
+import type { ArrayCall } from "../analysis/callbacks.ts";
+import { resolveRef } from "../analysis/refs.ts";
+import { canBeSame } from "../analysis/resizes.ts";
+import { unwrap } from "../ast.ts";
+import { BOOL, I32, U16, VOID, declare, valueType } from "../ctypes.ts";
+import type {
+  ArrayView,
+  CallbackResult,
+  Expr,
+  FunctionNode,
+  FunctionScope,
+  ScalarType,
+} from "../types.ts";
+import { fillElements, restart, slotOf } from "./arrays.ts";
+import { type CallbackRun, callbackOf, runCallback } from "./callbacks.ts";
+import { saturate } from "./calls.ts";
+import { arrayView, integerIndex, isWritable, lengthOf, placeAt } from "./elements.ts";
+import { lowerAs } from "./expressions.ts";
+import {
+  type Item,
+  appendArray,
+  appendItem,
+  countItems,
+  growCall,
+  markAdded,
+  markIf,
+  openGap,
+  reserve,
+  storeItem,
+  storedItems,
+  visitArray,
+  visitItem,
+  writeItems,
+} from "./items.ts";
+import { type MethodCall, callbackArguments, eachElement } from "./methods.ts";
+import { checkLateReads } from "./order.ts";
+import { isUndefined } from "./presence.ts";
+import { placeType } from "./sizes.ts";
+import { INVALID, coerce, fail, localName, temporary, use } from "./values.ts";
+
+/** Emits what a method does that creates the array `out`. */
+type Transform = (scope: FunctionScope, method: MethodCall, out: ArrayView) => void;
+
+/** Emits what a method does to its own array. */
+type Change = (scope: FunctionScope, method: MethodCall) => void;
+
+/* ---- Positions ---- */
+
+/** Evaluates a position in an array; `undefined` is the same as a missing one. */
+function lowerPosition(scope: FunctionScope, node: Node | undefined): string | undefined {
+  if (node === undefined || isUndefined(scope, node)) {
+    return undefined;
+  }
+  const position = integerIndex(scope, node);
+  const code = position === INVALID ? "0" : saturate(scope, position, "i32");
+  if (position.constant !== undefined) {
+    return code;
+  }
+  const from = temporary(scope, "from", I32);
+  scope.lines.push(`${from} = ${code};`);
+  return from;
+}
+
+/** The slot for a position, which counts from the end if it is negative. */
+function slotAtPosition(
+  scope: FunctionScope,
+  array: ArrayView,
+  position: string | undefined,
+  missing: string,
+): string {
+  const slot = temporary(scope, "start", U16);
+  const helper = position === undefined ? "" : use(scope.codegen, "panio_start_index");
+  const code = position === undefined ? missing : `${helper}(${position}, ${lengthOf(array)})`;
+  scope.lines.push(`${slot} = ${code};`);
+  return slot;
+}
+
+/** The slots that `slice` and `fill` get, after the code of both positions has run. */
+function lowerRange(
+  scope: FunctionScope,
+  array: ArrayView,
+  [first, last]: readonly Expression[],
+): readonly [start: string, end: string] {
+  const positions = [lowerPosition(scope, first), lowerPosition(scope, last)] as const;
+  return [
+    slotAtPosition(scope, array, positions[0], "0"),
+    slotAtPosition(scope, array, positions[1], lengthOf(array)),
+  ];
+}
+
+/* ---- New arrays ---- */
+
+/** The new array has all its slots from the start, but no code can see it yet. */
+function map(scope: FunctionScope, method: MethodCall, out: ArrayView): void {
+  const { call, array } = method;
+  const { element: type } = out;
+  const callback = callbackOf(scope, method, 2);
+  if (callback === undefined) {
+    return;
+  }
+  reserve(scope, call, out, lengthOf(array));
+  eachElement(scope, array, (round) => {
+    const result: CallbackResult = { kind: "value", code: placeAt(out, round.index), type };
+    runCallback(scope, { callback, node: call, args: callbackArguments(round), result });
+  });
+}
+
+/** Keeps the element while the callback runs, which can change it in the array. */
+function filter(scope: FunctionScope, method: MethodCall, out: ArrayView): void {
+  const { call, array } = method;
+  const callback = callbackOf(scope, method, 2);
+  if (callback === undefined) {
+    return;
+  }
+  const isMatch = temporary(scope, "match", BOOL);
+  const code = temporary(scope, "element", valueType(array.element));
+  const result: CallbackResult = { kind: "test", code: isMatch };
+  eachElement(scope, array, ({ index, element: source }) => {
+    const element = { code, type: source.type };
+    scope.lines.push(`${code} = ${source.code};`);
+    runCallback(scope, {
+      callback,
+      node: call,
+      args: callbackArguments({ index, element }),
+      result,
+    });
+    const slot = placeAt(out, growCall(scope, call, out, "1"));
+    scope.lines.push(`if (${isMatch}) ${slot} = ${coerce(scope, call, element, out.element)};`);
+  });
+}
+
+function slice(scope: FunctionScope, { call, array }: MethodCall, out: ArrayView): void {
+  const [start, end] = lowerRange(scope, array, [...call.arguments]);
+  const part = { array, start, count: `${end} - ${start}` };
+  scope.lines.push(`if (${start} < ${end}) {`);
+  appendItem(scope, call, out, { kind: "part", node: call, part });
+  scope.lines.push("}");
+}
+
+/** All arguments are evaluated before the first element is copied. */
+function concat(scope: FunctionScope, { call, array }: MethodCall, out: ArrayView): void {
+  const { analysis } = scope.codegen;
+  const items: Item[] = [];
+  const keep = (item: Item): unknown =>
+    items.push(item.kind === "value" ? storeItem(scope, item, out) : item);
+  for (const node of call.arguments) {
+    const isArray = arraySource(resolveRef(analysis, node)) !== undefined;
+    const visit = isArray ? visitArray : visitItem;
+    visit(scope, node, out, keep);
+  }
+  appendArray(scope, call, out, array);
+  for (const item of items) {
+    appendItem(scope, call, out, item);
+  }
+}
+
+const TRANSFORMS: Readonly<Record<string, Transform>> = {
+  map,
+  filter,
+  slice,
+  concat,
+  splice: (scope, method, out) => {
+    splice(scope, method, out);
+  },
+};
+
+/* ---- Changes ---- */
+
+/** Whether another name for the changed array is among the items. */
+function addsItself({ codegen: { analysis } }: FunctionScope, item: Item, array: Node): boolean {
+  const source = arraySource(resolveRef(analysis, item.node));
+  const changed = arraySource(resolveRef(analysis, array));
+  return (
+    item.kind === "part" &&
+    source !== undefined &&
+    changed !== undefined &&
+    canBeSame(analysis, source, changed)
+  );
+}
+
+/** How many elements `splice` removes: without a number, all up to the end. */
+function removedCount(
+  scope: FunctionScope,
+  array: ArrayView,
+  at: string,
+  count: string | undefined,
+): string {
+  const rest = `${lengthOf(array)} - ${at}`;
+  const removed = temporary(scope, "removed", U16);
+  const clamp = count === undefined ? "" : use(scope.codegen, "panio_clamp_i32");
+  const code = count === undefined ? rest : `${clamp}(${count}, 0, ${rest})`;
+  scope.lines.push(`${removed} = (uint16_t)(${code});`);
+  return removed;
+}
+
+/** What `splice` removes, and what it adds in the same place. */
+interface Replacement {
+  readonly at: string;
+  readonly removed: string;
+  readonly items: readonly Item[];
+}
+
+function lowerReplacement(scope: FunctionScope, { call, array }: MethodCall): Replacement {
+  const [start, count, ...added] = call.arguments;
+  checkLateReads(scope, call, [...call.arguments]);
+  const position = lowerPosition(scope, start);
+  const limit = count === undefined ? undefined : (lowerPosition(scope, count) ?? "0");
+  const items = storedItems(scope, added, array);
+  const at = slotAtPosition(scope, array, position, "0");
+  return { at, removed: removedCount(scope, array, at, limit), items };
+}
+
+/** Removes elements, which end up in `out` if the program uses them, and adds others there. */
+export function splice(scope: FunctionScope, method: MethodCall, out?: ArrayView): void {
+  const { call, array, receiver } = method;
+  const { at, removed, items } = lowerReplacement(scope, method);
+  if (items.some((item) => addsItself(scope, item, receiver))) {
+    fail(scope, call, "`splice` cannot add elements of the array that it changes; copy them first");
+    return;
+  }
+  if (out !== undefined) {
+    const part = { array, start: at, count: removed };
+    appendItem(scope, call, out, { kind: "part", node: call, part });
+  }
+  openGap(scope, call, array, { at, removed, added: countItems(scope, items) });
+  writeItems(scope, items, array, at);
+  markAdded(scope, array, items, [removed]);
+}
+
+/** An item that adds the array to itself finds its elements behind those that were added. */
+function movedItem(scope: FunctionScope, item: Item, method: MethodCall, added: string): Item {
+  if (item.kind === "value" || !addsItself(scope, item, method.receiver)) {
+    return item;
+  }
+  const { array } = item.part;
+  const { analysis } = scope.codegen;
+  const isSame =
+    arraySource(resolveRef(analysis, item.node)) ===
+    arraySource(resolveRef(analysis, method.receiver));
+  const [data, own] = [array, method.array].map((view) => `(const void *)&${placeAt(view, "0")}`);
+  const start = isSame ? added : `(${data} == ${own} ? ${added} : 0)`;
+  return { ...item, part: { ...item.part, start } };
+}
+
+export function unshift(scope: FunctionScope, method: MethodCall): Expr {
+  const { call, array } = method;
+  const length = { code: lengthOf(array), type: U16 };
+  if (call.arguments.length === 0) {
+    return length;
+  }
+  checkLateReads(scope, call, [...call.arguments]);
+  const items = storedItems(scope, [...call.arguments], array);
+  const added = countItems(scope, items);
+  openGap(scope, call, array, { at: "0", removed: "0", added });
+  const moved = items.map((item) => movedItem(scope, item, method, added));
+  writeItems(scope, moved, array, "0");
+  markAdded(scope, array, items);
+  return length;
+}
+
+function fill(scope: FunctionScope, { call, array }: MethodCall): void {
+  const [value = call, ...range] = call.arguments;
+  const code = lowerAs(scope, value, array.element);
+  const item = storeItem(scope, { kind: "value", node: value, code }, array);
+  const [start, end] = lowerRange(scope, array, range);
+  const filler = item.kind === "value" ? item.code : code;
+  fillElements(scope, array, { value: filler, start, end });
+  markIf(scope, array, [`${start} < ${end}`]);
+}
+
+function reverse(scope: FunctionScope, { array }: MethodCall): void {
+  const [length = "", index = "", swapped = ""] = ["length", "index", "swapped"].map((name) =>
+    localName(scope, name),
+  );
+  const first = placeAt(array, index);
+  const last = placeAt(array, `${length} - 1 - ${index}`);
+  scope.lines.push(
+    "{",
+    `uint16_t ${length} = ${lengthOf(array)};`,
+    `for (uint16_t ${index} = 0; ${index} < ${length} / 2; ${index}++) {`,
+    `${declare(valueType(array.element), swapped)} = ${first};`,
+    `${first} = ${last};`,
+    `${last} = ${swapped};`,
+    "}",
+  );
+  markIf(scope, array, [`${length} >= 2`]);
+  scope.lines.push("}");
+}
+
+/* ---- Sort ---- */
+
+interface Comparator extends Omit<CallbackRun, "args"> {
+  readonly result: Extract<CallbackResult, { readonly kind: "value" }>;
+}
+
+/** The type that holds every result of the comparator, so that none of them loses its sign. */
+function comparisonType(
+  { codegen, unit }: FunctionScope,
+  call: CallExpression,
+  compare: FunctionNode,
+): ScalarType | undefined {
+  const fact = codegen.analysis.project.facts.ofFunction.get(compare)?.returns ?? VOID;
+  const isAnnotated = compare.type !== undefined;
+  const type = placeType(codegen, { node: call, key: unit?.key ?? "", fact, isAnnotated });
+  return type?.kind === "scalar" ? type : undefined;
+}
+
+/** Moves `moved` in front of all elements that the comparator puts behind it. */
+function insertElement(
+  scope: FunctionScope,
+  array: ArrayView,
+  compare: Comparator,
+  { index, moved }: Readonly<Record<"index" | "moved", string>>,
+): void {
+  const type = valueType(array.element);
+  const [at, before] = [localName(scope, "at"), localName(scope, "before")];
+  scope.lines.push(
+    `uint16_t ${at} = ${index};`,
+    `while (${at} > 0) {`,
+    `${declare(type, before)} = ${placeAt(array, `${at} - 1`)};`,
+  );
+  runCallback(scope, { ...compare, args: [before, moved].map((code) => ({ code, type })) });
+  scope.lines.push(
+    `if (!(${compare.result.code} > 0)) break;`,
+    `${placeAt(array, at)} = ${before};`,
+    `${at}--;`,
+    "}",
+    `${placeAt(array, at)} = ${moved};`,
+  );
+}
+
+/** How often the comparator runs is open, but not where its result goes. */
+function comparatorRun(scope: FunctionScope, method: MethodCall): Comparator | undefined {
+  const { call } = method;
+  if (call.arguments.length === 0) {
+    fail(scope, call, "`sort` compares texts without a comparator; write `sort((a, b) => a - b)`");
+    return undefined;
+  }
+  const callback = callbackOf(scope, method, 2);
+  const type = callback && comparisonType(scope, call, callback);
+  if (callback === undefined || type === undefined) {
+    return undefined;
+  }
+  const code = temporary(scope, "order", type);
+  return { callback, node: call, result: { kind: "value", code, type } };
+}
+
+/** An insertion sort keeps the order of equal elements, like JavaScript, and needs no memory. */
+function sort(scope: FunctionScope, method: MethodCall): void {
+  const { array } = method;
+  const compare = comparatorRun(scope, method);
+  if (compare === undefined) {
+    return;
+  }
+  const [length = "", index = "", moved = ""] = ["length", "index", "moved"].map((name) =>
+    localName(scope, name),
+  );
+  scope.lines.push(
+    "{",
+    `uint16_t ${length} = ${lengthOf(array)};`,
+    `for (uint16_t ${index} = 1; ${index} < ${length}; ${index}++) {`,
+    `${declare(valueType(array.element), moved)} = ${placeAt(array, index)};`,
+  );
+  insertElement(scope, array, compare, { index, moved });
+  scope.lines.push("}");
+  markIf(scope, array, [`${length} >= 2`]);
+  scope.lines.push("}");
+}
+
+const CHANGES: Readonly<Record<string, Change>> = { fill, reverse, sort };
+
+/* ---- Calls ---- */
+
+function transform(scope: FunctionScope, method: MethodCall): ArrayView | undefined {
+  const out = slotOf(scope, method.call);
+  if (out !== undefined) {
+    restart(scope, out);
+    TRANSFORMS[method.method]?.(scope, method, out);
+  }
+  return out;
+}
+
+/** Runs a method that gives back its own array, or a new one, and returns that array. */
+export function methodArray(scope: FunctionScope, method: ArrayCall): ArrayView | undefined {
+  const { call, receiver } = method;
+  const array = arrayView(scope, receiver);
+  const change = CHANGES[method.method];
+  if (array === undefined || change === undefined) {
+    return array && transform(scope, { ...method, array });
+  }
+  if (isWritable(scope, receiver, array)) {
+    change(scope, { ...method, array });
+  } else {
+    fail(scope, call, `\`${unwrap(receiver).getText()}\` is \`readonly\`, so it cannot change`);
+  }
+  return array;
+}

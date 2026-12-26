@@ -3,15 +3,17 @@ import {
   type Node,
   type ParameterDeclaration,
   SyntaxKind,
+  isAwaitExpression,
   isBinaryExpression,
+  isCallExpression,
   isPropertyAccessExpression,
 } from "typescript/ast";
 
-import { arraySource, arrayStorage } from "../analysis/arrays.ts";
+import { arraySource } from "../analysis/arrays.ts";
 import { MAX_ELEMENTS, evaluate } from "../analysis/constants.ts";
 import { isImmutable, namesReadonly, resolveRef } from "../analysis/refs.ts";
 import { canBeSame } from "../analysis/resizes.ts";
-import { descendants, isFunctionNode, outermost, unwrap } from "../ast.ts";
+import { descendants, isArrayNode, isFunctionNode, outermost, unwrap } from "../ast.ts";
 import {
   I64,
   U16,
@@ -37,11 +39,12 @@ import type {
   Ref,
   ScalarType,
 } from "../types.ts";
-import { arrayOf, createElements, elementType } from "./arrays.ts";
+import { createElements, elementType, slotOf } from "./arrays.ts";
 import { combineNumbers, lowerExpression } from "./expressions.ts";
 import { commonNumber, isWide } from "./numbers.ts";
 import { checkOperandOrder } from "./order.ts";
-import { INVALID, cast, fail, group, temporary, use } from "./values.ts";
+import { calledArray } from "./results.ts";
+import { INVALID, cast, constantExpr, fail, group, temporary, use } from "./values.ts";
 
 /** A checked position in an array. */
 interface Slot {
@@ -71,22 +74,32 @@ function paramView(
   return view;
 }
 
-function viewOf(scope: FunctionScope, node: Node, ref: Ref | undefined): ArrayView | undefined {
+/** The storage of the array that `node` stands for, whose code has run already. */
+export function viewOf(
+  scope: FunctionScope,
+  node: Node,
+  ref: Ref | undefined,
+): ArrayView | undefined {
   if (ref?.kind === "arrayParam") {
     return paramView(scope, node, ref.node);
   }
   if (ref?.kind === "array") {
-    return ref.node === unwrap(node)
-      ? createElements(scope, ref.node)
-      : arrayOf(scope, ref.node, node);
+    return slotOf(scope, ref.node, node);
   }
   fail(scope, node, "only arrays that are named or created here can be used like this");
   return undefined;
 }
 
-/** The array that `node` names or creates. */
+/** The array that `node` names, creates or results in; emits the code that has to run for it. */
 export function arrayView(scope: FunctionScope, node: Node): ArrayView | undefined {
-  return viewOf(scope, node, resolveRef(scope.codegen.analysis, node));
+  const target = unwrap(node);
+  if (isAwaitExpression(target) || (isCallExpression(target) && !isArrayNode(target))) {
+    return calledArray(scope, target);
+  }
+  const ref = resolveRef(scope.codegen.analysis, target);
+  return ref?.kind === "array" && ref.node === target
+    ? createElements(scope, ref.node)
+    : viewOf(scope, node, ref);
 }
 
 /** Whether only the header knows how many elements there are. */
@@ -110,12 +123,15 @@ export function maxLength(view: ArrayView): number {
   return view.storage === "param" ? MAX_ELEMENTS : view.capacity;
 }
 
-/** `xs.length` where only the header of the array behind `ref` knows it. */
-export function lowerLength(scope: FunctionScope, node: Node, ref: Ref): Expr | undefined {
-  const source = arraySource(ref);
-  const isFixed = ref.kind === "array" && !scope.codegen.analysis.resized.has(ref.node);
-  const view = source === undefined || isFixed ? undefined : viewOf(scope, node, ref);
-  return view && { code: lengthOf(view), type: U16 };
+/** The length of the array that `node` stands for, after its code has run. */
+export function lowerLength(scope: FunctionScope, node: Node): Expr {
+  const view = arrayView(scope, node);
+  if (view === undefined) {
+    return INVALID;
+  }
+  return view.storage === "param" || view.isGrowable
+    ? { code: lengthOf(view), type: U16 }
+    : constantExpr(scope, view.length);
 }
 
 export function placeAt(view: ArrayView, index: string): string {
@@ -254,14 +270,7 @@ export function elementAt(
   scope: FunctionScope,
   node: ElementAccessExpression,
 ): OptionalExpr | undefined {
-  const { analysis } = scope.codegen;
-  const ref = resolveRef(analysis, node.expression);
-  const isNew = ref?.kind === "array" && ref.node === unwrap(node.expression);
-  if (isNew && arrayStorage(analysis, ref.node) !== "flash") {
-    fail(scope, node, "store this array in a `const` before reading its elements");
-    return undefined;
-  }
-  const view = viewOf(scope, node, ref);
+  const view = arrayView(scope, node.expression);
   const slot = view && slotAt(scope, node, view, (code) => `(${code})`);
   return (
     slot && {
@@ -282,7 +291,10 @@ export interface ElementTarget {
   readonly mark: string;
 }
 
-export function markChange({ codegen }: FunctionScope, view: ArrayView): string {
+export function markChange({ codegen, unit }: FunctionScope, view: ArrayView): string {
+  if (view === unit?.out?.array) {
+    return "";
+  }
   if (view.storage !== "param") {
     return view.watchBit === undefined ? "" : `panio_rt_mark_dirty(&g_rt0, ${view.watchBit})`;
   }
@@ -293,7 +305,11 @@ export function markChange({ codegen }: FunctionScope, view: ArrayView): string 
 }
 
 /** Whether nothing on the way to the array is `readonly`, which a cast does not change. */
-function isWritable({ codegen: { analysis } }: FunctionScope, node: Node, view: ArrayView) {
+export function isWritable(
+  { codegen: { analysis } }: FunctionScope,
+  node: Node,
+  view: ArrayView,
+): boolean {
   if (namesReadonly(analysis, node)) {
     return false;
   }
@@ -378,6 +394,11 @@ export function headerPointer({ element, header = "" }: ArrayInstance): Expr {
   return { code: `&${header}`, type: pointerTo(headerOf(element)) };
 }
 
+/** What a function gets instead of the array. */
+export function pointerOf(view: ArrayView): string {
+  return view.storage === "param" ? view.code : headerPointer(view).code;
+}
+
 /** What a function stores in `parameter` belongs to the array that was passed. */
 export function connectArrays(
   { codegen }: FunctionScope,
@@ -402,5 +423,5 @@ export function passArray(scope: FunctionScope, node: Node, parameter: ArrayPara
     return fail(scope, node, message).code;
   }
   connectArrays(scope, view, parameter);
-  return view.storage === "param" ? view.code : headerPointer(view).code;
+  return pointerOf(view);
 }

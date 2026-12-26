@@ -1,6 +1,11 @@
 import type { CallExpression, Expression, Node } from "typescript/ast";
 
-import { type ArrayCall, arrayCallAt } from "../analysis/callbacks.ts";
+import {
+  type ArrayCall,
+  COPYING_METHODS,
+  IN_PLACE_METHODS,
+  arrayCallAt,
+} from "../analysis/callbacks.ts";
 import { evaluate } from "../analysis/constants.ts";
 import { BOOL, I32, U16, VOID, isNumeric, isScalar, valueType } from "../ctypes.ts";
 import type {
@@ -25,15 +30,16 @@ import {
 import { compareValues, lowerAs, lowerExpression } from "./expressions.ts";
 import { pop, push, shift } from "./growth.ts";
 import { placeType, widenTotal } from "./sizes.ts";
+import { unshift } from "./transforms.ts";
 import { INVALID, coerce, fail, localName, temporary, ungroup, use, zeroOf } from "./values.ts";
 
 /** An array method with the array it works on. */
-interface MethodCall extends ArrayCall {
+export interface MethodCall extends ArrayCall {
   readonly array: ArrayView;
 }
 
 /** One round of the loop over an array. */
-interface Round {
+export interface Round {
   readonly index: string;
   readonly element: Expr;
 }
@@ -45,7 +51,7 @@ const NOT_FOUND = -1;
 /* ---- Loops ---- */
 
 /** Runs `body` for every element, from `start` on. */
-function eachElement(
+export function eachElement(
   scope: FunctionScope,
   array: ArrayView,
   body: (round: Round) => void,
@@ -59,7 +65,7 @@ function eachElement(
   scope.lines.push("}");
 }
 
-function callbackArguments({ index, element }: Round): readonly Expr[] {
+export function callbackArguments({ index, element }: Round): readonly Expr[] {
   return [element, { code: index, type: U16 }];
 }
 
@@ -241,6 +247,7 @@ function lookUp({ type, missing, found, isEqual }: Match): Method {
 
 const METHODS: Readonly<Record<string, Method>> = {
   push: (scope, { call, array }) => push(scope, call, array),
+  unshift: (scope, call) => unshift(scope, call),
   forEach,
   some: testElements(true),
   every: testElements(false),
@@ -345,6 +352,10 @@ export function outcomeOf(scope: FunctionScope, node: CallExpression): OptionalE
 }
 
 export function lowerArrayCall(scope: FunctionScope, node: CallExpression, name: string): Expr {
+  if (IN_PLACE_METHODS.has(name) || COPYING_METHODS.has(name)) {
+    const message = `\`${name}\` results in a whole array, which is not a value; read its elements, call its methods, or pass it to a function`;
+    return fail(scope, node, message);
+  }
   const method = Object.hasOwn(METHODS, name) ? METHODS[name] : undefined;
   if (method === undefined) {
     return fail(scope, node, `\`${name}\` is not supported on arrays yet`);

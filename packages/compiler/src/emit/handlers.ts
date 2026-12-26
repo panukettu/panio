@@ -1,6 +1,6 @@
 import { BOOL, CHAR, U8, cIdentifier, declare } from "../ctypes.ts";
 import { headerPointer } from "../lower/elements.ts";
-import { createScope } from "../lower/functions.ts";
+import { createScope, inputsOf } from "../lower/functions.ts";
 import { watchedArray } from "../lower/handlers.ts";
 import { readChar } from "../lower/radios.ts";
 import { coerce, constantExpr } from "../lower/values.ts";
@@ -41,14 +41,26 @@ function frameOf(codegen: Codegen, { unit }: Handler): StructType | undefined {
 
 function argumentsFor(
   codegen: Codegen,
-  { unit, registration }: Handler,
+  { unit, registration, out }: Handler,
   values: readonly Expr[],
 ): readonly string[] {
   const scope = createScope(codegen);
-  return unit.params.map(({ type }, index) => {
+  const args = unit.params.map(({ type }, index) => {
     const value = values[index] ?? constantExpr(scope, 0);
     return coerce(scope, registration.node, value, type);
   });
+  return out === undefined ? args : [...args, headerPointer(out).code];
+}
+
+function storeArguments(
+  codegen: Codegen,
+  handler: Handler,
+  values: readonly Expr[],
+): readonly string[] {
+  const args = argumentsFor(codegen, handler, values);
+  return inputsOf(handler.unit).map(
+    ({ name }, index) => `frame_${handler.name}.${name} = ${args[index] ?? "0"};`,
+  );
 }
 
 function call(codegen: Codegen, handler: Handler, values: readonly Expr[]): string {
@@ -121,11 +133,8 @@ function loadFrame(
   handler: Handler,
   seen: readonly StaticObject[],
 ): readonly string[] {
-  const { name, unit, registration } = handler;
-  const args = argumentsFor(codegen, handler, latestValues(codegen, handler));
-  const stores = unit.params.map(
-    (param, index) => `frame_${name}.${param.name} = ${args[index] ?? "0"};`,
-  );
+  const { name, registration } = handler;
+  const stores = storeArguments(codegen, handler, latestValues(codegen, handler));
   const field = registration.kind === "watch" ? registration.field : undefined;
   const update =
     field?.kind === "scalar"
@@ -178,7 +187,10 @@ function task(codegen: Codegen, handler: Handler): CodeUnit {
   const frame = frameOf(codegen, handler);
   const poll = frame ? `poll_${unit.cName}` : `run_${name}`;
   const argument = frame ? `&frame_${name}` : "NULL";
-  const spawn = [`panio_rt_spawn(&g_rt${core}, ${poll}, ${argument});`];
+  const spawn = [
+    ...(frame ? storeArguments(codegen, handler, []) : []),
+    `panio_rt_spawn(&g_rt${core}, ${poll}, ${argument});`,
+  ];
   return {
     statics: frame ? [{ name: `frame_${name}`, category: "tasks", type: frame, label: name }] : [],
     prototypes: [],
@@ -187,7 +199,7 @@ function task(codegen: Codegen, handler: Handler): CodeUnit {
       : defineFunction(`static panio_poll_t run_${name}(void *raw, const panio_ctx_t *ctx)`, [
           "(void)raw;",
           "(void)ctx;",
-          `${unit.cName}();`,
+          call(codegen, handler, []),
           "return PANIO_POLL_READY;",
         ]),
     init: { ...NO_INIT, [core]: spawn },

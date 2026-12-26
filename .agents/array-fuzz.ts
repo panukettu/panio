@@ -35,7 +35,22 @@ function keep(xs: number[], v: number, w: number): number { const alias = xs; co
 function tail(xs: number[]): number | undefined { return xs.pop(); }
 function empty(xs: number[]): i32 { const { length } = xs; xs.length = 0; return length + xs.length; }
 function digits(n: i32): number { const xs = [n]; if (n < 0) return -1; while (xs[0]! > 2 && xs.length < 6) { xs.push(xs[0]! % 3); xs[0] = Math.floor(xs[0]! / 3); } let s = 0; while (xs.length > 0) s = s * 10 + (xs.pop() ?? 0); return s; }
-async function later(xs: number[], v: number): Promise<number> { const own: number[] = []; for (let i = 0; i < 3; i++) { own.push(v + i, xs.shift() ?? 0); await sleep(ms(4)); } own.shift(); const sum = total(own); return sum + xs.push(v); }`;
+async function later(xs: number[], v: number): Promise<number> { const own: number[] = []; for (let i = 0; i < 3; i++) { own.push(v + i, xs.shift() ?? 0); await sleep(ms(4)); } own.shift(); const sum = total(own); return sum + xs.push(v); }
+function evens(xs: readonly number[]) { return xs.filter((x) => x % 2 === 0); }
+function upTo(n: i32, by = 1): number[] { const xs: number[] = []; for (let i = 0; i < n && xs.length < 4; i++) xs.push(i * by); return xs; }
+function ends(xs: readonly number[], v: number): number[] { if (xs.length < 2) return [v]; return [xs[0]!, v, ...xs.slice(-1)]; }
+function self(xs: number[]): number[] { log("="); return xs; }
+function hot(): number[] { const xs = program.state.sr.filter((x) => x > 1); return xs; }
+const pairs = (xs: readonly number[]) => xs.slice(0, 2).map((x) => ({ x: Math.round(x) % 100, y: 1 }));
+function both(a: readonly number[], b: readonly number[]): string { return a.length > b.length ? "more" : "less"; }
+async function lazy(n: i32): Promise<number[]> { await sleep(ms(4)); return upTo(n, 3); }
+function lazier(n: i32): Promise<number[]> { return lazy(n + 1); }
+function reset(v: number): void { program.state.sr = [...program.state.sr.slice(-3), v]; }
+function bump(v: i32): i32 { reset(v); return v + 1; }
+function near2(xs: readonly number[], v: i32): number { const a = xs[0] ?? 0; if (v > 3) return a; return a + bump(v); }
+function late(xs: readonly number[], v: i32): number { const b = bump(v); return b + xs.length; }
+const again = (x: number) => { if (x > 40) reset(1); };
+function show(xs: readonly number[]): void { for (const x of xs) log(\`\${x},\`); log(\`#\${xs.length} \`); }`;
 /* Arrays that grow. The module body can leave them empty, so only their checked elements are used. */
 const GROW = ["Q", "LQ", "program.state.sq", "sq"];
 /* Arrays by what they hold: small integers that may be written, small integers, any numbers. */
@@ -61,6 +76,44 @@ const num = (d = 1): string => pick([() => `T8[${idx()}] ?? ${int(0)}`, () => `G
 const cond = (): string => (r(3) === 0 ? pick([...TESTS, () => `${pick(TESTS)()} ${pick(["&&", "||"])} ${pick(TESTS)()}`])() : oldCond());
 const oldCond = (): string => pick([() => `T8[${idx()}] === ${int(0)}`, () => `G[${idx()}] !== L[${idx()}]`, () => `GB[${idx()}]`, () => `!GB[${idx()}]`, () => `TM[${idx()}] === "${pick(["a", "b", "c"])}"`, () => `GP[${idx()}] === undefined`, () => `maybe(${int(0)}) === ${int(0)}`, () => `${int(0)} > ${r(4)}`, () => `(${num()}) > ${r(6)}`, () => `L[${idx()}] !== undefined && ${int(0)} < 4`, () => `GP[${idx()}]?.x === T8[${idx()}]`])();
 let id = 0;
+/* New arrays, from any numbers; they are at most a few elements longer than the ones above. */
+const COMPARE = ["(a, b) => a - b", "(a, b) => b - a", "(a, b) => (a % 2) - (b % 2)", "(a, b) => (a < b ? 1 : a > b ? -1 : 0)", "() => 0", "(a, b) => { if (a === b) return 0; return a > b ? 0.5 : -0.5; }"];
+const end = () => pick([() => String(r(7) - 3), () => idx(), () => "undefined", () => "-k"])();
+const start = () => pick([() => String(r(7) - 3), () => idx(), () => "-k"])();
+const range = () => pick(["", end(), `${end()}, ${end()}`]); const removed = () => pick([start(), `${start()}, ${end()}`]);
+const mapper = () => pick(["(x) => x + 1", "(x, at) => x * at", "(x) => x / 2", "(x) => say(x % 9)", "(x) => { if (x > 3) return 3; return x - k; }", "(x) => (x > 2 ? 1 : 0)", "(x) => i"]);
+const fresh = (d = 1): string => pick([
+  () => `${any()}.slice(${range()})`, () => `${any()}.filter(${tester()})`, () => `${any()}.map(${mapper()})`, () => `${any()}.concat(${pick([any(), int(0), `${any()}, ${int(0)}`, `[${int(0)}], ${any()}`])})`,
+  () => `[${int(0)}, ...${any()}]`, () => `[...${any()}, ${int(0)}, ...${any()}]`, () => `evens(${any()})`, () => `upTo(${int(0)}${pick(["", ", 0.5", ", 3"])})`, () => `ends(${any()}, ${int(0)})`, () => "hot()",
+  () => (d > 0 ? `${fresh(0)}.${pick([`slice(${range()})`, `filter(${tester()})`, `map(${mapper()})`, "reverse()", `sort(${pick(COMPARE)})`, `fill(${int(0)}, ${range() || 0})`])}` : "upTo(3)"), () => (d > 0 ? `self(${fresh(0)})` : "upTo(2)"),
+])();
+/* `f32` has no room for the digits of a total with 4_000_000_000 and 0.5 in it. */
+const tame = () => `${fresh()}.filter((x) => x < 900)`;
+const inPlace = () => pick([() => "reverse()", () => `sort(${pick(COMPARE)})`, () => `fill(${small()}${pick(["", `, ${end()}`, `, ${end()}, ${end()}`])})`])();
+const resultStmt = (d: number): string => { const q = pick(GROW); const v = `v${id++}`; return pick([
+  () => `show(${fresh()});`, () => `log(both(${fresh(0)}, ${fresh(0)}));`, () => `log(\`\${${fresh()}.length} \${${fresh(0)}[${idx()}] ?? -3} \`);`, () => `for (const x of ${fresh()}) { log(\`\${x}/\`); }`, () => `log(\`\${sum(${tame()})} \${${fresh(0)}.${pick(["at(-1) ?? 7", "indexOf(2)", "includes(3)", `findIndex(${tester()})`])}} \`);`,
+  () => `{ const ${v} = ${fresh()}; if (${v}.length < 9) ${v}.${pick(["push", "unshift"])}(${int(0)}); show(${v}); ${v}.${inPlace()}; show(${v}); }`, () => `{ const ${v} = ${fresh(0)}; const w = ${fresh(0)}; ${v}.reverse(); show(${v}); show(w); }`,
+  () => `${pick(SMALL)}.${inPlace()};`, () => `show(${pick(SMALL)}.${inPlace()});`, () => `show(self(${pick(SMALL)}).${inPlace()});`, () => `if (${q}.length > 1) ${q}.${inPlace()};`,
+  () => `if (${q}.length < 7) log(\`\${${q}.unshift(${pick([int(0), `${int(0)}, ${int(0)}`, ""])})} \`);`, () => `if (${q}.length < 5) ${q}.${pick(["push", "unshift"])}(${int(0)}, ...${pick([q, "TUP", "T8", "L"])});`, () => `${q}.splice(${start()}, ${1 + r(3)});`, () => `show(${q}.splice(${removed()}));`,
+  () => `if (${q}.length < 7) show(${q}.splice(${start()}, ${pick(["0", "1", "2", idx()])}, ${pick([int(0), `${int(0)}, ${int(0)}`, "...TUP"])}));`, () => `{ const ${v} = ${q}.splice(${start()}, 2); show(${v}); show(${q}); }`,
+  () => `program.state.sr = ${tame()}.slice(${pick(["0, 5", "-5", "-3"])});`, () => `program.state.sr = [...program.state.sr.slice(-3), ${int(0)}];`, () => `program.state.sr = program.state.sr.map((x) => x + (program.state.sr[0] ?? 1)).map((x) => x % 50);`, () => `program.state.sr = [];`, () => `reset(${int(0)});`,
+  () => `if (program.state.sr.length < 8) program.state.sr.${pick(["push", "unshift"])}(${pick(["i", "k", "0.5"])});`, () => `program.state.sr.${inPlace()};`, () => `show(program.state.sr);`, () => `show(hot());`,
+  () => `for (const { x, y } of pairs(${any()})) { log(\`\${x}:\${y} \`); }`, () => `log(\`\${GP.filter((p) => p.x > ${r(9)}).length} \${GP.map(({ y }) => y).indexOf(${r(9)})} \${TS.map((s) => s === "q").indexOf(true)} \${TS.concat(GS).length} \`);`, () => `log(GS.slice().reverse()[${idx()}] ?? "!");`,
+  () => `{ const ps = GP.slice().sort((a, b) => (a.x % 2) - (b.x % 2)); for (const { x } of ps) log(\`\${x}<\`); }`,
+  () => (d > 0 ? `show(await ${pick(["lazy", "lazier"])}(${int(0)}));` : `log("z");`), () => (d > 0 ? `{ const ${v} = await lazy(${int(0)}); const w = ${fresh(0)}; await sleep(ms(4)); show(${v}); show(w); }` : `log("Z");`), () => (d > 0 ? `for (const x of ${fresh()}) { await sleep(ms(4)); log(\`\${x}"\`); }` : `log("y");`),
+  () => (d > 0 ? `for (const x of await lazy(${int(0)})) { ${stmt(0)} log(\`\${x}*\`); }` : `log("Y");`),
+])(); };
+/* Names, loops and expressions that hold the array of a state field while other code may replace it. */
+const SR = "program.state.sr";
+const act = () => pick([() => stmt(0), () => `reset(${int(0)});`, () => `if (${cond()}) reset(i);`, () => `if (${cond()}) ${SR} = [k];`, () => `log(\`\${bump(${r(4)})} \`);`, () => `k = (k + 1) % 5;`, () => `if (${SR}.length < 8) ${SR}.push(i);`])();
+const holdStmt = (): string => { const v = `v${id++}`; const see = `log(\`\${${v}.length} \${${v}[0] ?? -2} \`);`; return pick([
+  () => `{ const ${v} = ${SR}; ${act()} ${see} }`, () => `{ const ${v} = ${SR}; for (let j = 0; j < 2; j++) { ${see} ${act()} } }`, () => `{ const ${v} = ${SR}; if (${cond()}) { ${act()} log("h"); } else { ${see} } }`,
+  () => `{ const ${v} = ${SR}; for (const e of T8) { if (e === ${r(6)}) { ${act()} break; } ${see} } }`, () => `{ const ${v} = ${SR}; if (${cond()}) { ${act()} ${r(2) === 0 ? "continue;" : ""} } ${see} }`, () => `{ const { sr } = program.state; ${act()} log(\`\${sum(sr)} \`); }`,
+  () => `{ const { length } = ${SR}; ${act()} log(\`\${length} \`); }`, () => `for (const x of ${SR}) { log(\`\${x}&\`); ${act()} ${pick(["break;", ""])} }`, () => `${SR}.forEach((x) => { log(\`\${x}%\`); ${act()} });`, () => `${SR}.${pick(["forEach(again)", "slice().forEach(again)", "slice().map((x) => x + 1).forEach(again)"])};`,
+  () => `if (${SR}.length > 0) ${SR}[0] = bump(${r(5)});`, () => `log(\`\${${SR}[bump(${r(3)})] ?? -1} \`);`, () => `if (${SR}.length < 8) ${SR}.push(bump(${r(5)}));`, () => `show(${SR}.slice(0, bump(${r(3)})));`, () => `show(${SR}.slice().fill(bump(1)));`,
+  () => `log(\`\${near2(${SR}, ${int(0)})} \`);`, () => `log(\`\${near2(${SR}, bump(2))} \`);`, () => `log(\`\${late(${SR}.slice(-2), k)} \`);`, () => `${SR} = ${SR}.map((x) => x + ${pick(["bump(1)", "i", `(${SR}.at(-1) ?? 0)`])}).map((x) => x % 60);`,
+  () => `${SR} = self(${SR}.filter((x) => x < 100)).reverse();`, () => `${SR} = [...${SR}.slice(-2), bump(${r(4)})];`, () => `${SR} = [bump(${r(4)}), ...${SR}.slice(-2)];`, () => `{ let j = 0; while (j < 3) { j++; const ${v} = ${SR}; ${see} ${act()} } }`,
+])(); };
 const growStmt = (d: number): string => { const q = pick(GROW); return pick([
   () => `if (${q}.length < ${1 + r(8)}) ${q}.push(${int(0)});`, () => `log(\`\${${q}.push(${int(0)}, ${int(0)})} \`);`, () => `${q}.push(${q}.length, ${q}.length + 1);`, () => `log(\`\${keep(${q}, ${int(0)}, ${int(0)})} \`);`,
   () => `log(\`\${${q}.pop() ?? ${int(0)}} \${${q}.length} \`);`, () => `log(\`\${${q}.shift() ?? -7} \${${q}[${idx()}] ?? -8} \`);`, () => `if (${q}.length > 0) log(\`\${${q}.${pick(["pop", "shift"])}()! + 1} \`);`, () => `${q}.${pick(["pop", "shift"])}();`,
@@ -85,7 +138,7 @@ const newStmt = (d: number): string => pick([
   () => (d > 0 ? `switch (${pick(NUMBERS)()}) { case ${r(4)}: ${stmt(0)} break; case 9: log("nine"); break; default: ${stmt(0)} }` : `log("c");`), () => (d > 0 ? `for (let j = 0; j < 6 && ${pick(TESTS)()}; j += 2) { ${stmt(0)} }` : `log("f");`),
   () => `for (const e of ${any()}) { log(\`\${e};\`); }`, () => { const v = `v${id++}`; return `{ const ${v} = ${pick(NUMBERS)()}; log(\`\${${v}}\${${v} === k} \`); }`; }, () => { const v = `v${id++}`; return `{ let ${v} = 0; ${any()}.forEach((x) => { ${v} += x; }); ${d > 0 && r(2) === 0 ? "await sleep(ms(4)); " : ""}log(\`\${${v}} \`); }`; },
 ])();
-const stmt = (d = 1): string => (r(3) === 0 ? growStmt(d) : r(5) < 3 ? newStmt(d) : oldStmt(d));
+const stmt = (d = 1): string => (r(8) === 0 ? holdStmt() : r(5) < 2 ? resultStmt(d) : r(3) === 0 ? growStmt(d) : r(5) < 3 ? newStmt(d) : oldStmt(d));
 const oldStmt = (d = 1): string => pick([
   () => `log(\`\${${num()}} \`);`, () => `log(\`\${B32[${idx()}] ?? 1} \${TF[${idx()}] ?? 0} \`);`, () => `log(TS[${idx()}] ?? "-"); log(GS[${idx()}] ?? "+");`,
   () => `G[wrap(${int()}, 4)] = ${num()};`, () => `L[wrap(${int()}, 3)] = ${num()};`, () => `L[wrap(${int()}, 3)]! += ${int()};`, () => `G[${r(4)}]! -= ${int()};`, () => `L[${r(3)}]!++;`,
@@ -103,16 +156,17 @@ let same = 0, dropped = 0, kept = 0;
 for (let n = 0; n < programs; n++) {
   let lines = Array.from({ length: 40 }, () => stmt()); let board: "arduino-nano" | "pico" = pick(["arduino-nano", "pico"]);
   for (let attempt = 0; attempt < 20; attempt++) {
-    const head = `${TOP}\nconst program = new Program(board, { state: { n: 2, seen: 0, sa: [1, 2, 3], sb: new Array<u8>(4).fill(0), sp: [{ x: 1, y: 2 }, ORIGIN] as P[], sq: [4] as i32[] } });
+    const head = `${TOP}\nconst program = new Program(board, { state: { n: 2, seen: 0, sa: [1, 2, 3], sb: new Array<u8>(4).fill(0), sp: [{ x: 1, y: 2 }, ORIGIN] as P[], sq: [4] as i32[], sr: [] as number[] } });
 program.watch("sq", (sq) => { log(\`[sq \${sum(sq)} \${sq.length}]\`); });
+program.watch("sr", (sr) => { log(\`[sr \${sum(sr)} \${sr.length}]\`); });
 program.watch("sa", (sa) => { log(\`[sa \${sum(sa)} \${sa.length}]\`); });
 program.watch("sb", async (sb) => { const before = sum(sb); await sleep(ms(1)); log(\`[sb \${before} \${total(sb)}]\`); });
 program.watch("sp", () => { log(\`[sp \${program.state.sp.reduce((s, { x }) => s + x, 0)}]\`); });
 program.spawn(async () => {\nlet k = 1; let last = 0; const { sa, sq } = program.state;\nfor (let i = 0; i < 3; i++) {\nconst L: i32[] = [i, 4, 2]; const M = [2, i]; const LF: f32[] = [i, 0.5]; const LQ: i32[] = [i];\n`;
     const source = `${head}${lines.join("\n")}\n}\nlog(\`end \${k} \${last}\`);\n});`;
     const result = await compare(`fuzz${process.argv[2]}_${n}_${attempt}`, source, board);
-    /* GCC 7 warns of a constant index past the capacity, also behind the length check that skips it. The sanitizers still look. */
-    const isSkipped = result.includes("array-bounds") && result.match(/error:/g)?.length === 1;
+    /* GCC 7 warns of an index past the capacity, also behind the length check that skips it. The sanitizers still look. */
+    const warnings = [...result.matchAll(/-Werror=([a-z-]+)/g)]; const isSkipped = warnings.length > 0 && warnings.every(([, name]) => name === "array-bounds" || name === "aggressive-loop-optimizations");
     if (result.includes("SRAM_OVERFLOW") || isSkipped) { board = "pico"; continue; }
     if (result.startsWith("rejected")) {
       const first = head.split("\n").length; const bad = new Set([...result.matchAll(/(?:^rejected: |\| )(\d+):/g)].map((m) => Number(m[1]) - first));

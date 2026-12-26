@@ -7,10 +7,12 @@ import {
   isVariableDeclaration,
 } from "typescript/ast";
 
+import { returnedArray } from "../analysis/results.ts";
 import {
   I32,
   U8,
   VOID,
+  bare,
   byAlignment,
   cIdentifier,
   headerElement,
@@ -29,11 +31,13 @@ import type {
   FunctionScope,
   FunctionUnit,
   LoweredFunction,
+  OutParam,
   StructType,
 } from "../types.ts";
 import { lowerEffect } from "./assignments.ts";
 import { findUnit, saveUnit } from "./per-unit.ts";
 import { canSuspend } from "./promises.ts";
+import { returnsArray } from "./results.ts";
 import { placeType } from "./sizes.ts";
 import { lowerReturnValue, lowerStatement } from "./statements.ts";
 import { uniqueName, zeroOf } from "./values.ts";
@@ -42,14 +46,18 @@ const MAX_STATES = 255;
 
 /* ---- Signatures ---- */
 
-/** Tells apart the copies of a function for different types of arguments. */
-function unitKey({ analysis }: Codegen, { parameters }: FunctionNode, { args }: FunctionRole) {
+/** Tells apart the copies of a function for different types of arguments and results. */
+function unitKey(
+  { analysis }: Codegen,
+  { parameters }: FunctionNode,
+  { args, out }: FunctionRole,
+): string {
   const names = [...parameters].map(({ name }, index) => {
     const kind = analysis.project.facts.ofNode.get(name)?.kind;
     const type = kind === "sequence" || kind === "number" ? args[index] : undefined;
     return type === undefined ? "" : typeName(type);
   });
-  return names.join(",");
+  return [names.join(","), ...(out === undefined ? [] : [typeName(out)])].join("->");
 }
 
 function isPlainName({ name, dotDotDotToken }: ParameterDeclaration): boolean {
@@ -104,6 +112,9 @@ function lowerParameter(codegen: Codegen, source: ParamSource): Field {
 
 function returnType(codegen: Codegen, node: FunctionNode, key: string): CType {
   const { project, reporter } = codegen.analysis;
+  if (returnedArray(codegen.analysis, node) !== undefined) {
+    return VOID;
+  }
   const fact = project.facts.ofFunction.get(node)?.returns ?? VOID;
   const isAnnotated = node.type !== undefined;
   const type = placeType(codegen, { node, key, fact, isAnnotated });
@@ -115,7 +126,7 @@ function returnType(codegen: Codegen, node: FunctionNode, key: string): CType {
   return type ?? VOID;
 }
 
-function declaredName(node: FunctionNode): string | undefined {
+export function declaredName(node: FunctionNode): string | undefined {
   if (isFunctionDeclaration(node)) {
     return node.name?.text;
   }
@@ -123,7 +134,12 @@ function declaredName(node: FunctionNode): string | undefined {
   return isVariableDeclaration(parent) && isIdentifier(parent.name) ? parent.name.text : undefined;
 }
 
-/** What the array parameters point to. Writes through them count for the array of the caller. */
+/** Writes through a parameter count for the array of the caller. */
+function loggedElement(element: CType): CType {
+  return element.kind === "scalar" ? { ...element, log: { values: [] } } : element;
+}
+
+/** What the array parameters point to. */
 function arrayParams(
   codegen: Codegen,
   { parameters }: FunctionNode,
@@ -138,12 +154,27 @@ function arrayParams(
     }
     const fact = codegen.analysis.project.facts.ofNode.get(node.name);
     const isReadonly = fact?.kind === "sequence" && fact.isReadonly;
-    const place = element.kind === "scalar" ? { ...element, log: { values: [] } } : element;
     const code = `${owner}${name}`;
+    const place = loggedElement(element);
     const text = node.name.getText();
     return [[node, { storage: "param", name: text, code, element: place, isReadonly }] as const];
   });
   return new Map(entries);
+}
+
+function outParam(element: CType, owner: string): OutParam {
+  const name = "out";
+  const code = `${owner}${name}`;
+  const place = loggedElement(bare(element));
+  return {
+    field: { name, type: pointerTo(headerOf(element)) },
+    array: { storage: "param", name, code, element: place, isReadonly: false },
+  };
+}
+
+/** Everything that a call of the function passes. */
+export function inputsOf({ params, out }: FunctionUnit): readonly Field[] {
+  return out === undefined ? params : [...params, out.field];
 }
 
 function createUnit(
@@ -158,13 +189,15 @@ function createUnit(
   const name = declaredName(node);
   const suspends = canSuspend(codegen.analysis, node);
   const isHandler = name === undefined && role.name !== undefined;
+  const owner = suspends ? "f->" : "";
   return {
     node,
     key,
     cName: isHandler ? role.name : uniqueName(codegen, "fn", name ?? "anonymous"),
     suspends,
     params,
-    arrayParams: arrayParams(codegen, node, params, suspends ? "f->" : ""),
+    arrayParams: arrayParams(codegen, node, params, owner),
+    ...(role.out && { out: outParam(role.out, owner) }),
     returns: isHandler ? VOID : returnType(codegen, node, key),
   };
 }
@@ -195,7 +228,7 @@ export function createScope(codegen: Codegen, unit?: FunctionUnit): FunctionScop
   };
 }
 
-function lowerFunctionBody(scope: FunctionScope, { node, returns }: FunctionUnit): void {
+function lowerFunctionBody(scope: FunctionScope, { node, returns, suspends }: FunctionUnit): void {
   const { body } = node;
   if (body === undefined) {
     return;
@@ -204,17 +237,18 @@ function lowerFunctionBody(scope: FunctionScope, { node, returns }: FunctionUnit
     for (const statement of body.statements) {
       lowerStatement(scope, statement);
     }
-  } else if (returns.kind === "void" && scope.unit?.suspends !== true) {
+  } else if (returns.kind === "void" && !suspends && !returnsArray(scope)) {
     lowerEffect(scope, body);
   } else {
     lowerReturnValue(scope, body);
   }
 }
 
-function frameType(scope: FunctionScope, { cName, params, returns }: FunctionUnit): StructType {
+function frameType(scope: FunctionScope, unit: FunctionUnit): StructType {
+  const { cName, returns } = unit;
   const awaited = [...scope.awaited].map(([name, type]): Field => ({ name, type }));
   const fields: Field[] = [
-    ...params,
+    ...inputsOf(unit),
     ...scope.frameFields,
     ...(returns.kind === "void" ? [] : [{ name: "ret", type: returns }]),
     ...(awaited.length === 0
@@ -256,7 +290,7 @@ function lowerSuspending(scope: FunctionScope, unit: FunctionUnit): LoweredFunct
 }
 
 function lowerPlain(scope: FunctionScope, unit: FunctionUnit): LoweredFunction {
-  const unused = unit.params.map(({ name }) => `(void)${name};`);
+  const unused = inputsOf(unit).map(({ name }) => `(void)${name};`);
   const end = isOpen(scope, unit) ? [`return ${zeroOf(unit.returns)};`] : [];
   return { unit, body: [...unused, ...scope.temporaries, ...scope.lines, ...end] };
 }

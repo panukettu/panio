@@ -20,7 +20,6 @@ import {
   isNumericLiteral,
   isPrefixUnaryExpression,
   isPropertyAccessExpression,
-  isSpreadElement,
   isStringLiteral,
   isVariableDeclaration,
 } from "typescript/ast";
@@ -32,20 +31,15 @@ import {
   filledArray,
   handle,
   isConst,
+  isFunctionNode,
+  isListed,
   unwrap,
   writtenTarget,
 } from "../ast.ts";
 import { intRange, isIntName } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { Analysis, ArrayNode, Constant, Ref } from "../types.ts";
-import {
-  declarationRef,
-  isAlias,
-  isImmutable,
-  propertyKey,
-  recordProperty,
-  resolveRef,
-} from "./refs.ts";
+import { declarationRef, isImmutable, propertyKey, recordProperty, resolveRef } from "./refs.ts";
 
 /** Array lengths are `uint16_t` and stay positive as `int16_t`, like those of channels. */
 export const MAX_ELEMENTS = 32_767;
@@ -121,6 +115,9 @@ function evaluatePrefix(analysis: Analysis, node: PrefixUnaryExpression): Consta
 
 /** Whether nothing gets lost if `node` never runs: calls and assignments can have effects. */
 export function isPure(analysis: Analysis, node: Node): boolean {
+  if (isFunctionNode(node)) {
+    return true;
+  }
   const hasEffect =
     isAwaitExpression(node) ||
     writtenTarget(node) !== undefined ||
@@ -218,11 +215,17 @@ function isLength(value: number): boolean {
 /** The number of elements that an array is created with, if it is valid. */
 export function arrayLength(analysis: Analysis, node: ArrayNode): number | undefined {
   if (isArrayLiteralExpression(node)) {
-    return node.elements.length;
+    return isListed(node) ? node.elements.length : undefined;
   }
   const argument = filledArray(node)?.arguments?.[0];
   const length = argument && evaluate(analysis, argument);
   return typeof length === "number" && isLength(length) ? length : undefined;
+}
+
+/** The elements of an array that nothing can change. */
+function fixedElements(analysis: Analysis, node: ArrayNode): readonly Node[] {
+  const isFixed = isListed(node) && isImmutable(analysis, node) && !analysis.resized.has(node);
+  return isFixed && isArrayLiteralExpression(node) ? arrayElements(node) : [];
 }
 
 /** An element of a table that nothing can change. */
@@ -235,10 +238,8 @@ function evaluateAccess(
   if (table?.kind !== "array" || typeof index !== "number") {
     return undefined;
   }
-  const elements = arrayElements(table.node);
-  const element = isArrayLiteralExpression(table.node) ? elements[index] : undefined;
-  const isKnown = isImmutable(analysis, table.node) && !elements.some(isSpreadElement);
-  return isKnown && element !== undefined ? evaluate(analysis, element) : undefined;
+  const element = fixedElements(analysis, table.node)[index];
+  return element && evaluate(analysis, element);
 }
 
 const EVALUATORS: NodeHandlers<Analysis, Constant | undefined> = {
@@ -260,6 +261,16 @@ const EVALUATORS: NodeHandlers<Analysis, Constant | undefined> = {
   [SyntaxKind.ElementAccessExpression]: handle(isElementAccessExpression, evaluateAccess),
 };
 
+/** Whether the only thing that a declaration does is to name something that exists without it. */
+function isPlainAlias(analysis: Analysis, node: VariableDeclaration): boolean {
+  const kind = declarationRef(analysis, node)?.kind;
+  const { initializer } = node;
+  const canHaveEffects = kind === "array" || kind === "arrayParam" || kind === "record";
+  return canHaveEffects && initializer !== undefined
+    ? isPure(analysis, initializer)
+    : kind !== undefined;
+}
+
 /** Whether a variable only names a compile-time value, so it needs no storage. */
 export function isStaticVariable(analysis: Analysis, node: VariableDeclaration): boolean {
   const { name, initializer } = node;
@@ -268,7 +279,7 @@ export function isStaticVariable(analysis: Analysis, node: VariableDeclaration):
     isIdentifier(name) &&
     initializer !== undefined &&
     evaluate(analysis, initializer) !== undefined;
-  return isConstant || isAlias(analysis, node);
+  return isConstant || isPlainAlias(analysis, node);
 }
 
 /** The compile-time value of an expression, or `undefined` when it needs the device. */

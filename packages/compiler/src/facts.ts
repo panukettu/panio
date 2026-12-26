@@ -1,6 +1,7 @@
 import {
   type Node,
   SyntaxKind,
+  isAwaitExpression,
   isBinaryExpression,
   isBindingElement,
   isCallExpression,
@@ -290,8 +291,9 @@ async function functionFact(conversion: Conversion, node: FunctionNode): Promise
 const TYPED_VALUES: readonly ((node: Node) => boolean)[] = [
   isElementAccessExpression,
   isArrayNode,
+  isAwaitExpression,
   isOptionalChain,
-  (node) => callReceiver(node) !== undefined,
+  isCallExpression,
 ];
 
 /** Values whose type tells whether they were checked for `undefined`, or how they are laid out. */

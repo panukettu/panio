@@ -1,16 +1,19 @@
 import type { CallExpression, Node, ParameterDeclaration } from "typescript/ast";
 
+import { arraySource } from "../analysis/arrays.ts";
 import { arrayCallAt } from "../analysis/callbacks.ts";
-import { evaluate } from "../analysis/constants.ts";
+import { evaluate, isPure } from "../analysis/constants.ts";
 import { registrationMethod } from "../analysis/program.ts";
 import { boundChar } from "../analysis/radios.ts";
 import { resolveRef } from "../analysis/refs.ts";
+import { returnedArray } from "../analysis/results.ts";
 import {
   BOOL,
   DURATION,
   F32,
   I32,
   U16,
+  U32,
   U8,
   VOID,
   intOf,
@@ -22,6 +25,7 @@ import {
   valueType,
 } from "../ctypes.ts";
 import type {
+  ArrayView,
   CType,
   Captured,
   Expr,
@@ -35,9 +39,10 @@ import type {
   SizedIntName,
   StructType,
 } from "../types.ts";
+import { restart, slotOf } from "./arrays.ts";
 import { channelOf, receivedType } from "./channels.ts";
 import { lowerCanvasCall, lowerDeviceCall } from "./devices.ts";
-import { arrayArgument, passArray } from "./elements.ts";
+import { arrayArgument, connectArrays, passArray, pointerOf } from "./elements.ts";
 import { lowerAs, lowerExpression } from "./expressions.ts";
 import { unitOf } from "./functions.ts";
 import { lowerMath } from "./math.ts";
@@ -158,6 +163,7 @@ function untypedResult(scope: FunctionScope, node: CallExpression): Expr {
 
 const BUILTINS: Readonly<Record<string, BuiltinCall>> = {
   log: lowerLog,
+  now: () => ({ code: "panio_hal_now_ms()", type: U32 }),
   us: lowerDuration(1),
   ms: lowerDuration(1000),
   sec: lowerDuration(1_000_000),
@@ -211,7 +217,7 @@ interface Argument {
   readonly number?: Captured<Expr>;
 }
 
-/** The copy of a function for one call, and the C code of the arguments. */
+/** The copy of a function for one call, and the C code of everything that it gets. */
 export interface PreparedCall {
   readonly unit: FunctionUnit;
   readonly args: readonly string[];
@@ -278,7 +284,12 @@ function lowerArgument(
   return coerce(scope, node, number.value, type);
 }
 
-/** Evaluates an argument before the default values that follow it. */
+/** Whether an argument needs statements for its array, which run before the call. */
+function runsArray({ codegen: { analysis } }: FunctionScope, node: Node): boolean {
+  return arraySource(resolveRef(analysis, node)) !== undefined && !isPure(analysis, node);
+}
+
+/** Evaluates an argument before those that need statements. */
 function storeArgument(
   scope: FunctionScope,
   { node }: Argument,
@@ -294,22 +305,48 @@ function storeArgument(
   return name;
 }
 
+/** The room for the array that a call results in, if it is a new one. */
+function resultSlot(
+  scope: FunctionScope,
+  call: CallExpression,
+  node: FunctionNode,
+): ArrayView | undefined {
+  const isNew = returnedArray(scope.codegen.analysis, node)?.kind === "new";
+  const slot = isNew ? slotOf(scope, call) : undefined;
+  if (slot?.storage === "frame") {
+    restart(scope, slot);
+  }
+  return slot;
+}
+
+/** Passes the room for the result, which has to hold what the function puts there. */
+function passSlot(scope: FunctionScope, { out }: FunctionUnit, slot: ArrayView): string {
+  if (out !== undefined) {
+    connectArrays(scope, slot, out.array);
+  }
+  return pointerOf(slot);
+}
+
 export function prepareCall(
   scope: FunctionScope,
   call: CallExpression,
   node: FunctionNode,
 ): PreparedCall {
-  checkOperandOrder(scope, call, [...call.arguments]);
+  const runsArrays = call.arguments.some((argument) => runsArray(scope, argument));
+  if (!runsArrays) {
+    checkOperandOrder(scope, call, [...call.arguments]);
+  }
+  const slot = resultSlot(scope, call, node);
   const values = argumentsOf(scope, call, node);
-  const types = values.map((value) => specializingType(scope, value));
-  const unit = unitOf(scope.codegen, node, { args: types });
-  const isStored = computesDefault(scope, call, node);
-  const args = values.map((value, index) => {
+  const args = values.map((value) => specializingType(scope, value));
+  const unit = unitOf(scope.codegen, node, { args, ...(slot && { out: slot.element }) });
+  const isStored = runsArrays || computesDefault(scope, call, node);
+  const codes = values.map((value, index) => {
     const type = unit.params[index]?.type ?? VOID;
     const code = lowerArgument(scope, value, unit, type);
     return isStored ? storeArgument(scope, value, type, code) : code;
   });
-  return { unit, args };
+  return { unit, args: slot === undefined ? codes : [...codes, passSlot(scope, unit, slot)] };
 }
 
 export function callFunction({ unit, args }: PreparedCall): Expr {

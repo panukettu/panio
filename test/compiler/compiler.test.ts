@@ -155,6 +155,93 @@ describe("Static Panio TS", () => {
   );
   const writable = seventeen.slice(1).map((entry) => entry.replace("}", ", write: true }"));
 
+  /** A field that is replaced on every tick, and a helper that replaces it too. */
+  const REPLACED_STATE = `const p = new Program(board, { state: { xs: [1, 2] } });
+      const one = [1];
+      function bump(): number { p.state.xs = [3, 4, 5]; return 0; }
+      async function later(): Promise<number> { await sleep(ms(1)); return 0; }
+      function both(all: readonly number[], n: number): number { return all.length + n; }
+      function get(): number[] { return p.state.xs; }
+      p.every(ms(10), () => { bump(); });\n`;
+
+  /** Every way to hold the array of a state field while it is replaced. */
+  const HOLDS: Readonly<Record<string, string>> = {
+    "in a variable": `p.every(ms(5), () => {
+        const xs = p.state.xs;
+        p.state.xs = [9];
+        log(\`\${xs[0]!}\`); //!
+      });`,
+    "in a destructured variable": `p.every(ms(5), () => {
+        const { xs } = p.state;
+        bump();
+        log(\`\${xs.length}\`); //!
+      });`,
+    "in a variable that comes from a helper": `p.every(ms(5), () => {
+        const xs = get().reverse();
+        bump();
+        log(\`\${xs.length}\`); //!
+      });`,
+    "until the next round of a loop": `p.every(ms(5), () => {
+        const xs = p.state.xs;
+        for (let i = 0; i < 2; i++) {
+          log(\`\${xs[0]!}\`); //!
+          if (i === 0) bump();
+        }
+      });`,
+    "in a variable of the module": `const all = p.state.xs;
+      p.every(ms(5), () => log(\`\${all.length}\`)); //!`,
+    "in a watcher that waits": `p.watch("xs", async (xs) => {
+        await sleep(ms(1));
+        log(\`\${xs.length}\`); //!
+      });`,
+    "in a parameter of a helper that waits": `async function show(all: number[]): Promise<void> {
+        await sleep(ms(1));
+        log(\`\${all.length}\`); //!
+      }
+      p.spawn(async () => { await show(p.state.xs); });`,
+    "in a parameter of a helper that replaces it": `function show(all: number[]): void {
+        bump();
+        log(\`\${all.length}\`); //!
+      }
+      p.every(ms(5), () => show(p.state.xs));`,
+    "in a loop with a helper that replaces it": `p.every(ms(5), () => {
+        for (const x of p.state.xs) {
+          log(\`\${x + bump()}\`); //!
+        }
+      });`,
+    "in a loop that waits": `p.spawn(async () => {
+        for (const x of p.state.xs) {
+          await sleep(ms(x)); //!
+        }
+      });`,
+    "during a callback": `p.every(ms(5), () => {
+        p.state.xs.forEach(() => {
+          bump(); //!
+        });
+      });`,
+    "during a named callback": `p.every(ms(5), () => {
+        p.state.xs.forEach(bump); //!
+      });`,
+    "as the target of an awaited value": `p.spawn(async () => {
+        p.state.xs[0] = await later(); //!
+      });`,
+    "as the target of a value": `p.every(ms(5), () => {
+        p.state.xs[0] = bump(); //!
+      });`,
+    "until its index is known": `p.every(ms(5), () => {
+        log(\`\${p.state.xs[bump()] ?? 0}\`); //!
+      });`,
+    "until the argument of a method is known": `p.every(ms(5), () => {
+        if (p.state.xs.length < 4) p.state.xs.push(bump()); //!
+      });`,
+    "until the end of a slice is known": `p.every(ms(5), () => {
+        log(\`\${p.state.xs.slice(0, bump()).length}\`); //!
+      });`,
+    "until a later argument is known": `p.every(ms(5), () => {
+        log(\`\${both(p.state.xs, bump())}\`); //!
+      });`,
+  };
+
   const REJECTIONS: readonly Rejection[] = [
     { name: "any", code: "ANY_TYPE", source: "let x: any = 1; //!" },
     {
@@ -175,11 +262,6 @@ describe("Static Panio TS", () => {
       name: "delete",
       code: "DYNAMIC_DELETE",
       source: "const o: { a?: number } = { a: 1 };\ndelete o.a; //!",
-    },
-    {
-      name: "Array.unshift",
-      code: "DYNAMIC_ALLOC",
-      source: "declare const list: number[];\nlist.unshift(1); //!",
     },
     { name: "new Map", code: "DYNAMIC_ALLOC", source: "const m = new Map<string, number>(); //!" },
     {
@@ -381,35 +463,10 @@ describe("Static Panio TS", () => {
       program.every(ms(5), () => log(\`\${config.steps[1]!}\`));`,
     },
     {
-      name: "index into a new array with values from the device",
-      code: "UNSUPPORTED",
-      source: `const p = new Program(board, { state: { n: 1 } });
-      p.every(ms(5), () => {
-        log(\`\${[p.state.n, 2][0]!}\`); //!
-      });`,
-    },
-    {
       name: "write to an array without a name",
       code: "UNSUPPORTED",
       source: `program.every(ms(5), () => {
         [1, 2, 3][0] = 5; //!
-      });`,
-    },
-    {
-      name: "destructured length of a new array whose elements have effects",
-      code: "UNSUPPORTED",
-      source: `function next(): i32 { log("next"); return 1; }
-      program.every(ms(5), () => {
-        const { length } = [next(), next()]; //!
-        log("x");
-      });`,
-    },
-    {
-      name: "length of a new array whose elements have effects",
-      code: "UNSUPPORTED",
-      source: `function next(): i32 { log("next"); return 1; }
-      program.every(ms(5), () => {
-        log(\`\${[next(), next()].length}\`); //!
       });`,
     },
     {
@@ -446,13 +503,160 @@ describe("Static Panio TS", () => {
       const p = new Program(board, { state: { xs } }); //!`,
     },
     {
-      name: "replaced state array",
+      name: "state array replaced by an array with a name",
       code: "UNSUPPORTED",
       source: `const p = new Program(board, { state: { xs: [1, 2] } });
+      const other = [3];
       p.every(ms(5), () => {
-        p.state.xs = [3]; //!
+        p.state.xs = other; //!
       });`,
     },
+    {
+      name: "state array replaced by an array that was only reversed",
+      code: "UNSUPPORTED",
+      source: `const p = new Program(board, { state: { xs: [1, 2] } });
+      const other = [3];
+      p.every(ms(5), () => {
+        p.state.xs = other.reverse(); //!
+      });`,
+    },
+    {
+      name: "state array replaced by an array that a helper passes through",
+      code: "UNSUPPORTED",
+      source: `const p = new Program(board, { state: { xs: [1, 2] } });
+      const other = [3];
+      function same(all: number[]): number[] { return all; }
+      p.every(ms(5), () => {
+        p.state.xs = same(other); //!
+      });`,
+    },
+    {
+      name: "function that returns a new array or an existing one",
+      code: "UNSUPPORTED",
+      source: `const xs = [1, 2];
+      function get(isNew: boolean): number[] {
+        if (isNew) return [3];
+        return xs; //!
+      }
+      program.every(ms(5), () => log(\`\${get(true).length}\`));`,
+    },
+    {
+      name: "function that returns one of two arrays",
+      code: "UNSUPPORTED",
+      source: `const xs = [1, 2];
+      const ys = [3];
+      function get(isFirst: boolean): number[] {
+        return isFirst ? xs : ys; //!
+      }
+      program.every(ms(5), () => log(\`\${get(true).length}\`));`,
+    },
+    {
+      name: "functions that return the array of each other",
+      code: "UNSUPPORTED",
+      source: `const xs = [1, 2];
+      function odd(n: number): number[] { return n === 0 ? xs : even(n - 1); } //!
+      function even(n: number): number[] { return odd(n - 1); }
+      program.every(ms(5), () => log(\`\${odd(1).length}\`));`,
+    },
+    {
+      name: "recursive function with an array that has no name",
+      code: "ARRAY_RECURSION",
+      source: `const xs = [1, 2];
+      function count(n: number): number {
+        return n === 0 ? 0 : count(n - 1) + xs.splice(0, n).length; //!
+      }
+      program.every(ms(5), () => log(\`\${count(2)}\`));`,
+    },
+    {
+      name: "function whose array without a name is used by both cores",
+      code: "CROSS_CORE_ARRAY",
+      source: `const xs = [1, 2];
+      function count(): number {
+        return xs.filter((x) => x > 1).length; //!
+      }
+      program.every(ms(5), () => log(\`\${count()}\`));
+      program.spawn1(async () => { log(\`\${count()}\`); });`,
+    },
+    {
+      name: "array sorted on another core",
+      code: "CROSS_CORE_ARRAY",
+      source: `const xs = [2, 1];
+      program.every(ms(5), () => log(\`\${xs[0]!}\`));
+      program.spawn1(async () => { xs.sort((a, b) => a - b); }); //!`,
+    },
+    {
+      name: "readonly array that is reversed through a cast",
+      code: "UNSUPPORTED",
+      source: `const xs: readonly u8[] = [1, 2];
+      program.every(ms(5), () => {
+        (xs as u8[]).reverse(); //!
+      });`,
+    },
+    {
+      name: "fractional start of a slice",
+      code: "LOSSY_NUMBER",
+      source: `const xs = [1, 2, 3];
+      program.every(ms(5), () => {
+        for (let i = 0; i < 4; i++) log(\`\${xs.slice(i / 2).length}\`); //!
+      });`,
+    },
+    {
+      name: "sort without a comparator",
+      code: "UNSUPPORTED",
+      source: `const xs = [10, 9];
+      program.every(ms(5), () => {
+        xs.sort(); //!
+      });`,
+    },
+    {
+      name: "comparator that adds to an array",
+      code: "UNSUPPORTED",
+      source: `const xs = [2, 1];
+      const seen: number[] = [];
+      program.every(ms(5), () => {
+        xs.sort((a, b) => {
+          if (seen.length < 4) seen.push(a); //!
+          return a - b;
+        });
+      });`,
+    },
+    {
+      name: "comparator whose helper writes to an array",
+      code: "UNSUPPORTED",
+      source: `const xs = [2, 1];
+      const count = [0];
+      function tick(): void { count[0]! += 1; } //!
+      function compare(a: number, b: number): number { tick(); return a - b; }
+      program.every(ms(5), () => { xs.sort(compare); });`,
+    },
+    {
+      name: "comparator that looks at the array while it is sorted",
+      code: "UNSUPPORTED",
+      source: `const xs = [2, 1];
+      program.every(ms(5), () => {
+        xs.sort((a, b) => a - b + xs[0]!); //!
+      });`,
+    },
+    {
+      name: "splice that inserts its own array",
+      code: "UNSUPPORTED",
+      source: `const xs = [2, 1];
+      program.spawn(async () => {
+        xs.splice(1, 0, ...xs); //!
+      });`,
+    },
+    {
+      name: "counter that never reaches a huge limit",
+      code: "NUMBER_RANGE",
+      source: `program.spawn(async () => {
+        for (let i: u8 = 0; i < 1e20; i++) await sleep(ms(5)); //!
+      });`,
+    },
+    ...Object.entries(HOLDS).map(([name, source]) => ({
+      name: `array of a state field ${name}`,
+      code: "ARRAY_REPLACED",
+      source: `${REPLACED_STATE}${source}`,
+    })),
     {
       name: "state array in a let",
       code: "UNSUPPORTED",
@@ -638,11 +842,13 @@ describe("Static Panio TS", () => {
       program.spawn(async () => clear(xs));`,
     },
     {
-      name: "push of a spread array",
-      code: "UNSUPPORTED",
+      name: "spread array that a later argument can change",
+      code: "EVALUATION_ORDER",
       source: `const xs = [1];
+      const ys = [2];
+      function clear(): number { ys.length = 0; return 2; }
       program.spawn(async () => {
-        xs.push(...[1, 2]); //!
+        xs.push(...ys, clear()); //!
       });`,
     },
     {
@@ -761,14 +967,6 @@ describe("Static Panio TS", () => {
         ({ all }.all as u8[]).push(9); //!
       }
       program.spawn(async () => add(xs));`,
-    },
-    {
-      name: "constant element of a new array that also removes one",
-      code: "UNSUPPORTED",
-      source: `const xs: u8[] = [1, 2];
-      program.spawn(async () => {
-        log(\`\${[4, xs.pop()!][0]!}\`); //!
-      });`,
     },
     {
       name: "constant field of a new object that also removes an element",
@@ -1085,6 +1283,28 @@ describe("Static Panio TS", () => {
     expect((await compile("pico", { "main.ts": source })).diagnostics).toEqual([]);
   });
 
+  test("lets code use a state array before and after it is replaced", async () => {
+    const source = `${REPLACED_STATE}
+      p.watch("xs", async (xs) => { log(\`\${xs.length}\`); await sleep(ms(1)); log(\`\${p.state.xs.length}\`); });
+      p.every(ms(5), () => {
+        const { xs } = p.state;
+        const { length } = p.state.xs;
+        if (xs.length > 3) { p.state.xs = xs.slice(1); return; }
+        for (const x of xs.slice()) p.state.xs = [x, ...p.state.xs];
+        const again = p.state.xs;
+        log(\`\${again[0]!} \${both(again, one[0]!)}\`);
+        p.state.xs = again.map((x) => x + again[0]!).reverse();
+        log(\`\${length}\`);
+      });
+      p.spawn(async () => {
+        for (const x of p.state.xs.slice()) await sleep(ms(x));
+        const n = await later();
+        p.state.xs[0] = n;
+      });`;
+    const { diagnostics } = await compile("pico", { "main.ts": `${PRELUDE}${source}` });
+    expect(diagnostics.map(({ line, message }) => [line, message])).toEqual([]);
+  });
+
   test("accepts an index that is the length of another array", async () => {
     const source = `const program = new Program(board);
       const xs = [1, 2];
@@ -1253,6 +1473,65 @@ test("reports the room for arrays that grow, and keeps SRAM free for the stack o
   expect(stackOf(pico)).toEqual([]);
   expect(nano?.memory?.stackBytes).toBe(256);
   expect(pico?.memory?.stackBytes).toBe(0);
+});
+
+/** The example at the top of the handoff for arrays. */
+test("fits a history and what a filter finds in it on an arduino-nano, without a heap", async () => {
+  const app = `import { board } from "@0xp/panio/board";
+    import type { f32, u32 } from "@0xp/panio/hal";
+    import { Program, log, now, sec } from "@0xp/panio/std";
+    interface Reading { at: u32; temp: f32 }
+    const program = new Program(board);
+    const history: Reading[] = [];
+    function read(): f32 { return 30.5; }
+    program.every(sec(1), () => {
+      history.push({ at: now(), temp: read() });
+      if (history.length > 32) history.shift();
+      const hot = history.filter((r) => r.temp > 30);
+      log(\`\${hot.length}\`);
+    });`;
+  const { diagnostics, memory } = await compile("arduino-nano", { "main.ts": app });
+  expect(diagnostics).toEqual([]);
+  expect(memory?.arrays).toEqual([
+    { name: "history", element: "Reading", length: 33, storage: "static", bytes: 33 * 8 },
+    { name: "hot", element: "Reading", length: 32, storage: "static", bytes: 32 * 8 },
+  ]);
+  expect(memory?.fits).toBe(true);
+});
+
+test("gives every result that is an array room of its own", async () => {
+  const app = `${PRELUDE}
+    const program = new Program(board, { state: { recent: [] as u8[] } });
+    const all: u8[] = [1, 2, 3];
+    function big(): u8[] {
+      const found: u8[] = [];
+      for (const x of all) if (x > 1) found.push(x);
+      return found;
+    }
+    async function slow(): Promise<u8[]> { await sleep(ms(1)); return all.map((x) => x); }
+    function same(a: readonly u8[], b: readonly u8[]): boolean { return a.length === b.length; }
+    function report(): u8[] { log("report"); return big(); }
+    program.every(ms(5), () => {
+      log(\`\${same(big(), big())} \${all.filter((x) => x > 2).length}\`);
+      program.state.recent = [...program.state.recent.slice(-31), 7];
+      all.splice(0, 1);
+    });
+    program.every(ms(7), report as () => void);
+    program.spawn(async () => { const late = await slow(); await sleep(ms(1)); log(\`\${late.length}\`); });`;
+  const { diagnostics, memory } = await compile("pico", { "main.ts": app });
+  expect(diagnostics).toEqual([]);
+  const found = memory?.arrays.map(({ name, length, storage }) => `${name} ${length} ${storage}`);
+  expect(found?.toSorted()).toEqual([
+    "all 3 static",
+    "all.filter() 3 static",
+    "big() 3 static",
+    "big() 3 static",
+    "late 3 frame",
+    "new recent 32 static",
+    "recent 32 state",
+    "recent.slice() 31 static",
+    "report() 3 static",
+  ]);
 });
 
 describe("generated C11", () => {
@@ -1652,6 +1931,35 @@ describe("generated C11", () => {
     );
   });
 
+  test("checks the room before every copy into an array", async () => {
+    const copies: Readonly<Record<string, string>> = {
+      map: "all.map((x) => x + 1)",
+      filter: "all.filter((x) => x > 0)",
+      slice: "all.slice(0)",
+      concat: "all.concat([])",
+      spread: "[...all]",
+      splice: "all.splice(0)",
+      "a returned local": "local()",
+      "a returned copy": "copied(true)",
+    };
+    const runs = Object.entries(copies).map(async ([name, code]) => {
+      const app = `${PRELUDE}
+      const program = new Program(board);
+      const all: u8[] = [1, 2, 3];
+      function local(): u8[] { const own: u8[] = []; own.push(1, 2, 3); return own; }
+      function copied(isAll: boolean): u8[] { const own = [...all]; if (isAll) return own; return []; }
+      program.spawn(async () => { log("start "); const out: u8[] = ${code}; log(\`\${out.length}\`); });`;
+      const { stdout } = await execute("fault", "pico", { "main.ts": app }, [], (source) => {
+        const room = /(?<=(?:arr_|v_)out, 0, |\bhdr_out\.length, |v_out_header\.length, )3(?=, )/gu;
+        expect(source).toMatch(room);
+        return source.replaceAll(room, "2");
+      });
+      return [name, stdout.replace(/\d+$/u, "line")];
+    });
+    const fault = "start panio: array capacity exceeded at main.ts:line";
+    expect(await Promise.all(runs)).toEqual(Object.keys(copies).map((name) => [name, fault]));
+  });
+
   /** C leaves the order open, and the host compiler happens to pick the one of JavaScript. */
   test("evaluates a position before the length that it changes", async () => {
     const app = `${PRELUDE}
@@ -1683,8 +1991,8 @@ describe("generated C11", () => {
     expect(stdout.split("\n")).toEqual((await runInBun(path)).split("\n"));
   });
 
-  test("handles arrays in C as in JavaScript, in flash and in SRAM", async () => {
-    const path = join(ROOT, "test/compiler/arrays.ts");
+  test.each(["arrays", "array-results"])("runs %s.ts in C as in JavaScript", async (name) => {
+    const path = join(ROOT, `test/compiler/${name}.ts`);
     const main = await Bun.file(path).text();
     const files = { "main.ts": main.slice(main.indexOf("\n")) };
     const expected = (await runInBun(path)).split("\n");

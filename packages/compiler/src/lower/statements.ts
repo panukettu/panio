@@ -38,6 +38,7 @@ import { checkCounter } from "./counters.ts";
 import { lowerAs, lowerCondition } from "./expressions.ts";
 import { lowerForOf } from "./for-of.ts";
 import { isPromiseCall } from "./promises.ts";
+import { returnArray, returnsArray } from "./results.ts";
 import { lowerSwitch } from "./switch.ts";
 import { capture, coerce, fail, group, localName, ungroup, zeroOf } from "./values.ts";
 import { lowerVariable } from "./variables.ts";
@@ -47,6 +48,10 @@ import { lowerVariable } from "./variables.ts";
 function returnedValue(scope: FunctionScope, node: Node): string {
   const target = unwrap(node);
   const { returns = VOID } = scope.unit ?? {};
+  if (returnsArray(scope)) {
+    returnArray(scope, target);
+    return "";
+  }
   if (isPromiseCall(scope.codegen.analysis, target)) {
     const value = awaitCall(scope, target);
     return returns.kind === "void" ? "" : coerce(scope, node, value, returns);

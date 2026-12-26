@@ -24,6 +24,7 @@ import {
   isPropertyAccessExpression,
   isPropertyAssignment,
   isSatisfiesExpression,
+  isSpreadElement,
 } from "typescript/ast";
 
 import type { ArrayNode, FunctionNode } from "./types.ts";
@@ -92,8 +93,14 @@ export function filledArray(node: Node): NewExpression | undefined {
   return isArrayConstructor(created) ? created : undefined;
 }
 
+/** Whether the source writes the array itself, unlike the result of a call. */
 export function isArrayNode(node: Node): node is ArrayNode {
   return isArrayLiteralExpression(node) || filledArray(node) !== undefined;
+}
+
+/** Whether the source tells how many elements the array starts with, and what they are. */
+export function isListed(node: ArrayNode): boolean {
+  return isArrayNode(node) && !arrayElements(node).some(isSpreadElement);
 }
 
 /** What an array starts with: its elements, or the one value that fills it. */
@@ -125,6 +132,14 @@ export function descendants(root: Node): readonly Node[] {
 export function ownDescendants(root: Node): readonly Node[] {
   return children(root).flatMap((child) =>
     isFunctionNode(child) ? [child] : [child, ...ownDescendants(child)],
+  );
+}
+
+export function contains(outer: Node, inner: Node): boolean {
+  return (
+    outer.pos <= inner.pos &&
+    inner.end <= outer.end &&
+    outer.getSourceFile() === inner.getSourceFile()
   );
 }
 

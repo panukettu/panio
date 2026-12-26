@@ -11,6 +11,7 @@ import {
 
 import { type ArrayCall, isInlineCallback } from "../analysis/callbacks.ts";
 import { resolveRef } from "../analysis/refs.ts";
+import { returnedArray } from "../analysis/results.ts";
 import { returnsPromise } from "../analysis/usage.ts";
 import { isOptional, valueType } from "../ctypes.ts";
 import type {
@@ -59,8 +60,12 @@ function problemWith(
   if (call.arguments.length >= argumentCount) {
     return "callbacks have no `this`; they can use the variables around them";
   }
-  if (returnsPromise(scope.codegen.analysis, callback)) {
+  const { analysis } = scope.codegen;
+  if (returnsPromise(analysis, callback)) {
     return "array methods do not wait for `async` callbacks; use `for...of` with `await`";
+  }
+  if (returnedArray(analysis, callback) !== undefined) {
+    return "callbacks cannot return arrays";
   }
   if (parameters.length > argumentCount) {
     return "callbacks do not get the array itself; refer to it by name";

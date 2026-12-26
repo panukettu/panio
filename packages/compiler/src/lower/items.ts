@@ -1,0 +1,253 @@
+import {
+  type Expression,
+  type Node,
+  isArrayLiteralExpression,
+  isSpreadElement,
+} from "typescript/ast";
+
+import { isInlined } from "../analysis/arrays.ts";
+import { evaluate } from "../analysis/constants.ts";
+import { unwrap } from "../ast.ts";
+import { U16, U32, valueType } from "../ctypes.ts";
+import { positionOf } from "../reporter.ts";
+import type { ArrayView, FunctionScope } from "../types.ts";
+import { namedText } from "./arrays.ts";
+import { arrayView, capacityOf, lengthOf, markChange, placeAt, readElement } from "./elements.ts";
+import { lowerAs } from "./expressions.ts";
+import { coerce, localName, temporary, use } from "./values.ts";
+
+/** Elements of an array that are copied together. */
+export interface Part {
+  readonly array: ArrayView;
+  readonly start: string;
+  readonly count: string;
+}
+
+/** What an expression adds to an array: a value, or the elements of another array. */
+export type Item =
+  | { readonly kind: "value"; readonly node: Node; readonly code: string }
+  | { readonly kind: "part"; readonly node: Node; readonly part: Part };
+
+/* ---- Room ---- */
+
+/** Where `node` is in the source, as arguments for the function that reports a missing slot. */
+function sourcePlace({ codegen }: FunctionScope, node: Node): string {
+  const { file, line } = positionOf(codegen.analysis.project.root, node);
+  return `${namedText(codegen, file)}, ${line}`;
+}
+
+/** Reserves the slots that `node` fills, or resets the device if there are none left. */
+export function growCall(
+  scope: FunctionScope,
+  node: Node,
+  array: ArrayView,
+  count: string,
+): string {
+  const grow = use(scope.codegen, "panio_arr_grow");
+  const place = sourcePlace(scope, node);
+  return `${grow}(&${lengthOf(array)}, ${capacityOf(array)}, ${count}, ${place})`;
+}
+
+export function reserve(scope: FunctionScope, node: Node, array: ArrayView, count: string): void {
+  scope.lines.push(`(void)${growCall(scope, node, array, count)};`);
+}
+
+/** Slots in an array that get other elements, and maybe another number of them. */
+export interface Gap {
+  readonly at: string;
+  readonly removed: string;
+  readonly added: string;
+}
+
+/** Moves the elements behind the gap, so that it has room for those that are added. */
+export function openGap(
+  scope: FunctionScope,
+  node: Node,
+  array: ArrayView,
+  { at, removed, added }: Gap,
+): void {
+  const length = lengthOf(array);
+  const kept = `${length} - ${removed}`;
+  if (added !== "0") {
+    const fault = `${use(scope.codegen, "panio_fault")}(${sourcePlace(scope, node)})`;
+    scope.lines.push(`if (${added} > (uint32_t)(${capacityOf(array)} - (${kept}))) ${fault};`);
+  }
+  const [to, from] = [added, removed].map((count) => placeAt(array, `${at} + ${count}`));
+  const bytes = `(size_t)(${kept} - ${at}) * sizeof ${placeAt(array, "0")}`;
+  scope.lines.push(
+    `memmove(&${to}, &${from}, ${bytes});`,
+    `${length} = (uint16_t)(${kept} + ${added});`,
+  );
+}
+
+/* ---- Items ---- */
+
+/** Visits what the elements of `node` add, each before the next one is evaluated. */
+export function visitArray(
+  scope: FunctionScope,
+  node: Expression,
+  target: ArrayView,
+  visit: (item: Item) => void,
+): void {
+  const literal = unwrap(node);
+  if (isArrayLiteralExpression(literal) && isInlined(scope.codegen.analysis, literal)) {
+    for (const element of literal.elements) {
+      visitItem(scope, element, target, visit);
+    }
+    return;
+  }
+  const array = arrayView(scope, node);
+  if (array !== undefined) {
+    visit({ kind: "part", node, part: { array, start: "0", count: lengthOf(array) } });
+  }
+}
+
+export function visitItem(
+  scope: FunctionScope,
+  node: Expression,
+  target: ArrayView,
+  visit: (item: Item) => void,
+): void {
+  if (isSpreadElement(node)) {
+    visitArray(scope, node.expression, target, visit);
+  } else {
+    visit({ kind: "value", node, code: lowerAs(scope, node, target.element) });
+  }
+}
+
+const CONSTANT = /^\d+$/u;
+
+/** Keeps what an item adds, so that later expressions cannot change it. */
+export function storeItem(scope: FunctionScope, item: Item, { element }: ArrayView): Item {
+  if (item.kind === "value") {
+    if (evaluate(scope.codegen.analysis, item.node) !== undefined) {
+      return item;
+    }
+    const code = temporary(scope, "item", valueType(element));
+    scope.lines.push(`${code} = ${item.code};`);
+    return { ...item, code };
+  }
+  if (CONSTANT.test(item.part.count)) {
+    return item;
+  }
+  const count = temporary(scope, "count", U16);
+  scope.lines.push(`${count} = ${item.part.count};`);
+  return { ...item, part: { ...item.part, count } };
+}
+
+export function storedItems(
+  scope: FunctionScope,
+  nodes: readonly Expression[],
+  target: ArrayView,
+): readonly Item[] {
+  const items: Item[] = [];
+  for (const node of nodes) {
+    visitItem(scope, node, target, (item) => items.push(storeItem(scope, item, target)));
+  }
+  return items;
+}
+
+/** How many elements the items add: a constant, or a variable that no sum can overflow. */
+export function countItems(scope: FunctionScope, items: readonly Item[]): string {
+  const counts = items.flatMap((item) => (item.kind === "part" ? [item.part.count] : []));
+  const values = items.length - counts.length;
+  if (counts.length === 0) {
+    return String(values);
+  }
+  const added = temporary(scope, "added", U32);
+  scope.lines.push(`${added} = ${[`UINT32_C(${values})`, ...counts].join(" + ")};`);
+  return added;
+}
+
+/* ---- Watchers ---- */
+
+/** Tells the watchers of an array that it changed, if one of the tests holds; always without any. */
+export function markIf(
+  scope: FunctionScope,
+  array: ArrayView,
+  tests: readonly string[] = [],
+): void {
+  const mark = markChange(scope, array);
+  if (mark !== "") {
+    scope.lines.push(`${tests.length === 0 ? "" : `if (${tests.join(" || ")}) `}${mark};`);
+  }
+}
+
+/** Marks a change by something that adds or removes elements, if there were any. */
+export function markAdded(
+  scope: FunctionScope,
+  array: ArrayView,
+  items: readonly Item[],
+  removed: readonly string[] = [],
+): void {
+  const counts = items.map((item) => (item.kind === "part" ? item.part.count : "1"));
+  const amounts = [...counts, ...removed].filter((amount) => amount !== "0");
+  const isCertain = amounts.some((amount) => CONSTANT.test(amount));
+  if (amounts.length > 0) {
+    markIf(scope, array, isCertain ? [] : amounts.map((amount) => `${amount} > 0`));
+  }
+}
+
+/* ---- Copies ---- */
+
+/** Writes the elements from the variable `at` on, which ends up behind them. */
+function copyPart(
+  scope: FunctionScope,
+  { node, part }: Extract<Item, { readonly kind: "part" }>,
+  target: ArrayView,
+  at: string,
+): void {
+  const { array, start, count } = part;
+  const index = localName(scope, "index");
+  const element = readElement(scope, array, start === "0" ? index : `${start} + ${index}`);
+  const value = coerce(scope, node, element, target.element);
+  scope.lines.push(
+    `for (uint16_t ${index} = 0; ${index} ${CONSTANT.test(count) ? "!=" : "<"} ${count}; ${index}++) {`,
+    `${placeAt(target, `${at}++`)} = ${value};`,
+    "}",
+  );
+}
+
+/** Writes items into slots that exist already. */
+export function writeItems(
+  scope: FunctionScope,
+  items: readonly Item[],
+  target: ArrayView,
+  start: string,
+): void {
+  if (items.length === 0) {
+    return;
+  }
+  const at = localName(scope, "at");
+  scope.lines.push("{", `uint16_t ${at} = ${start};`);
+  for (const item of items) {
+    if (item.kind === "value") {
+      scope.lines.push(`${placeAt(target, `${at}++`)} = ${item.code};`);
+    } else {
+      copyPart(scope, item, target, at);
+    }
+  }
+  scope.lines.push(`(void)${at};`, "}");
+}
+
+/** Adds an item at the end, after a check that there is room for it. */
+export function appendItem(scope: FunctionScope, node: Node, target: ArrayView, item: Item): void {
+  const count = item.kind === "value" ? "1" : item.part.count;
+  const slot = growCall(scope, node, target, count);
+  if (item.kind === "value") {
+    scope.lines.push(`${placeAt(target, slot)} = ${item.code};`);
+  } else {
+    writeItems(scope, [item], target, slot);
+  }
+}
+
+/** Copies all elements of an array to the end of another one. */
+export function appendArray(
+  scope: FunctionScope,
+  node: Node,
+  target: ArrayView,
+  array: ArrayView,
+): void {
+  const part = { array, start: "0", count: lengthOf(array) };
+  appendItem(scope, node, target, { kind: "part", node, part });
+}

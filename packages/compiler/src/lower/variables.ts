@@ -9,20 +9,23 @@ import {
   isAwaitExpression,
   isIdentifier,
   isObjectBindingPattern,
+  isObjectLiteralExpression,
   isParameterDeclaration,
+  isSpreadAssignment,
   isVariableDeclaration,
 } from "typescript/ast";
 
+import { arraySource } from "../analysis/arrays.ts";
 import { bodyDescendants } from "../analysis/callbacks.ts";
 import { evaluate, isPure, isStaticVariable } from "../analysis/constants.ts";
-import { bindingElementRef, declarationRef, isAlias, propertyKey } from "../analysis/refs.ts";
-import { isArrayNode, unwrap } from "../ast.ts";
+import { bindingElementRef, entryOf, isAlias, propertyKey, resolveRef } from "../analysis/refs.ts";
+import { contains, isArrayNode, unwrap } from "../ast.ts";
 import { cIdentifier, declare } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, Expr, FunctionScope, TypeFact } from "../types.ts";
 import { declareArray } from "./arrays.ts";
 import { lowerEffect } from "./assignments.ts";
-import { lowerLength } from "./elements.ts";
+import { arrayView, lowerLength } from "./elements.ts";
 import { lowerAs, lowerExpression, memberType, stateExpr } from "./expressions.ts";
 import { placeType } from "./sizes.ts";
 import { INVALID, coerce, fail, localName, zeroOf } from "./values.ts";
@@ -44,10 +47,6 @@ const LOOPS = new Set([
   SyntaxKind.WhileStatement,
   SyntaxKind.DoStatement,
 ]);
-
-function contains(outer: Node, inner: Node): boolean {
-  return outer.pos <= inner.pos && inner.end <= outer.end;
-}
 
 /** Whether `use` can run after the task resumed from `pause`, directly or in the next iteration. */
 function canFollow(use: Node, pause: Node, loops: readonly Node[]): boolean {
@@ -157,15 +156,11 @@ function elementValue(
   element: BindingElement,
   source: () => Expr,
 ): Expr | undefined {
-  const { analysis } = scope.codegen;
-  const ref = bindingElementRef(analysis, element);
+  const ref = bindingElementRef(scope.codegen.analysis, element);
   if (ref?.kind === "stateField") {
     return stateExpr(scope, ref.name);
   }
-  const key = elementKey(element);
-  const array = declarationRef(analysis, element.parent.parent);
-  const length = array && key === "length" ? lowerLength(scope, element, array) : undefined;
-  return length ?? fieldValue(source(), key);
+  return fieldValue(source(), elementKey(element));
 }
 
 /** Evaluates the destructured value once, when the first element needs it. */
@@ -204,12 +199,31 @@ export function lowerPattern(
   }
 }
 
+/** `const { length } = xs` */
+function lowerArrayPattern(
+  scope: FunctionScope,
+  { elements }: ObjectBindingPattern,
+  array: Node,
+): void {
+  const length = lowerLength(scope, array);
+  for (const element of elements) {
+    const { name } = element;
+    if (elementKey(element) !== "length" || name === undefined || !isIdentifier(name)) {
+      fail(scope, element, "only the `length` of an array can be destructured");
+    } else if (!isStaticElement(scope, element)) {
+      defineFromValue(scope, name, element, length);
+    }
+  }
+}
+
 function lowerDestructuring(
   scope: FunctionScope,
   { name, initializer }: VariableDeclaration,
 ): void {
   if (!isObjectBindingPattern(name) || initializer === undefined) {
     fail(scope, name, "array destructuring is not supported");
+  } else if (arraySource(resolveRef(scope.codegen.analysis, initializer)) !== undefined) {
+    lowerArrayPattern(scope, name, initializer);
   } else if (name.elements.length > 0) {
     lowerPattern(scope, name, sharedSource(scope, initializer));
   } else if (!isPure(scope.codegen.analysis, initializer)) {
@@ -217,14 +231,37 @@ function lowerDestructuring(
   }
 }
 
+/** Runs the code in the value of a variable that only names what the value stands for. */
+function runAlias(scope: FunctionScope, node: Node): void {
+  const { analysis } = scope.codegen;
+  const target = unwrap(node);
+  if (arraySource(resolveRef(analysis, target)) !== undefined) {
+    arrayView(scope, target);
+    return;
+  }
+  if (!isObjectLiteralExpression(target)) {
+    lowerEffect(scope, target);
+    return;
+  }
+  for (const property of target.properties) {
+    const value = isSpreadAssignment(property) ? property.expression : entryOf(property)?.value;
+    if (value !== undefined && !isPure(analysis, value)) {
+      runAlias(scope, value);
+    }
+  }
+}
+
 export function lowerVariable(scope: FunctionScope, node: VariableDeclaration): void {
+  const { analysis } = scope.codegen;
   const { name, initializer } = node;
   const created = initializer && unwrap(initializer);
   if (!isIdentifier(name)) {
     lowerDestructuring(scope, node);
   } else if (created !== undefined && isArrayNode(created)) {
     declareArray(scope, node, created);
-  } else if (!isStaticVariable(scope.codegen.analysis, node)) {
+  } else if (initializer !== undefined && isAlias(analysis, node)) {
+    runAlias(scope, initializer);
+  } else if (!isStaticVariable(analysis, node)) {
     lowerNamed(scope, name, initializer);
   }
 }

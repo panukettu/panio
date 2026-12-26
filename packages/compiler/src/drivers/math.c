@@ -184,9 +184,9 @@ static uint16_t panio_at(int32_t index, uint16_t length) {
 
 /* @snippet panio_start_index */
 static uint16_t panio_start_index(int32_t from, uint16_t length) {
-  if (from < 0) from += length;
-  if (from < 0) return 0;
-  return from > length ? length : (uint16_t)from;
+  if (from >= 0) return from > length ? length : (uint16_t)from;
+  uint32_t back = 0 - (uint32_t)from;
+  return back > length ? 0 : (uint16_t)(length - back);
 }
 
 /* @snippet panio_same_f32 */

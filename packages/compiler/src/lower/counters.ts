@@ -69,7 +69,7 @@ const SIGNS: Partial<Record<SyntaxKind, number>> = {
 
 function integerAt(analysis: Analysis, node: Node | undefined): number | undefined {
   const value = node && evaluate(analysis, node);
-  return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
+  return typeof value === "number" && Number.isInteger(value) ? value : undefined;
 }
 
 function variableAt({ project }: Analysis, node: Node): VariableDeclaration | undefined {

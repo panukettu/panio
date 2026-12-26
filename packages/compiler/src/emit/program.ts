@@ -1,6 +1,7 @@
 import { declare, spell } from "../ctypes.ts";
 import { selectSnippets } from "../drivers/snippets.ts";
 import { SSD1306_MIN_TX } from "../drivers/structs.ts";
+import { inputsOf } from "../lower/functions.ts";
 import { LIBM_FUNCTIONS } from "../lower/math.ts";
 import { stringLiteral, symbolName } from "../lower/values.ts";
 import type {
@@ -55,7 +56,8 @@ function signatureOf({ unit }: LoweredFunction): string {
   if (unit.suspends) {
     return `static panio_poll_t poll_${unit.cName}(void *raw, const panio_ctx_t *ctx)`;
   }
-  const params = unit.params.map(({ type, name }) => declare(type, name)).join(", ") || "void";
+  const inputs = inputsOf(unit).map(({ type, name }) => declare(type, name));
+  const params = inputs.join(", ") || "void";
   const returns = spell(unit.returns);
   return `static ${returns}${returns.endsWith("*") ? "" : " "}${unit.cName}(${params})`;
 }
@@ -235,11 +237,19 @@ function structNames(
   used: ReadonlySet<string>,
 ) {
   const { structs } = codegen.analysis.project;
-  const frames = [...codegen.functions.values()].flatMap(({ frame }) => frame ?? []);
+  const functions = [...codegen.functions.values()];
+  const frames = functions.flatMap(({ frame }) => frame ?? []);
+  const inputs = functions.flatMap(({ unit }) => inputsOf(unit).map(({ type }) => type));
   const named = [...structs.values()].filter(({ name }) => used.has(name));
   const objects = statics.filter(({ category }) => category !== "channels" && category !== "tasks");
   const elements = [...codegen.channels.values()].map(({ element }) => element);
-  return structsIn([...named, ...elements, ...objects.map(({ type }) => type), ...frames]);
+  return structsIn([
+    ...named,
+    ...elements,
+    ...objects.map(({ type }) => type),
+    ...inputs,
+    ...frames,
+  ]);
 }
 
 function usesLibm({ snippets }: Codegen, used: ReadonlySet<string>): boolean {

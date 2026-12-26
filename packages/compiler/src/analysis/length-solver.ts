@@ -15,6 +15,7 @@ import type {
 import { MAX_ELEMENTS } from "./constants.ts";
 import {
   type Env,
+  type Reached,
   argumentsOf,
   arrayAt,
   callKey,
@@ -23,7 +24,9 @@ import {
   innerSteps,
   ownSteps,
   lengthConflicts,
+  originsOf,
   reachedSteps,
+  sumOf,
   testedSteps,
   testsOf,
 } from "./length-steps.ts";
@@ -53,7 +56,8 @@ interface EarlyExits {
 
 interface Solver {
   readonly program: LengthProgram;
-  /** The constants that each length is compared with, and those just below, in ascending order. */
+  readonly origins: ReturnType<typeof originsOf>;
+  /** Constants that can limit each length, and those just below, in ascending order. */
   readonly marks: readonly (readonly number[])[];
   /** Helpers that can call themselves. */
   readonly recursive: ReadonlySet<number>;
@@ -101,14 +105,6 @@ const OPPOSITES: Readonly<Record<LengthOperator, LengthOperator>> = {
   "===": "!==",
   "!==": "===",
 };
-
-function sumOf(counts: readonly number[]): number {
-  let sum = 0;
-  for (const count of counts) {
-    sum += count;
-  }
-  return sum;
-}
 
 /* ---- Limits ---- */
 
@@ -165,11 +161,12 @@ function resize({ solver, env }: Run, step: ResizeStep, now: Limits): Limits {
   if (to === undefined) {
     return now;
   }
-  const sources = step.from.map((source) => now[arrayAt(source, env) ?? -1] ?? 0);
-  const length = Math.min(Math.max(0, sumOf(sources) + step.add), step.atMost ?? Infinity);
+  const from = step.from.map((source) => arrayAt(source, env));
+  const total = sumOf(from.map((source) => now[source ?? -1] ?? 0)) + step.add;
+  const length = Math.min(Math.max(0, total), step.atMost ?? Infinity);
   const limit = length > MAX_ELEMENTS ? Infinity : length;
   if (canGrow({ step, env })) {
-    recordPeak(solver, to, limit, { step, isTooLong: Number.isFinite(length) });
+    recordPeak(solver, to, limit, { step, from, isTooLong: Number.isFinite(length) });
   }
   return now.with(to, limit);
 }
@@ -321,28 +318,45 @@ function isLoop(step: LengthStep): step is LoopStep {
 }
 
 /** Raises the limits until `round` stays within them. */
-function settle({ marks }: Solver, start: Limits, round: Round): Limits {
+function settle(solver: Solver, start: Limits, round: Round): Limits {
   const rises = start.map(() => 0);
   let now = start;
   let next = join(now, round(now)) ?? now;
   while (!isWithin(next, now)) {
-    now = raise(marks, rises, now, next);
+    now = raise(solver, rises, now, next);
     next = join(now, round(now)) ?? now;
   }
   return now;
 }
 
-function raise(marks: Solver["marks"], rises: number[], now: Limits, next: Limits): Limits {
+/** The next length that the program compares with. */
+function markAfter({ marks }: Solver, array: number, limit: number): number {
+  return marks[array]?.find((mark) => mark > limit) ?? Infinity;
+}
+
+/** Whether a limit rises by itself, instead of following others that rise. */
+function feedsItself({ origins }: Solver, array: number, now: Limits, next: Limits): boolean {
+  const sources = [...(origins[array] ?? [])];
+  return (
+    sources.includes(array) &&
+    !sources.some(
+      (other) => origins[other]?.has(array) === false && (next[other] ?? 0) > (now[other] ?? 0),
+    )
+  );
+}
+
+/** A limit that follows others stops when they do; one that feeds itself has to jump. */
+function raise(solver: Solver, rises: number[], now: Limits, next: Limits): Limits {
   return next.map((limit, array) => {
     const before = now[array] ?? 0;
-    if (limit <= before) {
+    if (limit <= before || !feedsItself(solver, array, now, next)) {
       return limit;
     }
+    const mark = markAfter(solver, array, before);
     const count = (rises[array] ?? 0) + 1;
-    rises[array] = count > FREE_RISES ? 0 : count;
-    return count > FREE_RISES
-      ? Math.max(limit, marks[array]?.find((mark) => mark > before) ?? Infinity)
-      : limit;
+    const isAtMark = limit >= mark || count > FREE_RISES;
+    rises[array] = isAtMark ? 0 : count;
+    return isAtMark ? Math.max(limit, mark) : limit;
   });
 }
 
@@ -537,20 +551,21 @@ interface Comparison {
   readonly limit: number;
 }
 
-function comparisonsIn(program: LengthProgram): readonly Comparison[] {
-  return [program.boot, ...program.handlers.map(({ body }) => body)].flatMap((body) =>
-    reachedSteps(program, body).flatMap(({ step, env }) =>
-      testsOf(step).flatMap((test) =>
-        test.kind === "length" ? [{ array: arrayAt(test.array, env), limit: test.limit }] : [],
-      ),
-    ),
+function comparisonsAt({ step, env }: Reached): readonly Comparison[] {
+  if (step.kind === "resize") {
+    const { to, atMost = Infinity } = step;
+    return Number.isFinite(atMost) ? [{ array: arrayAt(to, env), limit: atMost }] : [];
+  }
+  return testsOf(step).flatMap((test) =>
+    test.kind === "length" ? [{ array: arrayAt(test.array, env), limit: test.limit }] : [],
   );
 }
 
-function marksOf(program: LengthProgram): Solver["marks"] {
-  const comparisons = comparisonsIn(program);
-  return program.initial.map((_, index) => {
-    const own = comparisons.filter(({ array }) => array === index);
+function marksOf(program: LengthProgram, origins: Solver["origins"]): Solver["marks"] {
+  const bodies = [program.boot, ...program.handlers.map(({ body }) => body)];
+  const comparisons = bodies.flatMap((body) => reachedSteps(program, body)).flatMap(comparisonsAt);
+  return origins.map((sources, index) => {
+    const own = comparisons.filter(({ array = -1 }) => array === index || sources.has(array));
     return [...new Set(own.flatMap(({ limit }) => [limit - 1, limit]))].toSorted((a, b) => a - b);
   });
 }
@@ -572,9 +587,11 @@ function isRecursive(program: LengthProgram, helper: number): boolean {
 }
 
 function createSolver(program: LengthProgram): Solver {
+  const origins = originsOf(program);
   return {
     program,
-    marks: marksOf(program),
+    origins,
+    marks: marksOf(program, origins),
     recursive: new Set(
       [...program.helpers.keys()].filter((helper) => isRecursive(program, helper)),
     ),

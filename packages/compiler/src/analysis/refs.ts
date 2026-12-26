@@ -1,15 +1,21 @@
 import type { BusKind } from "@0xp/panio/hal";
 import {
   type BindingElement,
+  type CallExpression,
   type Expression,
   type Identifier,
   type NewExpression,
   type Node,
   type ObjectLiteralExpression,
   type ParameterDeclaration,
+  type PropertyAccessExpression,
   type PropertyAssignment,
   type PropertyName,
+  SyntaxKind,
   type VariableDeclaration,
+  isArrowFunction,
+  isAwaitExpression,
+  isBinaryExpression,
   isBindingElement,
   isCallExpression,
   isIdentifier,
@@ -18,6 +24,7 @@ import {
   isParameterDeclaration,
   isPropertyAccessExpression,
   isPropertyAssignment,
+  isReturnStatement,
   isShorthandPropertyAssignment,
   isStringLiteral,
   isVariableDeclaration,
@@ -26,10 +33,14 @@ import {
 import { getPinByName } from "#boards";
 
 import {
+  type NodeHandlers,
   enclosingFunction,
+  filledArray,
+  handle,
   isArrayNode,
   isConst,
   isFunctionNode,
+  isListed,
   outermost,
   unwrap,
 } from "../ast.ts";
@@ -37,14 +48,19 @@ import { resolveBinding } from "../scope.ts";
 import type {
   Analysis,
   ArrayNode,
+  ArrayParamRef,
+  ArrayRef,
   InstanceRef,
   PanioExport,
   RadioKind,
   Ref,
   SequenceFact,
+  TypeFact,
   ValueDeclaration,
 } from "../types.ts";
+import { type ArrayCall, COPYING_METHODS, IN_PLACE_METHODS, arrayCallAt } from "./callbacks.ts";
 import { isPure } from "./constants.ts";
+import { returnedArray } from "./results.ts";
 
 type ArrayOwner = VariableDeclaration | PropertyAssignment | ParameterDeclaration;
 
@@ -259,32 +275,103 @@ function literalRef(node: Node): Ref | undefined {
   return isFunctionNode(node) ? { kind: "function", node } : undefined;
 }
 
+/** The argument for a parameter that the function returns, or else what it always returns. */
+function existingRef(
+  analysis: Analysis,
+  call: CallExpression,
+  ref: ArrayRef | ArrayParamRef,
+): Ref | undefined {
+  const callee = resolveRef(analysis, call.expression);
+  const parameters = callee?.kind === "function" ? [...callee.node.parameters] : [];
+  const index = ref.kind === "arrayParam" ? parameters.indexOf(ref.node) : -1;
+  const argument = call.arguments[index];
+  return index === -1 ? ref : argument && resolveRef(analysis, argument);
+}
+
+function methodRef(analysis: Analysis, { call, method, receiver }: ArrayCall): Ref | undefined {
+  if (IN_PLACE_METHODS.has(method)) {
+    return resolveRef(analysis, receiver);
+  }
+  return COPYING_METHODS.has(method) ? { kind: "array", node: call } : undefined;
+}
+
+/** The array that a call creates or gives back; it stays the same when the call does not run. */
+function callRef(analysis: Analysis, node: CallExpression): Ref | undefined {
+  if (filledArray(node) !== undefined) {
+    return { kind: "array", node };
+  }
+  const method = arrayCallAt(analysis.project, node);
+  if (method !== undefined) {
+    return methodRef(analysis, method);
+  }
+  const callee = resolveRef(analysis, node.expression);
+  const returned = callee?.kind === "function" ? returnedArray(analysis, callee.node) : undefined;
+  return returned?.kind === "existing"
+    ? existingRef(analysis, node, returned.ref)
+    : returned && { kind: "array", node };
+}
+
+function propertyRef(
+  analysis: Analysis,
+  { expression, name }: PropertyAccessExpression,
+): Ref | undefined {
+  const isNew = isObjectLiteralExpression(unwrap(expression));
+  const isLost = isNew && !isPure(analysis, expression);
+  const owner = isLost ? undefined : resolveRef(analysis, expression);
+  return owner && memberOf(analysis, owner, name.text);
+}
+
+const REFS: NodeHandlers<Analysis, Ref | undefined> = {
+  [SyntaxKind.AwaitExpression]: handle(isAwaitExpression, (analysis, { expression }) =>
+    resolveRef(analysis, expression),
+  ),
+  [SyntaxKind.CallExpression]: handle(isCallExpression, callRef),
+  [SyntaxKind.Identifier]: handle(isIdentifier, identifierRef),
+  [SyntaxKind.NewExpression]: handle(isNewExpression, instanceRef),
+  [SyntaxKind.PropertyAccessExpression]: handle(isPropertyAccessExpression, propertyRef),
+};
+
+/** What an expression stands for, without running it. */
 export function resolveRef(analysis: Analysis, node: Node): Ref | undefined {
   const target = unwrap(node);
-  if (isIdentifier(target)) {
-    return identifierRef(analysis, target);
-  }
-  if (isPropertyAccessExpression(target)) {
-    const { expression, name } = target;
-    const isNew = isObjectLiteralExpression(unwrap(expression));
-    const owner =
-      isNew && !isPure(analysis, expression) ? undefined : resolveRef(analysis, expression);
-    return owner && memberOf(analysis, owner, name.text);
-  }
-  return isNewExpression(target) ? instanceRef(analysis, target) : literalRef(target);
+  const resolve = REFS[target.kind];
+  return resolve === undefined ? literalRef(target) : resolve(analysis, target);
 }
 
 /** The variable, property or parameter that an array was created for; other arrays have no name. */
 export function arrayOwner(node: ArrayNode): ArrayOwner | undefined {
-  const { parent } = outermost(node);
+  return ownerOf(outermost(node));
+}
+
+function ownerOf({ parent }: Node): ArrayOwner | undefined {
   const isOwner =
     isVariableDeclaration(parent) || isPropertyAssignment(parent) || isParameterDeclaration(parent);
   return isOwner ? parent : undefined;
 }
 
-/** The parameter that `node` is the argument for, if it is one of a user function. */
-function parameterOf(analysis: Analysis, node: Node): ParameterDeclaration | undefined {
-  const argument = outermost(node);
+/** The method that changes the array `node` in place, or the `await` around it. */
+function passedThrough({ project }: Analysis, node: Node): Node | undefined {
+  const { parent } = node;
+  if (isAwaitExpression(parent)) {
+    return parent;
+  }
+  const call = arrayCallAt(project, parent.parent);
+  return call?.receiver === node && IN_PLACE_METHODS.has(call.method) ? call.call : undefined;
+}
+
+/** The largest expression that still stands for the array: `[2, 1].reverse()` for `[2, 1]`. */
+function carrierOf(analysis: Analysis, node: ArrayNode): Node {
+  let carrier = outermost(node);
+  let next = passedThrough(analysis, carrier);
+  while (next !== undefined) {
+    carrier = outermost(next);
+    next = passedThrough(analysis, carrier);
+  }
+  return carrier;
+}
+
+/** The parameter that `argument` is for, if it is one of a user function. */
+function parameterOf(analysis: Analysis, argument: Node): ParameterDeclaration | undefined {
   const { parent } = argument;
   const callee = isCallExpression(parent) ? resolveRef(analysis, parent.expression) : undefined;
   if (!isCallExpression(parent) || callee?.kind !== "function") {
@@ -294,20 +381,128 @@ function parameterOf(analysis: Analysis, node: Node): ParameterDeclaration | und
   return callee.node.parameters[values.indexOf(argument)];
 }
 
-/** Where an array without a name goes counts like the name that others have. */
-function arrayTarget(analysis: Analysis, node: ArrayNode): ArrayOwner | undefined {
-  return arrayOwner(node) ?? parameterOf(analysis, node);
+/** The left side of `a = b` */
+function assignedTarget(node: Node): Node | undefined {
+  const isAssigned = isBinaryExpression(node) && node.operatorToken.kind === SyntaxKind.EqualsToken;
+  return isAssigned ? unwrap(node.left) : undefined;
 }
 
+/** The array that `program.state.xs = ...` replaces. */
+export function replacedArray(analysis: Analysis, node: Node): ArrayNode | undefined {
+  const target = assignedTarget(node);
+  const isField =
+    target !== undefined &&
+    isPropertyAccessExpression(target) &&
+    resolveRef(analysis, target.expression)?.kind === "state";
+  const ref = isField ? resolveRef(analysis, target) : undefined;
+  return ref?.kind === "array" ? ref.node : undefined;
+}
+
+/** Where an array goes, and what the source says about that place. */
+interface ArrayTarget {
+  readonly fact: TypeFact | undefined;
+  /** Whether the array gets a name there, instead of being copied or passed on. */
+  readonly isNamed: boolean;
+  /** Whether the source names the type of the elements. */
+  readonly isAnnotated: boolean;
+}
+
+function namedTarget({ project }: Analysis, owner: ArrayOwner): ArrayTarget {
+  const isAnnotated =
+    isParameterDeclaration(owner) || (isVariableDeclaration(owner) && owner.type !== undefined);
+  return { fact: project.facts.ofNode.get(owner.name), isNamed: true, isAnnotated };
+}
+
+/** The value of a `return`, or of an arrow function without a block. */
+function returnTarget(analysis: Analysis, carrier: Node): ArrayTarget | undefined {
+  const { parent } = carrier;
+  const isValue = isReturnStatement(parent) || (isArrowFunction(parent) && parent.body === carrier);
+  const home = isValue ? enclosingFunction(carrier) : undefined;
+  return home && returnedArray(analysis, home) !== undefined
+    ? {
+        fact: analysis.project.facts.ofFunction.get(home)?.returns,
+        isNamed: false,
+        isAnnotated: home.type !== undefined,
+      }
+    : undefined;
+}
+
+function ownFact(analysis: Analysis, node: ArrayNode): TypeFact | undefined {
+  return analysis.project.facts.ofNode.get(unwrap(carrierOf(analysis, node)));
+}
+
+/** An argument. A parameter for numbers of any size says nothing about those of a new array. */
+function passedTarget(
+  analysis: Analysis,
+  node: ArrayNode,
+  parameter: ParameterDeclaration,
+): ArrayTarget {
+  const target = namedTarget(analysis, parameter);
+  const isAnySize = target.fact?.kind === "sequence" && target.fact.element.kind === "number";
+  return isAnySize && !isListed(node)
+    ? { ...target, fact: ownFact(analysis, node), isAnnotated: false }
+    : target;
+}
+
+function targetOf(analysis: Analysis, node: ArrayNode): ArrayTarget | undefined {
+  const carrier = carrierOf(analysis, node);
+  const { parent } = carrier;
+  const owner = ownerOf(carrier);
+  if (owner !== undefined) {
+    return namedTarget(analysis, owner);
+  }
+  const parameter = parameterOf(analysis, carrier);
+  if (parameter !== undefined) {
+    return passedTarget(analysis, node, parameter);
+  }
+  const replaced = replacedArray(analysis, parent);
+  return replaced === undefined
+    ? returnTarget(analysis, carrier)
+    : { fact: sequenceOf(analysis, replaced), isNamed: false, isAnnotated: true };
+}
+
+/** What the source says about the elements: where the array goes counts more than what it is. */
 export function sequenceOf(analysis: Analysis, node: ArrayNode): SequenceFact | undefined {
-  const fact = analysis.project.facts.ofNode.get(arrayTarget(analysis, node)?.name ?? node);
+  const target = targetOf(analysis, node);
+  const fact = target === undefined ? ownFact(analysis, node) : target.fact;
   return fact?.kind === "sequence" ? fact : undefined;
+}
+
+/** Whether TypeScript only guesses the size of the elements, like `u8` for `bytes.concat(1000)`. */
+export function hasGuessedElements(analysis: Analysis, node: ArrayNode): boolean {
+  return !isListed(node) && targetOf(analysis, node)?.isAnnotated !== true;
 }
 
 /** Whether no expression may change the array: it is declared readonly, or nothing names it. */
 export function isImmutable(analysis: Analysis, node: ArrayNode): boolean {
-  const isNamed = arrayTarget(analysis, node) !== undefined;
-  return !isNamed || sequenceOf(analysis, node)?.isReadonly === true;
+  if (carrierOf(analysis, node) !== outermost(node)) {
+    return false;
+  }
+  const target = targetOf(analysis, node);
+  return target === undefined
+    ? isArrayNode(node)
+    : target.isNamed && sequenceOf(analysis, node)?.isReadonly === true;
+}
+
+/** What messages and reports call an array; its method or function if it has no name. */
+export function arrayName(analysis: Analysis, node: ArrayNode): string {
+  return ownerOf(carrierOf(analysis, node))?.name.getText() ?? describeArray(node);
+}
+
+/** `history.filter()` for `program.state.history.filter((x) => x > 1)` */
+function describeArray(node: Node): string {
+  const target = unwrap(node);
+  if (isAwaitExpression(target)) {
+    return describeArray(target.expression);
+  }
+  if (isIdentifier(target)) {
+    return target.text;
+  }
+  if (isPropertyAccessExpression(target)) {
+    const isMethod = isCallExpression(target.parent);
+    return isMethod ? `${describeArray(target.expression)}.${target.name.text}` : target.name.text;
+  }
+  return isCallExpression(target) ? `${describeArray(target.expression)}()` : "array";
 }
 
 export function isReadonlyName({ project }: Analysis, name: Node | undefined): boolean {

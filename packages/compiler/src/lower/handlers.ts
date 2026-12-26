@@ -1,4 +1,5 @@
 import { isImmutable } from "../analysis/refs.ts";
+import { returnedArray } from "../analysis/results.ts";
 import { BOOL } from "../ctypes.ts";
 import type {
   ArrayInstance,
@@ -11,9 +12,9 @@ import type {
   StateField,
   WatchRegistration,
 } from "../types.ts";
-import { arrayOf } from "./arrays.ts";
+import { arrayOf, handlerSlot } from "./arrays.ts";
 import { connectArrays, headerPointer } from "./elements.ts";
-import { createScope, unitOf } from "./functions.ts";
+import { createScope, declaredName, unitOf } from "./functions.ts";
 import { CHAR_TYPES } from "./radios.ts";
 import { fail, uniqueName } from "./values.ts";
 
@@ -98,15 +99,27 @@ function checkParameters(
   }
 }
 
+/** Like a caller, a registration has the room for a new array that its handler returns. */
+function resultSlot(codegen: Codegen, registration: Registration): ArrayInstance | undefined {
+  const { handler } = registration;
+  const isNew = returnedArray(codegen.analysis, handler)?.kind === "new";
+  return isNew ? handlerSlot(codegen, registration, declaredName(handler) ?? "handler") : undefined;
+}
+
 function lowerHandler(codegen: Codegen, registration: Registration): Handler {
   const name = stemOf(codegen, registration);
   const args = argumentTypes(codegen, registration);
   checkParameters(codegen, registration, args);
-  const unit = unitOf(codegen, registration.handler, { name, args });
+  const out = resultSlot(codegen, registration);
+  const role = { name, args, ...(out && { out: out.element }) };
+  const unit = unitOf(codegen, registration.handler, role);
   if (registration.kind === "watch") {
     connectWatcher(codegen, registration, unit);
   }
-  return { registration, name, unit };
+  if (out !== undefined && unit.out !== undefined) {
+    connectArrays(createScope(codegen), out, unit.out.array);
+  }
+  return { registration, name, unit, ...(out && { out }) };
 }
 
 export function lowerHandlers(codegen: Codegen): readonly Handler[] {

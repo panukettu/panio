@@ -163,8 +163,10 @@ function lowerProperty(scope: FunctionScope, node: PropertyAccessExpression): Ex
 
 /** A member of something that is not a value; only the length of an array is one. */
 function lowerNamedMember(scope: FunctionScope, node: PropertyAccessExpression, ref: Ref): Expr {
-  const length = node.name.text === "length" ? lowerLength(scope, node, ref) : undefined;
-  return length ?? fail(scope, node, `\`${node.getText()}\` cannot be read on the device`);
+  const isLength = node.name.text === "length" && arraySource(ref) !== undefined;
+  return isLength
+    ? lowerLength(scope, node.expression)
+    : fail(scope, node, `\`${node.getText()}\` cannot be read on the device`);
 }
 
 function lowerField(scope: FunctionScope, node: PropertyAccessExpression): Expr {

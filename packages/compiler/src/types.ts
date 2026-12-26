@@ -43,6 +43,7 @@ export type DiagnosticCode =
   | "ARRAY_INDEX"
   | "ARRAY_ITERATION"
   | "ARRAY_RECURSION"
+  | "ARRAY_REPLACED"
   | "ARRAY_UNBOUNDED"
   | "ASYNC_RECURSION"
   | "AWAIT_POSITION"
@@ -408,7 +409,7 @@ export interface RecordRef {
   readonly node: ObjectLiteralExpression;
 }
 
-/** `[a, b]` or `new Array<T>(length).fill(value)`. */
+/** `[a, b]`, `new Array<T>(length).fill(value)`, or a call that results in a new array. */
 export type ArrayNode = ArrayLiteralExpression | CallExpression;
 
 export interface ArrayRef {
@@ -444,6 +445,13 @@ export type Ref =
   | ArrayParamRef
   | FunctionRef;
 
+/** What the `return`s of a function give. */
+export type ReturnedArray =
+  /** The arrays that the function creates, by the value of each `return`. */
+  | { readonly kind: "new"; readonly arrays: ReadonlyMap<Node, ArrayNode> }
+  /** The same array every time, which exists without the call. */
+  | { readonly kind: "existing"; readonly ref: ArrayRef | ArrayParamRef };
+
 export interface DurationValue {
   readonly kind: "duration";
   readonly us: number;
@@ -466,6 +474,8 @@ export interface Analysis {
   readonly reporter: Reporter;
   /** Variables being resolved right now; breaks cycles such as `const a = a`. */
   readonly resolving: Set<Node>;
+  /** What the functions that were looked at so far return, if that is one kind of array. */
+  readonly returned: Map<FunctionNode, ReturnedArray | undefined>;
   /** Arrays whose length can change, and the parameters that stand for them. */
   readonly resized: ReadonlySet<ArraySource>;
 }
@@ -643,7 +653,7 @@ export type EventOrigin = ButtonOrigin | LinkOrigin | WriteOrigin;
 
 export interface RegistrationBase {
   readonly handler: FunctionNode;
-  readonly node: Node;
+  readonly node: CallExpression;
 }
 
 export interface OnRegistration extends RegistrationBase {
@@ -843,6 +853,8 @@ export interface LengthProgram {
 /** Where an array gets more elements than can be proven to fit. */
 export interface LengthProblem {
   readonly step: ResizeStep;
+  /** The arrays whose elements the step adds. */
+  readonly from: readonly (number | undefined)[];
   /** Whether the limit is known but too large. */
   readonly isTooLong: boolean;
 }
@@ -941,7 +953,14 @@ export interface FunctionUnit {
   readonly suspends: boolean;
   readonly params: readonly Field[];
   readonly arrayParams: ReadonlyMap<Node, ArrayParam>;
+  /** Where a function that returns a new array puts it; the caller has the room for it. */
+  readonly out?: OutParam;
   readonly returns: CType;
+}
+
+export interface OutParam {
+  readonly field: Field;
+  readonly array: ArrayParam;
 }
 
 export interface LoweredFunction {
@@ -990,6 +1009,8 @@ export interface FunctionRole {
   readonly name?: string;
   /** Types of the arguments, where they decide those of the parameters. */
   readonly args: readonly (CType | undefined)[];
+  /** Element type of the array that gets the result. */
+  readonly out?: CType;
 }
 
 export interface Local {
@@ -1126,6 +1147,8 @@ export interface Handler {
   /** Stem of the C names that belong to this registration. */
   readonly name: string;
   readonly unit: FunctionUnit;
+  /** Gets the array that the function returns, which nothing looks at. */
+  readonly out?: ArrayInstance;
 }
 
 /** C code contributed by one part of the program. */

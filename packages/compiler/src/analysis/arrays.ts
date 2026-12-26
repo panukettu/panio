@@ -2,13 +2,17 @@ import {
   type Expression,
   type Node,
   SyntaxKind,
+  isArrayLiteralExpression,
+  isBinaryExpression,
   isElementAccessExpression,
+  isExpressionStatement,
   isObjectLiteralExpression,
   isParameterDeclaration,
   isPropertyAccessExpression,
+  isSpreadElement,
 } from "typescript/ast";
 
-import { arrayElements, unwrap, writtenTarget } from "../ast.ts";
+import { arrayElements, isListed, outermost, unwrap, writtenTarget } from "../ast.ts";
 import { canSuspend } from "../lower/promises.ts";
 import type {
   Analysis,
@@ -19,9 +23,10 @@ import type {
   FunctionNode,
   Ref,
 } from "../types.ts";
-import { type ArrayCall, arrayCallAt, ownerFunction } from "./callbacks.ts";
+import { type ArrayCall, IN_PLACE_METHODS, arrayCallAt, ownerFunction } from "./callbacks.ts";
 import { evaluate } from "./constants.ts";
-import { arrayOwner, entryOf, isImmutable, resolveRef } from "./refs.ts";
+import { arrayOwner, entryOf, isImmutable, replacedArray, resolveRef } from "./refs.ts";
+import { isElided } from "./results.ts";
 
 const REPEATED_SCOPES = new Set([
   SyntaxKind.ArrowFunction,
@@ -53,7 +58,18 @@ function isConstantValue(analysis: Analysis, node: Node): boolean {
 }
 
 export function isConstantArray(analysis: Analysis, node: ArrayNode): boolean {
-  return arrayElements(node).every((element) => isConstantValue(analysis, element));
+  return (
+    isListed(node) && arrayElements(node).every((element) => isConstantValue(analysis, element))
+  );
+}
+
+/** Whether a literal only lists more elements for the array around it: `[1, ...[2, 3]]`. */
+export function isInlined({ project }: Analysis, node: Node): boolean {
+  if (!isArrayLiteralExpression(node) || !isListed(node)) {
+    return false;
+  }
+  const { parent } = outermost(node);
+  return isSpreadElement(parent) || arrayCallAt(project, parent)?.method === "concat";
 }
 
 /** Whether `node` is evaluated exactly once: at module level, outside blocks and loops. */
@@ -78,29 +94,34 @@ export function arrayHome({ project }: Analysis, node: ArrayNode): FunctionNode 
 
 /** Arrays that nothing can change need no SRAM; a local array lives as long as its function runs. */
 export function arrayStorage(analysis: Analysis, node: ArrayNode): ArrayStorage {
-  if (isImmutable(analysis, node) && isConstantArray(analysis, node)) {
+  if (isImmutable(analysis, node) && isConstantArray(analysis, node) && !isElided(analysis, node)) {
     return "flash";
   }
   const home = arrayHome(analysis, node);
   return home !== undefined && canSuspend(analysis, home) ? "frame" : "static";
 }
 
+/** Whether an array has room of its own, instead of being a part or the result of something else. */
+export function hasOwnSlot(analysis: Analysis, node: ArrayNode): boolean {
+  return !isInlined(analysis, node) && !isElided(analysis, node);
+}
+
 /** Whether all runs of a function share the storage of this array. */
 export function isSharedSlot(analysis: Analysis, node: ArrayNode): boolean {
   const isLocal = arrayHome(analysis, node) !== undefined || isDefaultValue(node);
-  return isLocal && arrayStorage(analysis, node) === "static";
+  return isLocal && hasOwnSlot(analysis, node) && arrayStorage(analysis, node) === "static";
 }
 
-/** An expression that changes how many elements an array has. */
-export interface Resize {
+/** An expression that changes an array: some elements, its length, or all of it. */
+export interface ArrayChange {
   readonly receiver: Expression;
-  /** Whether the elements before it stay, unlike for `length = 0`. */
-  readonly keeps: boolean;
-  /** Negative for elements that it removes. */
-  readonly added: number;
+  /** Whether the array can have another length afterwards. */
+  readonly resizes: boolean;
 }
 
-const REMOVERS = new Set(["pop", "shift"]);
+/** Methods that only change the length if they get something to add. */
+const ADDING_METHODS = new Set(["push", "unshift"]);
+const RESIZING_METHODS = new Set(["pop", "shift", "splice"]);
 
 /** The array whose length an assignment changes. */
 export function assignedLength(analysis: Analysis, node: Node): Expression | undefined {
@@ -113,40 +134,47 @@ export function assignedLength(analysis: Analysis, node: Node): Expression | und
   return isLength ? target.expression : undefined;
 }
 
-function addedBy({ call, method }: ArrayCall): number {
-  if (REMOVERS.has(method)) {
-    return -1;
-  }
-  return method === "push" ? call.arguments.length : 0;
+function changeByMethod({ call, method, receiver }: ArrayCall): ArrayChange | undefined {
+  const adds = ADDING_METHODS.has(method) && call.arguments.length > 0;
+  const resizes = adds || RESIZING_METHODS.has(method);
+  return resizes || IN_PLACE_METHODS.has(method) ? { receiver, resizes } : undefined;
 }
 
-export function resizeAt(analysis: Analysis, node: Node): Resize | undefined {
-  const cleared = assignedLength(analysis, node);
-  if (cleared !== undefined) {
-    return { receiver: cleared, keeps: false, added: 0 };
+export function changeAt(analysis: Analysis, node: Node): ArrayChange | undefined {
+  const target = writtenTarget(node);
+  if (target !== undefined && isElementAccessExpression(target)) {
+    return { receiver: target.expression, resizes: false };
+  }
+  const receiver =
+    assignedLength(analysis, node) ??
+    (isBinaryExpression(node) && replacedArray(analysis, node) ? node.left : undefined);
+  if (receiver !== undefined) {
+    return { receiver, resizes: true };
   }
   const method = arrayCallAt(analysis.project, node);
-  const added = method === undefined ? 0 : addedBy(method);
-  return method === undefined || added === 0
-    ? undefined
-    : { receiver: method.receiver, keeps: true, added };
+  return method && changeByMethod(method);
 }
 
-/** Records the array that an expression names or changes. */
+/** Whether nothing gets the elements that `splice` removes, so that they need no room. */
+function isDiscarded({ project }: Analysis, node: Node): boolean {
+  const isSplice = arrayCallAt(project, node)?.method === "splice";
+  return isSplice && isExpressionStatement(outermost(node).parent);
+}
+
+/** Records the array that an expression changes, and the one that it stands for. */
 export function recordArray(
   analysis: Analysis,
   uses: Map<ArraySource, ArrayUse>,
   node: Node,
 ): void {
-  const target = writtenTarget(node);
-  const written =
-    target && isElementAccessExpression(target)
-      ? target.expression
-      : resizeAt(analysis, node)?.receiver;
-  const source = arraySource(resolveRef(analysis, written ?? node));
+  const written = changeAt(analysis, node)?.receiver;
+  const changed = written && arraySource(resolveRef(analysis, written));
+  const source = isDiscarded(analysis, node) ? undefined : arraySource(resolveRef(analysis, node));
   if (source !== undefined) {
-    const isWritten = written !== undefined || uses.get(source)?.isWritten === true;
-    uses.set(source, { node, isWritten });
+    uses.set(source, { node, isWritten: uses.get(source)?.isWritten === true });
+  }
+  if (changed !== undefined) {
+    uses.set(changed, { node, isWritten: true });
   }
 }
 

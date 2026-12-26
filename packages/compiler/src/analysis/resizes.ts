@@ -2,15 +2,24 @@ import {
   type CallExpression,
   type Node,
   type ParameterDeclaration,
+  isBinaryExpression,
   isCallExpression,
 } from "typescript/ast";
 
-import { descendants } from "../ast.ts";
-import type { Analysis, ArraySource, Ref } from "../types.ts";
-import { type Resize, arraySource, resizeAt } from "./arrays.ts";
+import { descendants, isListed } from "../ast.ts";
+import type { Analysis, ArrayNode, ArraySource, Ref } from "../types.ts";
+import { type ArrayChange, arraySource, changeAt } from "./arrays.ts";
 import { evaluate } from "./constants.ts";
 import { registrationMethod } from "./program.ts";
-import { isImmutable, isReadonlyName, memberOf, namesReadonly, resolveRef } from "./refs.ts";
+import {
+  isImmutable,
+  isReadonlyName,
+  memberOf,
+  namesReadonly,
+  replacedArray,
+  resolveRef,
+} from "./refs.ts";
+import { isElided } from "./results.ts";
 import { arraysFor, bindArrays, callsAt } from "./usage.ts";
 
 /** The array that each parameter gets in one call. */
@@ -24,7 +33,12 @@ function isFixed(analysis: Analysis, ref: Ref | undefined): boolean {
 }
 
 /** Reports a change of an array that is `readonly` or that nothing names. */
-function checkMutable(analysis: Analysis, { receiver }: Resize): void {
+function checkMutable(analysis: Analysis, { receiver }: ArrayChange): void {
+  const isReplaced =
+    isBinaryExpression(receiver.parent) && replacedArray(analysis, receiver.parent);
+  if (isReplaced) {
+    return;
+  }
   if (isFixed(analysis, resolveRef(analysis, receiver)) || namesReadonly(analysis, receiver)) {
     const message = "this array is `readonly` or has no name, so its length cannot change";
     analysis.reporter.error(receiver, "UNSUPPORTED", message);
@@ -56,12 +70,12 @@ function watchedArray(
   return new Map(parameter && source ? [[parameter, source]] : []);
 }
 
-function projectNodes({ project }: Analysis): readonly Node[] {
+export function projectNodes({ project }: Analysis): readonly Node[] {
   return [...project.modules.values()].flatMap(({ file }) => descendants(file));
 }
 
 /** The arrays that every call passes, also that of a watcher. */
-function passedArrays(analysis: Analysis, nodes: readonly Node[]) {
+export function passedArrays(analysis: Analysis, nodes: readonly Node[]) {
   return nodes
     .filter(isCallExpression)
     .flatMap((node) => [
@@ -92,22 +106,34 @@ export function canBeSame(analysis: Analysis, a: ArraySource, b: ArraySource): b
   return a === b || canMeet(passedArrays(analysis, projectNodes(analysis)), a, b);
 }
 
-/** Finds the arrays whose length can change, also through the parameters that stand for them. */
+/** The array that `node` creates, if only the device knows how many elements it starts with. */
+function openArray(analysis: Analysis, node: Node): readonly ArrayNode[] {
+  const ref = resolveRef(analysis, node);
+  const isCreated = ref?.kind === "array" && ref.node === node;
+  return isCreated && (!isListed(ref.node) || isElided(analysis, ref.node)) ? [ref.node] : [];
+}
+
+/**
+ * Finds the arrays whose length can change or is not known from the source, also through the
+ * parameters that stand for them.
+ */
 export function resizedArrays(analysis: Analysis): ReadonlySet<ArraySource> {
   const nodes = projectNodes(analysis);
-  const resizes = nodes
-    .map((node) => resizeAt(analysis, node))
-    .filter((found) => found !== undefined);
-  for (const resize of resizes) {
-    checkMutable(analysis, resize);
+  const changes = nodes
+    .map((node) => changeAt(analysis, node))
+    .filter((change) => change !== undefined)
+    .filter(({ resizes }) => resizes);
+  for (const change of changes) {
+    checkMutable(analysis, change);
   }
   const bindings = bindArrays(passedArrays(analysis, nodes).flatMap((arrays) => [...arrays]));
-  const resized = new Set<ArraySource>(
-    resizes.flatMap(({ receiver }) => {
+  const resized = new Set<ArraySource>([
+    ...nodes.flatMap((node) => openArray(analysis, node)),
+    ...changes.flatMap(({ receiver }) => {
       const source = arraySource(resolveRef(analysis, receiver));
       return source === undefined ? [] : arraysFor(bindings, source);
     }),
-  );
+  ]);
   const parameters = [...bindings].filter(([, arrays]) => !arrays.isDisjointFrom(resized));
   return new Set([...resized, ...parameters.map(([parameter]) => parameter)]);
 }

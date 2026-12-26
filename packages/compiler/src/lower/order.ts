@@ -2,6 +2,7 @@ import {
   type Identifier,
   type Node,
   SyntaxKind,
+  isArrayLiteralExpression,
   isAwaitExpression,
   isBinaryExpression,
   isCallExpression,
@@ -10,14 +11,22 @@ import {
   isIdentifier,
   isParameterDeclaration,
   isPropertyAccessExpression,
+  isSpreadElement,
   isTemplateExpression,
 } from "typescript/ast";
 
-import { arrayHome, arraySource, resizeAt } from "../analysis/arrays.ts";
+import { arrayHome, arraySource, changeAt } from "../analysis/arrays.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback } from "../analysis/callbacks.ts";
 import { evaluate } from "../analysis/constants.ts";
 import { isImmutable, resolveRef } from "../analysis/refs.ts";
-import { isMemberName, outermost, ownDescendants, unwrap, writtenTarget } from "../ast.ts";
+import {
+  contains,
+  isMemberName,
+  outermost,
+  ownDescendants,
+  unwrap,
+  writtenTarget,
+} from "../ast.ts";
 import { resolveBinding } from "../scope.ts";
 import type { Analysis, ArraySource, Codegen, FunctionScope, Ref } from "../types.ts";
 
@@ -30,10 +39,6 @@ interface Effects {
   /** Variables and arrays of the function around it that its callbacks change. */
   readonly written: ReadonlySet<Node | undefined>;
   readonly named: ReadonlySet<Node | undefined>;
-}
-
-function contains(outer: Node, inner: Node): boolean {
-  return outer.pos <= inner.pos && inner.end <= outer.end;
 }
 
 function isImpureMethod(owner: Ref, isInCallback: boolean): boolean {
@@ -82,14 +87,19 @@ function isPrivate({ analysis, ownership }: Codegen, source: ArraySource): boole
 }
 
 /** Passing an array on does not look at it, and a length can be one that never changes. */
-function isArrayRead({ resized }: Analysis, node: Node, source: ArraySource): boolean {
+function isArrayRead({ project, resized }: Analysis, node: Node, source: ArraySource): boolean {
   const { parent } = outermost(node);
   const isLength = isPropertyAccessExpression(parent) && parent.name.text === "length";
-  return isLength ? resized.has(source) : !isCallExpression(parent);
+  const isPassed = isCallExpression(parent) && arrayCallAt(project, parent) === undefined;
+  return isLength ? resized.has(source) : !isPassed;
 }
 
 function isSharedArray(codegen: Codegen, source: ArraySource): boolean {
-  const isFixed = !isParameterDeclaration(source) && isImmutable(codegen.analysis, source);
+  const { analysis } = codegen;
+  const isFixed =
+    !isParameterDeclaration(source) &&
+    isImmutable(analysis, source) &&
+    !analysis.resized.has(source);
   return !isFixed && !isPrivate(codegen, source);
 }
 
@@ -108,19 +118,22 @@ function namedBy(analysis: Analysis, node: Identifier): Node | undefined {
   return arraySource(resolveRef(analysis, node)) ?? declaration;
 }
 
-/** The variable or array of this function that an assignment changes; `undefined` if it is shared. */
-function changedLocal(codegen: Codegen, target: Node): Node | undefined {
+/**
+ * The variable or array that `target` changes if only this function knows it, or if `operand` creates
+ * it; `undefined` if it is shared.
+ */
+function changedLocal(codegen: Codegen, operand: Node, target: Node): Node | undefined {
   const { analysis } = codegen;
   const node = isElementAccessExpression(target) ? unwrap(target.expression) : target;
   const array = arraySource(resolveRef(analysis, node));
   if (array !== undefined) {
-    return isPrivate(codegen, array) ? array : undefined;
+    return isPrivate(codegen, array) || contains(operand, array) ? array : undefined;
   }
   if (isIdentifier(node)) {
     return namedBy(analysis, node);
   }
   const isField = isPropertyAccessExpression(node) && resolveRef(analysis, node) === undefined;
-  return isField ? changedLocal(codegen, unwrap(node.expression)) : undefined;
+  return isField ? changedLocal(codegen, operand, unwrap(node.expression)) : undefined;
 }
 
 function effectsOf(codegen: Codegen, operand: Node): Effects {
@@ -130,9 +143,9 @@ function effectsOf(codegen: Codegen, operand: Node): Effects {
   );
   const own = new Set([operand, ...ownDescendants(operand)]);
   const targets = nodes
-    .map((node) => writtenTarget(node) ?? resizeAt(analysis, node)?.receiver)
+    .map((node) => writtenTarget(node) ?? changeAt(analysis, node)?.receiver)
     .filter((target) => target !== undefined);
-  const changed = targets.map((target) => changedLocal(codegen, target));
+  const changed = targets.map((target) => changedLocal(codegen, operand, target));
   return {
     isImpure:
       changed.includes(undefined) ||
@@ -164,6 +177,30 @@ export function checkOperandOrder(
   if (isAmbiguous) {
     const message =
       "the order of these calls is not defined in C; store each result in a `const` first";
+    codegen.analysis.reporter.error(node, "EVALUATION_ORDER", message);
+  }
+}
+
+/** Whether `operand` spreads an array that an operand behind it can change. */
+function isReadLate(codegen: Codegen, operand: Node, later: readonly Node[]): boolean {
+  const spread = isSpreadElement(operand) ? operand.expression : undefined;
+  const source = spread && arraySource(resolveRef(codegen.analysis, spread));
+  if (source === undefined || contains(operand, source)) {
+    return false;
+  }
+  const read = effectsOf(codegen, operand);
+  return later.some((other) => dependsOn(read, effectsOf(codegen, other)));
+}
+
+/** C copies the elements of a spread array after it has evaluated all operands. */
+export function checkLateReads(
+  { codegen }: FunctionScope,
+  node: Node,
+  operands: readonly Node[],
+): void {
+  if (operands.some((operand, index) => isReadLate(codegen, operand, operands.slice(index + 1)))) {
+    const message =
+      "a later argument can change the array that is spread here; store its result in a `const` first";
     codegen.analysis.reporter.error(node, "EVALUATION_ORDER", message);
   }
 }
@@ -210,6 +247,7 @@ const AWAIT_PARENTS: Partial<Record<SyntaxKind, AwaitParentRule>> = {
   [SyntaxKind.NonNullExpression]: isAllowed,
   [SyntaxKind.PropertyAccessExpression]: isAllowed,
   [SyntaxKind.PrefixUnaryExpression]: isAllowed,
+  [SyntaxKind.SpreadElement]: isAllowed,
   [SyntaxKind.TemplateSpan]: isAllowed,
   [SyntaxKind.TemplateExpression]: isFirstSpan,
   [SyntaxKind.BinaryExpression]: isAwaitableOperand,
@@ -218,7 +256,11 @@ const AWAIT_PARENTS: Partial<Record<SyntaxKind, AwaitParentRule>> = {
   [SyntaxKind.CallExpression]: (analysis, parent, child) =>
     isCallExpression(parent) &&
     !isAwaitExpression(parent.parent) &&
-    isConstantUpTo(analysis, [...parent.arguments], child),
+    (child === parent.expression || isConstantUpTo(analysis, [...parent.arguments], child)),
+  [SyntaxKind.ElementAccessExpression]: (_, parent, child) =>
+    isElementAccessExpression(parent) && child === parent.expression,
+  [SyntaxKind.ArrayLiteralExpression]: (analysis, parent, child) =>
+    isArrayLiteralExpression(parent) && isConstantUpTo(analysis, [...parent.elements], child),
 };
 
 /** Statements that evaluate their expression first. */
@@ -229,6 +271,7 @@ const AWAIT_STATEMENTS = new Set([
   SyntaxKind.IfStatement,
   SyntaxKind.WhileStatement,
   SyntaxKind.DoStatement,
+  SyntaxKind.ForOfStatement,
   SyntaxKind.SwitchStatement,
   SyntaxKind.ArrowFunction,
 ]);

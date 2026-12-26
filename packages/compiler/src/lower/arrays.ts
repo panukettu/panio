@@ -5,7 +5,6 @@ import {
   isObjectLiteralExpression,
   isOmittedExpression,
   isPropertyAssignment,
-  isSpreadElement,
 } from "typescript/ast";
 
 import {
@@ -16,25 +15,58 @@ import {
   runsOnce,
 } from "../analysis/arrays.ts";
 import { MAX_ELEMENTS, arrayLength, evaluate } from "../analysis/constants.ts";
-import { arrayOwner, entryOf, propertyKey, resolveRef, sequenceOf } from "../analysis/refs.ts";
-import { arrayElements, isConst, unwrap } from "../ast.ts";
-import { cIdentifier, declare, headerOf, isScalar, pointerTo, spell } from "../ctypes.ts";
+import {
+  arrayName,
+  arrayOwner,
+  entryOf,
+  hasGuessedElements,
+  propertyKey,
+  replacedArray,
+  resolveRef,
+  sequenceOf,
+} from "../analysis/refs.ts";
+import { isElided } from "../analysis/results.ts";
+import { arrayElements, isArrayNode, isConst, isListed, outermost, unwrap } from "../ast.ts";
+import {
+  cIdentifier,
+  declare,
+  headerOf,
+  isNumeric,
+  isScalar,
+  pointerTo,
+  spell,
+  valueType,
+} from "../ctypes.ts";
 import type {
   ArrayInstance,
   ArrayNode,
   ArrayStorage,
+  ArrayView,
   CType,
   Codegen,
   DiagnosticCode,
   FunctionScope,
+  Registration,
+  SequenceFact,
   StateArray,
 } from "../types.ts";
+import { lengthOf, placeAt } from "./elements.ts";
 import { lowerAs } from "./expressions.ts";
+import { appendItem, reserve, visitItem } from "./items.ts";
 import { findUnit, saveUnit } from "./per-unit.ts";
 import { inferredType } from "./sizes.ts";
 import { coerce, constantExpr, fail, localName, uniqueName } from "./values.ts";
 
 type ArrayDraft = Pick<ArrayInstance, "element" | "length" | "capacity" | "isGrowable" | "storage">;
+
+/** What tells the type of the elements of an array. */
+interface ElementSource {
+  readonly node: ArrayNode;
+  readonly key: string;
+  readonly fact: SequenceFact | undefined;
+  /** Whether TypeScript only guesses their size. */
+  readonly isGuessed: boolean;
+}
 
 /* ---- Places ---- */
 
@@ -66,12 +98,30 @@ function instanceKey(scope: FunctionScope, node: ArrayNode): string {
 }
 
 /** Plain numbers take the size of all values that the array ever gets. */
+function sizedElement(
+  codegen: Codegen,
+  { node, key, fact, isGuessed }: ElementSource,
+): CType | undefined {
+  const element = fact?.element;
+  if (element?.kind === "number") {
+    return inferredType(codegen, node, key);
+  }
+  const isInferred = isGuessed && element?.kind === "scalar" && isNumeric(element);
+  return isInferred ? inferredType(codegen, node, key, element) : element;
+}
+
 export function elementType(scope: FunctionScope, node: ArrayNode): CType | undefined {
-  const { codegen } = scope;
-  const element = sequenceOf(codegen.analysis, node)?.element;
-  return element?.kind === "number"
-    ? inferredType(codegen, node, instanceKey(scope, node))
-    : element;
+  const { codegen, unit } = scope;
+  const { analysis } = codegen;
+  if (isElided(analysis, node)) {
+    return unit?.out?.array.element;
+  }
+  return sizedElement(codegen, {
+    node,
+    key: instanceKey(scope, node),
+    fact: sequenceOf(analysis, node),
+    isGuessed: hasGuessedElements(analysis, node),
+  });
 }
 
 /* ---- Values that exist before the program starts ---- */
@@ -132,17 +182,19 @@ interface Problem {
   readonly message: string;
 }
 
-/** What leaves elements out, or an unknown number of them in. */
+/** What leaves elements out. */
 function gapIn(node: ArrayNode): Problem | undefined {
+  if (!isArrayNode(node)) {
+    return undefined;
+  }
   const elements = arrayElements(node);
   if (!isArrayLiteralExpression(node)) {
     const [, start] = elements;
     const message = "`fill` has to set every element here; leave out its start and end";
     return start && { node: start, code: "UNSUPPORTED", message };
   }
-  const gap = elements.find((element) => isSpreadElement(element) || isOmittedExpression(element));
-  const message = "list every element; spread in arrays is not supported yet";
-  return gap && { node: gap, code: "UNSUPPORTED", message };
+  const gap = elements.find(isOmittedExpression);
+  return gap && { node: gap, code: "UNSUPPORTED", message: "list every element" };
 }
 
 /** Why the elements an array starts with cannot be compiled. */
@@ -155,7 +207,7 @@ function problemWith(scope: FunctionScope, node: ArrayNode): Problem | undefined
     const message = `an array can have at most ${MAX_ELEMENTS} elements`;
     return { node, code: "LIMIT_EXCEEDED", message };
   }
-  if (arrayLength(scope.codegen.analysis, node) === undefined) {
+  if (isListed(node) && arrayLength(scope.codegen.analysis, node) === undefined) {
     const message = `the length must be a constant integer in 0..${MAX_ELEMENTS}`;
     return { node, code: "NOT_CONSTANT", message };
   }
@@ -184,8 +236,17 @@ function hasNoCreator({ codegen }: FunctionScope, node: ArrayNode): boolean {
   );
 }
 
-function nameOf(node: ArrayNode): string {
-  return arrayOwner(node)?.name.getText() ?? "array";
+/** An array that replaces the one of a state field is built next to it. */
+function nameOf({ codegen: { analysis } }: FunctionScope, node: ArrayNode): string {
+  const replaced = replacedArray(analysis, outermost(node).parent);
+  return replaced !== undefined && isArrayNode(node)
+    ? `new ${arrayName(analysis, replaced)}`
+    : arrayName(analysis, node);
+}
+
+/** `history_filter` for an array that reports call `history.filter()`. */
+function stemOf(name: string): string {
+  return name.replaceAll(/[ ().]+/gu, "_").replace(/_$/u, "");
 }
 
 function frameField(scope: FunctionScope, name: string, type: CType): string {
@@ -201,9 +262,10 @@ function arrayPlace(scope: FunctionScope, node: ArrayNode, draft: ArrayDraft): s
       ? uniqueName(scope.codegen, "arr_state", field.name)
       : `g_state.${field.cName}`;
   }
+  const stem = stemOf(nameOf(scope, node));
   return draft.storage === "frame"
-    ? frameField(scope, nameOf(node), arrayType(draft))
-    : uniqueName(scope.codegen, "arr", nameOf(node));
+    ? frameField(scope, stem, arrayType(draft))
+    : uniqueName(scope.codegen, "arr", stem);
 }
 
 /** Only arrays that grow or are passed to functions need a header. */
@@ -219,9 +281,10 @@ function headerPlace(
   if (!isGrowable && !scope.codegen.ownership.passedArrays.has(node)) {
     return undefined;
   }
+  const stem = stemOf(nameOf(scope, node));
   return storage === "frame"
-    ? frameField(scope, `${nameOf(node)}_header`, headerOf(element))
-    : uniqueName(scope.codegen, storage === "state" ? "hdr_state" : "hdr", nameOf(node));
+    ? frameField(scope, `${stem}_header`, headerOf(element))
+    : uniqueName(scope.codegen, storage === "state" ? "hdr_state" : "hdr", stem);
 }
 
 function createArray(scope: FunctionScope, node: ArrayNode, element: CType): ArrayInstance {
@@ -235,7 +298,7 @@ function createArray(scope: FunctionScope, node: ArrayNode, element: CType): Arr
   const watchBit = codegen.watched.get(stateArray(codegen, node)?.name ?? "");
   return {
     ...draft,
-    name: nameOf(node),
+    name: nameOf(scope, node),
     code: arrayPlace(scope, node, draft),
     ...(header !== undefined && { header }),
     ...(watchBit !== undefined && { watchBit }),
@@ -243,11 +306,18 @@ function createArray(scope: FunctionScope, node: ArrayNode, element: CType): Arr
   };
 }
 
-function defineArray(scope: FunctionScope, node: ArrayNode): ArrayInstance | undefined {
+/** Whether the elements cannot be compiled, which is reported. */
+function isBroken(scope: FunctionScope, node: ArrayNode): boolean {
   const problem = problemWith(scope, node);
   if (problem !== undefined) {
     const { reporter } = scope.codegen.analysis;
     reporter.error(problem.node, problem.code, problem.message);
+  }
+  return problem !== undefined;
+}
+
+function defineArray(scope: FunctionScope, node: ArrayNode): ArrayInstance | undefined {
+  if (isBroken(scope, node)) {
     return undefined;
   }
   const element = elementType(scope, node);
@@ -259,69 +329,163 @@ function defineArray(scope: FunctionScope, node: ArrayNode): ArrayInstance | und
   return saveUnit(arrays, node, instanceKey(scope, node), createArray(scope, node, element));
 }
 
+/** Whether the array is local to another function, which is reported. */
+function isForeign(scope: FunctionScope, node: ArrayNode, user: Node): boolean {
+  const { analysis } = scope.codegen;
+  const home = arrayHome(analysis, node);
+  const isLocal = home !== undefined && arrayStorage(analysis, node) !== "flash";
+  if (isLocal && home !== scope.unit?.node) {
+    fail(scope, user, "this array belongs to another function");
+    return true;
+  }
+  return false;
+}
+
 /** The storage of an array, created on first use; `undefined` after reporting why there is none. */
 export function arrayOf(
   scope: FunctionScope,
   node: ArrayNode,
   user: Node = node,
 ): ArrayInstance | undefined {
-  const { arrays, analysis } = scope.codegen;
-  const home = arrayHome(analysis, node);
-  const isLocal = home !== undefined && arrayStorage(analysis, node) !== "flash";
-  if (isLocal && home !== scope.unit?.node) {
-    fail(scope, user, "this array belongs to another function");
+  if (isForeign(scope, node, user)) {
     return undefined;
   }
-  return findUnit(arrays, node, instanceKey(scope, node)) ?? defineArray(scope, node);
+  const known = findUnit(scope.codegen.arrays, node, instanceKey(scope, node));
+  return known ?? defineArray(scope, node);
+}
+
+/** The room for the array that a handler returns, which nothing looks at. */
+export function handlerSlot(
+  codegen: Codegen,
+  { node, handler }: Registration,
+  name: string,
+): ArrayInstance | undefined {
+  const { analysis, arrays, capacities } = codegen;
+  const returns = analysis.project.facts.ofFunction.get(handler)?.returns;
+  const fact = returns?.kind === "sequence" ? returns : undefined;
+  const isGuessed = handler.type === undefined;
+  const element = sizedElement(codegen, { node, key: "", fact, isGuessed });
+  return (
+    element &&
+    saveUnit(arrays, node, "", {
+      name: `${name}()`,
+      code: uniqueName(codegen, "arr", name),
+      header: uniqueName(codegen, "hdr", name),
+      element,
+      length: 0,
+      capacity: capacities.get(node) ?? 0,
+      isGrowable: true,
+      storage: "static",
+    })
+  );
 }
 
 /* ---- Creation at run time ---- */
 
-function fillArray(
+/** The room for an array that `node` creates: its own, or what the caller has for the result. */
+export function slotOf(
   scope: FunctionScope,
-  { code, element, length }: ArrayInstance,
-  value: string,
+  node: ArrayNode,
+  user: Node = node,
+): ArrayView | undefined {
+  if (!isElided(scope.codegen.analysis, node)) {
+    return arrayOf(scope, node, user);
+  }
+  return isForeign(scope, node, user) || isBroken(scope, node) ? undefined : scope.unit?.out?.array;
+}
+
+function listElements(scope: FunctionScope, node: ArrayNode, array: ArrayView): void {
+  for (const [index, element] of arrayElements(node).entries()) {
+    const value = lowerAs(scope, element, array.element);
+    scope.lines.push(`${placeAt(array, String(index))} = ${value};`);
+  }
+}
+
+/** Elements of other arrays are copied one array after the other, as in JavaScript. */
+function joinElements(scope: FunctionScope, node: ArrayNode, array: ArrayView): void {
+  for (const element of arrayElements(node)) {
+    visitItem(scope, element, array, (item) => appendItem(scope, node, array, item));
+  }
+}
+
+function repeatElement(scope: FunctionScope, node: ArrayNode, array: ArrayView): void {
+  const { analysis } = scope.codegen;
+  const [element = node] = arrayElements(node);
+  const length = arrayLength(analysis, node) ?? 0;
+  const value = evaluate(analysis, element);
+  if (value === 0 || value === false) {
+    const place = placeAt(array, "0");
+    scope.lines.push(`memset(&${place}, 0, ${length} * sizeof ${place});`);
+  } else {
+    fillElements(scope, array, {
+      value: lowerAs(scope, element, array.element),
+      start: "0",
+      end: String(length),
+    });
+  }
+}
+
+/** What `fill` writes, and where. */
+export interface Filling {
+  readonly value: string;
+  readonly start: string;
+  readonly end: string;
+}
+
+export function fillElements(
+  scope: FunctionScope,
+  array: ArrayView,
+  { value, start, end }: Filling,
 ): void {
   const filler = localName(scope, "filler");
   const index = localName(scope, "index");
   scope.lines.push(
     "{",
-    `${declare(element, filler)} = ${value};`,
-    `for (uint16_t ${index} = 0; ${index} < ${length}; ${index}++) ${code}[${index}] = ${filler};`,
+    `${declare(valueType(array.element), filler)} = ${value};`,
+    `for (uint16_t ${index} = ${start}; ${index} < ${end}; ${index}++) {`,
+    `${placeAt(array, index)} = ${filler};`,
+    "}",
     "}",
   );
 }
 
-function listElements(scope: FunctionScope, node: ArrayNode, array: ArrayInstance): void {
-  for (const [index, element] of arrayElements(node).entries()) {
-    scope.lines.push(`${array.code}[${index}] = ${lowerAs(scope, element, array.element)};`);
+/** The room of a caller has to count the elements before they are stored. */
+function createListed(scope: FunctionScope, node: ArrayNode, array: ArrayView): void {
+  const length = arrayLength(scope.codegen.analysis, node) ?? 0;
+  const create = isArrayLiteralExpression(node) ? listElements : repeatElement;
+  if (array.storage !== "param") {
+    create(scope, node, array);
+    restart(scope, array);
+    return;
   }
-}
-
-function repeatElement(scope: FunctionScope, node: ArrayNode, array: ArrayInstance): void {
-  const [element = node] = arrayElements(node);
-  const value = evaluate(scope.codegen.analysis, element);
-  if (value === 0 || value === false) {
-    scope.lines.push(`memset(${array.code}, 0, sizeof ${array.code});`);
-  } else {
-    fillArray(scope, array, lowerAs(scope, element, array.element));
+  restart(scope, array);
+  if (length > 0) {
+    reserve(scope, node, array, String(length));
+    create(scope, node, array);
   }
 }
 
 /** Emits the code that gives an array its first elements, unless they are there from the start. */
-export function createElements(scope: FunctionScope, node: ArrayNode): ArrayInstance | undefined {
-  const array = arrayOf(scope, node);
-  if (array === undefined || array.initializer !== undefined) {
+export function createElements(scope: FunctionScope, node: ArrayNode): ArrayView | undefined {
+  const array = slotOf(scope, node);
+  if (array === undefined || (array.storage !== "param" && array.initializer !== undefined)) {
     return array;
   }
-  const create = isArrayLiteralExpression(node) ? listElements : repeatElement;
-  create(scope, node, array);
-  resetHeader(scope, array);
+  if (isListed(node)) {
+    createListed(scope, node, array);
+  } else {
+    restart(scope, array);
+    joinElements(scope, node, array);
+  }
   return array;
 }
 
-/** Frames are used again without being cleared, and an array starts over at its declaration. */
-function resetHeader({ lines }: FunctionScope, array: ArrayInstance): void {
+/** Frames are used again without being cleared, and an array starts over where it is created. */
+export function restart({ lines }: FunctionScope, array: ArrayView): void {
+  if (array.storage === "param") {
+    lines.push(`${lengthOf(array)} = 0;`);
+    return;
+  }
   const { storage, header, element, length, isGrowable } = array;
   if (header !== undefined && storage === "frame") {
     lines.push(`${header} = (${headerOf(element).name})${headerInitializer(array)};`);
