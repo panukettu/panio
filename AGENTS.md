@@ -12,21 +12,22 @@
 
 Strict unidirectional dependency graph enforced by `oxlint.config.mts`. Never weaken `no-restricted-imports` or bypass package entries with relative paths or `@0xp/panio/<pkg>/src/...` deep imports.
 
-| Package                   | Owns                                                                          | Allowed Package Deps                              | Forbidden                                                     |
-| ------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------- |
-| `packages/hal`            | Pure HAL contracts, sized primitives, fixed containers                        | _(none)_                                          | `node:*`, `bun:*`, all other packages                         |
-| `packages/boards`         | Declarative board pinouts, capabilities, memory/SDK metadata                  | `hal`                                             | `node:*`, `bun:*`, compiler/builder/flasher/core/cli/std      |
-| `packages/std`            | Portable embedded TS stdlib (GFX, displays, sensors, inputs, LEDs)            | `hal`                                             | `node:*`, `bun:*`, boards/compiler/builder/flasher/core/cli   |
-| `packages/compiler`       | Static Panio TS validator, async→C11 lowering, RAM analyzer, `board.d.ts` gen | `hal`, `boards`                                   | `node:child_process`, `bun:ffi`, builder/flasher/core/cli/std |
-| `packages/builder`        | Toolchain/SDK cache, HAL `.a` build, GCC compile & link                       | `boards`                                          | `bun:ffi`, compiler/flasher/core/cli/std/hal                  |
-| `packages/flasher`        | TS wrapper over Rust `native/flasher` (detect, flash, serial)                 | `boards`                                          | compiler/builder/core/cli/std/hal                             |
-| `packages/core`           | Headless orchestrator, config loader, typed event stream                      | `hal`, `boards`, `compiler`, `builder`, `flasher` | `bun:ffi`, cli/std/desktop/hal-sim                            |
-| `packages/cli`            | Thin terminal UI only (zero business logic)                                   | `core`                                            | `node:child_process`, `bun:ffi`, all lower packages directly  |
-| `packages/hal-sim` _(v1)_ | Virtual Bun HAL for simulator                                                 | `hal`, `boards`                                   | compiler/builder/flasher/core/cli/std/desktop                 |
-| `desktop/` _(v1)_         | Electrobun 2 desktop UI                                                       | `core`, `hal-sim`                                 | `node:child_process`, `bun:ffi`, compiler/builder/flasher/cli |
+| Package              | Owns                                                                          | Allowed Package Deps                              | Forbidden                                                     |
+| -------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------- |
+| `packages/hal`       | Pure HAL contracts, sized primitives, fixed containers                        | _(none)_                                          | `node:*`, `bun:*`, all other packages                         |
+| `packages/boards`    | Declarative board pinouts, capabilities, memory/SDK metadata                  | `hal`                                             | `node:*`, `bun:*`, compiler/builder/flasher/core/cli/std      |
+| `packages/std`       | Portable embedded TS stdlib (GFX, displays, sensors, inputs, LEDs)            | `hal`                                             | `node:*`, `bun:*`, boards/compiler/builder/flasher/core/cli   |
+| `packages/compiler`  | Static Panio TS validator, async→C11 lowering, RAM analyzer, `board.d.ts` gen | `hal`, `boards`                                   | `node:child_process`, `bun:ffi`, builder/flasher/core/cli/std |
+| `packages/builder`   | Toolchain/SDK cache, HAL `.a` build, GCC compile & link                       | `boards`                                          | `bun:ffi`, compiler/flasher/core/cli/std/hal                  |
+| `packages/flasher`   | TS wrapper over Rust `native/flasher` (detect, flash, serial)                 | `boards`                                          | compiler/builder/core/cli/std/hal                             |
+| `packages/core`      | Headless orchestrator, config loader, typed event stream                      | `hal`, `boards`, `compiler`, `builder`, `flasher` | `bun:ffi`, cli/std/desktop/hal-sim                            |
+| `packages/cli`       | Thin terminal UI only (zero business logic)                                   | `core`                                            | `node:child_process`, `bun:ffi`, all lower packages directly  |
+| `packages/hal-sim`   | Virtual Bun HAL, device models and browser workbench                          | `hal`, `boards`                                   | compiler/builder/flasher/core/cli/std/desktop                 |
+| `editors/vscode/src` | VS Code extension and TypeScript Language Service plugin (Node)               | `hal`, `boards`                                   | `bun`, `bun:*`, compiler/builder/flasher/core/cli/std/hal-sim |
+| `desktop/` _(v1)_    | Electrobun 2 desktop UI                                                       | `core`, `hal-sim`                                 | `node:child_process`, `bun:ffi`, compiler/builder/flasher/cli |
 
 - **Native layers**: `runtime/` is pure C11 (`-std=c11 -Os`, zero C++, zero Arduino Core). `native/flasher/` is Rust. **Zero Python anywhere.**
-- **Public boundaries**: Everything is one npm package, `@0xp/panio`; the root `package.json` is the only manifest. Cross-package imports must target its `exports` (`@0xp/panio` = `packages/core`, `@0xp/panio/hal`, `@0xp/panio/std`, `@0xp/panio/hal-sim`) or its internal `imports` (`#boards`, `#builder`, `#cli`, `#compiler`, `#flasher`). Never import `@0xp/panio/<pkg>/src/...` or traverse `../../<other-pkg>/...`.
+- **Public boundaries** follow the root `package.json` for `@0xp/panio`. Cross-package imports must target its `exports` (`@0xp/panio` = `packages/core`, `@0xp/panio/hal`, `@0xp/panio/std` and its listed subpaths, `@0xp/panio/hal-sim`) or its internal `imports` (`#boards`, `#builder`, `#cli`, `#compiler`, `#flasher`). Never import `@0xp/panio/<pkg>/src/...` or traverse `../../<other-pkg>/...`. The VS Code extension has its own `editors/vscode/package.json` outside the npm package and runs Panio through the CLI.
 
 # Code Style, Rules and Tests
 

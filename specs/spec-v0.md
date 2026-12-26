@@ -2,7 +2,7 @@
 
 ## 1. v0 Objective
 
-Enable authoring, typechecking, building, flashing, and monitoring event-driven (no-`loop()`) Panio TypeScript projects from **VS Code + terminal CLI** across all 3 MCU families — with **zero Python**, **zero Arduino Core**, and **zero custom VS Code extension required**.
+Write, typecheck, build, flash and monitor event-driven Panio TypeScript projects from **VS Code and the CLI** across all three MCU families. The toolchain requires neither Python nor Arduino Core. The VS Code extension and its TypeScript Language Service plugin are optional.
 
 ---
 
@@ -56,7 +56,7 @@ export default defineConfig({
 });
 ```
 
-Optional: `memory: { heap: <bytes> }` reserves a heap on every target for arrays whose length `#compiler` cannot limit, `let` arrays, `cond ? a : b`, arrays inside arrays and objects, and strings that the program builds and keeps (see `specs/architecture.md` §3 Arrays and Strings). There is no heap by default.
+The heap is off by default. Set `memory.heap` to a positive integer in bytes to enable reference-counted arrays and strings on core 0. Only firmware that allocates reserves the region in SRAM (§5).
 
 ### Example User App (`src/main.ts` — Declarative `Program`, No `loop()`)
 
@@ -114,8 +114,16 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 
 ### VS Code Integration (v0)
 
-- Standard TypeScript LSP handles autocomplete, pin capability type errors, hover docs, and go-to-definition via `tsconfig.json` + `.panio/board.d.ts`.
-- Running `panio check` or `panio build` emits VS Code-clickable `file:line:col` diagnostics for subset rules (e.g. disallowed dynamic alloc, recursion in `async`, SRAM overflow).
+- TypeScript uses `tsconfig.json` and `.panio/board.d.ts` for pin completion, capability errors, hover docs and go-to-definition. `panio init`, `check` and `build` refresh the board declarations.
+- `panio check` and `panio build` emit clickable `file:line:col` diagnostics.
+- The optional extension in `editors/vscode/` checks on save by default, shows diagnostics and SRAM use, and provides board and port pickers, tasks, build, flash, monitor, dev and simulator commands.
+- Its TypeScript Language Service plugin ranks pins by bus signal, enriches hovers and reports unsupported syntax while typing. `bun run build:vscode` builds both from the repository root.
+
+### Core API (`@0xp/panio`)
+
+- `check()` accepts `CheckOptions.virtualFiles`, a map of project-relative paths to unsaved source text for one check.
+- `check()` and `build()` expose `CheckResult.memory` and `CheckResult.report` when analysis completes, even if the program exceeds SRAM. The `ProgramReport` summarizes active cores, radio features, devices and pins, channels, maximum executor slots needed per core and SRAM use.
+- `listPorts(board?, options?)` returns the flasher result for all detected ports or those matching one board.
 
 ---
 
@@ -125,6 +133,7 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `panio init [board]`                                     | Scaffolds project (`panio.config.ts`, `tsconfig.json`, `src/main.ts`, `.panio/board.d.ts`). Default board: `pico`; existing files are kept.                                                                                               |
 | `panio boards [id]`                                      | Lists supported boards or prints detailed pinout/capabilities for one board.                                                                                                                                                              |
+| `panio ports [--board <id>]`                             | Lists serial ports and UF2 volumes with board hints. Works outside a project.                                                                                                                                                             |
 | `panio check [--board <id>]`                             | Validates Panio TS subset, generates `.panio/board.d.ts`, reports static SRAM estimate and where each array lives (no GCC required).                                                                                                      |
 | `panio build [--board <id>]`                             | Transpiles TS → C11, compiles `app.c`, links cached HAL `.a`, outputs firmware + exact SRAM/Flash usage table.                                                                                                                            |
 | `panio flash [--board <id>] [--port <p>] [--force]`      | Builds if stale (always with `--force`), auto-detects connected board, flashes via Rust flasher.                                                                                                                                          |
@@ -132,9 +141,10 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 | `panio dev [--board <id>] [--port <p>]`                  | Watches `src/` + config → incremental build → flash → serial monitor.                                                                                                                                                                     |
 | `panio doctor [--board <id>] [--install]`                | Checks required GCC toolchains, SDK archives and the flasher for configured boards (all boards outside a project). `--install` downloads missing toolchains and SDKs, not the flasher binary, and requires a project config or `--board`. |
 
-- Every command except `boards` takes `--dir <path>` (default: working directory).
+- Every command except `boards` and `ports` takes `--dir <path>` and defaults to the working directory.
 - Global flags, before or after the command: `--json`, `-h` / `--help`, `-v` / `--version`.
-- `--json` prints one JSON object per line on stdout: the `PanioEvent`s of `@0xp/panio`, or one `BoardManifest` per board for `boards`. Failures are `{ "type": "error", "code", "message" }`; wrong usage has code `INVALID_ARGS`. Compile failures are reported by the `diagnostics` event alone, without an `error` record. `--help` and `--version` print `{ "type": "help", "text" }` and `{ "type": "version", "version" }`.
+- `--json` prints one JSON object per line on stdout. Project commands emit `PanioEvent`s. `boards` prints one `BoardManifest` per board. `ports` prints one `{ "type": "ports", "ports": [...] }` record, even when the list is empty.
+- Failures emit `{ "type": "error", "code", "message" }` with `INVALID_ARGS` for wrong usage. Compile failures use the `diagnostics` event alone. `--help` and `--version` print `{ "type": "help", "text" }` and `{ "type": "version", "version" }`.
 - Exit codes: `0` success, `1` failure, `2` wrong usage. Ctrl-C ends `monitor` and `dev` with `0` and interrupts every other command.
 
 ---
@@ -144,19 +154,23 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 **Included in v0**
 
 - Typechecking & subset enforcement with source-mapped error diagnostics.
-- Declarative `new Program(board, { state, devices })` lowering: flat `panio_state_t` + 1-bit dirty flags for `program.watch(...)`, static device table, compile-time pin collision & cross-core peripheral ownership checks.
-- Sized primitives (`u8`..`i32`, `f32`, `bool`), zero-cost duration helpers (`us`, `ms`, `sec`, `hz`), structs, discriminated unions with narrowing by `if` and `switch`, `Result<T, E>`, `Channel<T, N>`, flash-resident string literals.
-- Arrays (`T[]`), `for...of`, `??`, `?.`, object and array spread. Constant `readonly` arrays stay in flash.
-- Growing arrays with `push`, `pop`, `shift`, `unshift`, `splice` and `xs.length = 0`. The compiler infers the capacity from length checks and constant loops, and reports `ARRAY_UNBOUNDED` where it cannot.
-- Arrays as parameters (`xs: number[]` takes arrays of any number type) and in `program.state` with `program.watch(...)`; `at`, `forEach`, `find`, `findIndex`, `some`, `every`, `includes`, `indexOf` and `reduce`, with inline or named callbacks.
-- New arrays from `map`, `filter`, `slice`, `concat` and functions, in memory that the caller reserves; `fill`, `reverse` and `sort` with a comparator. `program.state.xs = [...]` replaces a state array, and `ARRAY_REPLACED` reports code that still uses the old one.
-- Opt-in heap (`memory.heap`) with reference-counted arrays on core 0: growth without a limit, `let` arrays, `cond ? a : b`, functions that choose between arrays, and state arrays whose old value lives on.
-- With the heap also richer elements: nested arrays (`T[][]`), arrays inside structs and unions, and strings built with templates, `+` and `xs.join(separator)`. In a `log`, all of these texts work without a heap.
-- `Bytes<N>`, `FixedString<N>` — _not lowered yet: `UNSUPPORTED` / `DYNAMIC_ALLOC` diagnostics (see `specs/architecture.md` §3)_.
-- Static module bundling across `src/`; `@0xp/panio/std` and `@0xp/panio/hal` APIs lower as intrinsics.
+- Declarative `new Program(board, { state, devices })` lowers to flat state, one dirty bit per watched field and static devices. The compiler checks pin collisions, bus wiring, I2C addresses and cross-core peripheral ownership.
+- The compiler checks `Servo`, `Buzzer`, `Motor` and `Led.setBrightness` against `board.pwm`. Missing PWM outputs, incompatible frequencies, channel or prescaler conflicts and exhausted LEDC resources give `PWM_CONFLICT`.
+- Sized primitives (`u8`..`i32`, `f32`, `bool`), duration and frequency helpers (`us`, `ms`, `sec`, `hz`), structs, discriminated unions narrowed by `if` and `switch`, `Result<T, E>` and flash-resident string literals.
+- `Channel<T, N>` supports `send`, `recv`, `trySend`, `tryRecv`, `length`, `isFull()` and `isEmpty()`. The three queries use `panio_channel_len`.
+- `Math` support includes `exp`, `log`, `log10`, `asin`, `acos`, `atan`, `hypot`, `sign` and `random`.
+- Plain `T[]` replaces `FixedArray`. Arrays support `for...of` and spread. Constant `readonly` literals stay in flash. Optional values support `??` and `?.`, including on array reads.
+- `push`, `pop`, `shift`, `unshift`, `splice` and `xs.length = 0` change length. The compiler infers capacity from loops, length checks and calls. Without a heap, unbounded growth gives `ARRAY_UNBOUNDED`. Exceeding static capacity at runtime logs the source location and calls `panio_hal_reset()`.
+- Arrays work as parameters and in `program.state` with `program.watch(...)`. Read methods include `at`, `forEach`, `find`, `findIndex`, `some`, `every`, `includes`, `indexOf` and `reduce`. Callbacks can be inline or named.
+- `map`, `filter`, `slice`, `concat` and functions can return new arrays in caller-provided storage. `fill`, `reverse` and `sort` with a comparator mutate the array. Static state replacement reports `ARRAY_REPLACED` if an alias can still use the old value.
+- `memory.heap` enables growth without a compile-time bound, `let` and conditional arrays, functions that choose between arrays, and state replacements that keep the old array alive. Arrays have at most 32,767 elements, including on the heap.
+- Nested arrays and array fields in structs or unions require `memory.heap`. Runtime strings built with templates, `+`, `+=` or `join` need a heap only when kept. `log` can stream them directly.
+- The compiler uses ring buffers for eligible `shift()` queues, fuses `filter(f).length` into a count, runs `map`, `filter` and `slice` in place on compatible temporaries or uniquely held heap arrays, and pools static local buffers in per-core C `union`s.
+- `Bytes<N>` and `FixedString<N>` typecheck but have no firmware lowering.
+- Static module bundling across `src/` with compiler intrinsics for `@0xp/panio/hal`, `@0xp/panio/std` and its supported subpaths.
 - `async function` / `await` lowering to flat C11 `switch (state)` frames.
 - `program.spawn(...)`, `program.spawn1(...)` (dual-core boards with automatic `_Atomic` state promotion), `program.on(event, ...)`, `program.watch(key, ...)`, `program.every(duration, ...)`, `sleep(duration)`.
-- Compile-time static SRAM budget check against target board limit, which keeps 256 B free for the stack on AVR.
+- The SRAM check includes the heap region when used and a 256 B stack margin on AVR.
 
 **Deferred Past v0**
 
@@ -172,9 +186,9 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 ### HAL Primitives (All 3 C11 HALs)
 
 - `clock`: `nowMs()`, `nowUs()`, `sleep(duration)`
-- `gpio`: `input`, `output`, pull resistors, async edge IRQ (`rise`/`fall`/`both`)
-- `pwm`: frequency + duty (`u16` / `0..1` `f32`)
-- `adc`: async single-channel read
+- `gpio` supports inputs, outputs, pull resistors and edge IRQs (`rise`/`fall`/`both`). C11 edge events carry the pin level and low 16 bits of the microsecond timestamp.
+- `pwm` supports frequency, duty (`u16` or `0..1` `f32`) and `stop`.
+- `adc` reads one channel asynchronously and scales the sample to `0..65535`.
 - `i2c`: async master `write`, `read`, `writeRead`
 - `spi`: async master `write`, `transfer` (DMA on RP2/ESP32, IRQ on AVR)
 - `uart`: async `write`/`read` + `log(...)`
@@ -185,26 +199,47 @@ On the 6 wireless boards only (`hal-rp2` and `hal-esp32`, see `specs/architectur
 - `wifi`: async station `connect` / `disconnect`, `rssi`, `ip`, link events, async HTTP GET/POST (HTTPS on ESP32 only)
 - `ble`: GATT server with a static characteristic table, `startAdvertising` / `stopAdvertising`, notifications, link and write events
 
-### Portable Stdlib (`@0xp/panio/std`, Pure Panio TS)
+### Portable Stdlib (`@0xp/panio/std`)
 
-- `core`: `Program`, `Channel<T, N>`, `us`, `ms`, `sec`, `hz`, `sleep`, `timeout`, `log`, `Result` (`ok`, `err`, `isOk`, `isErr`). `timeout` is _not lowered by `#compiler` yet (see `specs/architecture.md` §3)_.
-- `input`: `Button` (debounced `press`, `release`, `change`, `longPress`)
-- `led`: `Led` (on/off/toggle/PWM brightness), `NeoPixel<N>` (RGB/HSV helpers)
-- `wifi`: `Wifi` (`connect`, `disconnect`, `isConnected`, `rssi`, `ip`, `httpGet`, `httpPost`; `connected` / `disconnected` events)
-- `ble`: `Ble` (`startAdvertising`, `stopAdvertising`, `isConnected`; `connected` / `disconnected` events; typed `chars.<name>` with `get`, `set` and a `write` event)
-- `gfx`: `Canvas<W, H, Format>` (`mono1`, `rgb565`) — `clear`, `pixel`, `line`, `rect`, `fillRect`, `circle`, `text`, `blit`, built-in 5×7 bitmap font
-- `drivers`:
-  - `SSD1306` (I2C monochrome OLED over `gfx` `mono1` canvas)
-  - `ST7789` (SPI color TFT over `gfx` `rgb565` canvas)
-  - `BME280` (I2C temp/humidity/pressure sensor — proves async I2C driver pattern)
+Use named imports from `@0xp/panio/std` or its exported subpaths, e.g. `@0xp/panio/std/motor` and `@0xp/panio/std/drivers/mpu6050`.
+
+| Subpath       | API                                                                                                                                                                                             |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/core`       | `Program`, `Channel<T, N>`, `us`, `ms`, `sec`, `hz`, `sleep`, `now` (ms), `nowUs` (µs), `clamp`, `mapRange`, `log`, `Result`, `ok`, `err`, `isOk`, `isErr`. `timeout` has no firmware lowering. |
+| `/input`      | `Button` (debounced `press`, `release`, `change`, `longPress`), `RotaryEncoder` (`turn` event, `position`, `reset`)                                                                             |
+| `/led`        | `Led` (on/off/toggle/PWM brightness), `NeoPixel<N>` (RGB/HSV helpers)                                                                                                                           |
+| `/analog`     | `AnalogInput` (`read`, `readRatio`, optional sample averaging)                                                                                                                                  |
+| `/uart`       | `Uart` (`write`, `writeByte`, `readByte`, `readLine`)                                                                                                                                           |
+| `/motor`      | `Servo` (`write`, `writeUs`, `detach`), `Motor` (`drive`, `brake`, `coast`)                                                                                                                     |
+| `/buzzer`     | `Buzzer` (`tone`, `off`, async `beep`)                                                                                                                                                          |
+| `/ultrasonic` | `Ultrasonic` (`read` returns distance in cm or `timeout`)                                                                                                                                       |
+| `/wifi`       | `Wifi` (`connect`, `disconnect`, `isConnected`, `rssi`, `ip`, `httpGet`, `httpPost`, `connected` / `disconnected` events)                                                                       |
+| `/ble`        | `Ble` (`startAdvertising`, `stopAdvertising`, `isConnected`, link events, typed `chars.<name>` with `get`, `set` and a `write` event)                                                           |
+| `/gfx`        | `Canvas<W, H, Format>` (`mono1`, `rgb565`) with pixel, line, rectangle, circle, text and blit operations, built-in 5×7 font and `rgb565` helper                                                 |
+
+On AVR, `Uart.readLine()` can return an unmanaged `PANIO_STR_RAM` view of the reusable line buffer. Managed strings copy received text to the reference-counted heap.
+
+### Display and I2C Drivers
+
+| Subpath under `@0xp/panio/std` | Device                                             | Model in `@0xp/panio/hal-sim` |
+| ------------------------------ | -------------------------------------------------- | ----------------------------- |
+| `/drivers/ssd1306`             | `SSD1306` I2C monochrome OLED (`mono1`)            | `VirtualSSD1306`              |
+| `/drivers/st7789`              | `ST7789` SPI color TFT (`rgb565`)                  | `VirtualST7789`               |
+| `/drivers/bme280`              | `BME280` temperature, humidity and pressure        | `VirtualBME280`               |
+| `/drivers/mpu6050`             | `MPU6050` accelerometer, gyroscope and temperature | `VirtualMPU6050`              |
+| `/drivers/ds3231`              | `DS3231` real-time clock (`read`, `set`)           | `VirtualDS3231`               |
+| `/drivers/ina219`              | `INA219` bus and shunt voltage, current and power  | `VirtualINA219`               |
+| `/drivers/ads1115`             | `ADS1115` four-channel ADC (`read` in volts)       | `VirtualADS1115`              |
+| `/drivers/pca9685`             | `PCA9685` 16-channel PWM (`setDuty`, `setPulseUs`) | `VirtualPCA9685`              |
+
+`SimController` can attach models explicitly with `attachI2c` or `attachSpi`. The browser workbench (`panio-sim` or `bun run sim`) uses `AutoDevices` to recognize drivers from bus traffic.
 
 ---
 
 ## 7. Explicitly Out of Scope for v0 (Planned for v1+)
 
-- Electrobun 2 desktop IDE / pinout inspector / visual profiler. The virtual hardware simulator (`@0xp/panio/hal-sim`) and its browser workbench are already implemented: `bun run sim`, `dist/panio-sim`.
-- Zigbee, Thread and OTA flashing. Wi-Fi and BLE are already implemented on all 6 wireless boards and in the simulator: `@0xp/panio/std/{wifi,ble}` (see `specs/architecture.md` §5).
-- Custom VS Code extension / TS Language Service plugin.
+- Electrobun 2 desktop IDE / pinout inspector / visual profiler.
+- Zigbee, Thread and OTA flashing.
 - SWD/JTAG step debugging (`probe-rs`).
 
 ---

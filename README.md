@@ -27,6 +27,8 @@ bunx panio doctor --install
 bunx panio dev
 ```
 
+The optional [VS Code extension](editors/vscode/) checks on save and lets you select a board and port, build, flash and monitor. Its TypeScript plugin ranks pins by bus signal and flags unsupported syntax as you type. Build both with `bun run build:vscode` from the repo root.
+
 ## Commands
 
 | Command              | Does                                       |
@@ -38,7 +40,8 @@ bunx panio dev
 | `panio monitor`      | Stream the serial log                      |
 | `panio dev`          | Rebuild, flash and monitor on save         |
 | `panio boards [id]`  | List boards, or show a pinout              |
-| `panio doctor`       | Check toolchains; `--install` fetches them |
+| `panio ports`        | List serial ports and UF2 volumes          |
+| `panio doctor`       | Check toolchains or fetch with `--install` |
 | `panio-sim [dir]`    | Run on a virtual board in the browser      |
 
 ## Boards
@@ -51,17 +54,22 @@ bunx panio dev
 
 ## Library
 
-| Import from `@0xp/panio/std` | Has                                  |
-| ---------------------------- | ------------------------------------ |
-| `/core`                      | `Program`, `Channel`, `sleep`, `log` |
-| `/input`, `/led`             | `Button`, `Led`, `NeoPixel`          |
-| `/gfx`                       | `Canvas`                             |
-| `/wifi`, `/ble`              | `Wifi`, `Ble`                        |
-| `/drivers/*`                 | `SSD1306`, `ST7789`, `BME280`        |
+| Import from `@0xp/panio/std` | Has                                                                                |
+| ---------------------------- | ---------------------------------------------------------------------------------- |
+| `/core`                      | `Program`, `Channel`, `sleep`, `log`, `now`, `nowUs`, `clamp`, `mapRange`          |
+| `/input`, `/led`             | `Button`, `RotaryEncoder`, `Led`, `NeoPixel`                                       |
+| `/analog`, `/uart`           | `AnalogInput`, `Uart`                                                              |
+| `/motor`, `/buzzer`          | `Servo`, `Motor`, `Buzzer`                                                         |
+| `/ultrasonic`                | `Ultrasonic`                                                                       |
+| `/gfx`                       | `Canvas`                                                                           |
+| `/wifi`, `/ble`              | `Wifi`, `Ble`                                                                      |
+| `/drivers/*`                 | `SSD1306`, `ST7789`, `BME280`, `MPU6050`, `DS3231`, `INA219`, `ADS1115`, `PCA9685` |
+
+Use plain `T[]` for parameters, return values and reactive state. Panio infers capacity for bounded growth. Set `memory.heap` to a byte count in `panio.config.ts` for arrays with no inferred bound, nested arrays or strings you build and keep at runtime.
 
 ## Limits
 
-- A typed subset of TypeScript: npm packages and dynamic JavaScript don't run on the chip
-- Wi-Fi and Bluetooth LE only on Pico W, Pico 2 W and ESP32 boards; HTTPS only on ESP32
+- Firmware uses a typed subset of TypeScript without arbitrary npm packages or dynamic JavaScript
+- Wi-Fi and Bluetooth LE on Pico W, Pico 2 W and ESP32 boards only. HTTPS requires ESP32
 
 MIT
