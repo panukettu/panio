@@ -22,7 +22,7 @@ import {
   pointerOf,
 } from "./elements.ts";
 import { lowerAs } from "./expressions.ts";
-import { heapCall, sharedValue } from "./managed.ts";
+import { heapCall, sharedValue, storeValue } from "./managed.ts";
 import { coerce, localName, temporary, use } from "./values.ts";
 
 /** Elements of an array that are copied together. */
@@ -160,8 +160,11 @@ export function storeItem(scope: FunctionScope, item: Item, { element }: ArrayVi
     if (evaluate(scope.codegen.analysis, item.node) !== undefined) {
       return item;
     }
-    const code = temporary(scope, "item", valueType(element));
-    scope.lines.push(`${code} = ${item.code};`);
+    const code = storeValue(scope, "item", {
+      node: item.node,
+      type: valueType(element),
+      value: item.code,
+    });
     return { ...item, code };
   }
   if (CONSTANT.test(item.part.count)) {

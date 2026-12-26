@@ -1,4 +1,5 @@
 import {
+  type CallExpression,
   type Node,
   SyntaxKind,
   isAwaitExpression,
@@ -322,14 +323,23 @@ async function convertObject(conversion: Conversion, type: Type): Promise<TypeFa
     : convertData(conversion, type, symbol);
 }
 
+function primitiveType(conversion: Conversion, type: Type): TypeFact | undefined {
+  if (type.isLiteralType() && typeof type.value === "number" && !Number.isInteger(type.value)) {
+    return F32;
+  }
+  if ((type.flags & TypeFlags.String) !== 0) {
+    return conversion.text;
+  }
+  return PRIMITIVE_FACTS.find(([flags]) => (type.flags & flags) !== 0)?.[1];
+}
+
 async function convertUncached(conversion: Conversion, type: Type): Promise<TypeFact> {
   const alias = await type.getAliasSymbol();
   const sized = sizedAlias(alias?.name);
   if (sized !== undefined) {
     return sized;
   }
-  const primitive = PRIMITIVE_FACTS.find(([flags]) => (type.flags & flags) !== 0)?.[1];
-  const known = (type.flags & TypeFlags.String) === 0 ? primitive : conversion.text;
+  const known = primitiveType(conversion, type);
   if (known !== undefined) {
     return known;
   }
@@ -408,14 +418,46 @@ function typedName(node: Node): Node | undefined {
   return isNewExpression(node) ? node : undefined;
 }
 
+async function matchedStrings(
+  checker: Checker,
+  node: CallExpression,
+  type: Type,
+): Promise<readonly string[]> {
+  if (!isPropertyAccessExpression(node.expression)) {
+    return [];
+  }
+  const method = node.expression.name.text;
+  if (method !== "find" && method !== "filter") {
+    return [];
+  }
+  const [element] =
+    method === "filter" && type.isTypeReference() ? await checker.getTypeArguments(type) : [type];
+  const members = element?.isUnionType() ? await element.getTypes() : [element];
+  return members.flatMap((member) =>
+    member?.isLiteralType() && typeof member.value === "string" ? [member.value] : [],
+  );
+}
+
 async function nodeFacts(
   conversion: Conversion,
   nodes: readonly Node[],
-): Promise<ReadonlyMap<Node, TypeFact>> {
+): Promise<Pick<TypeFacts, "ofNode" | "matchedStrings">> {
   const names = nodes.flatMap((node) => [typedName(node) ?? [], typedValues(node)].flat());
   const types = await conversion.checker.getTypeAtLocation(names);
-  const facts = await Promise.all(types.map(async (type) => convert(conversion, type)));
-  return new Map(names.map((name, index) => [name, facts[index] ?? VOID]));
+  const matches = new Map<Node, readonly string[]>();
+  const facts = await Promise.all(
+    types.map(async (type, index) => {
+      const node = names[index];
+      const literals =
+        node && isCallExpression(node) ? await matchedStrings(conversion.checker, node, type) : [];
+      if (node && literals.length > 0) {
+        matches.set(node, literals);
+      }
+      return convert(conversion, type);
+    }),
+  );
+  const ofNode = new Map(names.map((name, index) => [name, facts[index] ?? VOID]));
+  return { ofNode, matchedStrings: matches };
 }
 
 function callReceiver(node: Node): Node | undefined {
@@ -446,13 +488,13 @@ export async function collectFacts(
   const conversion: Conversion = { checker, structs, text, known: new Map(), path: [] };
   const nodes = [...modules].flatMap(({ file }) => descendants(file));
   const functions = nodes.filter(isFunctionNode);
-  const [ofNode, arrays, returns] = await Promise.all([
+  const [values, arrays, returns] = await Promise.all([
     nodeFacts(conversion, nodes),
     arrayReceivers(checker, nodes),
     Promise.all(functions.map(async (node) => functionFact(conversion, node))),
   ]);
   const ofFunction = new Map(functions.map((node, index) => [node, returns[index]]));
-  return { ofNode, arrays, ofFunction: withoutGaps(ofFunction), text };
+  return { ...values, arrays, ofFunction: withoutGaps(ofFunction), text };
 }
 
 function withoutGaps<K, V>(entries: ReadonlyMap<K, V | undefined>): ReadonlyMap<K, V> {

@@ -294,13 +294,17 @@ function variableRef(analysis: Analysis, node: VariableDeclaration): Ref | undef
   if (node.initializer === undefined) {
     return heldName(analysis, node);
   }
-  if (!isConst(node) || resolving.has(node)) {
+  if (!isConst(node) || resolving.has(node) || isOptionalArray(analysis, node.name)) {
     return undefined;
   }
   resolving.add(node);
   const ref = aliased(resolveRef(analysis, node.initializer), node);
   resolving.delete(node);
   return namedRef(analysis, ref, node);
+}
+
+export function isOptionalArray({ project }: Analysis, node: Node): boolean {
+  return project.facts.ofNode.get(node)?.kind === "maybeArray";
 }
 
 function parameterRef({ project }: Analysis, node: ParameterDeclaration): Ref | undefined {
@@ -620,7 +624,8 @@ function targetOf(analysis: Analysis, node: ArrayNode): ArrayTarget | undefined 
 export function sequenceOf(analysis: Analysis, node: ArrayNode): SequenceFact | undefined {
   const target = targetOf(analysis, node);
   const fact = target === undefined ? ownFact(analysis, node) : target.fact;
-  return fact?.kind === "sequence" ? fact : undefined;
+  const sequence = fact?.kind === "maybeArray" ? fact.array : fact;
+  return sequence?.kind === "sequence" ? sequence : undefined;
 }
 
 /** A call or an assignment to an unannotated pointer can inherit a size that is too small. */

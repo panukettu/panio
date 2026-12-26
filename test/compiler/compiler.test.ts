@@ -1503,6 +1503,77 @@ describe("Static Panio TS", () => {
       });`,
     },
     {
+      name: "nested arrays with conflicting element sizes",
+      code: "UNSUPPORTED",
+      heapBytes: 512,
+      source: `program.spawn(async () => {
+        const a = [1], b = [2];
+        const bytes: u8[][] = [a];
+        const ints: i32[][] = [b]; //!
+        const both = [a, b];
+        log(\`\${bytes.length} \${ints.length} \${both.length}\`);
+      });`,
+    },
+    {
+      name: "an array returned in ok without a heap",
+      code: "DYNAMIC_ALLOC",
+      source: `function make(): Result<i32[], "empty"> {
+        return ok([1, 2]); //!
+      }
+      program.spawn(async () => { make(); });`,
+    },
+    {
+      name: "an optional array argument without a heap",
+      code: "DYNAMIC_ALLOC",
+      source: `function show(xs: i32[] | undefined): void { log(\`\${xs?.length ?? 0}\`); }
+      program.spawn(async () => { show([1]); }); //!`,
+    },
+    {
+      name: "assigning a union discriminant",
+      code: "UNSUPPORTED",
+      heapBytes: 512,
+      source: `type U = { kind: "a"; xs: i32[] } | { kind: "b"; y: i32 };
+      program.spawn(async () => {
+        let u: U = { kind: "a", xs: [1] } as U;
+        u.kind = "b"; //!
+      });`,
+    },
+    {
+      name: "a union field with different types before narrowing",
+      code: "UNSUPPORTED",
+      source: `type U = { kind: "a"; v: i32 } | { kind: "b"; v: f32 };
+      function show(u: U): void { log(\`\${u.v}\`); } //!
+      program.spawn(async () => show({ kind: "b", v: 1.5 }));`,
+    },
+    {
+      name: "string compound assignment in a log",
+      code: "UNSUPPORTED",
+      heapBytes: 512,
+      source: `program.spawn(async () => {
+        let s = "hello";
+        log(s += "!"); //!
+      });`,
+    },
+    {
+      name: "string compound assignment in an initializer",
+      code: "UNSUPPORTED",
+      heapBytes: 512,
+      source: `program.spawn(async () => {
+        let s = "hello";
+        const t = (s += "!"); //!
+        log(t);
+      });`,
+    },
+    {
+      name: "string compound assignment logged on core 1",
+      code: "DYNAMIC_ALLOC",
+      heapBytes: 512,
+      source: `program.spawn1(async () => {
+        let s = "hello";
+        log(s += "!"); //!
+      });`,
+    },
+    {
       name: "array of a type that contains itself",
       code: "UNSUPPORTED",
       heapBytes: 256,
@@ -1893,8 +1964,8 @@ describe("generated C11", () => {
       ...[join(dir, "app.c"), "-o", binary, "-lm"],
     ]);
     expect(compiled).toEqual({ exitCode: 0, stdout: "", stderr: "" });
-    const { exitCode, stdout } = run([binary]);
-    expect({ exitCode, stdout }).toEqual({
+    const { exitCode, stdout, stderr } = run([binary]);
+    expect({ exitCode, stdout }, stderr).toEqual({
       exitCode: 0,
       stdout: expect.not.stringContaining("FAIL"),
     });
@@ -2385,6 +2456,240 @@ describe("generated C11", () => {
   async function executeOnHeap(harness: string, board: BoardId, files: Files, heapBytes: number) {
     return execute(harness, board, files, SANITIZERS, undefined, heapBytes);
   }
+
+  async function checkHeapApp(body: string, expected: string, defines: string[] = []) {
+    const program = body.includes("new Program") ? "" : "const program = new Program(board);";
+    const files = { "main.ts": PRELUDE + program + body };
+    const flags = [...SANITIZERS, ...defines];
+    const { stdout } = await execute(
+      "array-heap",
+      "pico",
+      files,
+      flags,
+      undefined,
+      4096,
+      "test/compiler/malloc-heap.c",
+    );
+    expect(stdout).toBe(expected);
+  }
+
+  test("builds a kept join without a formatting buffer in a tight heap", async () => {
+    const separator = "-".repeat(29);
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      program.spawn(async () => {
+        const s = [1, 2].join("${separator}");
+        log(s);
+      });`;
+    const { stdout } = await executeOnHeap("array-heap", "pico", { "main.ts": app }, 48);
+    expect(stdout).toBe(`1${separator}2`);
+  });
+
+  test("keeps inserted strings and rows through discarded splice removals", async () => {
+    await checkHeapApp(
+      `
+      program.spawn(async () => {
+        const words = [[1, 2].join("-"), "b"];
+        words.splice(0, 2, words[0]!);
+        const m = [[3], [4]];
+        m.splice(0, 2, m[0]!);
+        log(\`\${words.join()} \${m[0]!.join()}\`);
+      });`,
+      "1-2 3",
+    );
+  });
+
+  test("keeps managed arguments while later arguments overwrite their source", async () => {
+    await checkHeapApp(
+      `
+      function replace(xs: string[]): i32 { xs[0] = "gone"; return 0; }
+      function next(xs: string[]): string { replace(xs); return "next"; }
+      program.spawn(async () => {
+        const xs = [[1, 2].join("-"), "1-2"];
+        const words = ["x", "y"];
+        words.fill(xs.at(0)!, replace(xs));
+        log(\`\${words.join()} \`);
+        xs[0] = [3, 4].join("");
+        words.unshift(xs.at(0)!, next(xs));
+        log(\`\${words.join()} \`);
+        xs[0] = [3, 4].join("");
+        log(\`\${words.includes(xs.at(0)!, replace(xs))} \`);
+        xs[0] = [3, 4].join("");
+        log(\`\${words.indexOf(xs.at(0)!, replace(xs))} \`);
+        xs[0] = [3, 4].join("");
+        log(\`\${[1, 2].join(xs[0])} \${replace(xs)}\`);
+      });`,
+      "1-2,1-2 34,next,1-2,1-2 true 0 1342 0",
+    );
+  });
+
+  test("evaluates string updates once even past the end of an array", async () => {
+    await checkHeapApp(
+      `
+      const program = new Program(board, { state: { at: 9 as u8 } });
+      function suffix(): string { log("called "); return "!"; }
+      program.spawn(async () => {
+        const words = ["a"];
+        let at = program.state.at;
+        words[at] += suffix();
+        at = 0;
+        words[at] += suffix();
+        log(\`\${words.join()}\`);
+      });`,
+      "called called a!",
+    );
+  });
+
+  test("keeps independent arrays in results and ok payloads across a pause", async () => {
+    await checkHeapApp(
+      `
+      type U = { kind: "a"; s: string; xs: i32[] } | { kind: "b" };
+      function make(n: i32): Result<i32[], "empty"> { return ok([n, 2]); }
+      async function boxed(): Promise<Result<U, "empty">> {
+        await sleep(ms(1));
+        return ok({ kind: "a", s: [1, 2].join("-"), xs: [3, 4] });
+      }
+      program.spawn(async () => {
+        const a = make(1);
+        const b = make(9);
+        const c = await boxed();
+        await sleep(ms(1));
+        if (isOk(a) && isOk(b)) log(\`\${a.value.join()} \${b.value.join()} \`);
+        if (isOk(c) && c.value.kind === "a") log(\`\${c.value.s} \${c.value.xs.join()}\`);
+      });`,
+      "1,2 9,2 1-2 3,4",
+    );
+  });
+
+  test("keeps arrays in optional returns, assignments, arguments and branches", async () => {
+    await checkHeapApp(
+      `
+      function make(n: i32): i32[] | undefined {
+        const xs = [n];
+        return xs;
+      }
+      function select(n: i32): i32[] | undefined { return n > 0 ? [n] : undefined; }
+      function first(xs: i32[] | undefined): i32 { return xs?.[0] ?? 0; }
+      program.spawn(async () => {
+        let local: i32[] | undefined = [3];
+        const a = make(1);
+        const b = make(2);
+        const c = select(5);
+        await sleep(ms(1));
+        log(\`\${first(a)} \${first(b)} \${first(local)} \`);
+        local = [4];
+        log(\`\${first(local)} \${first(c)} \${first(select(0))} \${first([6])}\`);
+      });`,
+      "1 2 3 4 5 0 6",
+    );
+  });
+
+  test.each([1, 2])("reads string state with %i core(s)", async (cores) => {
+    await checkHeapApp(
+      `
+      const program = new Program(board, { state: { mode: "idle" as string } });
+      program.${cores === 2 ? "spawn1" : "spawn"}(async () => { program.state.mode = "ready"; });
+      program.spawn(async () => {
+        const rows: i32[][] = [[1]];
+        log(\`\${program.state.mode} \${rows[0]!.join()}\`);
+      });`,
+      "ready 1",
+      [`-DPANIO_CORES=${cores}`],
+    );
+  });
+
+  test("keeps built strings in filled arrays and defaults absent join separators", async () => {
+    await checkHeapApp(
+      `
+      function join(sep: string | undefined): void { log([1, 2].join(sep)); }
+      program.spawn(async () => {
+        const words = new Array<string>(3).fill([1, 2].join("-"));
+        const seps: string[] = ["", "/"];
+        log(words.join(" "));
+        for (let i = 0; i < 3; i += 1) { log(" "); join(seps.pop()); }
+      });`,
+      "1-2 1-2 1-2 1/2 12 1,2",
+    );
+  });
+
+  test("treats a present empty row as truthy and a missing row as false", async () => {
+    await checkHeapApp(
+      `
+      program.spawn(async () => {
+        const m: i32[][] = [[]];
+        const popped = m.pop();
+        if (popped) log(\`row \${popped.length}\`);
+        if (m.pop()) log("unexpected");
+      });`,
+      "row 0",
+    );
+  });
+
+  test.each(["flash", "heap"])(
+    "preserves %s strings narrowed by find and filter predicates",
+    async (storage) => {
+      const first = storage === "heap" ? '["a", "1"].join("")' : '"a1"';
+      await checkHeapApp(
+        `
+      program.spawn(async () => {
+        let ws: string[] = [${first}, "b", "a1"];
+        const found = ws.find((w) => w === "a1");
+        const missing = ws.find((w) => w === "z") ?? "none";
+        const fallback = ws.find((w) => w === "x") ?? ws[1]!;
+        const selected = ws.filter((w) => w === "a1");
+        const either = ws.filter((w) => w === "a1" || w === "b");
+        ws.length = 0;
+        await sleep(ms(1));
+        log(\`\${found ?? "none"} \${missing} \${fallback} \${selected.join("/")} \${either.join()}\`);
+      });`,
+        "a1 none b a1/a1 a1,b,a1",
+      );
+    },
+  );
+
+  test("creates fresh arrays inside nested parameter defaults", async () => {
+    await checkHeapApp(
+      `
+      interface Box { nums: i32[] }
+      function show(xs: i32[][] = [[1, 2]]): void { log(\`\${xs[0]!.pop()!}\`); }
+      function read(b: Box = { nums: [3, 4] }): void { log(\`\${b.nums.pop()!}\`); }
+      program.spawn(async () => { show(); read(); await sleep(ms(1)); show(); read(); });`,
+      "2424",
+    );
+  });
+
+  test("reads narrowed fields whose tags have colliding C identifiers", async () => {
+    await checkHeapApp(
+      `
+      type U = { kind: "a-b"; v: i32; xs: i32[] } | { kind: "a_2db"; v: f32 };
+      program.spawn(async () => {
+        const events: U[] = [{ kind: "a-b", v: 1, xs: [2] }, { kind: "a_2db", v: 1.5 }];
+        for (const e of events) {
+          if (e.kind === "a-b") log(\`\${e.v} \${e.xs.join()} \`);
+          else log(\`\${e.v}\`);
+        }
+      });`,
+      "1 2 1.5",
+    );
+  });
+
+  test("stores fractional discriminants through variant and union conversions", async () => {
+    await checkHeapApp(
+      `
+      type Point = { kind: 1.5; xs: i32[] };
+      type U = { kind: 0; y: i32 } | Point | { kind: 0.5; z: i32 };
+      function show(p: Point): void { log(\`\${p.kind} \${p.xs.join()}\`); }
+      program.spawn(async () => {
+        const p: Point = { kind: 1.5, xs: [3] };
+        const items: U[] = [{ kind: 0, y: 1 }, { kind: 0.5, z: 2 }, p];
+        for (const item of items) {
+          if (item.kind === 1.5) show(item);
+          else log(\`\${item.kind} \`);
+        }
+      });`,
+      "0 0.5 1.5 3",
+    );
+  });
 
   test("runs array-heap.ts in C as in JavaScript, and gives all memory back", async () => {
     const path = join(ROOT, "test/compiler/array-heap.ts");

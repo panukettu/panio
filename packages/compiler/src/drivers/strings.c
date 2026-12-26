@@ -1,6 +1,6 @@
 /* Replaces two helpers of text.c, and adds more, in programs that build strings and keep them. */
 
-/* @snippet panio_text_begin */
+/* @snippet panio_text_t */
 /* Formats into chars, which hold cap bytes including the NUL. Without a place in the source for
  * running out of memory, anything past that is cut off; with one, chars are on the heap and grow. */
 typedef struct {
@@ -12,6 +12,7 @@ typedef struct {
   bool cut;
 } panio_text_t;
 
+/* @snippet panio_text_begin */
 static void panio_text_begin(panio_text_t *text, char *chars, uint16_t cap) {
   *text = (panio_text_t){.chars = chars, .cap = cap};
   if (cap > 0) chars[0] = '\0';
@@ -24,7 +25,7 @@ static void panio_text_char(panio_text_t *text, char symbol) {
       text->cut = true;
       return;
     }
-    text->chars = panio_heap_grow_array(text->chars, &text->cap, (uint16_t)(text->len + 12u), 1,
+    text->chars = panio_heap_grow_array(text->chars, &text->cap, (uint16_t)(text->len + 2u), 1,
                                         text->file, text->line);
   }
   text->chars[text->len] = symbol;

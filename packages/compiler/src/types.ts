@@ -212,12 +212,6 @@ export interface RequiredSize {
   readonly node: Node;
 }
 
-/** Two places that can hold the same array, so that its numbers have one size in both. */
-export interface SizeMatch {
-  readonly node: Node;
-  readonly logs: readonly [ValueLog, ValueLog];
-}
-
 /** What the program needs helpers for that count the users of a value. */
 export type CountedType =
   | { readonly kind: "array"; readonly element: CType }
@@ -357,6 +351,8 @@ export interface FunctionFact {
 
 export interface TypeFacts {
   readonly ofNode: ReadonlyMap<Node, TypeFact>;
+  /** String literals that a successful `find` or `filter` predicate guarantees. */
+  readonly matchedStrings: ReadonlyMap<Node, readonly string[]>;
   readonly ofFunction: ReadonlyMap<Node, FunctionFact>;
   /** Expressions with a method call on them whose type is a JavaScript array. */
   readonly arrays: ReadonlySet<Node>;
@@ -1130,7 +1126,8 @@ export interface Codegen {
   /** Shared by all passes. */
   readonly inferences: PerUnit<Inference>;
   readonly flows: ValueFlow[];
-  readonly matches: SizeMatch[];
+  /** Places that can hold the same array and need the same element size. */
+  readonly matches: ValueFlow[];
   /** C names of the texts that static arrays point to, by literal text. */
   readonly texts: Map<string, string>;
   /** Element types that are read from flash, by the name of the function that does it. */

@@ -5,6 +5,12 @@
 int main(void) {
   mock_reset(0);
   panio_app_init();
+#if PANIO_CORES > 1
+  mock_core = 1;
+  panio_app_core1_init();
+  mock_run_for(panio_app_rt1(), 1);
+  mock_core = 0;
+#endif
   mock_run_for(panio_app_rt0(), 2000);
   CHECK(panio_heap_peak() > 0);
   CHECK(panio_heap_used() == 0);

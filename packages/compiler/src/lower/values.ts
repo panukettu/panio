@@ -8,8 +8,10 @@ import {
   I33,
   I64,
   U32,
+  SYMBOL,
   VOID,
   cIdentifier,
+  claimName,
   declare,
   intOf,
   intRange,
@@ -63,10 +65,7 @@ export function symbolName(codegen: Codegen, literal: string): string {
   }
   const taken = new Set(codegen.symbols.values());
   const base = `PANIO_SYM_${cIdentifier(literal)}`;
-  let name = base;
-  for (let index = 2; taken.has(name); index += 1) {
-    name = `${base}_${index}`;
-  }
+  const name = claimName(taken, base);
   codegen.symbols.set(literal, name);
   return name;
 }
@@ -240,6 +239,21 @@ function toText(scope: FunctionScope, node: Node, { type, code }: Expr): string 
   return ownValue(scope, { code: copy, type: TEXT }).code;
 }
 
+/** A successful predicate has already checked that the string is one of these literals. */
+export function matchedElement(scope: FunctionScope, node: Node, expr: Expr): Expr {
+  const { codegen } = scope;
+  const [first, ...others] = codegen.analysis.project.facts.matchedStrings.get(node) ?? [];
+  if (first === undefined || !isString(expr.type)) {
+    return expr;
+  }
+  let code = symbolName(codegen, first);
+  for (const literal of others) {
+    const test = isSameValue(codegen, expr.type, expr.code, constantExpr(scope, literal).code);
+    code = `(${test} ? ${symbolName(codegen, literal)} : ${code})`;
+  }
+  return { code, type: SYMBOL };
+}
+
 function coerceText(
   scope: FunctionScope,
   node: Node,
@@ -378,13 +392,7 @@ export function holdsPointer(type: CType): boolean {
 }
 
 export function localName(scope: FunctionScope, name: string): string {
-  const base = `v_${cIdentifier(name)}`;
-  let candidate = base;
-  for (let index = 2; scope.localNames.has(candidate); index += 1) {
-    candidate = `${base}_${index}`;
-  }
-  scope.localNames.add(candidate);
-  return candidate;
+  return claimName(scope.localNames, `v_${cIdentifier(name)}`);
 }
 
 /** A variable for a part of an expression; its value is lost at the next `await`. */
@@ -432,11 +440,5 @@ export function plain(value: string): Captured<string> {
 
 /** A C name for a function or static object; names from different modules can collide. */
 export function uniqueName({ cNames }: Codegen, prefix: string, name: string): string {
-  const base = `${prefix}_${cIdentifier(name)}`;
-  let candidate = base;
-  for (let index = 2; cNames.has(candidate); index += 1) {
-    candidate = `${base}_${index}`;
-  }
-  cNames.add(candidate);
-  return candidate;
+  return claimName(cNames, `${prefix}_${cIdentifier(name)}`);
 }

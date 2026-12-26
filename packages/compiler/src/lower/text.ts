@@ -38,10 +38,10 @@ import type {
 import { lengthOf, readElement } from "./elements.ts";
 import { lowerExpression, lowerAs } from "./expressions.ts";
 import { appendArray, heapPlace } from "./items.ts";
-import { defineOwned, moveValue, putValue, statementVariable } from "./managed.ts";
+import { defineOwned, moveValue, storeValue } from "./managed.ts";
 import { methodCall, type MethodCall } from "./methods.ts";
 import { commonNumber } from "./numbers.ts";
-import { failMissing } from "./optionals.ts";
+import { failMissing, mayBeMissing, optionalValue } from "./optionals.ts";
 import { type LateEffects, lateEffects } from "./order.ts";
 import { defineNew } from "./pointers.ts";
 import { isUndefined } from "./presence.ts";
@@ -55,7 +55,6 @@ import {
   stringLiteral,
   use,
   localName,
-  temporary,
 } from "./values.ts";
 
 const MAX_DECIMALS = 6;
@@ -110,10 +109,8 @@ function storedValue(scope: FunctionScope, node: Node): Expr {
   if (value === INVALID || value.constant !== undefined) {
     return value;
   }
-  const { codegen, lines } = scope;
   const type = valueType(value.type);
-  const code = statementVariable(scope, "part", type);
-  lines.push(`${putValue(codegen, code, { node, type, value: value.code })};`);
+  const code = storeValue(scope, "part", { node, type, value: value.code });
   return { ...value, code };
 }
 
@@ -173,6 +170,18 @@ function devicePart(scope: FunctionScope, node: Node, late?: LateEffects): TextP
   return setup.length === 0 ? value : { ...value, setup };
 }
 
+function separatorCode(scope: FunctionScope, node: Node): string {
+  const { text } = scope.codegen.analysis.project.facts;
+  if (!mayBeMissing(scope, node)) {
+    return lowerAs(scope, node, text);
+  }
+  const { value, isPresent } = optionalValue(scope, node);
+  const code = coerce(scope, node, value, text);
+  return isPresent === undefined
+    ? code
+    : `(${isPresent} ? ${code} : ${constantExpr(scope, ",").code})`;
+}
+
 /** What goes between the elements; its code runs once, before the first one is read. */
 function separatorPart(
   scope: FunctionScope,
@@ -187,8 +196,11 @@ function separatorPart(
   }
   const { setup, value } = capture(scope, () => {
     const { text } = scope.codegen.analysis.project.facts;
-    const separator = temporary(scope, "separator", text);
-    scope.lines.push(`${separator} = ${lowerAs(scope, node, text)};`);
+    const separator = storeValue(scope, "separator", {
+      node,
+      type: text,
+      value: separatorCode(scope, node),
+    });
     return valuePart(scope, node, { code: separator, type: text });
   });
   return { separator: value, setup };
@@ -400,7 +412,11 @@ function isLong(part: TextPart): boolean {
 }
 
 /** Evaluates everything before the first piece of the text goes out. */
-function storedParts(scope: FunctionScope, node: Node, late: LateEffects): readonly TextPart[] {
+export function storedParts(
+  scope: FunctionScope,
+  node: Node,
+  late = lateEffects(scope, operandsOf(scope.codegen.analysis, node)),
+): readonly TextPart[] {
   const parts = textParts(scope, node, late);
   scope.lines.push(...parts.flatMap(({ setup }) => setup ?? []));
   return parts.map((part) => ({ ...part, setup: [] }));

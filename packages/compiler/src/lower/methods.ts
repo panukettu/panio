@@ -29,11 +29,21 @@ import {
 } from "./elements.ts";
 import { compareValues, lowerAs, lowerExpression } from "./expressions.ts";
 import { pop, push, shift } from "./growth.ts";
-import { defineOwned, putValue, statementVariable } from "./managed.ts";
+import { defineOwned, putValue, storeValue } from "./managed.ts";
 import { placeType, widenTotal } from "./sizes.ts";
 import { buildText, listPart } from "./text.ts";
 import { unshift } from "./transforms.ts";
-import { INVALID, coerce, fail, localName, temporary, ungroup, use, zeroOf } from "./values.ts";
+import {
+  INVALID,
+  coerce,
+  fail,
+  localName,
+  matchedElement,
+  temporary,
+  ungroup,
+  use,
+  zeroOf,
+} from "./values.ts";
 
 /** An array method with the array it works on. */
 export interface MethodCall extends ArrayCall {
@@ -176,9 +186,8 @@ function initialResult(scope: FunctionScope, call: CallExpression): Expr {
       : "`reduce` needs an initial value; without one, an empty array throws";
     return fail(scope, call, message);
   }
-  const code = statementVariable(scope, "result", type);
   const value = lowerAs(scope, initial, type);
-  scope.lines.push(`${putValue(scope.codegen, code, { node: initial, type, value })};`);
+  const code = storeValue(scope, "result", { node: initial, type, value });
   return { code, type };
 }
 
@@ -207,8 +216,7 @@ function soughtValue(scope: FunctionScope, node: Expression): Expr {
   if (value === INVALID || value.constant !== undefined) {
     return value;
   }
-  const code = temporary(scope, "sought", value.type);
-  scope.lines.push(`${code} = ${value.code};`);
+  const code = storeValue(scope, "sought", { node, type: value.type, value: value.code });
   return { code, type: value.type };
 }
 
@@ -304,7 +312,7 @@ function find(scope: FunctionScope, method: MethodCall): OptionalExpr {
   scope.lines.push(`${isFound} = false;`);
   search(scope, method, { callback, end: true, keep, found: () => [`${isFound} = true;`] });
   scope.lines.push(`(void)${code};`);
-  return { isPresent: isFound, value: { code, type } };
+  return { isPresent: isFound, value: matchedElement(scope, method.call, { code, type }) };
 }
 
 function headerAt(scope: FunctionScope, array: ArrayView, position: number): OptionalExpr {

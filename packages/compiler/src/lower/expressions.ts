@@ -172,7 +172,7 @@ function lowerProperty(scope: FunctionScope, node: PropertyAccessExpression): Ex
   const ref = resolveRef(analysis, node.expression);
   const fact = analysis.project.facts.ofNode.get(unwrap(node.expression));
   return ref === undefined || (fact && isString(fact))
-    ? lowerField(scope, node)
+    ? lowerField(scope, node, lowerExpression(scope, node.expression))
     : lowerNamedMember(scope, node, ref);
 }
 
@@ -184,10 +184,12 @@ function lowerNamedMember(scope: FunctionScope, node: PropertyAccessExpression, 
     : fail(scope, node, `\`${node.getText()}\` cannot be read on the device`);
 }
 
-function lowerField(scope: FunctionScope, node: PropertyAccessExpression): Expr {
-  const owner = lowerExpression(scope, node.expression);
-  const fact = scope.codegen.analysis.project.facts.ofNode.get(unwrap(node.expression));
-  const field = fieldOf(scope, owner, node.name.text, fact);
+export function lowerField(
+  scope: FunctionScope,
+  node: PropertyAccessExpression,
+  owner: Expr,
+): Expr {
+  const field = fieldOf(scope, owner, node.name.text, node.expression);
   return owner === INVALID || field !== undefined
     ? (field ?? INVALID)
     : fail(scope, node, `\`${node.name.text}\` is not a field of a plain struct`);
@@ -408,8 +410,8 @@ function commonType(scope: FunctionScope, node: Node, left: Expr, right: Expr): 
 
 /** Numbers are true unless they are zero or `NaN`, and strings unless they are empty. */
 export function truthOf(scope: FunctionScope, node: Node, expr: Expr): string {
-  const length = fieldOf(scope, expr, "length", undefined);
-  if (isString(expr.type) && length !== undefined) {
+  const length = isString(expr.type) ? fieldOf(scope, expr, "length", node) : undefined;
+  if (length !== undefined) {
     return `(${length.code} > 0)`;
   }
   if (isScalar(expr.type, "f32")) {

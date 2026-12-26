@@ -181,6 +181,12 @@ export function statementVariable(scope: FunctionScope, name: string, type: CTyp
     : temporary(scope, name, type);
 }
 
+export function storeValue(scope: FunctionScope, name: string, storing: Storing): string {
+  const code = statementVariable(scope, name, storing.type);
+  scope.lines.push(`${putValue(scope.codegen, code, storing)};`);
+  return code;
+}
+
 /* ---- Values ---- */
 
 /** Keeps the value of a call, which nothing else gives back, until the statement ends. */
@@ -243,7 +249,10 @@ function givesBack(analysis: Analysis, node: Node): boolean {
 export function isThreatened({ codegen: { analysis } }: FunctionScope, node: Node): boolean {
   const use = useOf(analysis, node);
   return [use, ...bodyDescendants(analysis.project, use)].some((other) => {
-    const isStoredLast = other === use && contains(other, node);
+    const isStoredLast =
+      other === use &&
+      contains(other, node) &&
+      arrayCallAt(analysis.project, other)?.method !== "splice";
     return runsUserCode(analysis, other) || (!isStoredLast && givesBack(analysis, other));
   });
 }

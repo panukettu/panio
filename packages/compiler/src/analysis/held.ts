@@ -8,11 +8,13 @@ import {
   isArrayLiteralExpression,
   isBinaryExpression,
   isCallExpression,
+  isConditionalExpression,
   isElementAccessExpression,
   isExpression,
   isNewExpression,
   isNonNullExpression,
   isObjectLiteralExpression,
+  isParameterDeclaration,
   isPropertyAccessExpression,
   isPropertyAssignment,
   isSpreadElement,
@@ -21,9 +23,16 @@ import {
 
 import { filledArray, isArrayNode, isFunctionNode, outermost, unwrap } from "../ast.ts";
 import { isManaged, sizedType } from "../ctypes.ts";
-import type { Analysis, ArrayNode, Project } from "../types.ts";
+import type { Analysis, ArrayNode, Project, Ref } from "../types.ts";
 import { type ArrayCall, arrayCallAt, isInlineCallback, ownerFunction } from "./callbacks.ts";
-import { assignedPointer, entryOf, replacedArray, resolveRef, sequenceOf } from "./refs.ts";
+import {
+  assignedPointer,
+  entryOf,
+  isOptionalArray,
+  replacedArray,
+  resolveRef,
+  sequenceOf,
+} from "./refs.ts";
 import { returnedValues } from "./results.ts";
 
 /** Stands for all arrays that elements and fields hold, whichever of them that is. */
@@ -54,12 +63,18 @@ export function isHeldRead(analysis: Analysis, source: Node): boolean {
   );
 }
 
+function isOk(callee: Ref | undefined): boolean {
+  return callee?.kind === "builtin" && callee.name === "ok";
+}
+
 /** Whether a call gets its arguments as values, unlike those that describe the program. */
 function takesValues(analysis: Analysis, call: CallExpression): boolean {
+  const callee = resolveRef(analysis, call.expression);
   return (
     arrayCallAt(analysis.project, call) !== undefined ||
     filledArray(call) !== undefined ||
-    resolveRef(analysis, call.expression)?.kind === "function"
+    isOk(callee) ||
+    callee?.kind === "function"
   );
 }
 
@@ -124,8 +139,15 @@ function addedValues(analysis: Analysis, { call, method }: ArrayCall): readonly 
 }
 
 function valuesOfCall(analysis: Analysis, node: CallExpression): readonly Node[] {
-  if (filledArray(node) !== undefined) {
+  const callee = resolveRef(analysis, node.expression);
+  if (filledArray(node) !== undefined || isOk(callee)) {
     return node.arguments.slice(0, 1);
+  }
+  if (callee?.kind === "function") {
+    return node.arguments.filter((_, index) => {
+      const param = callee.node.parameters[index];
+      return param && isOptionalArray(analysis, param.name);
+    });
   }
   const method = arrayCallAt(analysis.project, node);
   return method === undefined ? [] : addedValues(analysis, method);
@@ -137,7 +159,10 @@ function valuesOfBinary(analysis: Analysis, node: BinaryExpression): readonly No
     return [left, right];
   }
   const target = unwrap(left);
-  const isPlace = isElementAccessExpression(target) || isPropertyAccessExpression(target);
+  const isPlace =
+    isElementAccessExpression(target) ||
+    isPropertyAccessExpression(target) ||
+    isOptionalArray(analysis, target);
   const isStored =
     operatorToken.kind === SyntaxKind.EqualsToken &&
     isPlace &&
@@ -146,7 +171,20 @@ function valuesOfBinary(analysis: Analysis, node: BinaryExpression): readonly No
   return isStored ? [right] : [];
 }
 
-/** What `node` puts in elements and fields. */
+function optionalValues(analysis: Analysis, node: Node): readonly Node[] {
+  if (
+    isFunctionNode(node) &&
+    analysis.project.facts.ofFunction.get(node)?.returns.kind === "maybeArray"
+  ) {
+    return returnedValues(node);
+  }
+  if (isVariableDeclaration(node) || isParameterDeclaration(node)) {
+    return node.initializer && isOptionalArray(analysis, node.name) ? [node.initializer] : [];
+  }
+  return [];
+}
+
+/** What `node` puts in elements, fields and optional values. */
 function storedValues(analysis: Analysis, node: Node): readonly Node[] {
   if (isArrayLiteralExpression(node)) {
     return node.elements.filter((element) => !isSpreadElement(element));
@@ -157,16 +195,28 @@ function storedValues(analysis: Analysis, node: Node): readonly Node[] {
   if (isBinaryExpression(node)) {
     return valuesOfBinary(analysis, node);
   }
-  return isCallExpression(node) ? valuesOfCall(analysis, node) : namedValues(analysis, node);
+  if (isCallExpression(node)) {
+    return valuesOfCall(analysis, node);
+  }
+  return [...optionalValues(analysis, node), ...namedValues(analysis, node)];
+}
+
+function branches(value: Node): readonly Node[] {
+  const target = unwrap(value);
+  return isConditionalExpression(target)
+    ? [...branches(target.whenTrue), ...branches(target.whenFalse)]
+    : [value];
 }
 
 /** The arrays that `node` puts in elements and fields, by the expressions that stand for them. */
 export function heldValues(analysis: Analysis, node: Node): readonly Node[] {
   const { project } = analysis;
-  return storedValues(analysis, node).filter((value) => {
-    const target = unwrap(value);
-    return isArrayNode(target) || isArrayValue(project, target) || isHeldRead(analysis, target);
-  });
+  return storedValues(analysis, node)
+    .flatMap(branches)
+    .filter((value) => {
+      const target = unwrap(value);
+      return isArrayNode(target) || isArrayValue(project, target) || isHeldRead(analysis, target);
+    });
 }
 
 /** Whether elements of the array can keep something on the heap. */
@@ -182,7 +232,7 @@ export function checkHeld(analysis: Analysis, nodes: readonly Node[]): boolean {
   const values = heap === undefined ? nodes.flatMap((node) => heldValues(analysis, node)) : [];
   for (const value of values) {
     const message =
-      "an array inside another array or an object lives on the heap; set `memory.heap` in panio.config.ts";
+      "an array held by another value needs a heap. Set `memory.heap` in panio.config.ts";
     reporter.error(value, "DYNAMIC_ALLOC", message);
   }
   return values.length === 0;

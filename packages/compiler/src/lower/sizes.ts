@@ -1,5 +1,6 @@
 import type { Node } from "typescript/ast";
 
+import { addAll } from "../analysis/length-steps.ts";
 import {
   I64,
   POSITIVE_I32,
@@ -111,7 +112,7 @@ function matchNumbers(
 ): boolean {
   const [from, to] = [left.log, right.log];
   if (isOpen(from) && isOpen(to)) {
-    matches.push({ node, logs: [from, to] });
+    matches.push({ from, to }, { from: to, to: from });
     return true;
   }
   if (from !== undefined && to !== undefined) {
@@ -253,36 +254,52 @@ function checkElements({ analysis, checkedElements, inferences }: Codegen): void
   }
 }
 
-/** The size for two places that share an array. */
-function widerType(left: Inference, right: Inference): ScalarType {
-  const required = left.log.required ?? right.log.required;
-  if (required !== undefined) {
-    return required.type;
+/** The size for all places that share an array. */
+function widerType(places: readonly Inference[]): ScalarType {
+  const values = places.map(({ type }) => ({ code: "", type }));
+  const [first] = values;
+  if (first && values.every(({ type }) => type.name === first.type.name)) {
+    return (values.find(mayWrap) ?? values.find(mayBeNegative) ?? first).type;
   }
-  if (left.type.name === right.type.name) {
-    return mayWrap({ code: "", type: left.type }) ? left.type : right.type;
-  }
-  const values = [left, right].map(({ type }): Expr => ({ code: "", type }));
   const type = commonNumber(values);
   return type.name === "i32" && !values.some(mayBeNegative) ? POSITIVE_I32 : type;
 }
 
-/** Spreads sizes between places that share arrays, until each pair has the same one. */
-function joinMatches({ matches, inferences }: Codegen): void {
-  const byLog = new Map([...allUnits(inferences)].map((inference) => [inference.log, inference]));
-  const pairs = matches.flatMap(({ logs }) => {
-    const [left, right] = logs.map((log) => byLog.get(log));
-    return left !== undefined && right !== undefined ? [[left, right] as const] : [];
-  });
-  const isDifferent = ([left, right]: (typeof pairs)[number]): boolean =>
-    left.type.name !== right.type.name;
-  let pair = pairs.find(isDifferent);
-  while (pair !== undefined) {
-    const type = widerType(...pair);
-    for (const place of pair) {
-      place.type = type;
+function joinGroup({ analysis }: Codegen, places: readonly Inference[]): void {
+  const sizes = places.flatMap(({ log }) => log.required ?? []);
+  const [required] = sizes;
+  const conflict = sizes.find(({ type }) => type.name !== required?.type.name);
+  if (required && conflict) {
+    const message = `one array cannot have both \`${required.type.name}\` and \`${conflict.type.name}\` elements`;
+    analysis.reporter.error(conflict.node, "UNSUPPORTED", message);
+    return;
+  }
+  const type = required?.type ?? widerType(places);
+  for (const place of places) {
+    place.type = type;
+    if (required) {
+      place.log.required = required;
     }
-    pair = pairs.find(isDifferent);
+  }
+}
+
+/** Collect each connected component before choosing its element size. */
+function joinMatches(codegen: Codegen): void {
+  const byLog = new Map(allUnits(codegen.inferences).map((place) => [place.log, place]));
+  const neighbors = Map.groupBy(codegen.matches, ({ from }) => from);
+  for (const start of neighbors.keys()) {
+    const group = new Set([start]);
+    for (const log of group) {
+      addAll(
+        group,
+        (neighbors.get(log) ?? []).map(({ to }) => to),
+      );
+      neighbors.delete(log);
+    }
+    joinGroup(
+      codegen,
+      [...group].flatMap((log) => byLog.get(log) ?? []),
+    );
   }
 }
 

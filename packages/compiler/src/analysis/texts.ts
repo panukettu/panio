@@ -18,17 +18,16 @@ function isText(fact: TypeFact | undefined): boolean {
   return fact !== undefined && (isString(fact) || isScalar(fact, "symbol"));
 }
 
-/** Whether `+` or `+=` concatenates here. */
-export function isConcatenation({ project }: Analysis, node: Node): boolean {
-  if (!isBinaryExpression(node)) {
+export function isConcatenation(
+  { project }: Analysis,
+  node: Node,
+  kind = SyntaxKind.PlusToken,
+): boolean {
+  if (!isBinaryExpression(node) || node.operatorToken.kind !== kind) {
     return false;
   }
-  const { left, operatorToken, right } = node;
   const { ofNode } = project.facts;
-  const isSum =
-    operatorToken.kind === SyntaxKind.PlusToken ||
-    operatorToken.kind === SyntaxKind.PlusEqualsToken;
-  return isSum && [left, right].some((side) => isText(ofNode.get(side)));
+  return [node.left, node.right].some((side) => isText(ofNode.get(side)));
 }
 
 export function isJoin({ project }: Analysis, node: Node): boolean {
@@ -41,26 +40,28 @@ function enclosingText(analysis: Analysis, node: Node): Node | undefined {
   if (isTemplateSpan(parent)) {
     return parent.parent;
   }
-  const isPart =
-    isConcatenation(analysis, parent) &&
-    isBinaryExpression(parent) &&
-    parent.operatorToken.kind === SyntaxKind.PlusToken;
-  return isPart ? parent : undefined;
+  return isConcatenation(analysis, parent) ? parent : undefined;
 }
 
 /** Whether a device or the log takes the text right away, so that nothing has to keep it. */
 function isConsumed(analysis: Analysis, node: Node): boolean {
   const { parent } = outermost(node);
-  const callee = isCallExpression(parent) ? resolveRef(analysis, parent.expression) : undefined;
+  if (!isCallExpression(parent)) {
+    return false;
+  }
+  const callee = resolveRef(analysis, parent.expression);
   if (callee?.kind === "builtin") {
     return callee.name === "log";
   }
   const root = callee?.kind === "member" ? rootOf(callee) : undefined;
-  return root?.kind === "instance" && root.className !== "Channel";
+  return root?.kind === "instance" && !["Channel", "Array"].includes(root.className);
 }
 
 /** Whether `node` builds a string that the program keeps, for which it needs memory. */
 export function buildsText(analysis: Analysis, node: Node): boolean {
+  if (isConcatenation(analysis, node, SyntaxKind.PlusEqualsToken)) {
+    return true;
+  }
   const isBuilt =
     isTemplateExpression(node) || isConcatenation(analysis, node) || isJoin(analysis, node);
   return (

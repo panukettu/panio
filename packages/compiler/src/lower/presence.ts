@@ -2,7 +2,7 @@ import type { BinaryExpression, Node } from "typescript/ast";
 
 import { resolveRef } from "../analysis/refs.ts";
 import { containsCall } from "../ast.ts";
-import { BOOL } from "../ctypes.ts";
+import { BOOL, headerElement } from "../ctypes.ts";
 import type { Expr, FunctionScope, OptionalExpr } from "../types.ts";
 import { compareValues, truthOf } from "./expressions.ts";
 import { mayBeMissing, optionalValue } from "./optionals.ts";
@@ -103,7 +103,8 @@ export function lowerOptionalEquality(
 
 /** A missing value is false, and so is a zero; a struct that exists is true. */
 export function optionalTruth(scope: FunctionScope, node: Node, optional: OptionalExpr): string {
-  return optional.value.type.kind === "struct"
+  const { type } = optional.value;
+  return type.kind === "struct" || headerElement(type) !== undefined
     ? (optional.isPresent ?? "true")
     : whenPresent(optional, truthOf(scope, node, optional.value), false);
 }

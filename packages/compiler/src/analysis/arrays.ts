@@ -19,6 +19,7 @@ import {
 import {
   arrayElements,
   enclosingFunction,
+  isFunctionNode,
   isListed,
   outermost,
   unwrap,
@@ -37,7 +38,7 @@ import type {
 import { type ArrayCall, IN_PLACE_METHODS, arrayCallAt, ownerFunction } from "./callbacks.ts";
 import { evaluate } from "./constants.ts";
 import { registrationMethod } from "./program.ts";
-import { arrayOwner, entryOf, isImmutable, replacedArray, resolveRef } from "./refs.ts";
+import { entryOf, isImmutable, replacedArray, resolveRef } from "./refs.ts";
 import { isElided } from "./results.ts";
 
 const REPEATED_SCOPES = new Set([
@@ -95,8 +96,15 @@ export function runsOnce(node: Node): boolean {
 
 /** Whether the array is the default value of a parameter, which every caller creates for itself. */
 export function isDefaultValue(node: ArrayNode): boolean {
-  const owner = arrayOwner(node);
-  return owner !== undefined && isParameterDeclaration(owner);
+  let child: Node = node;
+  while (child.kind !== SyntaxKind.SourceFile && !isFunctionNode(child)) {
+    const { parent } = child;
+    if (isParameterDeclaration(parent) && parent.initializer === child) {
+      return true;
+    }
+    child = parent;
+  }
+  return false;
 }
 
 /** The function that an array is local to. */

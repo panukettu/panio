@@ -26,6 +26,8 @@ import {
   isMaybe,
   isNumeric,
   isOptional,
+  isScalar,
+  isString,
   optionalPlace,
   valueType,
   headerElement,
@@ -154,9 +156,7 @@ function chainPart(scope: FunctionScope, node: PropertyAccessExpression): Option
     const value = { code: lengthOf(array.array), type: U16 };
     return { isPresent: array.isPresent, value };
   }
-  const { ofNode } = scope.codegen.analysis.project.facts;
-  const fact = ofNode.get(unwrap(node.expression));
-  const value = fieldOf(scope, owner.value, node.name.text, fact);
+  const value = fieldOf(scope, owner.value, node.name.text, node.expression);
   if (value === undefined || isOptional(value.type)) {
     const message = `\`${node.name.text}\` is not a plain field of a struct`;
     return owner.value === INVALID ? owner : { value: fail(scope, node, message) };
@@ -256,11 +256,16 @@ function choose(
   return { code: chooseCode(scope, type, isPresent, whenPresent, whenMissing), type };
 }
 
+function fallbackType(type: CType, other: Expr): CType {
+  const dynamic = isString(other.type) && other.constant === undefined;
+  return isScalar(type, "symbol") && dynamic ? other.type : type;
+}
+
 /** A constant takes the size of a smaller other side if it can: `xs[i] ?? 0` stays a `u8`. */
 function chosenType(value: Expr, other: Expr): CType {
   const { type } = value;
   if (type.kind !== "scalar" || !isNumeric(type) || !isNumeric(other.type)) {
-    return type;
+    return fallbackType(type, other);
   }
   return other.constant !== undefined && fits(other, type) && type.name !== "i32"
     ? bare(type)
@@ -269,7 +274,7 @@ function chosenType(value: Expr, other: Expr): CType {
 
 /** The last operand; it takes the type of the values before it, which also types literals. */
 function lowerFallback(scope: FunctionScope, node: Node, type: CType): Expr {
-  return isNumeric(type)
+  return isNumeric(type) || isScalar(type, "symbol")
     ? lowerExpression(scope, node)
     : { code: lowerAs(scope, node, type), type };
 }

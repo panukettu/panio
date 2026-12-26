@@ -46,6 +46,7 @@ import {
   coerce,
   fail,
   localName,
+  matchedElement,
   temporary,
   use,
   zeroOf,
@@ -166,7 +167,7 @@ function filter(scope: FunctionScope, method: MethodCall, out: ArrayView): void 
       result,
     });
     scope.lines.push(`if (${isMatch}) {`);
-    const added = coerce(scope, call, element, out.element);
+    const added = coerce(scope, call, matchedElement(scope, call, element), out.element);
     appendItem(scope, call, out, { kind: "value", node: call, code: added });
     scope.lines.push("}");
   });

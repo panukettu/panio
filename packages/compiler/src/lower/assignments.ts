@@ -2,6 +2,7 @@ import {
   type BinaryExpression,
   type ElementAccessExpression,
   type Node,
+  type PropertyAccessExpression,
   SyntaxKind,
   isBinaryExpression,
   isElementAccessExpression,
@@ -17,7 +18,7 @@ import { evaluate } from "../analysis/constants.ts";
 import { isHeldRead } from "../analysis/held.ts";
 import { assignedPointer, replacedArray, resolveRef } from "../analysis/refs.ts";
 import { containsAwait, containsCall, unwrap } from "../ast.ts";
-import { valueType, isString } from "../ctypes.ts";
+import { cIdentifier, valueType, isString } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, Expr, FunctionScope } from "../types.ts";
 import { arrayView, elementTarget } from "./elements.ts";
@@ -26,7 +27,7 @@ import {
   lowerAs,
   lowerCondition,
   lowerExpression,
-  lowerRead,
+  lowerField,
 } from "./expressions.ts";
 import { clear } from "./growth.ts";
 import { putValue } from "./managed.ts";
@@ -35,7 +36,7 @@ import { checkOperandOrder } from "./order.ts";
 import { assignPointer } from "./pointers.ts";
 import { lowerArrayEffect, replaceArray } from "./results.ts";
 import { isUnshared } from "./sharing.ts";
-import { buildText, textParts, valuePart } from "./text.ts";
+import { buildText, storedParts, textParts, valuePart } from "./text.ts";
 import {
   INVALID,
   capture,
@@ -54,8 +55,7 @@ interface Place {
   readonly store: (value: string) => string;
   /** The current value; read like any expression when absent. */
   readonly current?: Expr;
-  /** Whether `store` can skip the value. */
-  readonly isConditional?: boolean;
+  readonly isInside?: string;
 }
 
 const COMPOUND: Partial<Record<SyntaxKind, SyntaxKind>> = {
@@ -93,18 +93,32 @@ function statePlace(scope: FunctionScope, node: Node, name: string): Place | und
   return { type, store };
 }
 
-function memberPlace(scope: FunctionScope, target: Node): Place | undefined {
-  let root = target;
+function isPrivateMember(scope: FunctionScope, target: PropertyAccessExpression): boolean {
+  let root: Node = target;
   while (isPropertyAccessExpression(root)) {
     root = unwrap(root.expression);
   }
   const binding = isIdentifier(root)
     ? resolveBinding(scope.codegen.analysis.project, root)
     : undefined;
-  if (binding?.kind !== "declaration" || !isUnshared(scope, binding.node)) {
+  return binding?.kind === "declaration" && isUnshared(scope, binding.node);
+}
+
+function memberPlace(
+  scope: FunctionScope,
+  target: PropertyAccessExpression,
+): Place | string | undefined {
+  if (!isPrivateMember(scope, target)) {
     return undefined;
   }
-  const { code, type } = lowerRead(scope, target);
+  const owner = lowerExpression(scope, target.expression);
+  const union = owner.type.kind === "struct" ? owner.type.union : undefined;
+  const fact = scope.codegen.analysis.project.facts.ofNode.get(unwrap(target.expression));
+  const narrowed = fact?.kind === "struct" && fact.union === undefined;
+  if (union && (!narrowed || cIdentifier(target.name.text) === union.tag)) {
+    return "replace the whole union value with a new object instead of assigning this field";
+  }
+  const { code, type } = lowerField(scope, target, owner);
   return { type, store: storeIn(scope, target, { code, type }) };
 }
 
@@ -132,16 +146,26 @@ function elementPlace(scope: FunctionScope, node: ElementAccessExpression): Plac
   const { type, code, isInside, mark } = target;
   const store = (value: string): string => {
     const stored = putValue(scope.codegen, code, { node, type, value });
-    const change = `${stored};${mark && ` ${mark};`}`;
-    return isInside === undefined ? change : `if (${isInside}) { ${change} }`;
+    return `${stored};${mark && ` ${mark};`}`;
   };
   const current = { code, type: valueType(type) };
-  return { type, current, isConditional: isInside !== undefined, store };
+  return { type, current, store, ...(isInside !== undefined && { isInside }) };
+}
+
+function store(
+  scope: FunctionScope,
+  place: Place,
+  value: string,
+  setup: readonly string[] = [],
+): void {
+  const { isInside } = place;
+  const lines = [...setup, place.store(value)];
+  scope.lines.push(...(isInside === undefined ? lines : [`if (${isInside}) {`, ...lines, "}"]));
 }
 
 /** The right side of an assignment runs even if there is nowhere to store its value. */
 function evaluateFirst(scope: FunctionScope, place: Place, value: Expr, source: Node): Expr {
-  const isSkipped = place.isConditional === true && value.constant === undefined;
+  const isSkipped = place.isInside !== undefined && value.constant === undefined;
   if (!isSkipped || value === INVALID || !containsCall(source)) {
     return value;
   }
@@ -166,7 +190,7 @@ function arrayProblem({ codegen }: FunctionScope, node: Node): string | undefine
     : undefined;
 }
 
-function namedPlace(scope: FunctionScope, target: Node): Place | undefined {
+function namedPlace(scope: FunctionScope, target: Node): Place | string | undefined {
   const { analysis } = scope.codegen;
   const ref = resolveRef(analysis, target);
   if (ref?.kind === "stateField") {
@@ -183,13 +207,28 @@ function placeOf(scope: FunctionScope, node: Node): Place | undefined {
     return elementPlace(scope, target);
   }
   const problem = arrayProblem(scope, target);
-  const place = problem === undefined ? namedPlace(scope, target) : undefined;
-  if (place === undefined) {
+  const place = problem ?? namedPlace(scope, target);
+  if (place === undefined || typeof place === "string") {
     const message =
       "only `let` variables, `program.state` fields, array elements and fields of unshared local structs can be assigned";
-    fail(scope, node, problem ?? message);
+    fail(scope, node, place ?? message);
+    return undefined;
   }
   return place;
+}
+
+function appendText(
+  scope: FunctionScope,
+  place: Place,
+  target: Node,
+  left: Expr,
+  source: Node,
+): void {
+  const parts =
+    place.isInside === undefined ? textParts(scope, source) : storedParts(scope, source);
+  const first = valuePart(scope, target, left);
+  const built = capture(scope, () => buildText(scope, source, [first, ...parts]));
+  store(scope, place, built.value.code, built.setup);
 }
 
 function update(scope: FunctionScope, target: Node, operator: SyntaxKind, source?: Node): void {
@@ -199,8 +238,7 @@ function update(scope: FunctionScope, target: Node, operator: SyntaxKind, source
   }
   const left = place.current ?? lowerExpression(scope, target);
   if (source !== undefined && isString(place.type)) {
-    const parts = [valuePart(scope, target, left), ...textParts(scope, source)];
-    scope.lines.push(place.store(buildText(scope, source, parts).code));
+    appendText(scope, place, target, left, source);
     return;
   }
   const right = source
@@ -208,7 +246,7 @@ function update(scope: FunctionScope, target: Node, operator: SyntaxKind, source
     : constantExpr(scope, 1);
   const result = combineNumbers(scope, target, operator, { left, right });
   if (result !== INVALID) {
-    scope.lines.push(place.store(coerce(scope, target, result, place.type)));
+    store(scope, place, coerce(scope, target, result, place.type));
   }
 }
 
@@ -217,14 +255,14 @@ function assign(scope: FunctionScope, { left, right }: BinaryExpression): void {
   if (place === undefined) {
     return;
   }
-  if (place.isConditional === true && containsAwait(right)) {
+  if (place.isInside !== undefined && containsAwait(right)) {
     const message =
       "the index is computed before this `await`; store the awaited value in a `const` first";
     scope.codegen.analysis.reporter.error(right, "AWAIT_POSITION", message);
     return;
   }
   const value = { code: lowerAs(scope, right, place.type), type: place.type };
-  scope.lines.push(place.store(evaluateFirst(scope, place, value, right).code));
+  store(scope, place, evaluateFirst(scope, place, value, right).code);
 }
 
 /** The array that `xs.length = 0` empties. */

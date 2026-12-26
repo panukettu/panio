@@ -23,6 +23,7 @@ import {
   declarationRef,
   entryOf,
   isAlias,
+  isOptionalArray,
   propertyKey,
   resolveRef,
 } from "../analysis/refs.ts";
@@ -176,10 +177,7 @@ function fieldValue(scope: FunctionScope, element: BindingElement, owner: Expr):
   const key = elementKey(element);
   const declaration = element.parent.parent;
   const value = isVariableDeclaration(declaration) ? declaration.initializer : undefined;
-  const { ofNode } = scope.codegen.analysis.project.facts;
-  return key === undefined
-    ? undefined
-    : fieldOf(scope, owner, key, value && ofNode.get(unwrap(value)));
+  return key === undefined ? undefined : fieldOf(scope, owner, key, value ?? declaration);
 }
 
 function elementValue(
@@ -312,7 +310,7 @@ function lowerIdentifier(scope: FunctionScope, node: VariableDeclaration, name: 
   const { analysis } = scope.codegen;
   const { initializer } = node;
   const created = initializer && unwrap(initializer);
-  if (created !== undefined && isArrayNode(created)) {
+  if (created !== undefined && isArrayNode(created) && !isOptionalArray(analysis, name)) {
     declareArray(scope, node, created);
   } else if (initializer !== undefined && isAlias(analysis, node)) {
     runAlias(scope, initializer);

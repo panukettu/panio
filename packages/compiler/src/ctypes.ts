@@ -166,6 +166,15 @@ export function cIdentifier(name: string): string {
   return C_KEYWORDS.has(safe) || MACRO_NAME.test(safe) ? `${safe}_` : safe;
 }
 
+export function claimName(taken: Set<string>, base: string): string {
+  let candidate = base;
+  for (let index = 2; taken.has(candidate); index += 1) {
+    candidate = `${base}_${index}`;
+  }
+  taken.add(candidate);
+  return candidate;
+}
+
 /** Declares `name` with `type`, e.g. `uint8_t rows[8]`. */
 export function declare(type: CType, name: string): string {
   switch (type.kind) {
@@ -192,6 +201,9 @@ export function declare(type: CType, name: string): string {
 }
 
 export function declareField({ type, name, shared }: Field): string {
+  if (shared === true && isScalar(type, "string")) {
+    return `${declare(type, `PANIO_SHARED ${name}`)};`;
+  }
   return `${shared === true ? "PANIO_SHARED " : ""}${declare(type, name)};`;
 }
 
@@ -369,12 +381,15 @@ function withPayload(
   registry: StructRegistry,
   { tags, record }: Variant,
   shared: ReadonlySet<string>,
+  names: Set<string>,
 ): Variant {
   const fields = record.fields.filter(({ name }) => !shared.has(name));
+  if (fields.length === 0) {
+    return { tags, record };
+  }
   const type = internStruct(registry, "record", `${suffixOf(record)}_part`, fields);
-  return fields.length === 0
-    ? { tags, record }
-    : { tags, record, payload: { name: cIdentifier(`is_${tags[0] ?? ""}`), type } };
+  const name = claimName(names, cIdentifier(`is_${tags[0] ?? ""}`));
+  return { tags, record, payload: { name, type } };
 }
 
 /** A tagged union; C has no empty structs, so a variant without fields of its own has no member. */
@@ -383,9 +398,11 @@ export function unionOf(registry: StructRegistry, name: string, shape: UnionShap
   const records = shape.variants.map(({ record }) => record);
   const common = commonFields(tag, records);
   const shared = new Set([tag, ...common.map((field) => field.name)]);
-  const variants = shape.variants.map((variant) => withPayload(registry, variant, shared));
+  const names = new Set<string>();
+  const variants = shape.variants.map((variant) => withPayload(registry, variant, shared, names));
   const payloads = variants.flatMap(({ payload }) => payload ?? []);
-  const type = records[0]?.fields.find((field) => field.name === tag)?.type ?? SYMBOL;
+  const tags = records.map((record) => record.fields.find((field) => field.name === tag)?.type);
+  const type = tags.find((field) => field && isScalar(field, "f32")) ?? tags[0] ?? SYMBOL;
   return intern(registry, name, {
     role: "union",
     union: { tag, variants },

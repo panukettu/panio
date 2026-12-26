@@ -1,4 +1,4 @@
-/* @snippet panio_text_begin */
+/* @snippet panio_text_t */
 /* Formats into chars, which hold cap bytes including the NUL; anything past that is cut off. With
  * a cap of 0 chars stay untouched. */
 typedef struct {
@@ -8,6 +8,7 @@ typedef struct {
   bool cut;
 } panio_text_t;
 
+/* @snippet panio_text_begin */
 static void panio_text_begin(panio_text_t *text, char *chars, uint16_t cap) {
   *text = (panio_text_t){.chars = chars, .cap = cap};
   if (cap > 0) chars[0] = '\0';

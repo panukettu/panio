@@ -7,6 +7,7 @@ import {
   isOptional,
   optionalPlace,
   sizedType,
+  typeName,
   U16,
   isScalar,
 } from "../ctypes.ts";
@@ -23,6 +24,7 @@ import type {
 } from "../types.ts";
 import {
   coerce,
+  fail,
   floatLiteral,
   group,
   intLiteral,
@@ -137,6 +139,7 @@ function unionField(
   union: StructType,
   name: string,
   fact: TypeFact | undefined,
+  node: Node,
 ): Expr | undefined {
   const variants = union.union === undefined ? [] : possibleVariants(union.union, fact);
   const direct = new Map(
@@ -148,6 +151,11 @@ function unionField(
   const [field] = direct.values();
   if (field === undefined || direct.size === 1) {
     return field;
+  }
+  if ([...direct.values()].some((other) => typeName(other.type) !== typeName(field.type))) {
+    const tag = union.union?.tag ?? TAG;
+    const message = `\`${name}\` has different types across variants. Narrow \`${node.getText()}.${tag}\` first`;
+    return fail(scope, node, message);
   }
   const source = repeatable(scope, owner);
   const places = variants.flatMap((variant) => {
@@ -177,22 +185,24 @@ export function fieldOf(
   scope: FunctionScope,
   owner: Expr,
   property: string,
-  fact: TypeFact | undefined,
+  node: Node,
 ): Expr | undefined {
-  const { type, code } = owner;
+  const { type } = owner;
   const name = cIdentifier(property);
   if (type.kind !== "struct") {
     return name === "length" ? textLength(scope.codegen, owner) : undefined;
   }
+  const fact = scope.codegen.analysis.project.facts.ofNode.get(unwrap(node));
   if (type.union !== undefined) {
-    return unionField(scope, owner, type, name, fact);
+    return unionField(scope, owner, type, name, fact, node);
   }
   const field = type.fields.find((entry) => entry.name === name);
   if (field !== undefined) {
-    return { code: `${code}.${name}`, type: field.type };
+    return { code: `${owner.code}.${name}`, type: field.type };
   }
-  const expected = fact?.kind === "struct" ? recordsOf(fact) : [];
-  const missing = expected.flatMap(({ fields }) => fields).find((entry) => entry.name === name);
+  const missing = (fact?.kind === "struct" ? recordsOf(fact) : [])
+    .flatMap(({ fields }) => fields)
+    .find((entry) => entry.name === name);
   return missing && { code: zeroOf(scope.codegen, missing.type), type: missing.type };
 }
 
