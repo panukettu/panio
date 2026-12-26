@@ -1,14 +1,48 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, expectTypeOf, test } from "bun:test";
 
-import type { Hal, Pin } from "@0xp/panio/hal";
+import {
+  type Hal,
+  type Pin,
+  asF32,
+  asI32,
+  asU8,
+  type f32,
+  type i32,
+  type u8,
+} from "@0xp/panio/hal";
+import * as std from "@0xp/panio/std";
+import { AnalogInput } from "@0xp/panio/std/analog";
 import { Ble } from "@0xp/panio/std/ble";
-import { Program, type Result, err, hz, log, ms, ok, sleep, timeout } from "@0xp/panio/std/core";
+import { Buzzer } from "@0xp/panio/std/buzzer";
+import {
+  Program,
+  type Result,
+  clamp,
+  err,
+  hz,
+  log,
+  mapRange,
+  ms,
+  now,
+  nowUs,
+  ok,
+  sleep,
+  timeout,
+} from "@0xp/panio/std/core";
+import { ADS1115 } from "@0xp/panio/std/drivers/ads1115";
 import { BME280 } from "@0xp/panio/std/drivers/bme280";
+import { DS3231 } from "@0xp/panio/std/drivers/ds3231";
+import { INA219 } from "@0xp/panio/std/drivers/ina219";
+import { MPU6050 } from "@0xp/panio/std/drivers/mpu6050";
+import { PCA9685 } from "@0xp/panio/std/drivers/pca9685";
 import { SSD1306 } from "@0xp/panio/std/drivers/ssd1306";
 import { ST7789 } from "@0xp/panio/std/drivers/st7789";
 import { Canvas, type PixelFormat, rgb565 } from "@0xp/panio/std/gfx";
 import { Button, type ButtonOptions } from "@0xp/panio/std/input";
 import { Led, NeoPixel } from "@0xp/panio/std/led";
+import { Motor, Servo } from "@0xp/panio/std/motor";
+import { Uart } from "@0xp/panio/std/uart";
+import { Ultrasonic } from "@0xp/panio/std/ultrasonic";
 import { Wifi, type WifiOptions } from "@0xp/panio/std/wifi";
 
 import { MockHal, createBoard } from "./mock-hal.ts";
@@ -415,6 +449,68 @@ describe("Program", () => {
     single.watch("missing", () => {});
     single.stop();
   });
+});
+
+test("std and its subpaths expose the same helpers, peripherals and drivers", () => {
+  expect(std).toMatchObject({
+    now,
+    nowUs,
+    clamp,
+    mapRange,
+    AnalogInput,
+    Buzzer,
+    Motor,
+    Servo,
+    Uart,
+    Ultrasonic,
+    ADS1115,
+    DS3231,
+    INA219,
+    MPU6050,
+    PCA9685,
+  });
+});
+
+test("now and nowUs track the active clock across u32 wraparound and reset on stop", async () => {
+  const { mock, board } = boot(2 ** 32 - 2);
+  const program = new Program(board);
+  const since = now();
+  const sinceUs = nowUs();
+  expect(since).toBe(2 ** 32 - 2);
+  expect(sinceUs).toBe(2 ** 32 - 2000);
+  await mock.advance(3.25);
+  expect(now()).toBe(1);
+  expect(nowUs()).toBe(1250);
+  expect((now() - since) >>> 0).toBe(3);
+  expect((nowUs() - sinceUs) >>> 0).toBe(3250);
+  program.stop();
+  expect(now()).toBe(0);
+  expect(nowUs()).toBe(0);
+});
+
+test("clamp keeps sized types with sized or literal bounds", () => {
+  const low = clamp(asI32(-5), -2, 2);
+  const speed = clamp(asF32(0.75), -1, 1);
+  const high = clamp(asU8(12), asU8(0), asU8(10));
+  expectTypeOf(low).toEqualTypeOf<i32>();
+  expectTypeOf(speed).toEqualTypeOf<f32>();
+  expectTypeOf(high).toEqualTypeOf<u8>();
+  expect(low).toBe(-2);
+  expect(speed).toBe(0.75);
+  expect(high).toBe(10);
+  expect(clamp(1.75, 0, 1.5)).toBe(1.5);
+});
+
+test("clamp propagates NaN from any argument even when the other bound would apply", () => {
+  expect(clamp(Number.NaN, 0, 1)).toBeNaN();
+  expect(clamp(2, Number.NaN, 1)).toBeNaN();
+  expect(clamp(-1, 0, Number.NaN)).toBeNaN();
+});
+
+test("mapRange scales to f32, supports reversed outputs and handles a zero input span", () => {
+  expect(mapRange(11, 10, 13, 1, 2)).toBe(Math.fround(4 / 3));
+  expect(mapRange(25, 0, 100, 1, -1)).toBe(0.5);
+  expect(mapRange(7, 7, 7, 0.1, 1)).toBe(Math.fround(0.1));
 });
 
 test("timeout yields the task's value or a timeout error", async () => {

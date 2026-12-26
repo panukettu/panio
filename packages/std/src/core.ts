@@ -4,8 +4,12 @@ import {
   type EventHandler,
   type EventSource,
   type Result,
+  asF32,
+  asU32,
   err,
+  type f32,
   ok,
+  type u32,
 } from "@0xp/panio/hal";
 
 import type {
@@ -116,6 +120,14 @@ async function wrapTimeout(duration: Duration): Promise<Result<never, "timeout">
   return err("timeout");
 }
 
+export function now(): u32 {
+  return activeSession?.hal.clock.nowMs() ?? asU32(0);
+}
+
+export function nowUs(): u32 {
+  return activeSession?.hal.clock.nowUs() ?? asU32(0);
+}
+
 /** Never resolves once the program that was active at the call has stopped. */
 export async function sleep(duration: Duration): Promise<void> {
   const session = activeSession;
@@ -134,6 +146,32 @@ export async function timeout<T>(
 
 export function log(message: string): void {
   activeSession?.hal.uart.log(message);
+}
+
+export function clamp<T extends number>(value: T, min: T, max: T): T {
+  if (Number.isNaN(min)) {
+    return min;
+  }
+  if (Number.isNaN(max)) {
+    return max;
+  }
+  if (value < min) {
+    return min;
+  }
+  return value > max ? max : value;
+}
+
+export function mapRange(
+  value: number,
+  inMin: number,
+  inMax: number,
+  outMin: number,
+  outMax: number,
+): f32 {
+  if (inMax === inMin) {
+    return asF32(outMin);
+  }
+  return asF32(outMin + ((value - inMin) * (outMax - outMin)) / (inMax - inMin));
 }
 
 export class Program<B extends BoardHandle, S extends object = object, D extends object = object> {
