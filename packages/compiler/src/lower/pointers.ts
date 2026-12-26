@@ -41,7 +41,7 @@ import { declaredName } from "./functions.ts";
 import { heapPlace } from "./items.ts";
 import { callsNamed } from "./order.ts";
 import { canPause } from "./promises.ts";
-import { inferredType } from "./sizes.ts";
+import { checkedElement, inferredType } from "./sizes.ts";
 import { capture, fail, localName, ungroup, uniqueName } from "./values.ts";
 
 /** What a variable points to. */
@@ -62,8 +62,15 @@ export function heapCall(
 /* ---- Types ---- */
 
 /** The type of the elements of all arrays that one pointer can stand for. */
-export function sharedElement(codegen: Codegen, source: ArraySource): CType | undefined {
+export function sharedElement(
+  codegen: Codegen,
+  source: ArraySource,
+  inferred = false,
+): CType | undefined {
   const known = codegen.elements.get(source);
+  if (known?.type !== undefined && inferred) {
+    return checkedElement(codegen, source, known.type);
+  }
   return known && (known.type ?? inferredType(codegen, known.node, "", known.guess));
 }
 
@@ -77,10 +84,11 @@ function pointerName(source: ArrayPointer): string {
 export function describePointer(codegen: Codegen, source: ArrayPointer): Pointer {
   const { analysis } = codegen;
   const fact = pointerFact(analysis, source);
-  const declared = fact?.kind === "sequence" ? sizedType(fact.element) : undefined;
+  const element = fact?.kind === "sequence" ? fact.element : undefined;
+  const shared = sharedElement(codegen, source, element?.kind === "number");
   return {
     name: pointerName(source),
-    element: sharedElement(codegen, source) ?? declared ?? I32,
+    element: shared ?? (element && sizedType(element)) ?? I32,
     isReadonly: isReadonlySource(analysis, source),
     isHeap: canBeOnHeap(analysis, source),
     isObserved: analysis.observed.has(source),

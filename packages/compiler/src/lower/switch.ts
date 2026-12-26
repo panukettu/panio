@@ -12,7 +12,7 @@ import { isPure } from "../analysis/constants.ts";
 import { BOOL, declare } from "../ctypes.ts";
 import type { Expr, FunctionScope } from "../types.ts";
 import { compareValues, lowerExpression } from "./expressions.ts";
-import { inRegion } from "./regions.ts";
+import { inRegion, openRegion, testInRegion } from "./regions.ts";
 import { lowerStatement } from "./statements.ts";
 import { capture, chooseCode, localName, plain, ungroup } from "./values.ts";
 
@@ -73,8 +73,10 @@ function lowerTests(
   if (test === undefined) {
     return "false";
   }
-  const operands = { left: subject, right: lowerExpression(scope, test) };
-  const isEqual = compareValues(scope, test, "==", operands).code;
+  const isEqual = testInRegion(scope, test, () => {
+    const operands = { left: subject, right: lowerExpression(scope, test) };
+    return compareValues(scope, test, "==", operands).code;
+  });
   if (others.length === 0) {
     return isEqual;
   }
@@ -126,9 +128,18 @@ function lowerCases(
  * state, so no other `switch` may enclose them.
  */
 export function lowerSwitch(scope: FunctionScope, node: SwitchStatement): void {
-  const { code, type } = lowerExpression(scope, node.expression);
+  const { expression } = node;
+  const { value, drops } = openRegion(scope, "statement", expression, () =>
+    lowerExpression(scope, expression),
+  );
+  const { code, type } = value;
   const subject = { code: localName(scope, "subject"), type };
-  scope.lines.push("{", `${declare(type, subject.code)} = ${code};`, `(void)${subject.code};`);
+  scope.lines.push(
+    "{",
+    `${declare(type, subject.code)} = ${code};`,
+    `(void)${subject.code};`,
+    ...drops,
+  );
   scope.breakTargets.push({ kind: "switch" });
   const groups = branchesOf([...node.caseBlock.clauses]);
   const cases = groups.filter(({ tests }) => tests.length > 0);

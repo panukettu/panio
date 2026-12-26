@@ -3,7 +3,7 @@ import type { Node } from "typescript/ast";
 import type { Analysis, ArraySource, FunctionNode } from "../types.ts";
 import { arraySource, changeAt } from "./arrays.ts";
 import { type ArrayCall, arrayCallAt, bodyDescendants } from "./callbacks.ts";
-import { resolveRef } from "./refs.ts";
+import { assignedPointer, resolveRef } from "./refs.ts";
 import { canBeSame, projectNodes } from "./resizes.ts";
 import { calledFunctions } from "./usage.ts";
 
@@ -28,7 +28,10 @@ function checkComparator(analysis: Analysis, { call, receiver }: ArrayCall): voi
     return;
   }
   const nodes = comparisonNodes(analysis, compare.node);
-  const change = nodes.find((node) => changeAt(analysis, node) !== undefined);
+  const change = nodes.find(
+    (node) =>
+      changeAt(analysis, node) !== undefined || assignedPointer(analysis, node) !== undefined,
+  );
   const problem = change ?? nodes.find((node) => reads(analysis, node, sorted));
   if (problem !== undefined) {
     const message =

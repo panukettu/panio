@@ -1318,6 +1318,18 @@ describe("Static Panio TS", () => {
       });`,
     },
     {
+      name: "unbounded array returned to a core 1 registration",
+      code: "CROSS_CORE_ARRAY",
+      heapBytes: 256,
+      source: `const program = new Program(board, { state: { n: 3 } });
+      async function make(): Promise<i32[]> {
+        const xs: i32[] = [];
+        while (xs.length < program.state.n) xs.push(1);
+        return xs;
+      }
+      program.spawn1(make as unknown as () => Promise<void>); //!`,
+    },
+    {
       name: "heap array of the module body read on core 1",
       code: "CROSS_CORE_ARRAY",
       heapBytes: 256,
@@ -1364,6 +1376,81 @@ describe("Static Panio TS", () => {
       const words: i32[] = [2];
       const pick = (isByte: boolean) => (isByte ? bytes : words); //!
       program.every(ms(5), () => log(\`\${pick(true)[0] ?? 0}\`));`,
+    },
+    {
+      name: "a let annotation that conflicts with the original array",
+      code: "UNSUPPORTED",
+      heapBytes: 256,
+      source: `const words: i32[] = [1];
+      program.spawn(async () => {
+        let bytes: u8[] = words as number[]; //!
+        log(\`\${bytes.length}\`);
+      });`,
+    },
+    {
+      name: "a runtime number narrowed by a byte array alias",
+      code: "UNSUPPORTED",
+      heapBytes: 256,
+      source: `const program = new Program(board, { state: { n: 300 as i32 } });
+      const bytes: u8[] = [1];
+      program.spawn(async () => {
+        const values: number[] = [program.state.n]; //!
+        let xs = bytes;
+        xs = values;
+        log(\`\${xs[0]!}\`);
+      });`,
+    },
+    {
+      name: "a runtime number narrowed by the inferred target of a list assignment",
+      code: "UNSUPPORTED",
+      heapBytes: 256,
+      source: `const program = new Program(board, { state: { n: 300 } });
+      const bytes: u8[] = [1];
+      program.spawn(async () => {
+        let xs = bytes;
+        xs = [program.state.n]; //!
+        log(\`\${xs[0]!}\`);
+      });`,
+    },
+    {
+      name: "a runtime u32 narrowed by a signed array choice",
+      code: "UNSUPPORTED",
+      heapBytes: 256,
+      source: `const program = new Program(board, { state: { n: 4_000_000_000 as u32 } });
+      const signed: i32[] = [-1];
+      function put(xs: number[], n: u32) { xs[0] = n; }
+      program.spawn(async () => {
+        const values: number[] = [0]; //!
+        put(values, program.state.n);
+        const xs = program.state.n > 0 ? values : signed;
+        log(\`\${xs[0]!}\`);
+      });`,
+    },
+    {
+      name: "comparator that reassigns a let array",
+      code: "UNSUPPORTED",
+      heapBytes: 256,
+      source: `program.spawn(async () => {
+        const xs = [2, 1];
+        let other = [3];
+        xs.sort((a, b) => {
+          other = [a]; //!
+          return a - b;
+        });
+        log(\`\${other.length}\`);
+      });`,
+    },
+    {
+      name: "comparator whose helper replaces a dynamic state array",
+      code: "UNSUPPORTED",
+      heapBytes: 256,
+      source: `const program = new Program(board, { state: { other: [1] } });
+      const next = [3];
+      function replace() {
+        program.state.other = next; //!
+      }
+      const xs = [2, 1];
+      program.spawn(async () => { xs.sort((a, b) => { replace(); return a - b; }); });`,
     },
     {
       name: "array with more elements than any array can have",
@@ -2241,6 +2328,110 @@ describe("generated C11", () => {
     ]);
     expect(pico.stdout.split("\n")).toEqual(expected);
     expect(nano.stdout.split("\n")).toEqual(expected);
+  });
+
+  test("runs recursion with only fixed local arrays on the heap", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      function sum(n: i32): i32 {
+        const xs = [n];
+        if (n === 0) return 0;
+        const rest = sum(n - 1);
+        return rest + xs[0]!;
+      }
+      program.spawn(async () => log(\`\${sum(3)}\`));`;
+    const { stdout } = await executeOnHeap("array-heap", "pico", { "main.ts": app }, 512);
+    expect(stdout).toBe("6");
+  });
+
+  test("uses empty strings for map slots skipped when the receiver shrinks", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      interface Tag { name: string; id: i32 }
+      program.spawn(async () => {
+        let xs: string[] = ["a", "b", "c"];
+        const words = xs.map((x, i) => { if (i === 0) xs.pop(); return x; });
+        const tags: Tag[] = xs.map((x) => { xs.pop(); return { name: x, id: 1 }; });
+        log(\`\${words.length}:\${words[0]!}:\${words[2]!} \`);
+        log(\`\${tags.length}:\${tags[0]!.name}:\${tags[1]!.name}:\${tags[1]!.id}\`);
+      });`;
+    const { stdout } = await executeOnHeap("array-heap", "pico", { "main.ts": app }, 512);
+    expect(stdout).toBe("3:a: 2:a::0");
+  });
+
+  test("keeps a compatible array at the size of its annotated loop variable", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      program.spawn(async () => {
+        const values: number[] = [255];
+        for (let xs: u8[] = values; xs.length > 0; xs.pop()) {
+          await sleep(ms(1));
+          log(\`\${xs[0]!}\`);
+        }
+      });`;
+    const { stdout, memory } = await executeOnHeap("array-heap", "pico", { "main.ts": app }, 256);
+    expect(stdout).toBe("255");
+    expect(memory?.arrays).toContainEqual(
+      expect.objectContaining({ name: "values", element: "u8" }),
+    );
+  });
+
+  test("drops a promised array pointer returned by an inline void handler", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      async function make(): Promise<i32[]> {
+        let xs: i32[] = [1];
+        await sleep(ms(1));
+        log("made");
+        return xs;
+      }
+      program.spawn((() => make()) as unknown as () => Promise<void>);`;
+    const { stdout } = await executeOnHeap("array-heap", "pico", { "main.ts": app }, 256);
+    expect(stdout).toBe("made");
+  });
+
+  test.each([
+    [
+      "an object property at boot",
+      `function logPoint(point: { len: i32 }): void { log(\`\${point.len}\`); }
+      logPoint({ len: make(3).length });`,
+      "3",
+    ],
+    [
+      "a for initializer and incrementor before the next pause",
+      `program.spawn(async () => {
+        for (let i = make(1).length; ; i += make(2).length) {
+          log(\`\${i}\`);
+          await sleep(ms(700));
+        }
+      });`,
+      "135",
+    ],
+    [
+      "a switch subject and case tests before the branch pauses",
+      `program.spawn(async () => {
+        switch (make(2).length) {
+          case make(1).length:
+          case make(2).length:
+            log("hit");
+            await sleep(ms(3000));
+            break;
+          default: log("miss");
+        }
+      });`,
+      "hit",
+    ],
+  ])("drops heap temporaries in %s", async (_, body, expected) => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      function make(n: i32): i32[] {
+        const xs: i32[] = [];
+        while (xs.length < n) xs.push(1);
+        return xs;
+      }
+      ${body}`;
+    const { stdout } = await executeOnHeap("array-heap", "pico", { "main.ts": app }, 512);
+    expect(stdout).toBe(expected);
   });
 
   test("gives back the arrays that handlers return", async () => {

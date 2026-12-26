@@ -42,6 +42,7 @@ import { addAll } from "./length-steps.ts";
 import { pointerBindings } from "./pointers.ts";
 import { isRadioDevice } from "./radios.ts";
 import { arrayName, bindingElementRef, dynamicField, resolveRef, rootOf } from "./refs.ts";
+import { returnedArray } from "./results.ts";
 
 /** One independently scheduled piece of code: a registration, or the boot statements. */
 interface Root {
@@ -150,14 +151,18 @@ function referenceAt(analysis: Analysis, node: Node): Ref | undefined {
     : undefined;
 }
 
-function usageOf(analysis: Analysis, model: ProgramModel, nodes: readonly Node[]): FunctionUsage {
-  const draft: UsageDraft = {
+function emptyUsage(): UsageDraft {
+  return {
     calls: [],
     state: new Map(),
     devices: new Map(),
     channels: [],
     arrays: new Map(),
   };
+}
+
+function usageOf(analysis: Analysis, model: ProgramModel, nodes: readonly Node[]): FunctionUsage {
+  const draft = emptyUsage();
   for (const node of nodes.filter((child) => !isIdentifier(child) || !isMemberName(child))) {
     const ref = referenceAt(analysis, node);
     if (ref !== undefined) {
@@ -215,35 +220,31 @@ function checkRecursion(
   }
 }
 
-const NO_USAGE: FunctionUsage = {
-  calls: [],
-  state: new Map(),
-  devices: new Map(),
-  channels: [],
-  arrays: new Map(),
-};
-
-/** What a registration uses before its handler runs; watchers get the array itself. */
+/** A registration owns the result slot of its handler and passes watched arrays to it. */
 function triggerUsage(
   analysis: Analysis,
   registration: Registration,
   { state, channels }: FunctionUsage,
-) {
+): FunctionUsage {
   const { kind, node, handler } = registration;
+  const usage = emptyUsage();
+  if (returnedArray(analysis, handler)?.kind === "new") {
+    usage.arrays.set(node, { node, isWritten: false });
+  }
   if (kind === "on") {
-    return { ...NO_USAGE, state, channels, devices: new Map([[registration.origin.device, node]]) };
+    return { ...usage, state, channels, devices: new Map([[registration.origin.device, node]]) };
   }
-  if (kind !== "watch" || registration.field.kind !== "array") {
-    return NO_USAGE;
+  if (kind === "watch" && registration.field.kind === "array") {
+    const array = fieldSource(analysis, registration.field.array);
+    const [parameter] = handler.parameters;
+    usage.arrays.set(array, { node, isWritten: false });
+    usage.calls.push({
+      callee: handler,
+      node,
+      arrays: new Map(parameter ? [[parameter, array]] : []),
+    });
   }
-  const array = fieldSource(analysis, registration.field.array);
-  const [parameter] = handler.parameters;
-  const arrays = new Map(parameter ? [[parameter, array] as const] : []);
-  return {
-    ...NO_USAGE,
-    calls: [{ callee: handler, node, arrays }],
-    arrays: new Map([[array, { node, isWritten: false }]]),
-  };
+  return usage;
 }
 
 /** What a watcher gets from its state field. */

@@ -158,7 +158,8 @@ export function elementType(scope: FunctionScope, node: ArrayNode): CType | unde
     fact: sequenceOf(analysis, node),
     isGuessed: hasGuessedElements(analysis, node),
   };
-  return sharedElement(codegen, node) ?? sizedElement(codegen, source);
+  const inferred = source.isGuessed || source.fact?.element.kind === "number";
+  return sharedElement(codegen, node, inferred) ?? sizedElement(codegen, source);
 }
 
 /* ---- Values that exist before the program starts ---- */
@@ -406,7 +407,8 @@ function isNamed({ codegen: { analysis } }: FunctionScope, node: ArrayNode): boo
   const isVariable = isVariableDeclaration(parent) && isIdentifier(parent.name);
   return isVariable
     ? arraySource(declarationRef(analysis, parent)) === node
-    : isPropertyAssignment(parent);
+    : isPropertyAssignment(parent) &&
+        arraySource(resolveRef(analysis, parent.initializer)) === node;
 }
 
 /** An entry for the memory report; the code only uses the pointer. */

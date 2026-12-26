@@ -1,6 +1,8 @@
 import type { Node } from "typescript/ast";
 
+import { BOOL } from "../ctypes.ts";
 import type { FunctionScope, Region } from "../types.ts";
+import { temporary, ungroup } from "./values.ts";
 
 /** What code results in, and the statements that give its references back. */
 interface Finished<T> {
@@ -44,4 +46,15 @@ export function inRegion(
   if (!EXIT.test(scope.lines.at(-1) ?? "")) {
     scope.lines.push(...drops);
   }
+}
+
+/** Evaluates the test before giving its arrays back, even when the branch can pause. */
+export function testInRegion(scope: FunctionScope, node: Node, lower: () => string): string {
+  const { value, drops } = openRegion(scope, "statement", node, lower);
+  if (drops.length === 0) {
+    return value;
+  }
+  const test = temporary(scope, "test", BOOL);
+  scope.lines.push(`${test} = ${ungroup(value)};`, ...drops);
+  return test;
 }

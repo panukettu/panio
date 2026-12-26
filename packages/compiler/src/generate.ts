@@ -54,6 +54,7 @@ function createCodegen(input: Input): Codegen {
     functions: new Map(),
     channels: new Map(),
     arrays: new Map(),
+    checkedElements: new Map(),
     pointers: new Map(),
     heapElements: new Map(),
     flows: [],

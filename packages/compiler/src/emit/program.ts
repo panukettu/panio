@@ -211,8 +211,8 @@ const HEADER_MACROS = ["#define PANIO_ARR_FLASH 1u", "#define PANIO_ARR_UNWATCHE
 
 const HEAP_MACROS = ["#define PANIO_ARR_HEAP 2u"];
 
-function hasHeaders({ ownership, analysis }: Codegen): boolean {
-  return ownership.passedArrays.size > 0 || analysis.resized.size > 0;
+function hasHeaders({ ownership, analysis, heapElements }: Codegen): boolean {
+  return ownership.passedArrays.size > 0 || analysis.resized.size > 0 || heapElements.size > 0;
 }
 
 function featuresOf({ devices }: ProgramModel): Features {

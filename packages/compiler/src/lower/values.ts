@@ -272,7 +272,7 @@ export function zeroOf(type: CType): string {
 }
 
 /** Reading a text through a null pointer would crash. */
-function holdsText(type: CType): boolean {
+export function holdsText(type: CType): boolean {
   return type.kind === "struct"
     ? type.fields.some((field) => holdsText(field.type))
     : isScalar(type, "string");

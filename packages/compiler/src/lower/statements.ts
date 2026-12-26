@@ -29,7 +29,7 @@ import {
 
 import { evaluate } from "../analysis/constants.ts";
 import { type NodeHandlers, handle, ownDescendants, unwrap } from "../ast.ts";
-import { BOOL, VOID, valueType } from "../ctypes.ts";
+import { VOID, valueType } from "../ctypes.ts";
 import type { Captured, FunctionScope } from "../types.ts";
 import { lowerEffect } from "./assignments.ts";
 import { awaitCall } from "./await.ts";
@@ -38,8 +38,8 @@ import { checkCounter } from "./counters.ts";
 import { lowerAs, lowerCondition } from "./expressions.ts";
 import { lowerForOf } from "./for-of.ts";
 import { isPromiseCall } from "./promises.ts";
-import { dropsFrom, inRegion, openRegion } from "./regions.ts";
-import { returnArray, returnsArray } from "./results.ts";
+import { dropsFrom, inRegion, testInRegion } from "./regions.ts";
+import { resultOf, returnArray, returnsArray } from "./results.ts";
 import { lowerSwitch } from "./switch.ts";
 import { capture, coerce, fail, group, localName, temporary, ungroup, zeroOf } from "./values.ts";
 import { lowerVariable } from "./variables.ts";
@@ -52,6 +52,9 @@ function returnedValue(scope: FunctionScope, node: Node): string {
   const { returns = VOID } = scope.unit ?? {};
   if (isPromiseCall(scope.codegen.analysis, target)) {
     const value = awaitCall(scope, target);
+    if (returns.kind === "void" && value.type.kind === "pointer") {
+      resultOf(scope, target, value);
+    }
     return returns.kind === "void" ? "" : coerce(scope, node, value, returns);
   }
   if (returns.kind === "void") {
@@ -124,15 +127,8 @@ export function lowerBody(scope: FunctionScope, node: Block | Statement): void {
   });
 }
 
-/** A condition, whose arrays do not have to wait for the end of the statement around it. */
 function lowerTest(scope: FunctionScope, node: Expression): string {
-  const { value, drops } = openRegion(scope, "statement", node, () => lowerCondition(scope, node));
-  if (drops.length === 0) {
-    return value;
-  }
-  const test = temporary(scope, "test", BOOL);
-  scope.lines.push(`${test} = ${ungroup(value)};`, ...drops);
-  return test;
+  return testInRegion(scope, node, () => lowerCondition(scope, node));
 }
 
 function lowerIf(scope: FunctionScope, node: IfStatement): void {
@@ -234,9 +230,11 @@ const SINGLE_STEP = /^(?!if |\{)[^;]*;$/u;
 function lowerRounds(scope: FunctionScope, node: ForStatement): void {
   const { condition, incrementor, statement } = node;
   const { setup, value } = loopTest(scope, condition);
-  const { setup: steps } = capture(scope, () =>
-    incrementor ? lowerEffect(scope, incrementor) : undefined,
-  );
+  const { setup: steps } = capture(scope, () => {
+    if (incrementor !== undefined) {
+      inRegion(scope, "statement", incrementor, () => lowerEffect(scope, incrementor));
+    }
+  });
   const [step = ";"] = steps;
   const isSingle = steps.length <= 1 && SINGLE_STEP.test(step);
   scope.lines.push(`for (; ${value}; ${isSingle ? step.slice(0, -1) : ""}) {`, ...setup);
@@ -249,11 +247,12 @@ function lowerRounds(scope: FunctionScope, node: ForStatement): void {
 }
 
 function lowerFor(scope: FunctionScope, node: ForStatement): void {
+  const { initializer } = node;
   checkBlocking(scope, node, node.condition);
   scope.lines.push("{");
   inRegion(scope, "block", node, () => {
-    if (node.initializer !== undefined) {
-      lowerForInitializer(scope, node.initializer);
+    if (initializer !== undefined) {
+      inRegion(scope, "statement", initializer, () => lowerForInitializer(scope, initializer));
     }
     checkCounter(scope, node);
     lowerRounds(scope, node);

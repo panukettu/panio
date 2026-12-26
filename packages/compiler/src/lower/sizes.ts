@@ -14,7 +14,15 @@ import {
   sizedType,
   typeName,
 } from "../ctypes.ts";
-import type { CType, Codegen, Expr, Inference, ScalarType, TypeFact } from "../types.ts";
+import type {
+  ArraySource,
+  CType,
+  Codegen,
+  Expr,
+  Inference,
+  ScalarType,
+  TypeFact,
+} from "../types.ts";
 import { commonNumber, mayBeNegative, mayWrap } from "./numbers.ts";
 import { allUnits, findUnit, saveUnit } from "./per-unit.ts";
 
@@ -53,6 +61,20 @@ export function inferredType(
       ...(declared && { declared }),
     });
   return { ...type, log };
+}
+
+/** A sized alias fixes the layout, but stores through a plain number array must still fit. */
+export function checkedElement(
+  { checkedElements }: Codegen,
+  source: ArraySource,
+  type: CType,
+): CType {
+  if (type.kind !== "scalar" || !isNumeric(type)) {
+    return type;
+  }
+  const checked = checkedElements.get(source) ?? { ...type, log: { values: [] } };
+  checkedElements.set(source, checked);
+  return checked;
 }
 
 function numberIn(type: CType): ScalarType | undefined {
@@ -114,6 +136,30 @@ function isSameType(a: ScalarType, b: ScalarType): boolean {
   return a.name === b.name && a.isPositive === b.isPositive && a.mayWrap === b.mayWrap;
 }
 
+/** Constant stores are range-checked by coerceNumber. Runtime integers need their whole range. */
+function fitsElement(value: Expr, target: ScalarType): boolean {
+  if (typeof value.constant === "number" || fits(value, target)) {
+    return true;
+  }
+  const from = intOf(value.type);
+  const to = intOf(target);
+  if (from === undefined || to === undefined) {
+    return false;
+  }
+  const [min, max] = intRange(from);
+  const [low, high] = intRange(to);
+  return low <= (mayBeNegative(value) ? min : 0) && max <= high;
+}
+
+function checkElements({ analysis, checkedElements }: Codegen): void {
+  for (const [source, type] of checkedElements) {
+    if (type.log?.values.some((value) => !fitsElement(value, type)) === true) {
+      const message = `this array can hold numbers that do not fit the shared element type \`${type.name}\``;
+      analysis.reporter.error(source, "UNSUPPORTED", message);
+    }
+  }
+}
+
 /** Sizes every place for the values of this pass, and tells whether that changed nothing. */
 export function settle(codegen: Codegen): boolean {
   followFlows(codegen);
@@ -122,6 +168,9 @@ export function settle(codegen: Codegen): boolean {
     const next = neededType(inference);
     isStable &&= isSameType(next, inference.type);
     inference.type = next;
+  }
+  if (isStable) {
+    checkElements(codegen);
   }
   return isStable;
 }

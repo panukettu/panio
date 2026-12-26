@@ -1062,6 +1062,8 @@ export interface Codegen {
   readonly arrays: PerUnit<ArrayInstance>;
   /** By the arrays and pointers that belong to them. */
   readonly elements: ReadonlyMap<ArraySource, ElementClass>;
+  /** Plain numbers stored in arrays whose aliases require a fixed element size. */
+  readonly checkedElements: Map<ArraySource, ScalarType>;
   /** Pointers that live as long as the program, by the array or the name that they are for. */
   readonly pointers: Map<Node, ArrayParam>;
   /** Element types of arrays that go through the helpers for the heap, by name. */

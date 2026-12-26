@@ -44,7 +44,7 @@ function passedView({ codegen, views }: FunctionScope, node: Node): ArrayView | 
 }
 
 /** Runs a call, and returns the array that it stands for. */
-function resultOf(scope: FunctionScope, node: Node, result: Expr): ArrayView | undefined {
+export function resultOf(scope: FunctionScope, node: Node, result: Expr): ArrayView | undefined {
   if (result === INVALID) {
     return undefined;
   }

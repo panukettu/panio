@@ -40,7 +40,7 @@ import { mayBeMissing, optionalValue } from "./optionals.ts";
 import { checkLateReads } from "./order.ts";
 import { isUndefined } from "./presence.ts";
 import { placeType } from "./sizes.ts";
-import { INVALID, coerce, fail, localName, temporary, use } from "./values.ts";
+import { INVALID, coerce, fail, holdsText, localName, temporary, use, zeroOf } from "./values.ts";
 
 /** Emits what a method does that creates the array `out`. */
 type Transform = (scope: FunctionScope, method: MethodCall, out: ArrayView) => void;
@@ -106,10 +106,16 @@ function lowerRange(
 /* ---- New arrays ---- */
 
 /** The callback can take elements out of an array on the heap, for which the new one has zeros. */
-function clearMissing({ lines }: FunctionScope, array: ArrayView, out: ArrayView): void {
-  if (array.storage === "param" && array.isHeap) {
-    const [length, first] = [lengthOf(out), placeAt(out, "0")];
-    lines.push(`if (${length} > 0) memset(&${first}, 0, ${length} * sizeof ${first});`);
+function clearMissing(scope: FunctionScope, array: ArrayView, out: ArrayView): void {
+  if (array.storage !== "param" || !array.isHeap) {
+    return;
+  }
+  const length = lengthOf(out);
+  if (holdsText(out.element)) {
+    fillElements(scope, out, { value: zeroOf(out.element), start: "0", end: length });
+  } else {
+    const first = placeAt(out, "0");
+    scope.lines.push(`if (${length} > 0) memset(&${first}, 0, ${length} * sizeof ${first});`);
   }
 }
 

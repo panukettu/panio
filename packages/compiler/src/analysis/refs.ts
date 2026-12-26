@@ -535,10 +535,11 @@ export function pointerFact({ project }: Analysis, node: ArrayPointer): TypeFact
     : project.facts.ofNode.get(node.name);
 }
 
-function pointerTarget(analysis: Analysis, pointer: ArrayPointer): ArrayTarget {
-  const isAnnotated =
-    isPropertyAssignment(pointer) || (isVariableDeclaration(pointer) && pointer.type !== undefined);
-  return { fact: pointerFact(analysis, pointer), isNamed: true, isAnnotated };
+export function isAnnotatedPointer(pointer: ArrayPointer): boolean {
+  return (
+    isPropertyAssignment(pointer) ||
+    ((isVariableDeclaration(pointer) || isFunctionNode(pointer)) && pointer.type !== undefined)
+  );
 }
 
 /** An argument. A parameter for numbers of any size says nothing about those of a new array. */
@@ -559,7 +560,11 @@ function storedTarget(analysis: Analysis, carrier: Node): ArrayTarget | undefine
   const { parent } = carrier;
   const pointer = assignedPointer(analysis, parent);
   if (pointer !== undefined) {
-    return pointerTarget(analysis, pointer);
+    return {
+      fact: pointerFact(analysis, pointer),
+      isNamed: true,
+      isAnnotated: isAnnotatedPointer(pointer),
+    };
   }
   const replaced = replacedArray(analysis, parent);
   return replaced === undefined
@@ -586,9 +591,13 @@ export function sequenceOf(analysis: Analysis, node: ArrayNode): SequenceFact | 
   return fact?.kind === "sequence" ? fact : undefined;
 }
 
-/** Whether TypeScript only guesses the size of the elements, like `u8` for `bytes.concat(1000)`. */
+/** A call or an assignment to an unannotated pointer can inherit a size that is too small. */
 export function hasGuessedElements(analysis: Analysis, node: ArrayNode): boolean {
-  return !isListed(node) && targetOf(analysis, node)?.isAnnotated !== true;
+  if (!isListed(node)) {
+    return targetOf(analysis, node)?.isAnnotated !== true;
+  }
+  const pointer = analysis.heap && assignedPointer(analysis, carrierOf(analysis, node).parent);
+  return pointer !== undefined && !isAnnotatedPointer(pointer);
 }
 
 /** Whether no expression may change the array: it is declared readonly, or nothing names it. */

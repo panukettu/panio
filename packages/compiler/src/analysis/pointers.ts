@@ -42,6 +42,8 @@ import {
   declarationRef,
   dynamicField,
   hasGuessedElements,
+  isAnnotatedPointer,
+  pointerFact,
   programConfig,
   replacedArray,
   resolveInstance,
@@ -237,7 +239,18 @@ function guessedType(
   return isGuessed ? element : undefined;
 }
 
-/** Takes over the type of the elements, or tells that they already have another one. */
+/** A sized annotation constrains every array that the pointer can hold. */
+function annotatedElement(analysis: Analysis, to: ArrayFlow["to"]): CType | undefined {
+  const annotated = !isParameterDeclaration(to) && isAnnotatedPointer(to);
+  const fact = annotated ? pointerFact(analysis, to) : undefined;
+  return fact?.kind === "sequence" && fact.element.kind !== "number" ? fact.element : undefined;
+}
+
+function acceptType(draft: ElementDraft, element: CType): boolean {
+  draft.type ??= element;
+  return typeName(draft.type) === typeName(element);
+}
+
 function addElement(analysis: Analysis, draft: ElementDraft, array: ArrayNode): boolean {
   const element = sequenceOf(analysis, array)?.element;
   if (element === undefined || element.kind === "number") {
@@ -248,8 +261,7 @@ function addElement(analysis: Analysis, draft: ElementDraft, array: ArrayNode): 
     draft.guess ??= guess;
     return true;
   }
-  draft.type ??= element;
-  return typeName(draft.type) === typeName(element);
+  return acceptType(draft, element);
 }
 
 /** Whether every array of plain numbers has elements of the size that TypeScript guesses. */
@@ -269,9 +281,16 @@ function draftClasses(analysis: Analysis): ReadonlyMap<ArraySource, ElementDraft
   );
 }
 
-function joinElements(analysis: Analysis, draft: ElementDraft, { from, value }: ArrayFlow): void {
+function joinElements(
+  analysis: Analysis,
+  draft: ElementDraft,
+  { to, from, value }: ArrayFlow,
+): void {
   const { bindings, reporter } = analysis;
-  const isSame = arraysFor(bindings, from).every((array) => addElement(analysis, draft, array));
+  const element = annotatedElement(analysis, to);
+  const isSame =
+    (element === undefined || acceptType(draft, element)) &&
+    arraysFor(bindings, from).every((array) => addElement(analysis, draft, array));
   if (!isSame && draft.isConflict !== true) {
     draft.isConflict = true;
     const message =
