@@ -21,7 +21,7 @@ import type {
   MethodSpec,
   StructType,
 } from "../types.ts";
-import { type PreparedCall, callFunction, prepareCall } from "./calls.ts";
+import { type PreparedCall, callFunction, prepareCall, calledValue } from "./calls.ts";
 import { channelOf } from "./channels.ts";
 import { deviceArgument, deviceSpec, lowerDeviceCall, methodArguments } from "./devices.ts";
 import { lowerAs } from "./expressions.ts";
@@ -98,10 +98,12 @@ function runNow(scope: FunctionScope, { code, type }: Expr): Expr {
 function awaitFunction(scope: FunctionScope, call: CallExpression, node: FunctionNode): Expr {
   const prepared = prepareCall(scope, call, node);
   if (!prepared.unit.suspends) {
-    return runNow(scope, callFunction(prepared));
+    return runNow(scope, calledValue(scope, callFunction(prepared)));
   }
   const { frame } = scope.codegen.functions.get(prepared.unit) ?? {};
-  return frame === undefined ? INVALID : awaitFrame(scope, call, prepared, frame);
+  return frame === undefined
+    ? INVALID
+    : calledValue(scope, awaitFrame(scope, call, prepared, frame));
 }
 
 function awaitOperation(

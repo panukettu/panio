@@ -2,6 +2,7 @@ import type { Node } from "typescript/ast";
 import type { Program } from "typescript/async";
 
 import { checkComparators } from "./analysis/comparators.ts";
+import { checkHeld } from "./analysis/held.ts";
 import { analyzeLengths } from "./analysis/lengths.ts";
 import { checkPins } from "./analysis/pins.ts";
 import {
@@ -19,10 +20,11 @@ import { checkReplacements } from "./analysis/replacements.ts";
 import { passedArrays, projectNodes, resizedArrays } from "./analysis/resizes.ts";
 import { checkReturns } from "./analysis/results.ts";
 import { checkSubset } from "./analysis/subset.ts";
+import { buildsText, checkTexts } from "./analysis/texts.ts";
 import { analyzeUsage, bindArrays } from "./analysis/usage.ts";
 import { generate } from "./generate.ts";
 import { reportMemory } from "./memory.ts";
-import { loadProject } from "./project.ts";
+import { loadProject, withTexts } from "./project.ts";
 import { type DiagnosticLog, createLog, fromTypeScript, hasErrors } from "./reporter.ts";
 import { withSession } from "./session.ts";
 import type {
@@ -40,6 +42,7 @@ import type {
   Project,
   ProjectOptions,
   ReturnedArray,
+  Session,
 } from "./types.ts";
 
 interface Build {
@@ -128,6 +131,18 @@ function measureArrays(
   return capacities && { capacities, elements };
 }
 
+/** Whether the program keeps something that only a heap has room for, and has none. */
+function needsMissingHeap(analysis: Analysis): boolean {
+  const nodes = projectNodes(analysis);
+  return ![checkHeld, checkTexts].map((check) => check(analysis, nodes)).every(Boolean);
+}
+
+function checkedModel(analysis: Analysis): ProgramModel | undefined {
+  checkReturns(analysis);
+  checkComparators(analysis);
+  return buildModel(analysis);
+}
+
 /** The result is only valid if `isSettled` still holds at the end. */
 function analyze(
   analysis: Analysis,
@@ -135,9 +150,7 @@ function analyze(
   isSettled: () => boolean,
 ): Analyzed | undefined {
   checkSubset(analysis);
-  checkReturns(analysis);
-  checkComparators(analysis);
-  const model = buildModel(analysis);
+  const model = needsMissingHeap(analysis) ? undefined : checkedModel(analysis);
   if (model === undefined) {
     return undefined;
   }
@@ -176,6 +189,18 @@ function settle(
   }
 }
 
+/** Programs that never build and keep a string do not pay for its length and its owner. */
+async function loadTexts(
+  session: Session,
+  project: Project,
+  { projectRoot, heapBytes }: ProjectOptions,
+): Promise<Project> {
+  const analysis = createAnalysis(project, createLog(projectRoot));
+  const isKept =
+    heapBytes !== undefined && projectNodes(analysis).some((node) => buildsText(analysis, node));
+  return isKept ? withTexts(session, project) : project;
+}
+
 /** Everything after loading is synchronous: the type facts are already collected. */
 function build({ log, analyzed }: Settled): Build | undefined {
   return analyzed === undefined || hasErrors(log.diagnostics)
@@ -187,8 +212,9 @@ function build({ log, analyzed }: Settled): Build | undefined {
 export async function compileProject(options: ProjectOptions): Promise<CompileResult> {
   return withSession(options, async (session) => {
     const log = createLog(options.projectRoot);
-    const project = await loadProject(session, options, log);
-    await logTypeErrors(session.program, project, log);
+    const loaded = await loadProject(session, options, log);
+    await logTypeErrors(session.program, loaded, log);
+    const project = await loadTexts(session, loaded, options);
     const settled = settle(project, options, log.diagnostics);
     const result = build(settled);
     const diagnostics = settled.log.diagnostics.toSorted(byPosition);

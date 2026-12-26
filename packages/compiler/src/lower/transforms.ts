@@ -5,7 +5,7 @@ import type { ArrayCall } from "../analysis/callbacks.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { canBeSame } from "../analysis/resizes.ts";
 import { isArrayPointer, unwrap } from "../ast.ts";
-import { BOOL, I32, U16, VOID, declare, valueType } from "../ctypes.ts";
+import { BOOL, I32, U16, VOID, declare, valueType, isManaged } from "../ctypes.ts";
 import type {
   ArrayView,
   CallbackResult,
@@ -34,13 +34,23 @@ import {
   visitArray,
   visitItem,
   writeItems,
+  discardElements,
 } from "./items.ts";
-import { type MethodCall, callbackArguments, eachElement } from "./methods.ts";
+import { type MethodCall, callbackArguments, eachElement, keptElement } from "./methods.ts";
 import { mayBeMissing, optionalValue } from "./optionals.ts";
 import { checkLateReads } from "./order.ts";
 import { isUndefined } from "./presence.ts";
 import { placeType } from "./sizes.ts";
-import { INVALID, coerce, fail, holdsText, localName, temporary, use, zeroOf } from "./values.ts";
+import {
+  INVALID,
+  coerce,
+  fail,
+  localName,
+  temporary,
+  use,
+  zeroOf,
+  holdsPointer,
+} from "./values.ts";
 
 /** Emits what a method does that creates the array `out`. */
 type Transform = (scope: FunctionScope, method: MethodCall, out: ArrayView) => void;
@@ -106,13 +116,15 @@ function lowerRange(
 /* ---- New arrays ---- */
 
 /** The callback can take elements out of an array on the heap, for which the new one has zeros. */
-function clearMissing(scope: FunctionScope, array: ArrayView, out: ArrayView): void {
-  if (array.storage !== "param" || !array.isHeap) {
+function clearMissing(scope: FunctionScope, { array, call }: MethodCall, out: ArrayView): void {
+  const isShrinking = array.storage === "param" && array.isHeap;
+  if (!isShrinking && !isManaged(out.element)) {
     return;
   }
   const length = lengthOf(out);
-  if (holdsText(out.element)) {
-    fillElements(scope, out, { value: zeroOf(out.element), start: "0", end: length });
+  if (holdsPointer(out.element)) {
+    const value = zeroOf(scope.codegen, out.element);
+    fillElements(scope, out, { node: call, isNew: true, value, start: "0", end: length });
   } else {
     const first = placeAt(out, "0");
     scope.lines.push(`if (${length} > 0) memset(&${first}, 0, ${length} * sizeof ${first});`);
@@ -128,7 +140,7 @@ function map(scope: FunctionScope, method: MethodCall, out: ArrayView): void {
     return;
   }
   reserve(scope, call, out, lengthOf(array));
-  clearMissing(scope, array, out);
+  clearMissing(scope, method, out);
   eachElement(scope, array, (round) => {
     const result: CallbackResult = { kind: "value", code: placeAt(out, round.index), type };
     runCallback(scope, { callback, node: call, args: callbackArguments(round), result });
@@ -143,11 +155,10 @@ function filter(scope: FunctionScope, method: MethodCall, out: ArrayView): void 
     return;
   }
   const isMatch = temporary(scope, "match", BOOL);
-  const code = temporary(scope, "element", valueType(array.element));
+  const kept = keptElement(scope, call, array);
   const result: CallbackResult = { kind: "test", code: isMatch };
   eachElement(scope, array, ({ index, element: source }) => {
-    const element = { code, type: source.type };
-    scope.lines.push(`${code} = ${source.code};`);
+    const element = kept(source);
     runCallback(scope, {
       callback,
       node: call,
@@ -252,8 +263,10 @@ export function splice(scope: FunctionScope, method: MethodCall, out?: ArrayView
     return;
   }
   if (out !== undefined) {
-    const part = { array, start: at, count: removed };
+    const part = { array, start: at, count: removed, isMoved: true } as const;
     appendItem(scope, call, out, { kind: "part", node: call, part });
+  } else {
+    scope.lines.push(...discardElements(scope, array, { at, count: removed }));
   }
   openGap(scope, call, array, { at, removed, added: countItems(scope, items) });
   writeItems(scope, items, array, at);
@@ -299,7 +312,7 @@ function fill(scope: FunctionScope, { call, array }: MethodCall): void {
   const item = storeItem(scope, { kind: "value", node: value, code }, array);
   const [start, end] = lowerRange(scope, array, range);
   const filler = item.kind === "value" ? item.code : code;
-  fillElements(scope, array, { value: filler, start, end });
+  fillElements(scope, array, { node: value, isNew: false, value: filler, start, end });
   markIf(scope, array, [`${start} < ${end}`]);
 }
 

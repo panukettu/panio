@@ -5,9 +5,12 @@ import {
   isBinaryExpression,
   isBindingElement,
   isCallExpression,
+  isConditionalExpression,
   isElementAccessExpression,
+  isIdentifier,
   isNewExpression,
   isParameterDeclaration,
+  isPartOfTypeNode,
   isPropertyAccessExpression,
   isPropertyAssignment,
   isShorthandPropertyAssignment,
@@ -23,12 +26,11 @@ import {
   TypeFlags,
 } from "typescript/async";
 
-import { descendants, isArrayNode, isFunctionNode, isOptionalChain } from "./ast.ts";
+import { descendants, isArrayNode, isFunctionNode, isMemberName, isOptionalChain } from "./ast.ts";
 import {
   BOOL,
   DURATION,
   F32,
-  STRING,
   SYMBOL,
   VOID,
   cIdentifier,
@@ -39,6 +41,7 @@ import {
   optionalOf,
   resultOf,
   sizedType,
+  unionOf,
 } from "./ctypes.ts";
 import type {
   CType,
@@ -48,15 +51,21 @@ import type {
   Module,
   NumberFact,
   ScalarName,
+  SequenceFact,
   StructRegistry,
   TypeFact,
   TypeFacts,
+  StructType,
+  Tag,
+  Variant,
+  ScalarType,
 } from "./types.ts";
 
 interface Conversion {
   readonly checker: Checker;
   readonly structs: StructRegistry;
   readonly known: Map<number, TypeFact>;
+  readonly text: ScalarType;
   /** Types being converted right now; a repeat means the type contains itself. */
   readonly path: readonly number[];
 }
@@ -81,7 +90,6 @@ const NUMBER: NumberFact = { kind: "number" };
 const PRIMITIVE_FACTS: readonly (readonly [TypeFlags, TypeFact])[] = [
   [TypeFlags.BooleanLike, BOOL],
   [TypeFlags.StringLiteral, SYMBOL],
-  [TypeFlags.String, STRING],
   [TypeFlags.NumberLike, NUMBER],
   [TypeFlags.VoidLike | TypeFlags.Never, VOID],
 ];
@@ -140,6 +148,69 @@ async function isResult(members: readonly Type[]): Promise<boolean> {
   return symbols.every((symbol) => symbol?.name === "Ok" || symbol?.name === "Err");
 }
 
+/** The values of the properties that a type fixes to literals. */
+async function literalProperties(
+  { checker }: Conversion,
+  type: Type,
+): Promise<ReadonlyMap<string, readonly Tag[]>> {
+  const properties = await type.getProperties();
+  const entries = await Promise.all(
+    properties.map(async (property) => {
+      const declared = await checker.getTypeOfSymbol(property);
+      const types = declared.isUnionType() ? await declared.getTypes() : [declared];
+      const values = types.flatMap((member) => (member.isLiteralType() ? [member.value] : []));
+      const tags = values.filter((value) => typeof value !== "bigint");
+      return [cIdentifier(property.name), tags.length === types.length ? tags : []] as const;
+    }),
+  );
+  return new Map(entries.filter(([, tags]) => tags.length > 0));
+}
+
+/** Objects with the same fields are one variant, whatever their tags are. */
+function variantsBy(
+  tag: string,
+  records: readonly StructType[],
+  literals: readonly ReadonlyMap<string, readonly Tag[]>[],
+): readonly Variant[] | undefined {
+  const indexes = Map.groupBy(records.keys(), (index) => records[index]?.name);
+  const variants = [...indexes.values()].flatMap((group): Variant[] => {
+    const record = records[group[0] ?? 0];
+    const tags = group.flatMap((index) => literals[index]?.get(tag) ?? []);
+    return record ? [{ record, tags }] : [];
+  });
+  const tags = variants.flatMap((variant) => variant.tags);
+  const isDiscriminant =
+    literals.every((properties) => properties.has(tag)) &&
+    new Set(tags).size === tags.length &&
+    new Set(tags.map((value) => typeof value)).size === 1;
+  return isDiscriminant ? variants : undefined;
+}
+
+/** A union of objects that a property with a literal type tells apart. */
+async function convertVariants(
+  conversion: Conversion,
+  type: Type,
+  members: readonly Type[],
+  facts: readonly TypeFact[],
+): Promise<TypeFact | undefined> {
+  const records = facts.flatMap((fact) =>
+    fact.kind === "struct" && fact.role === "record" ? [fact] : [],
+  );
+  if (records.length < Math.max(facts.length, 2)) {
+    return undefined;
+  }
+  const literals = await Promise.all(
+    members.map(async (member) => literalProperties(conversion, member)),
+  );
+  const shapes = [...(literals[0]?.keys() ?? [])].flatMap((tag) => {
+    const variants = variantsBy(tag, records, literals);
+    return variants === undefined ? [] : [{ tag, variants }];
+  });
+  const alias = await type.getAliasSymbol();
+  const name = alias === undefined ? "union" : `union_${cIdentifier(alias.name)}`;
+  return shapes[0] && unionOf(conversion.structs, name, shapes[0]);
+}
+
 async function convertUnion(conversion: Conversion, type: Type): Promise<TypeFact> {
   const members = type.isUnionType() ? await type.getTypes() : [];
   if (await isResult(members)) {
@@ -147,7 +218,7 @@ async function convertUnion(conversion: Conversion, type: Type): Promise<TypeFac
   }
   const present = members.filter(({ flags }) => (flags & TypeFlags.Undefined) === 0);
   const facts = await Promise.all(present.map(async (member) => convert(conversion, member)));
-  const common = commonFact(facts);
+  const common = commonFact(facts) ?? (await convertVariants(conversion, type, present, facts));
   const isOptional = present.length < members.length;
   const fact = common && isOptional ? optionalFact(conversion, common) : common;
   return fact ?? unsupported(conversion, type);
@@ -155,8 +226,11 @@ async function convertUnion(conversion: Conversion, type: Type): Promise<TypeFac
 
 function optionalFact({ structs }: Conversion, common: TypeFact): TypeFact | undefined {
   const value = sizedType(common);
-  const optional = value && optionalOf(structs, value);
-  return optional && common.kind === "number" ? { kind: "maybeNumber", type: optional } : optional;
+  const type = value && optionalOf(structs, value);
+  if (type !== undefined && common.kind === "sequence") {
+    return { kind: "maybeArray", type, array: common };
+  }
+  return type && common.kind === "number" ? { kind: "maybeNumber", type } : type;
 }
 
 async function convertField(conversion: Conversion, symbol: TsSymbol): Promise<Field | undefined> {
@@ -194,7 +268,7 @@ async function isReadonlySequence(type: Type): Promise<boolean> {
   return symbol?.name === "ReadonlyArray";
 }
 
-function isElement(fact: TypeFact | undefined): fact is CType | NumberFact {
+function isElement(fact: TypeFact | undefined): fact is SequenceFact["element"] {
   const type = fact && sizedType(fact);
   return (
     type !== undefined &&
@@ -254,9 +328,10 @@ async function convertUncached(conversion: Conversion, type: Type): Promise<Type
   if (sized !== undefined) {
     return sized;
   }
-  const primitive = PRIMITIVE_FACTS.find(([flags]) => (type.flags & flags) !== 0);
-  if (primitive !== undefined) {
-    return primitive[1];
+  const primitive = PRIMITIVE_FACTS.find(([flags]) => (type.flags & flags) !== 0)?.[1];
+  const known = (type.flags & TypeFlags.String) === 0 ? primitive : conversion.text;
+  if (known !== undefined) {
+    return known;
   }
   if (type.isUnionType()) {
     return convertUnion(conversion, type);
@@ -292,9 +367,19 @@ const TYPED_VALUES: readonly ((node: Node) => boolean)[] = [
   isElementAccessExpression,
   isArrayNode,
   isAwaitExpression,
+  isConditionalExpression,
   isOptionalChain,
   isCallExpression,
+  isPropertyAccessExpression,
+  isNarrowedName,
 ];
+
+/** A name whose type can depend on the checks before it, unlike that of its declaration. */
+function isNarrowedName(node: Node): boolean {
+  const { parent } = node;
+  const isDeclared = "name" in parent && parent.name === node;
+  return isIdentifier(node) && !isDeclared && !isMemberName(node) && !isPartOfTypeNode(node);
+}
 
 /** Values whose type tells whether they were checked for `undefined`, or how they are laid out. */
 function typedValues(node: Node): readonly Node[] {
@@ -302,7 +387,10 @@ function typedValues(node: Node): readonly Node[] {
     return [node.expression];
   }
   if (isBinaryExpression(node)) {
-    return node.operatorToken.kind === SyntaxKind.PlusToken ? [node.left, node.right] : [];
+    const { kind } = node.operatorToken;
+    const isSum = kind === SyntaxKind.PlusToken || kind === SyntaxKind.PlusEqualsToken;
+    const operands = isSum ? [node.left, node.right] : [];
+    return kind === SyntaxKind.QuestionQuestionToken ? [node] : operands;
   }
   return TYPED_VALUES.some((isTyped) => isTyped(node)) ? [node] : [];
 }
@@ -353,8 +441,9 @@ export async function collectFacts(
   checker: Checker,
   modules: Iterable<Module>,
   structs: StructRegistry,
+  text: ScalarType,
 ): Promise<TypeFacts> {
-  const conversion: Conversion = { checker, structs, known: new Map(), path: [] };
+  const conversion: Conversion = { checker, structs, text, known: new Map(), path: [] };
   const nodes = [...modules].flatMap(({ file }) => descendants(file));
   const functions = nodes.filter(isFunctionNode);
   const [ofNode, arrays, returns] = await Promise.all([
@@ -363,7 +452,7 @@ export async function collectFacts(
     Promise.all(functions.map(async (node) => functionFact(conversion, node))),
   ]);
   const ofFunction = new Map(functions.map((node, index) => [node, returns[index]]));
-  return { ofNode, arrays, ofFunction: withoutGaps(ofFunction) };
+  return { ofNode, arrays, ofFunction: withoutGaps(ofFunction), text };
 }
 
 function withoutGaps<K, V>(entries: ReadonlyMap<K, V | undefined>): ReadonlyMap<K, V> {

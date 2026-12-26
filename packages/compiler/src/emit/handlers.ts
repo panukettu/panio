@@ -1,10 +1,30 @@
-import { BOOL, CHAR, U8, cIdentifier, declare } from "../ctypes.ts";
+import {
+  BOOL,
+  CHAR,
+  U8,
+  cIdentifier,
+  declare,
+  TEXT,
+  headerElement,
+  isManaged,
+  isScalar,
+} from "../ctypes.ts";
+import { staticConstant } from "../lower/arrays.ts";
 import { headerPointer } from "../lower/elements.ts";
 import { createScope, inputsOf } from "../lower/functions.ts";
 import { watchedArray } from "../lower/handlers.ts";
-import { heapCall, putCall, renewCall } from "../lower/pointers.ts";
+import { heapPlace } from "../lower/items.ts";
+import {
+  heapCall,
+  dropValue,
+  moveValue,
+  putValue,
+  releaseValue,
+  sharedValue,
+} from "../lower/managed.ts";
+import { putCall, renewCall } from "../lower/pointers.ts";
 import { readChar } from "../lower/radios.ts";
-import { coerce, constantExpr } from "../lower/values.ts";
+import { coerce, constantExpr, isSameValue, use } from "../lower/values.ts";
 import type {
   ArrayParam,
   BleChar,
@@ -54,6 +74,13 @@ function argumentsFor(
   return out === undefined ? args : [...args, headerPointer(out).code];
 }
 
+/** A string for a parameter that has to keep it. */
+function keptString(codegen: Codegen, { registration }: Handler, { type, code }: Expr): string {
+  const place = heapPlace(codegen, registration.node);
+  const helper = isScalar(type, "string") ? "panio_string_copy" : "panio_string_retain";
+  return `${use(codegen, helper)}(${code}, ${place})`;
+}
+
 /* ---- Arrays on the heap ---- */
 
 /** The slot for a new array that the handler returns, if it is on the heap. */
@@ -81,7 +108,11 @@ function frameDrops(codegen: Codegen, handler: Handler): readonly string[] {
   const { name, unit } = handler;
   const [param, slot] = [heapParam(handler), heapSlot(handler)];
   const field = (code: string): string => code.replace("f->", `frame_${name}.`);
+  const owned = [...unit.params, { name: "ret", type: unit.returns }].filter(
+    ({ type }) => isManaged(type) && headerElement(type) === undefined,
+  );
   return [
+    ...owned.map(({ name: key, type }) => `${dropValue(codegen, `frame_${name}.${key}`, type)};`),
     ...(param ? [drop(codegen, param, field(param.code))] : []),
     ...(unit.result?.isHeap ? [drop(codegen, unit.result, field(unit.result.code))] : []),
     ...(slot ? [drop(codegen, slot, slot.code)] : []),
@@ -97,9 +128,13 @@ function storeArguments(
 ): readonly string[] {
   const args = argumentsFor(codegen, handler, values);
   const param = heapParam(handler);
-  const stores = inputsOf(handler.unit).map(({ name }, index) => {
+  const stores = inputsOf(handler.unit).map(({ name, type }, index) => {
     const place = `frame_${handler.name}.${name}`;
     const value = args[index] ?? "0";
+    const given = values[index];
+    if (given !== undefined && isScalar(type, "text")) {
+      return `${moveValue(codegen, place, type, keptString(codegen, handler, given))};`;
+    }
     return param?.code === `f->${name}`
       ? `${putCall(codegen, handler.registration.node, { ...param, code: place }, value)};`
       : `${place} = ${value};`;
@@ -107,13 +142,44 @@ function storeArguments(
   return [...renew(codegen, handler), ...stores];
 }
 
-/** Calls the handler, and gives back the array that it returns. */
+/** Calls the handler with strings of a device, which it can keep. */
+function callWithCopies(codegen: Codegen, handler: Handler, values: readonly Expr[]): string {
+  const copies = values.map((value, index) =>
+    isScalar(value.type, "string")
+      ? { name: `copy_${index}`, code: keptString(codegen, handler, value) }
+      : undefined,
+  );
+  const names = copies.map((copy, index) =>
+    copy === undefined ? values[index] : { code: copy.name, type: TEXT },
+  );
+  const made = copies.filter((copy) => copy !== undefined);
+  return [
+    "{",
+    ...made.map(({ name, code }) => `${declare(TEXT, name)} = ${code};`),
+    callNow(
+      codegen,
+      handler,
+      names.filter((value) => value !== undefined),
+    ),
+    ...made.map(({ name }) => `${releaseValue(codegen, TEXT, name)};`),
+    "}",
+  ].join(" ");
+}
+
+/** Calls the handler, and gives back what it returns. */
 function callNow(codegen: Codegen, handler: Handler, values: readonly Expr[]): string {
-  const { cName, result } = handler.unit;
+  const { text } = codegen.analysis.project.facts;
+  if (text.name === "text" && values.some(({ type }) => isScalar(type, "string"))) {
+    return callWithCopies(codegen, handler, values);
+  }
+  const { cName, result, returns } = handler.unit;
   const code = `${cName}(${argumentsFor(codegen, handler, values).join(", ")})`;
   const slot = heapSlot(handler);
   if (slot !== undefined) {
     return `{ ${[...renew(codegen, handler), `${code};`, drop(codegen, slot, slot.code)].join(" ")} }`;
+  }
+  if (isManaged(returns) && headerElement(returns) === undefined) {
+    return `${releaseValue(codegen, returns, code)};`;
   }
   return result?.isHeap ? `${heapCall(codegen, "release", result.element, [code])};` : `${code};`;
 }
@@ -176,7 +242,7 @@ function seenValue(
   }
   const { type, initial, node, name: key } = field;
   const scope = createScope(codegen);
-  const value = coerce(scope, node, constantExpr(scope, initial), type);
+  const value = staticConstant(scope, node, initial, type);
   const label = `previous ${key} of ${name}`;
   return [{ name: `seen_${name}`, category: "tasks", type, initializer: value, label }];
 }
@@ -191,7 +257,10 @@ function loadFrame(
   const field = registration.kind === "watch" ? registration.field : undefined;
   const update =
     field?.kind === "scalar"
-      ? seen.map((object) => `${object.name} = ${stateValue(field).code};`)
+      ? seen.map((object) => {
+          const storing = { node: field.node, type: field.type, value: stateValue(field).code };
+          return `${putValue(codegen, object.name, storing)};`;
+        })
       : [];
   return [...stores, ...update, `frame_${name}.state = 0;`];
 }
@@ -280,12 +349,12 @@ function timer(codegen: Codegen, handler: Handler, { periodMs }: EveryRegistrati
 }
 
 /** Leaves out writes that brought the old value back. */
-function compareField({ cName, type }: StateScalar): readonly string[] {
+function compareField(codegen: Codegen, { node, cName, type }: StateScalar): readonly string[] {
   return [
     `${declare(type, "value")} = g_state.${cName};`,
     `${declare(type, "prev")} = g_prev.${cName};`,
-    "if (value == prev) return;",
-    `g_prev.${cName} = value;`,
+    `if (${isSameValue(codegen, type, "value", "prev")}) return;`,
+    `g_prev.${cName} = ${sharedValue(codegen, { node, type, value: "value" })};`,
   ];
 }
 
@@ -319,8 +388,11 @@ function watcher(codegen: Codegen, field: StateField, handlers: readonly Handler
   const values = watchedValues(codegen, field);
   const body = [
     "(void)user_ctx;",
-    ...(field.kind === "scalar" ? compareField(field) : []),
+    ...(field.kind === "scalar" ? compareField(codegen, field) : []),
     ...handlers.flatMap((handler) => notify(codegen, handler, values)),
+    ...(field.kind === "scalar" && isManaged(field.type)
+      ? [`${releaseValue(codegen, field.type, "prev")};`]
+      : []),
   ];
   return {
     statics: [],

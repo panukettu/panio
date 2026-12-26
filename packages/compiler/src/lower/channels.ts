@@ -1,8 +1,8 @@
 import { type NewExpression, isIdentifier, isVariableDeclaration } from "typescript/ast";
 
 import { MAX_ELEMENTS, evaluate } from "../analysis/constants.ts";
-import { optionalOf } from "../ctypes.ts";
-import type { ChannelInstance, Codegen, StructType } from "../types.ts";
+import { optionalOf, isManaged } from "../ctypes.ts";
+import type { CType, ChannelInstance, Codegen, StructType } from "../types.ts";
 import { uniqueName } from "./values.ts";
 
 function channelName(node: NewExpression): string {
@@ -26,21 +26,32 @@ function channelCapacity({ analysis }: Codegen, node: NewExpression): number {
   return isValid ? capacity : 1;
 }
 
+function elementOf({ analysis }: Codegen, node: NewExpression): CType | undefined {
+  const fact = analysis.project.facts.ofNode.get(node);
+  const element = fact?.kind === "channel" ? fact.element : undefined;
+  if (element !== undefined && !isManaged(element)) {
+    return element;
+  }
+  const message = element
+    ? "a channel copies its elements to the other core, which cannot use the heap; send numbers, booleans or literals instead of arrays and strings that the program builds"
+    : "channel elements must be primitives or plain structs of a known size";
+  analysis.reporter.error(node, "UNSUPPORTED", message);
+  return undefined;
+}
+
 /** The static ring buffer behind a `new Channel<T, N>(N)`; created on first use. */
 export function channelOf(codegen: Codegen, node: NewExpression): ChannelInstance | undefined {
   const known = codegen.channels.get(node);
   if (known !== undefined) {
     return known;
   }
-  const fact = codegen.analysis.project.facts.ofNode.get(node);
-  if (fact?.kind !== "channel") {
-    const message = "channel elements must be primitives or plain structs of a known size";
-    codegen.analysis.reporter.error(node, "UNSUPPORTED", message);
+  const element = elementOf(codegen, node);
+  if (element === undefined) {
     return undefined;
   }
   const channel = {
     cName: uniqueName(codegen, "ch", channelName(node)),
-    element: fact.element,
+    element,
     capacity: channelCapacity(codegen, node),
   };
   codegen.channels.set(node, channel);

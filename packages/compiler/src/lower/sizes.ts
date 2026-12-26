@@ -4,6 +4,8 @@ import {
   I64,
   POSITIVE_I32,
   WRAPPED_U32,
+  arrayPointer,
+  headerElement,
   intOf,
   intRange,
   isMaybe,
@@ -21,7 +23,9 @@ import type {
   Expr,
   Inference,
   ScalarType,
+  SequenceFact,
   TypeFact,
+  ValueLog,
 } from "../types.ts";
 import { commonNumber, mayBeNegative, mayWrap } from "./numbers.ts";
 import { allUnits, findUnit, saveUnit } from "./per-unit.ts";
@@ -57,10 +61,75 @@ export function inferredType(
     findUnit(inferences, node, key) ??
     saveUnit(inferences, node, key, {
       type: declared ?? POSITIVE_I32,
-      log: { values: [] },
+      log: { values: [], isOpen: true },
       ...(declared && { declared }),
     });
   return { ...type, log };
+}
+
+/** What the elements of an array are, and the array or the name that they belong to. */
+export interface ElementSource {
+  readonly node: Node;
+  readonly key: string;
+  readonly element: SequenceFact["element"];
+  /** Whether TypeScript only guesses the size of the numbers. */
+  readonly isGuessed: boolean;
+}
+
+/** Plain numbers take the size of all values that the array ever gets, however deep they are. */
+export function sizedElement(codegen: Codegen, source: ElementSource): CType | undefined {
+  const { node, key, element, isGuessed } = source;
+  if (element.kind === "number") {
+    return inferredType(codegen, node, key);
+  }
+  if (element.kind === "sequence") {
+    const inner = { ...source, key: `${key}[]`, element: element.element };
+    const type = sizedElement(codegen, inner);
+    return type && arrayPointer(type);
+  }
+  const isInferred = isGuessed && element.kind === "scalar" && isNumeric(element);
+  return isInferred ? inferredType(codegen, node, key, element) : element;
+}
+
+/** Whether the values of a place still decide its size. */
+function isOpen(log: ValueLog | undefined): log is ValueLog {
+  return log?.isOpen === true;
+}
+
+/** Gives a place the size of one that has it from the source, which can only happen once. */
+function requireSize(log: ValueLog, node: Node, fixed: ScalarType): boolean {
+  const { log: _, ...type } = fixed;
+  const isSame = log.required === undefined || log.required.type.name === type.name;
+  log.required = { type, node };
+  return isSame;
+}
+
+function matchNumbers(
+  { flows, matches }: Codegen,
+  node: Node,
+  [left, right]: readonly [ScalarType, ScalarType],
+): boolean {
+  const [from, to] = [left.log, right.log];
+  if (isOpen(from) && isOpen(to)) {
+    matches.push({ node, logs: [from, to] });
+    return true;
+  }
+  if (from !== undefined && to !== undefined) {
+    flows.push({ from, to }, { from: to, to: from });
+  }
+  const [log, fixed] = isOpen(from) ? [from, right] : [to, left];
+  return isOpen(log) ? requireSize(log, node, fixed) : left.name === right.name;
+}
+
+/** Whether one array can be in two places, whose numbers get the same size if one has none yet. */
+export function matchTypes(codegen: Codegen, node: Node, left: CType, right: CType): boolean {
+  const [from, to] = [headerElement(left), headerElement(right)];
+  if (from === undefined || to === undefined) {
+    return typeName(left) === typeName(right);
+  }
+  const areNumbers =
+    from.kind === "scalar" && to.kind === "scalar" && isNumeric(from) && isNumeric(to);
+  return areNumbers ? matchNumbers(codegen, node, [from, to]) : matchTypes(codegen, node, from, to);
 }
 
 /** A sized alias fixes the layout, but stores through a plain number array must still fit. */
@@ -82,15 +151,32 @@ function numberIn(type: CType): ScalarType | undefined {
   return value.kind === "scalar" && isNumeric(value) ? value : undefined;
 }
 
+/** The type of a place that can be without the array. */
+function maybeArray(
+  codegen: Codegen,
+  { node, key, isAnnotated }: PlaceSource,
+  { element }: SequenceFact,
+): CType | undefined {
+  const inner = sizedElement(codegen, { node, key, element, isGuessed: !isAnnotated });
+  return inner && optionalWith(codegen.analysis.project.structs, arrayPointer(inner));
+}
+
+function isPlainNumber({ kind }: TypeFact): boolean {
+  return kind === "number" || kind === "maybeNumber";
+}
+
 /**
  * The type of a place: the one that the source names, or else what its values need. TypeScript infers
  * `u8` for a sum of `u8` elements.
  */
 export function placeType(codegen: Codegen, source: PlaceSource): CType | undefined {
   const { node, key, fact, isAnnotated } = source;
+  if (fact.kind === "maybeArray") {
+    return maybeArray(codegen, source, fact.array);
+  }
   const type = sizedType(fact);
   const value = type && numberIn(type);
-  const isPlain = fact.kind === "number" || fact.kind === "maybeNumber";
+  const isPlain = isPlainNumber(fact);
   if (value === undefined || (isAnnotated && !isPlain)) {
     return type;
   }
@@ -109,7 +195,10 @@ export function widenTotal(type: CType): void {
 /* ---- Between passes ---- */
 
 /** Sizes only grow, so a pass in which none did is the last one. */
-function neededType({ declared, type, log: { values } }: Inference): ScalarType {
+function neededType({ declared, type, log: { values, required } }: Inference): ScalarType {
+  if (required !== undefined) {
+    return required.type;
+  }
   const all = [...values, { code: "", type }];
   const isDeclared = declared !== undefined && type.name === declared.name;
   if (isDeclared && values.every((value) => fits(value, declared))) {
@@ -151,24 +240,64 @@ function fitsElement(value: Expr, target: ScalarType): boolean {
   return low <= (mayBeNegative(value) ? min : 0) && max <= high;
 }
 
-function checkElements({ analysis, checkedElements }: Codegen): void {
-  for (const [source, type] of checkedElements) {
-    if (type.log?.values.some((value) => !fitsElement(value, type)) === true) {
+function checkElements({ analysis, checkedElements, inferences }: Codegen): void {
+  const checked = [...checkedElements].map(([node, type]) => ({ node, type, log: type.log }));
+  const required = allUnits(inferences).flatMap(({ log }) =>
+    log.required ? [{ ...log.required, log }] : [],
+  );
+  for (const { node, type, log } of [...checked, ...required]) {
+    if (log?.values.some((value) => !fitsElement(value, type)) === true) {
       const message = `this array can hold numbers that do not fit the shared element type \`${type.name}\``;
-      analysis.reporter.error(source, "UNSUPPORTED", message);
+      analysis.reporter.error(node, "UNSUPPORTED", message);
     }
+  }
+}
+
+/** The size for two places that share an array. */
+function widerType(left: Inference, right: Inference): ScalarType {
+  const required = left.log.required ?? right.log.required;
+  if (required !== undefined) {
+    return required.type;
+  }
+  if (left.type.name === right.type.name) {
+    return mayWrap({ code: "", type: left.type }) ? left.type : right.type;
+  }
+  const values = [left, right].map(({ type }): Expr => ({ code: "", type }));
+  const type = commonNumber(values);
+  return type.name === "i32" && !values.some(mayBeNegative) ? POSITIVE_I32 : type;
+}
+
+/** Spreads sizes between places that share arrays, until each pair has the same one. */
+function joinMatches({ matches, inferences }: Codegen): void {
+  const byLog = new Map([...allUnits(inferences)].map((inference) => [inference.log, inference]));
+  const pairs = matches.flatMap(({ logs }) => {
+    const [left, right] = logs.map((log) => byLog.get(log));
+    return left !== undefined && right !== undefined ? [[left, right] as const] : [];
+  });
+  const isDifferent = ([left, right]: (typeof pairs)[number]): boolean =>
+    left.type.name !== right.type.name;
+  let pair = pairs.find(isDifferent);
+  while (pair !== undefined) {
+    const type = widerType(...pair);
+    for (const place of pair) {
+      place.type = type;
+    }
+    pair = pairs.find(isDifferent);
   }
 }
 
 /** Sizes every place for the values of this pass, and tells whether that changed nothing. */
 export function settle(codegen: Codegen): boolean {
   followFlows(codegen);
-  let isStable = true;
-  for (const inference of allUnits(codegen.inferences)) {
-    const next = neededType(inference);
-    isStable &&= isSameType(next, inference.type);
-    inference.type = next;
+  const known = allUnits(codegen.inferences).map((inference) => ({
+    inference,
+    before: inference.type,
+  }));
+  for (const { inference } of known) {
+    inference.type = neededType(inference);
   }
+  joinMatches(codegen);
+  const isStable = known.every(({ inference, before }) => isSameType(inference.type, before));
   if (isStable) {
     checkElements(codegen);
   }
@@ -178,5 +307,6 @@ export function settle(codegen: Codegen): boolean {
 export function forgetValues({ inferences }: Codegen): void {
   for (const { log } of allUnits(inferences)) {
     log.values.length = 0;
+    delete log.required;
   }
 }

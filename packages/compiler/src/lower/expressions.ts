@@ -14,15 +14,16 @@ import {
   isIdentifier,
   isPrefixUnaryExpression,
   isPropertyAccessExpression,
+  isTemplateExpression,
 } from "typescript/ast";
 
 import { arraySource } from "../analysis/arrays.ts";
 import { evaluate } from "../analysis/constants.ts";
 import { resolveRef } from "../analysis/refs.ts";
-import { type NodeHandlers, handle, isOptionalChain, unwrap } from "../ast.ts";
+import { isConcatenation } from "../analysis/texts.ts";
+import { type NodeHandlers, handle, isOptionalChain, unwrap, outermost } from "../ast.ts";
 import {
   BOOL,
-  STRING,
   VOID,
   cIdentifier,
   isNumeric,
@@ -30,6 +31,10 @@ import {
   isScalar,
   optionalPlace,
   valueType,
+  headerElement,
+  isString,
+  sizedType,
+  typeName,
 } from "../ctypes.ts";
 import { canvasOf } from "../drivers/methods.ts";
 import { resolveBinding } from "../scope.ts";
@@ -45,7 +50,8 @@ import type {
 } from "../types.ts";
 import { lowerAwait } from "./await.ts";
 import { lowerCall, lowerResultCall } from "./calls.ts";
-import { lowerLength } from "./elements.ts";
+import { lowerLength, arrayView, headerPointer } from "./elements.ts";
+import { holdValue } from "./managed.ts";
 import { lowerQuotient } from "./math.ts";
 import { COMPARISONS, NUMBER_OPERATORS, commonNumber, compareNumbers, toInt32 } from "./numbers.ts";
 import {
@@ -54,10 +60,14 @@ import {
   lowerPresent,
   mayBeMissing,
   optionalValue,
+  isAsserted,
+  returnsWhole,
 } from "./optionals.ts";
 import { checkOperandOrder } from "./order.ts";
 import { isUndefined, lowerOptionalEquality, lowerPresence, optionalTruth } from "./presence.ts";
 import { lowerRecord } from "./records.ts";
+import { lowerBuilt } from "./text.ts";
+import { fieldOf, recordsOf } from "./unions.ts";
 import {
   INVALID,
   capture,
@@ -71,6 +81,7 @@ import {
   symbolName,
   ungroup,
   use,
+  isSameValue,
 } from "./values.ts";
 
 /* ---- Names and members ---- */
@@ -100,9 +111,9 @@ function lowerIdentifier(scope: FunctionScope, node: Identifier): Expr {
 }
 
 export function memberType(type: CType, name: string): CType | undefined {
-  return type.kind === "struct"
-    ? type.fields.find((field) => field.name === cIdentifier(name))?.type
-    : undefined;
+  const records = type.kind === "struct" ? recordsOf(type) : [];
+  return records.flatMap(({ fields }) => fields).find((field) => field.name === cIdentifier(name))
+    ?.type;
 }
 
 export function stateExpr(scope: FunctionScope, name: string): Expr | undefined {
@@ -157,8 +168,12 @@ function lowerProperty(scope: FunctionScope, node: PropertyAccessExpression): Ex
   if (isOptionalChain(node)) {
     return lowerPresent(scope, node);
   }
-  const ref = resolveRef(scope.codegen.analysis, node.expression);
-  return ref === undefined ? lowerField(scope, node) : lowerNamedMember(scope, node, ref);
+  const { analysis } = scope.codegen;
+  const ref = resolveRef(analysis, node.expression);
+  const fact = analysis.project.facts.ofNode.get(unwrap(node.expression));
+  return ref === undefined || (fact && isString(fact))
+    ? lowerField(scope, node)
+    : lowerNamedMember(scope, node, ref);
 }
 
 /** A member of something that is not a value; only the length of an array is one. */
@@ -171,13 +186,11 @@ function lowerNamedMember(scope: FunctionScope, node: PropertyAccessExpression, 
 
 function lowerField(scope: FunctionScope, node: PropertyAccessExpression): Expr {
   const owner = lowerExpression(scope, node.expression);
-  const type = memberType(owner.type, node.name.text);
-  if (type === undefined) {
-    return owner === INVALID
-      ? INVALID
-      : fail(scope, node, `\`${node.name.text}\` is not a field of a plain struct`);
-  }
-  return { code: `${owner.code}.${cIdentifier(node.name.text)}`, type };
+  const fact = scope.codegen.analysis.project.facts.ofNode.get(unwrap(node.expression));
+  const field = fieldOf(scope, owner, node.name.text, fact);
+  return owner === INVALID || field !== undefined
+    ? (field ?? INVALID)
+    : fail(scope, node, `\`${node.name.text}\` is not a field of a plain struct`);
 }
 
 /* ---- Operators ---- */
@@ -200,7 +213,7 @@ function compareSymbols(
 }
 
 function isText({ type }: Expr): boolean {
-  return isScalar(type, "string") || isScalar(type, "symbol");
+  return isString(type) || isScalar(type, "symbol");
 }
 
 /** Two interned strings compare as symbols; any other pair character by character. */
@@ -211,14 +224,13 @@ function compareTexts(
   { left, right }: OperandPair,
 ): Expr | undefined {
   const sides = [left, right];
-  const isDynamic = sides.some(
-    ({ type, constant }) => isScalar(type, "string") && constant === undefined,
-  );
+  const isDynamic = sides.some(({ type, constant }) => isString(type) && constant === undefined);
   if (!isDynamic || !sides.every(isText)) {
     return undefined;
   }
-  const args = sides.map((side) => coerce(scope, node, side, STRING)).join(", ");
-  const equal = `${use(scope.codegen, "panio_text_equal")}(${args})`;
+  const { text } = scope.codegen.analysis.project.facts;
+  const [first = "", second = ""] = sides.map((side) => coerce(scope, node, side, text));
+  const equal = isSameValue(scope.codegen, text, first, second);
   return { code: `${operator === "==" ? "" : "!"}${equal}`, type: BOOL };
 }
 
@@ -307,6 +319,9 @@ function lowerBinary(scope: FunctionScope, node: BinaryExpression): Expr {
   if (logical !== undefined) {
     return lowerLogical(scope, node, logical);
   }
+  if (isConcatenation(scope.codegen.analysis, node)) {
+    return lowerBuilt(scope, node);
+  }
   const comparison = COMPARISONS[kind];
   return comparison === undefined
     ? (lowerTruncation(scope, node) ??
@@ -354,7 +369,7 @@ function lowerConditional(scope: FunctionScope, node: ConditionalExpression): Ex
   if (left.value === INVALID || right.value === INVALID) {
     return INVALID;
   }
-  const type = commonType(left.value, right.value);
+  const type = commonType(scope, node, left.value, right.value);
   if (type.kind === "void" && right.value.type.kind === "void") {
     return branch(scope, condition, left, right);
   }
@@ -382,12 +397,21 @@ function branch(
   return { code: "", type: VOID };
 }
 
-function commonType(left: Expr, right: Expr): CType {
-  return isNumeric(left.type) && isNumeric(right.type) ? commonNumber([left, right]) : left.type;
+function commonType(scope: FunctionScope, node: Node, left: Expr, right: Expr): CType {
+  if (isNumeric(left.type) && isNumeric(right.type)) {
+    return commonNumber([left, right]);
+  }
+  const fact = scope.codegen.analysis.project.facts.ofNode.get(node);
+  const isSame = typeName(left.type) === typeName(right.type);
+  return (isSame ? undefined : fact && sizedType(fact)) ?? left.type;
 }
 
-/** Numbers are true unless they are zero or `NaN`; other types must already be boolean. */
+/** Numbers are true unless they are zero or `NaN`, and strings unless they are empty. */
 export function truthOf(scope: FunctionScope, node: Node, expr: Expr): string {
+  const length = fieldOf(scope, expr, "length", undefined);
+  if (isString(expr.type) && length !== undefined) {
+    return `(${length.code} > 0)`;
+  }
   if (isScalar(expr.type, "f32")) {
     return `${use(scope.codegen, "panio_bool_f32")}(${expr.code})`;
   }
@@ -408,7 +432,9 @@ export function lowerCondition(scope: FunctionScope, node: Node): string {
 /* ---- Structs ---- */
 
 function lowerOptional(scope: FunctionScope, node: Node, type: StructType): string {
-  return isUndefined(scope, node) ? emptyOptional(type) : lowerMaybe(scope, node, type);
+  return isUndefined(scope, node)
+    ? emptyOptional(scope.codegen, type)
+    : lowerMaybe(scope, node, type);
 }
 
 function lowerStruct(scope: FunctionScope, node: Node, type: StructType): string | undefined {
@@ -432,6 +458,10 @@ export function lowerAs(scope: FunctionScope, node: Node, type: CType): string {
     const whenFalse = capture(scope, () => lowerAs(scope, target.whenFalse, type));
     return chooseCode(scope, type, condition, whenTrue, whenFalse);
   }
+  const element = headerElement(type);
+  if (element !== undefined) {
+    scope.expected.set(target, element);
+  }
   const struct = type.kind === "struct" ? lowerStruct(scope, node, type) : undefined;
   return struct ?? coerce(scope, node, lowerExpression(scope, node), type);
 }
@@ -445,14 +475,46 @@ const EXPRESSIONS: NodeHandlers<FunctionScope, Expr> = {
   [SyntaxKind.ConditionalExpression]: handle(isConditionalExpression, lowerConditional),
   [SyntaxKind.CallExpression]: handle(isCallExpression, lowerCall),
   [SyntaxKind.AwaitExpression]: handle(isAwaitExpression, lowerAwait),
+  [SyntaxKind.TemplateExpression]: handle(isTemplateExpression, lowerBuilt),
 };
 
-export function lowerExpression(scope: FunctionScope, node: Node): Expr {
+/** Reads the value of an expression from where it is, without keeping it there. */
+export function lowerRead(scope: FunctionScope, node: Node): Expr {
   const target = unwrap(node);
-  const constant = evaluate(scope.codegen.analysis, target);
+  const lowered = EXPRESSIONS[target.kind]?.(scope, target);
+  return lowered ?? fail(scope, target, `\`${target.getText()}\` has no static C equivalent`);
+}
+
+const PLACES = new Set([
+  SyntaxKind.BinaryExpression,
+  SyntaxKind.ElementAccessExpression,
+  SyntaxKind.PropertyAccessExpression,
+]);
+
+/** Whether only a part of the value is needed, which is then what has to stay. */
+function isOwner(node: Node): boolean {
+  const expression = outermost(node);
+  const { parent } = expression;
+  return isPropertyAccessExpression(parent) && parent.expression === expression;
+}
+
+function heldRead(scope: FunctionScope, node: Node): Expr {
+  const value = lowerRead(scope, node);
+  return PLACES.has(node.kind) && !isOwner(node) ? holdValue(scope, node, value) : value;
+}
+
+export function lowerExpression(scope: FunctionScope, node: Node): Expr {
+  const { analysis } = scope.codegen;
+  const target = unwrap(node);
+  const constant = evaluate(analysis, target);
   if (constant !== undefined) {
     return constantExpr(scope, constant);
   }
-  const lowered = EXPRESSIONS[target.kind]?.(scope, target);
-  return lowered ?? fail(scope, target, `\`${target.getText()}\` has no static C equivalent`);
+  if (analysis.heap !== undefined && arraySource(resolveRef(analysis, target)) !== undefined) {
+    const array = arrayView(scope, target);
+    return array === undefined ? INVALID : headerPointer(array);
+  }
+  return isCallExpression(target) && isAsserted(target) && returnsWhole(scope, target)
+    ? lowerPresent(scope, target)
+    : heldRead(scope, target);
 }

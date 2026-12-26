@@ -8,17 +8,27 @@ import {
 import { isInlined } from "../analysis/arrays.ts";
 import { evaluate } from "../analysis/constants.ts";
 import { unwrap } from "../ast.ts";
-import { U16, U32, valueType } from "../ctypes.ts";
+import { U16, U32, valueType, isManaged } from "../ctypes.ts";
 import { positionOf } from "../reporter.ts";
 import type { ArrayView, Codegen, FunctionScope } from "../types.ts";
 import { namedText } from "./arrays.ts";
-import { arrayView, capacityOf, lengthOf, markChange, placeAt, readElement } from "./elements.ts";
+import {
+  arrayView,
+  capacityOf,
+  lengthOf,
+  markChange,
+  placeAt,
+  readElement,
+  pointerOf,
+} from "./elements.ts";
 import { lowerAs } from "./expressions.ts";
-import { heapCall } from "./pointers.ts";
+import { heapCall, sharedValue } from "./managed.ts";
 import { coerce, localName, temporary, use } from "./values.ts";
 
 /** Elements of an array that are copied together. */
 export interface Part {
+  /** Whether the elements leave their array, together with what they hold. */
+  readonly isMoved?: true;
   readonly array: ArrayView;
   readonly start: string;
   readonly count: string;
@@ -94,6 +104,17 @@ export function openGap(
     `memmove(${to}, ${from}, (size_t)(${kept} - ${at}) * sizeof ${placeAt(array, "0")});`,
     `${length} = (uint16_t)(${kept} + ${added});`,
   );
+}
+
+/** Gives back what elements hold that nothing gets. */
+export function discardElements(
+  { codegen }: FunctionScope,
+  array: ArrayView,
+  { at, count }: Readonly<Record<"at" | "count", string>>,
+): readonly string[] {
+  return isManaged(array.element)
+    ? [`${heapCall(codegen, "discard", array.element, [pointerOf(array), at, count])};`]
+    : [];
 }
 
 /* ---- Items ---- */
@@ -216,15 +237,26 @@ function copyPart(
   const { array, start, count } = part;
   const index = localName(scope, "index");
   const element = readElement(scope, array, start === "0" ? index : `${start} + ${index}`);
-  const value = coerce(scope, node, element, target.element);
+  const { element: type } = target;
+  const value = coerce(scope, node, element, type);
+  const kept = part.isMoved ? value : sharedValue(scope.codegen, { node, type, value });
   scope.lines.push(
     `for (uint16_t ${index} = 0; ${index} ${CONSTANT.test(count) ? "!=" : "<"} ${count}; ${index}++) {`,
-    `${placeAt(target, `${at}++`)} = ${value};`,
+    `${placeAt(target, `${at}++`)} = ${kept};`,
     "}",
   );
 }
 
-/** Writes items into slots that exist already. */
+/** The value of an item for a slot that holds nothing yet. */
+function keptItem(
+  { codegen }: FunctionScope,
+  { node, code }: Extract<Item, { readonly kind: "value" }>,
+  { element: type }: ArrayView,
+): string {
+  return sharedValue(codegen, { node, type, value: code });
+}
+
+/** Writes items into slots that hold nothing yet. */
 export function writeItems(
   scope: FunctionScope,
   items: readonly Item[],
@@ -238,7 +270,7 @@ export function writeItems(
   scope.lines.push("{", `uint16_t ${at} = ${start};`);
   for (const item of items) {
     if (item.kind === "value") {
-      scope.lines.push(`${placeAt(target, `${at}++`)} = ${item.code};`);
+      scope.lines.push(`${placeAt(target, `${at}++`)} = ${keptItem(scope, item, target)};`);
     } else {
       copyPart(scope, item, target, at);
     }
@@ -252,11 +284,14 @@ export function appendItem(scope: FunctionScope, node: Node, target: ArrayView, 
   const slot = growCall(scope, node, target, count);
   if (item.kind === "part") {
     writeItems(scope, [item], target, slot);
-  } else if (target.storage === "param" && target.isHeap) {
+    return;
+  }
+  const value = keptItem(scope, item, target);
+  if (target.storage === "param" && target.isHeap) {
     const at = temporary(scope, "at", U16);
-    scope.lines.push(`${at} = ${slot};`, `${placeAt(target, at)} = ${item.code};`);
+    scope.lines.push(`${at} = ${slot};`, `${placeAt(target, at)} = ${value};`);
   } else {
-    scope.lines.push(`${placeAt(target, slot)} = ${item.code};`);
+    scope.lines.push(`${placeAt(target, slot)} = ${value};`);
   }
 }
 

@@ -2,6 +2,7 @@ import {
   type CallExpression,
   type Expression,
   type Node,
+  type ParameterDeclaration,
   isArrayLiteralExpression,
   isBinaryExpression,
   isParameterDeclaration,
@@ -26,7 +27,7 @@ import type {
   ResizeStep,
 } from "../types.ts";
 import { arrayHome, arraySource, assignedLength, isInlined } from "./arrays.ts";
-import type { ArrayCall } from "./callbacks.ts";
+import { type ArrayCall, isInlineCallback } from "./callbacks.ts";
 import { arrayLength, evaluate } from "./constants.ts";
 import { sumOf } from "./length-steps.ts";
 import { type Draft, stepsOf } from "./lengths.ts";
@@ -49,6 +50,16 @@ function outTerm({ parameters }: FunctionNode): ArrayTerm {
   return { param: parameters.length };
 }
 
+/** With a heap, the array that an inline callback gets is an element, which can have any length. */
+function parameterTerm(draft: Draft, node: ParameterDeclaration): ArrayTerm | undefined {
+  const { heap, project } = draft.analysis;
+  const { parent } = node;
+  if (heap !== undefined && isInlineCallback(project, parent)) {
+    return indexOf(draft, node);
+  }
+  return isFunctionNode(parent) ? { param: [...parent.parameters].indexOf(node) } : undefined;
+}
+
 export function termOf(draft: Draft, node: Node): ArrayTerm | undefined {
   const { analysis } = draft;
   const source = arraySource(resolveRef(analysis, node));
@@ -56,8 +67,7 @@ export function termOf(draft: Draft, node: Node): ArrayTerm | undefined {
     return undefined;
   }
   if (isParameterDeclaration(source)) {
-    const { parent } = source;
-    return isFunctionNode(parent) ? { param: [...parent.parameters].indexOf(source) } : undefined;
+    return parameterTerm(draft, source);
   }
   const isResult = isCreatedArray(source) && isElided(analysis, source);
   const home = isResult ? arrayHome(analysis, source) : undefined;

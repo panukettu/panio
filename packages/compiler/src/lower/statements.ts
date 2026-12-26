@@ -29,7 +29,7 @@ import {
 
 import { evaluate } from "../analysis/constants.ts";
 import { type NodeHandlers, handle, ownDescendants, unwrap } from "../ast.ts";
-import { VOID, valueType } from "../ctypes.ts";
+import { VOID, valueType, isManaged } from "../ctypes.ts";
 import type { Captured, FunctionScope } from "../types.ts";
 import { lowerEffect } from "./assignments.ts";
 import { awaitCall } from "./await.ts";
@@ -37,6 +37,7 @@ import { returnFromCallback } from "./callbacks.ts";
 import { checkCounter } from "./counters.ts";
 import { lowerAs, lowerCondition } from "./expressions.ts";
 import { lowerForOf } from "./for-of.ts";
+import { sharedValue } from "./managed.ts";
 import { isPromiseCall } from "./promises.ts";
 import { dropsFrom, inRegion, testInRegion } from "./regions.ts";
 import { resultOf, returnArray, returnsArray } from "./results.ts";
@@ -65,19 +66,25 @@ function returnedValue(scope: FunctionScope, node: Node): string {
 }
 
 /** A `return` without a value stands for `return undefined`. */
-function emptyReturn({ unit }: FunctionScope): string {
+function emptyReturn({ codegen, unit }: FunctionScope): string {
   const { returns = VOID } = unit ?? {};
-  return returns.kind === "void" ? "" : zeroOf(returns);
+  return returns.kind === "void" ? "" : zeroOf(codegen, returns);
 }
 
 /** Code whose value stays the same when the arrays of the function go away. */
 const KEPT_VALUE = /^[\w.]*$/u;
 
+/** The value for a caller, which then has to give back what it holds. */
+function givenValue({ codegen, unit }: FunctionScope, node: Node, value: string): string {
+  const { returns: type = VOID } = unit ?? {};
+  return type.kind === "pointer" ? value : sharedValue(codegen, { node, type, value });
+}
+
 /** Computes a value that can depend on arrays before those go away. */
 function keptValue(scope: FunctionScope, value: string): string {
   const { returns = VOID } = scope.unit ?? {};
   const drops = dropsFrom(scope);
-  if (drops.length === 0 || KEPT_VALUE.test(value)) {
+  if (drops.length === 0 || (KEPT_VALUE.test(value) && !isManaged(returns))) {
     scope.lines.push(...drops);
     return value;
   }
@@ -90,7 +97,9 @@ function lowerResult(scope: FunctionScope, node: Node | undefined): string {
   if (node === undefined) {
     return emptyReturn(scope);
   }
-  return returnsArray(scope) ? returnArray(scope, node) : returnedValue(scope, node);
+  return returnsArray(scope)
+    ? returnArray(scope, node)
+    : givenValue(scope, node, returnedValue(scope, node));
 }
 
 export function lowerReturnValue(scope: FunctionScope, node: Node | undefined): void {

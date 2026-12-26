@@ -1459,6 +1459,74 @@ describe("Static Panio TS", () => {
       source: `const xs: u8[] = [];
       for (let i = 0; i < 40_000; i++) xs.push(1); //!`,
     },
+    {
+      name: "array of arrays without a heap",
+      code: "DYNAMIC_ALLOC",
+      source: `program.spawn(async () => {
+        const rows = [[1], [2]]; //!
+        log(\`\${rows.length}\`);
+      });`,
+    },
+    {
+      name: "array inside an object without a heap",
+      code: "DYNAMIC_ALLOC",
+      source: `interface Sensor { name: string; readings: i32[] }
+      const all: Sensor[] = [];
+      program.spawn(async () => {
+        all.push({ name: "a", readings: [1] }); //!
+      });`,
+    },
+    {
+      name: "string that is built and kept without a heap",
+      code: "DYNAMIC_ALLOC",
+      source: `program.spawn(async () => {
+        const text = [1, 2].join("-"); //!
+        log(text);
+      });`,
+    },
+    {
+      name: "array of arrays on core 1",
+      code: "CROSS_CORE_ARRAY",
+      heapBytes: 256,
+      source: `program.spawn1(async () => {
+        const rows = [[1], [2]]; //!
+        log(\`\${rows.length}\`);
+      });`,
+    },
+    {
+      name: "string that is built and kept on core 1",
+      code: "DYNAMIC_ALLOC",
+      heapBytes: 256,
+      source: `program.spawn1(async () => {
+        const text = [1, 2].join("-"); //!
+        log(text);
+      });`,
+    },
+    {
+      name: "array of a type that contains itself",
+      code: "UNSUPPORTED",
+      heapBytes: 256,
+      source: `type Tree = (Tree | number)[];
+      const tree: Tree = [1, [2]]; //!
+      program.spawn(async () => log(\`\${tree.length}\`));`,
+    },
+    ...[
+      "i32[][]",
+      "{ name: string; readings: i32[] }",
+      "string",
+      '{ kind: "text"; text: string } | { kind: "none" }',
+      '{ kind: "rows"; rows: i32[][] } | { kind: "none" }',
+    ].map((type) => ({
+      name: `channel of ${type}`,
+      code: "UNSUPPORTED",
+      heapBytes: 256,
+      source: `const channel = new Channel<${type}, 2>(2); //!
+      program.spawn(async () => {
+        const text = [1, 2].join("-");
+        log(text);
+        await channel.recv();
+      });`,
+    })),
   ];
 
   test.each(REJECTIONS.map((entry) => [entry.name, entry] as const))(
@@ -1808,6 +1876,7 @@ describe("generated C11", () => {
     defines: string[] = [],
     change = (source: string) => source,
     heapBytes?: number,
+    allocator = "runtime/rt/panio_heap.c",
   ) {
     const { diagnostics, output, memory } = await compile(board, files, heapBytes);
     expect(diagnostics).toEqual([]);
@@ -1819,7 +1888,7 @@ describe("generated C11", () => {
       "cc",
       ...["-std=c11", "-Os", "-Wall", "-Wextra", "-Werror", "-DPANIO_HOST_TEST", ...defines],
       ...["runtime/include", "runtime/rt", "test/runtime", dir].map((path) => `-I${path}`),
-      ...["runtime/rt/panio_rt.c", "runtime/rt/panio_heap.c", "test/runtime/mock_hal.c"],
+      ...["runtime/rt/panio_rt.c", allocator, "test/runtime/mock_hal.c"],
       `test/compiler/${harness}.c`,
       ...[join(dir, "app.c"), "-o", binary, "-lm"],
     ]);
@@ -2328,6 +2397,71 @@ describe("generated C11", () => {
     ]);
     expect(pico.stdout.split("\n")).toEqual(expected);
     expect(nano.stdout.split("\n")).toEqual(expected);
+  });
+
+  const FLASH_AT = "0x40000000";
+  const FAR_FLASH = `#include "panio_gen.h"
+#undef PANIO_STR
+#undef PANIO_LOG_FLASH
+#define PANIO_STR(s) ((const char *)(s) + ${FLASH_AT})
+#define READ_TEXT(p) (*((const uint8_t *)(p) - ${FLASH_AT}))
+#define PANIO_LOG_FLASH(p) panio_hal_uart_log((p) - ${FLASH_AT})`;
+
+  /** Moves texts in flash to addresses that only code for reading flash can use, as on AVR. */
+  function separateFlash(source: string): string {
+    return source
+      .replace('#include "panio_gen.h"', FAR_FLASH)
+      .replaceAll(/PANIO_READ_U8\((?!&)/gu, "READ_TEXT(")
+      .replaceAll(/\{(?<text>text_\d+), /gu, `{(const char *)$<text> + ${FLASH_AT}, `);
+  }
+
+  test("runs array-rich.ts in C as in JavaScript, and gives all memory back", async () => {
+    const path = join(ROOT, "test/compiler/array-rich.ts");
+    const main = await Bun.file(path).text();
+    const files = { "main.ts": main.slice(main.indexOf("\n")) };
+    const expected = (await runInBun(path)).split("\n");
+    const checked = "test/compiler/malloc-heap.c";
+    const runs = await Promise.all([
+      executeOnHeap("array-heap", "pico", files, 8192),
+      execute("array-heap", "pico", files, SANITIZERS, undefined, 8192, checked),
+      execute("array-heap", "arduino-nano", files, SANITIZERS, separateFlash, 1024, checked),
+    ]);
+    for (const { stdout } of runs) {
+      expect(stdout.split("\n")).toEqual(expected);
+    }
+  });
+
+  test("reads zeros and empty arrays at positions that are out of range", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board, { state: { at: 9 as u8 } });
+      type Event = { kind: "path"; path: i32[]; name: string } | { kind: "click"; x: i32 };
+      interface Row { name: string; cells: i32[] }
+      program.spawn(async () => {
+        const { at } = program.state;
+        const matrix = [[1], [2]];
+        const rows: Row[] = [{ name: "a", cells: [1] }];
+        const events: Event[] = [{ kind: "click", x: 5 }];
+        for (const x of matrix[at]!) log(\`\${x}\`);
+        log(\`\${matrix[at]!.length} \${matrix[at]![0]!} \${matrix[at]![at] ?? -1} \`);
+        log(\`\${rows[at]!.cells.length} [\${rows[at]!.name}] \`);
+        const e = events[at]!;
+        if (e.kind === "path") log(\`\${e.path.length} [\${e.name}]\`);
+      });`;
+    const { stdout } = await executeOnHeap("array-heap", "pico", { "main.ts": app }, 1024);
+    expect(stdout).toBe("0 0 -1 0 [] 0 []");
+  });
+
+  test("needs neither a heap nor string structs for texts that are only logged", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board, { state: { mode: "idle" as string } });
+      const words = ["a", "b"];
+      program.spawn(async () => {
+        program.state.mode = words[1]!;
+        log(\`\${words.join("-")} \` + program.state.mode + \` \${"abc".length}\`);
+      });`;
+    const { stdout, header } = await execute("arrays", "arduino-nano", { "main.ts": app });
+    expect(stdout).toBe("a-b b 3");
+    expect(header).not.toMatch(/panio_string_t|panio_heap/u);
   });
 
   test("runs recursion with only fixed local arrays on the heap", async () => {

@@ -4,6 +4,7 @@ import {
   isBinaryExpression,
   isBindingElement,
   isConditionalExpression,
+  isExpression,
   isNewExpression,
   isParameterDeclaration,
   isPropertyAssignment,
@@ -18,7 +19,7 @@ import {
   outermost,
   unwrap,
 } from "../ast.ts";
-import { isNumeric, typeName } from "../ctypes.ts";
+import { isNumeric, sizedType, typeName } from "../ctypes.ts";
 import type {
   Analysis,
   ArrayBindings,
@@ -32,9 +33,12 @@ import type {
   ProgramModel,
   Ref,
   ScalarType,
+  SequenceFact,
   TypeFact,
 } from "../types.ts";
-import { arraySource, arrayStorage, runsOnce } from "./arrays.ts";
+import { arraySource, arrayStorage, isInlined, runsOnce } from "./arrays.ts";
+import { isInlineCallback } from "./callbacks.ts";
+import { hasManagedElements, heldArrays, heldValues, isHeldRead } from "./held.ts";
 import { addAll } from "./length-steps.ts";
 import {
   assignedPointer,
@@ -86,16 +90,46 @@ function initialFlows(analysis: Analysis, node: Node): readonly ArrayFlow[] {
   });
 }
 
+/** Gives `to` any of the arrays that elements and fields hold. */
+function heldFlow({ project }: Analysis, to: ArrayFlow["to"]): readonly ArrayFlow[] {
+  const from = heldArrays(project);
+  return from === undefined ? [] : [{ to, from, value: to }];
+}
+
 function declaredFlows(analysis: Analysis, node: Node): readonly ArrayFlow[] {
   const isName = isVariableDeclaration(node) || isBindingElement(node);
   if (!isName || declarationRef(analysis, node)?.kind !== "arrayPointer") {
     return [];
   }
   if (isBindingElement(node)) {
-    return flowTo(node, node, bindingElementRef(analysis, node));
+    const ref = bindingElementRef(analysis, node);
+    return ref ? flowTo(node, node, ref) : heldFlow(analysis, node);
   }
   const { initializer } = node;
-  return initializer ? flowTo(node, initializer, resolveRef(analysis, initializer)) : [];
+  return initializer
+    ? flowTo(node, initializer, resolveRef(analysis, initializer))
+    : heldFlow(analysis, node);
+}
+
+/** The arrays that an inline callback gets are elements of the array that it is for. */
+function calledBackFlows(analysis: Analysis, node: Node): readonly ArrayFlow[] {
+  const { project } = analysis;
+  const isElement =
+    isParameterDeclaration(node) &&
+    project.facts.ofNode.get(node.name)?.kind === "sequence" &&
+    isInlineCallback(project, node.parent);
+  return isElement ? heldFlow(analysis, node) : [];
+}
+
+/** What `node` puts in other values, and what it reads out of them. */
+function heldFlows(analysis: Analysis, node: Node): readonly ArrayFlow[] {
+  const root = heldArrays(analysis.project);
+  const stored = root ? heldValues(analysis, node) : [];
+  return [
+    ...stored.flatMap((value) => (root ? flowTo(root, value, resolveRef(analysis, value)) : [])),
+    ...(isExpression(node) && isHeldRead(analysis, node) ? heldFlow(analysis, node) : []),
+    ...calledBackFlows(analysis, node),
+  ];
 }
 
 /** The arrays that a function or a `?:` can result in, if only the device knows which one. */
@@ -110,7 +144,7 @@ function choicesOf(
   return isPointer ? [node.whenTrue, node.whenFalse] : [];
 }
 
-function flowsAt(analysis: Analysis, node: Node): readonly ArrayFlow[] {
+function namedFlows(analysis: Analysis, node: Node): readonly ArrayFlow[] {
   if (isFunctionNode(node) || isConditionalExpression(node)) {
     return choicesOf(analysis, node).flatMap((value) =>
       flowTo(node, value, resolveRef(analysis, value)),
@@ -123,12 +157,16 @@ function flowsAt(analysis: Analysis, node: Node): readonly ArrayFlow[] {
 }
 
 export function pointerFlows(analysis: Analysis, nodes: readonly Node[]): readonly ArrayFlow[] {
-  return analysis.heap === undefined ? [] : nodes.flatMap((node) => flowsAt(analysis, node));
+  return analysis.heap === undefined
+    ? []
+    : nodes.flatMap((node) => [...namedFlows(analysis, node), ...heldFlows(analysis, node)]);
 }
 
 /** Pointers keep their arrays from one handler to the next, unlike parameters. */
-export function pointerBindings({ bindings }: Analysis): ArrayBindings {
-  return new Map([...bindings].filter(([source]) => !isParameterDeclaration(source)));
+export function pointerBindings({ project, bindings }: Analysis): ArrayBindings {
+  const isPassed = (source: ArraySource): boolean =>
+    isParameterDeclaration(source) && !isInlineCallback(project, source.parent);
+  return new Map([...bindings].filter(([source]) => !isPassed(source)));
 }
 
 /** Follows the arrays of all state fields to the names that they get. */
@@ -172,10 +210,20 @@ function isCopied(analysis: Analysis, node: Node): boolean {
 /** A field needs a pointer if other names can keep its array, or if it gets the array of another. */
 function pointerField(analysis: Analysis, node: Node): Node | undefined {
   const replaced = replacedArray(analysis, node);
-  const isShared = replaced !== undefined && analysis.heap?.shared.has(replaced) === true;
-  return replaced && (isShared || !isCopied(analysis, node))
-    ? outermost(replaced).parent
-    : undefined;
+  const isKept =
+    replaced !== undefined &&
+    (analysis.heap?.shared.has(replaced) === true || hasManagedElements(analysis, replaced));
+  return replaced && (isKept || !isCopied(analysis, node)) ? outermost(replaced).parent : undefined;
+}
+
+/** Local arrays give back what their elements hold when they go, which only those on the heap do. */
+function managedArrays(analysis: Analysis, nodes: readonly Node[]): readonly ArrayNode[] {
+  return nodes.flatMap((node) => {
+    const ref = resolveRef(analysis, node);
+    const isCreated = ref?.kind === "array" && ref.node === node && !isElided(analysis, ref.node);
+    const isLocal = isCreated && !runsOnce(ref.node) && hasManagedElements(analysis, ref.node);
+    return isLocal && !isInlined(analysis, ref.node) ? [ref.node] : [];
+  });
 }
 
 /** A pointer can outlive the array of a function or a loop, unless that is on the heap. */
@@ -190,6 +238,7 @@ export function planPointers(analysis: Analysis, nodes: readonly Node[]): void {
     heap.arrays,
     shared.filter((array) => arrayStorage(analysis, array) !== "flash" && !runsOnce(array)),
   );
+  addAll(heap.arrays, managedArrays(analysis, nodes));
   addAll(
     heap.fields,
     nodes.flatMap((node) => pointerField(analysis, node) ?? []),
@@ -207,15 +256,30 @@ export function planResized({ heap, resized }: Analysis): void {
 
 interface ElementDraft extends ElementClass {
   type?: CType;
+  nested?: SequenceFact;
   guess?: ScalarType;
   isConflict?: true;
 }
 
+/** What elements and fields hold has the type of its place, whatever else is held somewhere. */
+function isHeldFlow({ project }: Analysis, { to, from }: ArrayFlow): boolean {
+  const root = heldArrays(project);
+  return to === root || from === root;
+}
+
+function namedArrays({ project, bindings }: Analysis, source: ArraySource): readonly ArrayNode[] {
+  const root = heldArrays(project);
+  const held = new Set(root && bindings.get(root));
+  return arraysFor(bindings, source).filter((array) => !held.has(array));
+}
+
 /** Pointers and the arrays that they can stand for, by the first one of each group. */
-function groupSources({ flows, bindings }: Analysis): ReadonlyMap<ArraySource, ArraySource> {
+function groupSources(analysis: Analysis): ReadonlyMap<ArraySource, ArraySource> {
+  const { flows } = analysis;
   const groups = new Map<ArraySource, ArraySource>();
-  for (const { to } of flows) {
-    const members = [to, ...arraysFor(bindings, to)];
+  for (const { to, from } of flows.filter((flow) => !isHeldFlow(analysis, flow))) {
+    const isPointer = !isCreatedArray(from) && !isParameterDeclaration(from);
+    const members = [to, ...(isPointer ? [from] : []), ...namedArrays(analysis, to)];
     const known = new Set(members.map((member) => groups.get(member) ?? member));
     const [first = to] = known;
     for (const [member, group] of groups) {
@@ -239,11 +303,21 @@ function guessedType(
   return isGuessed ? element : undefined;
 }
 
+/** Whether values decide the type of the numbers in an element. */
+function isOpen(element: SequenceFact["element"]): boolean {
+  return element.kind === "sequence" ? isOpen(element.element) : element.kind === "number";
+}
+
+/** The type of an element that has the same one whatever values it gets. */
+function closedType(element: SequenceFact["element"] | undefined): CType | undefined {
+  return element === undefined || isOpen(element) ? undefined : sizedType(element);
+}
+
 /** A sized annotation constrains every array that the pointer can hold. */
 function annotatedElement(analysis: Analysis, to: ArrayFlow["to"]): CType | undefined {
   const annotated = !isParameterDeclaration(to) && isAnnotatedPointer(to);
   const fact = annotated ? pointerFact(analysis, to) : undefined;
-  return fact?.kind === "sequence" && fact.element.kind !== "number" ? fact.element : undefined;
+  return fact?.kind === "sequence" ? closedType(fact.element) : undefined;
 }
 
 function acceptType(draft: ElementDraft, element: CType): boolean {
@@ -253,15 +327,19 @@ function acceptType(draft: ElementDraft, element: CType): boolean {
 
 function addElement(analysis: Analysis, draft: ElementDraft, array: ArrayNode): boolean {
   const element = sequenceOf(analysis, array)?.element;
-  if (element === undefined || element.kind === "number") {
+  const type = closedType(element);
+  if (type === undefined) {
+    if (element?.kind === "sequence") {
+      draft.nested ??= element;
+    }
     return true;
   }
-  const guess = guessedType(analysis, array, element);
+  const guess = guessedType(analysis, array, type);
   if (guess !== undefined) {
     draft.guess ??= guess;
     return true;
   }
-  return acceptType(draft, element);
+  return acceptType(draft, type);
 }
 
 /** Whether every array of plain numbers has elements of the size that TypeScript guesses. */
@@ -286,11 +364,11 @@ function joinElements(
   draft: ElementDraft,
   { to, from, value }: ArrayFlow,
 ): void {
-  const { bindings, reporter } = analysis;
+  const { reporter } = analysis;
   const element = annotatedElement(analysis, to);
   const isSame =
     (element === undefined || acceptType(draft, element)) &&
-    arraysFor(bindings, from).every((array) => addElement(analysis, draft, array));
+    namedArrays(analysis, from).every((array) => addElement(analysis, draft, array));
   if (!isSame && draft.isConflict !== true) {
     draft.isConflict = true;
     const message =
@@ -299,18 +377,51 @@ function joinElements(
   }
 }
 
+function declaredElement(
+  analysis: Analysis,
+  source: Exclude<ArraySource, ArrayNode>,
+): SequenceFact["element"] | undefined {
+  const fact = isParameterDeclaration(source) ? undefined : pointerFact(analysis, source);
+  return fact?.kind === "sequence" ? fact.element : undefined;
+}
+
+/** A guess holds only if TypeScript guesses the same size for every array. */
+function checkGuess(analysis: Analysis, draft: ElementDraft, array: ArrayNode): void {
+  if (!isGuess(analysis, draft, array)) {
+    delete draft.guess;
+  }
+}
+
+/** A pointer to arrays that only elements and fields hold has elements of the type it declares. */
+function completeDraft(
+  analysis: Analysis,
+  draft: ElementDraft,
+  member: Exclude<ArraySource, ArrayNode>,
+): void {
+  const isKnown = (draft.type ?? draft.nested ?? draft.guess) !== undefined;
+  const element = isKnown ? undefined : declaredElement(analysis, member);
+  const type = closedType(element);
+  if (type !== undefined) {
+    draft.type = type;
+  } else if (element?.kind === "sequence") {
+    draft.nested = element;
+  }
+}
+
 /** All arrays that one pointer can stand for have elements of one type. */
 export function elementClasses(analysis: Analysis): ReadonlyMap<ArraySource, ElementClass> {
   const classes = draftClasses(analysis);
-  for (const flow of analysis.flows) {
+  for (const flow of analysis.flows.filter((entry) => !isHeldFlow(analysis, entry))) {
     const draft = classes.get(flow.to);
     if (draft !== undefined) {
       joinElements(analysis, draft, flow);
     }
   }
   for (const [member, draft] of classes) {
-    if (isCreatedArray(member) && !isGuess(analysis, draft, member)) {
-      delete draft.guess;
+    if (isCreatedArray(member)) {
+      checkGuess(analysis, draft, member);
+    } else {
+      completeDraft(analysis, draft, member);
     }
   }
   return classes;

@@ -12,20 +12,24 @@ import {
   isNonNullExpression,
   isParenthesizedExpression,
   isPropertyAccessExpression,
+  type ElementAccessExpression,
+  isExpression,
 } from "typescript/ast";
 
 import { arrayCallAt } from "../analysis/callbacks.ts";
 import { evaluate } from "../analysis/constants.ts";
+import { isHeldRead } from "../analysis/held.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { isOptionalChain, unwrap } from "../ast.ts";
 import {
   bare,
-  cIdentifier,
   isMaybe,
   isNumeric,
   isOptional,
   optionalPlace,
   valueType,
+  headerElement,
+  U16,
 } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type {
@@ -36,13 +40,16 @@ import type {
   Local,
   OptionalExpr,
   StructType,
+  ArrayParam,
 } from "../types.ts";
-import { elementAt } from "./elements.ts";
-import { lowerAs, lowerExpression, memberType } from "./expressions.ts";
+import { elementAt, lengthOf } from "./elements.ts";
+import { lowerAs, lowerExpression, lowerRead } from "./expressions.ts";
+import { defineOwned, isThreatened, putValue } from "./managed.ts";
 import { outcomeOf, returnsOptional } from "./methods.ts";
 import { commonNumber } from "./numbers.ts";
 import { isUndefined } from "./presence.ts";
 import { fits } from "./sizes.ts";
+import { fieldOf } from "./unions.ts";
 import {
   INVALID,
   capture,
@@ -74,7 +81,7 @@ function reducesToOptional({ codegen }: FunctionScope, node: Node): boolean {
 }
 
 /** Whether a call returns a struct that says if there is a value. */
-function returnsWhole(scope: FunctionScope, node: Node): boolean {
+export function returnsWhole(scope: FunctionScope, node: Node): boolean {
   const { analysis } = scope.codegen;
   const call = isAwaitExpression(node) ? unwrap(node.expression) : node;
   const callee = isCallExpression(call) ? resolveRef(analysis, call.expression) : undefined;
@@ -104,16 +111,57 @@ function optionalPart(code: string, type: StructType): OptionalExpr {
   return { isPresent: `${code}.some`, value };
 }
 
+/** The array that a chain leads to, for as long as the statement needs it. */
+function chainArray(
+  scope: FunctionScope,
+  { expression }: ElementAccessExpression | PropertyAccessExpression,
+  { isPresent = "true", value }: OptionalExpr,
+): { readonly array: ArrayParam; readonly isPresent: string } | undefined {
+  const { codegen } = scope;
+  const element = headerElement(value.type);
+  if (element === undefined) {
+    return undefined;
+  }
+  const { type, code } = value;
+  const isCounted = isThreatened(scope, expression);
+  const name = isCounted
+    ? defineOwned(scope, "statement", { name: "array", type, isCounted })
+    : temporary(scope, "array", type);
+  const stored = { node: expression, type, value: code };
+  const store = isCounted ? putValue(codegen, name, stored) : `${name} = ${code}`;
+  const flags = { isReadonly: true, isHeap: true, isObserved: false };
+  return {
+    array: { ...flags, name: expression.getText(), element, storage: "param", code: name },
+    isPresent: `(${isPresent} && (${store}, true))`,
+  };
+}
+
+/** `a?.[i]` */
+function chainElement(scope: FunctionScope, node: ElementAccessExpression): OptionalExpr {
+  const owner = chainArray(scope, node, optionalValue(scope, node.expression));
+  if (owner === undefined) {
+    return elementAt(scope, node) ?? { value: INVALID };
+  }
+  const element = elementAt(scope, node, owner.array) ?? { value: INVALID };
+  return { ...element, isPresent: `(${owner.isPresent} && ${element.isPresent ?? "true"})` };
+}
+
 /** `a?.b`, where a missing `a` makes the whole chain missing. */
 function chainPart(scope: FunctionScope, node: PropertyAccessExpression): OptionalExpr {
   const owner = optionalValue(scope, node.expression);
-  const type = memberType(owner.value.type, node.name.text);
-  if (type === undefined || isOptional(type)) {
+  const array = node.name.text === "length" ? chainArray(scope, node, owner) : undefined;
+  if (array !== undefined) {
+    const value = { code: lengthOf(array.array), type: U16 };
+    return { isPresent: array.isPresent, value };
+  }
+  const { ofNode } = scope.codegen.analysis.project.facts;
+  const fact = ofNode.get(unwrap(node.expression));
+  const value = fieldOf(scope, owner.value, node.name.text, fact);
+  if (value === undefined || isOptional(value.type)) {
     const message = `\`${node.name.text}\` is not a plain field of a struct`;
     return owner.value === INVALID ? owner : { value: fail(scope, node, message) };
   }
-  const code = `${owner.value.code}.${cIdentifier(node.name.text)}`;
-  return { ...owner, value: { code, type } };
+  return { ...owner, value };
 }
 
 /** Any expression as a value that may be missing; one that never is has no condition. */
@@ -124,7 +172,9 @@ export function optionalValue(scope: FunctionScope, node: Node): OptionalExpr {
     return { value: constantExpr(scope, constant) };
   }
   if (isElementAccessExpression(target)) {
-    return elementAt(scope, target) ?? { value: INVALID };
+    return isOptionalChain(target)
+      ? chainElement(scope, target)
+      : (elementAt(scope, target) ?? { value: INVALID });
   }
   if (isPropertyAccessExpression(target) && isOptionalChain(target)) {
     return chainPart(scope, target);
@@ -135,9 +185,12 @@ export function optionalValue(scope: FunctionScope, node: Node): OptionalExpr {
 /** A variable is already stored; anything else is evaluated once. */
 function wholeValue(scope: FunctionScope, node: Node): OptionalExpr {
   const local = optionalLocal(scope, node);
-  return isOptional(local?.type)
-    ? optionalPart(local.code, local.type)
-    : evaluatedOnce(scope, lowerExpression(scope, node));
+  if (isOptional(local?.type)) {
+    return optionalPart(local.code, local.type);
+  }
+  const { analysis } = scope.codegen;
+  const isWhole = isCallExpression(node) || (isExpression(node) && isHeldRead(analysis, node));
+  return evaluatedOnce(scope, isWhole ? lowerRead(scope, node) : lowerExpression(scope, node));
 }
 
 export function evaluatedOnce(scope: FunctionScope, whole: Expr): OptionalExpr {
@@ -152,7 +205,7 @@ export function evaluatedOnce(scope: FunctionScope, whole: Expr): OptionalExpr {
 /* ---- Uses ---- */
 
 /** Whether the source says that the value exists: `xs[i]!`. */
-function isAsserted(node: Node): boolean {
+export function isAsserted(node: Node): boolean {
   let { parent } = node;
   while (isParenthesizedExpression(parent)) {
     ({ parent } = parent);
@@ -170,7 +223,10 @@ export function lowerPresent(scope: FunctionScope, node: Node): Expr {
   if (isMaybe(fact) && !isAsserted(node)) {
     return failMissing(scope, node);
   }
-  return { ...value, code: `(${isPresent} ? ${value.code} : ${zeroOf(value.type)})` };
+  return {
+    ...value,
+    code: `(${isPresent} ? ${value.code} : ${zeroOf(scope.codegen, value.type)})`,
+  };
 }
 
 export function failMissing(scope: FunctionScope, node: Node): Expr {
@@ -244,11 +300,11 @@ function lowerFirstMaybe(
   type: StructType,
 ): string {
   if (node === undefined || isUndefined(scope, node)) {
-    return emptyOptional(type);
+    return emptyOptional(scope.codegen, type);
   }
   const { isPresent, value } = optionalValue(scope, node);
   if (value === INVALID) {
-    return emptyOptional(type);
+    return emptyOptional(scope.codegen, type);
   }
   const some = plain(coerce(scope, node, value, type));
   if (isPresent === undefined) {

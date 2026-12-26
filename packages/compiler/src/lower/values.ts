@@ -7,7 +7,6 @@ import {
   I32,
   I33,
   I64,
-  STRING,
   U32,
   VOID,
   cIdentifier,
@@ -19,8 +18,12 @@ import {
   isScalar,
   optionalPlace,
   spell,
-  typeName,
   valueType,
+  emptyArray,
+  headerElement,
+  isManaged,
+  TEXT,
+  isString,
 } from "../ctypes.ts";
 import type {
   CType,
@@ -32,7 +35,12 @@ import type {
   IntName,
   ScalarType,
   StructType,
+  UnionShape,
 } from "../types.ts";
+import { heapPlace } from "./items.ts";
+import { ownValue } from "./managed.ts";
+import { matchTypes } from "./sizes.ts";
+import { convertStruct, fieldList, tagCode } from "./unions.ts";
 
 /** Stands in for code that could not be generated; an error has been reported. */
 export const INVALID: Expr = { code: "0", type: VOID };
@@ -119,6 +127,11 @@ function numberExpr(value: number): Expr {
   return { code, type, constant: value };
 }
 
+/** A string in flash, whose length is known. */
+function flashText(chars: string, { length }: string): string {
+  return `(panio_string_t){${chars}, ${length}, 0}`;
+}
+
 export function constantExpr(scope: FunctionScope, value: Constant): Expr {
   if (typeof value === "number") {
     return numberExpr(value);
@@ -127,8 +140,10 @@ export function constantExpr(scope: FunctionScope, value: Constant): Expr {
     return { code: String(value), type: BOOL, constant: value };
   }
   if (typeof value === "string") {
-    const code = `PANIO_STR(${stringLiteral(value)})`;
-    return { code, type: STRING, constant: value };
+    const { text } = scope.codegen.analysis.project.facts;
+    const chars = `PANIO_STR(${stringLiteral(value)})`;
+    const code = text.name === "text" ? flashText(chars, value) : chars;
+    return { code, type: text, constant: value };
   }
   if (value.kind === "duration") {
     return { code: `${Math.ceil(value.us / 1000)}u`, type: DURATION, constant: value };
@@ -167,6 +182,9 @@ export function ungroup(code: string): string {
 }
 
 function describe(type: CType): string {
+  if (isString(type)) {
+    return "`string`";
+  }
   return type.kind === "scalar" ? `\`${type.name}\`` : `\`${spell(type)}\``;
 }
 
@@ -208,12 +226,56 @@ function coerceNumber(scope: FunctionScope, node: Node, expr: Expr, target: Scal
   return cast(expr, target);
 }
 
-function coerceText(scope: FunctionScope, expr: Expr, target: ScalarType): string | undefined {
-  if (target.name === "symbol" && typeof expr.constant === "string") {
-    return symbolName(scope.codegen, expr.constant);
+/** Strings of devices are copied, because the devices use the memory again. */
+function toText(scope: FunctionScope, node: Node, { type, code }: Expr): string | undefined {
+  const { codegen } = scope;
+  if (isScalar(type, "symbol")) {
+    const name = `${use(codegen, "panio_symbol_name")}(${code})`;
+    return `${use(codegen, "panio_string_of")}(${name}, 0)`;
   }
-  const isNamed = target.name === "string" && isScalar(expr.type, "symbol");
-  return isNamed ? `${use(scope.codegen, "panio_symbol_name")}(${expr.code})` : undefined;
+  if (!isScalar(type, "string")) {
+    return undefined;
+  }
+  const copy = `${use(codegen, "panio_string_copy")}(${code}, ${heapPlace(codegen, node)})`;
+  return ownValue(scope, { code: copy, type: TEXT }).code;
+}
+
+function coerceText(
+  scope: FunctionScope,
+  node: Node,
+  expr: Expr,
+  target: ScalarType,
+): string | undefined {
+  const { codegen } = scope;
+  const { type, code, constant } = expr;
+  switch (target.name) {
+    case "symbol": {
+      return typeof constant === "string" ? symbolName(codegen, constant) : undefined;
+    }
+    case "string": {
+      if (typeof constant === "string") {
+        return `PANIO_STR(${stringLiteral(constant)})`;
+      }
+      const isNamed = isScalar(type, "symbol");
+      return isNamed ? `${use(codegen, "panio_symbol_name")}(${code})` : undefined;
+    }
+    case "text": {
+      return toText(scope, node, expr);
+    }
+    default: {
+      return undefined;
+    }
+  }
+}
+
+/** Whether two values of one type are the same, in C. */
+export function isSameValue(codegen: Codegen, type: CType, a: string, b: string): string {
+  if (isScalar(type, "text")) {
+    return `${use(codegen, "panio_string_equal")}(${a}, ${b})`;
+  }
+  return isScalar(type, "string")
+    ? `${use(codegen, "panio_text_equal")}(${a}, ${b})`
+    : `${a} == ${b}`;
 }
 
 /** Converts a value for a place that can also be empty. */
@@ -230,11 +292,26 @@ function coerceOptional(scope: FunctionScope, node: Node, expr: Expr, target: St
   }
   const source = temporary(scope, "maybe", type);
   const present = coerceOptional(scope, node, { code: `${source}.value`, type: held }, target);
-  return `((${source} = ${code}).some ? ${present} : ${emptyOptional(target)})`;
+  return `((${source} = ${code}).some ? ${present} : ${emptyOptional(scope.codegen, target)})`;
 }
 
-export function emptyOptional({ name }: StructType): string {
-  return `(${name}){.some = false}`;
+/** Code that asserts a value to be there can still read it. */
+export function emptyOptional(codegen: Codegen, type: StructType): string {
+  return holdsPointer(type) ? zeroOf(codegen, type) : `(${type.name}){.some = false}`;
+}
+
+function coerceScalar(
+  scope: FunctionScope,
+  node: Node,
+  expr: Expr,
+  target: CType,
+): string | undefined {
+  if (target.kind !== "scalar") {
+    return undefined;
+  }
+  return isNumeric(target) && isNumeric(expr.type)
+    ? coerceNumber(scope, node, expr, target)
+    : coerceText(scope, node, expr, target);
 }
 
 /** Converts a value to the type of the place it is stored in. */
@@ -245,37 +322,59 @@ export function coerce(scope: FunctionScope, node: Node, expr: Expr, target: CTy
   if (isOptional(target)) {
     return coerceOptional(scope, node, expr, target);
   }
-  if (target.kind === "scalar") {
-    if (isNumeric(target) && isNumeric(expr.type)) {
-      return coerceNumber(scope, node, expr, target);
-    }
-    const text = coerceText(scope, expr, target);
-    if (text !== undefined) {
-      return text;
-    }
+  const converted =
+    coerceScalar(scope, node, expr, target) ?? convertStruct(scope, node, expr, target);
+  if (converted !== undefined || matchTypes(scope.codegen, node, target, expr.type)) {
+    return converted ?? expr.code;
   }
-  return typeName(target) === typeName(expr.type)
-    ? expr.code
-    : fail(scope, node, `${describe(expr.type)} cannot be used as ${describe(target)}`).code;
+  const areArrays = [target, expr.type].every((type) => headerElement(type) !== undefined);
+  const message = areArrays
+    ? "one array cannot be in places whose elements have different types; give both the same type"
+    : `${describe(expr.type)} cannot be used as ${describe(target)}`;
+  return fail(scope, node, message).code;
 }
 
-/** The value of a variable declared without one. */
-export function zeroOf(type: CType): string {
-  if (type.kind !== "struct") {
-    return isScalar(type, "string") ? 'PANIO_STR("")' : "0";
-  }
-  if (type.role === "optional" || !holdsText(type)) {
-    return `(${type.name}){0}`;
-  }
-  const fields = type.fields.map((field) => `.${field.name} = ${zeroOf(field.type)}`);
-  return `(${type.name}){${fields.join(", ")}}`;
+function zeroFields(codegen: Codegen, { fields }: StructType): Map<string, string> {
+  return new Map(fields.map(({ name, type }) => [name, zeroOf(codegen, type)]));
 }
 
-/** Reading a text through a null pointer would crash. */
-export function holdsText(type: CType): boolean {
-  return type.kind === "struct"
-    ? type.fields.some((field) => holdsText(field.type))
-    : isScalar(type, "string");
+/** The first variant, with zeros in its fields. */
+function zeroUnion(codegen: Codegen, type: StructType, { tag, variants }: UnionShape): string {
+  const [variant] = variants;
+  const codes = zeroFields(codegen, variant?.record ?? type);
+  for (const value of variant?.tags.slice(0, 1) ?? []) {
+    codes.set(tag, tagCode(codegen, value));
+  }
+  return `(${type.name}){${fieldList(type, codes, variant)}}`;
+}
+
+function zeroStruct(codegen: Codegen, type: StructType): string {
+  return type.union === undefined
+    ? `(${type.name}){${fieldList(type, zeroFields(codegen, type))}}`
+    : zeroUnion(codegen, type, type.union);
+}
+
+/** The value of a variable declared without one, which is always safe to read. */
+export function zeroOf(codegen: Codegen, type: CType): string {
+  const element = headerElement(type);
+  if (element !== undefined) {
+    return `&${emptyArray(element)}`;
+  }
+  if (type.kind === "struct") {
+    const isPlain = type.union === undefined && !holdsPointer(type);
+    return isPlain ? `(${type.name}){0}` : zeroStruct(codegen, type);
+  }
+  if (isScalar(type, "text")) {
+    return flashText('PANIO_STR("")', "");
+  }
+  return isScalar(type, "string") ? 'PANIO_STR("")' : "0";
+}
+
+/** Reading a text or an array through a null pointer would crash. */
+export function holdsPointer(type: CType): boolean {
+  return type.kind === "struct" || type.kind === "union"
+    ? type.fields.some((field) => holdsPointer(field.type))
+    : isScalar(type, "string") || isManaged(type);
 }
 
 export function localName(scope: FunctionScope, name: string): string {

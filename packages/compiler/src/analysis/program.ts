@@ -83,7 +83,7 @@ function stateType(fact: TypeFact | undefined, initial: Constant): ScalarType | 
   }
   const isPrimitive =
     fact?.kind === "scalar" &&
-    (isIntName(fact.name) || ["bool", "f32", "symbol"].includes(fact.name));
+    (isIntName(fact.name) || ["bool", "f32", "symbol", "string", "text"].includes(fact.name));
   return isPrimitive ? fact : undefined;
 }
 
@@ -124,7 +124,7 @@ function buildStateScalar(
   }
   const type = stateType(project.facts.ofNode.get(name), initial);
   if (type === undefined) {
-    const message = "state fields must be booleans, numbers, unions of string literals or arrays";
+    const message = "state fields must be booleans, numbers, strings or arrays";
     reporter.error(base.node, "STATE_TYPE", message);
   }
   return type && { ...base, kind: "scalar", type, initial };

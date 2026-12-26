@@ -4,7 +4,7 @@ import type {
   ArrowFunction,
   BindingElement,
   CallExpression,
-  ConditionalExpression,
+  Expression,
   FunctionDeclaration,
   FunctionExpression,
   ImportSpecifier,
@@ -184,7 +184,10 @@ export type ScalarName =
   | "f32"
   | "duration"
   | "symbol"
+  /** Characters that a device keeps, or in flash. */
   | "string"
+  /** The same with its length and its owner, for programs that build strings at runtime. */
+  | "text"
   | "size"
   | "char"
   | "error"
@@ -198,7 +201,27 @@ export interface VoidType {
 /** Everything that one pass of code generation stores in a place. */
 export interface ValueLog {
   readonly values: Expr[];
+  /** Set for a place whose size follows from its values. */
+  readonly isOpen?: true;
+  /** The size that it needs because its array is also in a place that has one. */
+  required?: RequiredSize;
 }
+
+export interface RequiredSize {
+  readonly type: ScalarType;
+  readonly node: Node;
+}
+
+/** Two places that can hold the same array, so that its numbers have one size in both. */
+export interface SizeMatch {
+  readonly node: Node;
+  readonly logs: readonly [ValueLog, ValueLog];
+}
+
+/** What the program needs helpers for that count the users of a value. */
+export type CountedType =
+  | { readonly kind: "array"; readonly element: CType }
+  | { readonly kind: "value"; readonly type: CType };
 
 export interface ScalarType {
   readonly kind: "scalar";
@@ -231,11 +254,31 @@ export interface Field {
   readonly shared?: boolean;
 }
 
+/** What a property is in all objects of one variant of a union. */
+export type Tag = string | number | boolean;
+
+/** The objects of a union that have the same fields. */
+export interface Variant {
+  readonly tags: readonly Tag[];
+  /** The type of such an object by itself. */
+  readonly record: StructType;
+  /** The fields that share their memory with those of other variants. */
+  readonly payload?: { readonly name: string; readonly type: StructType };
+}
+
+/** The objects that a struct of the role `union` can hold. */
+export interface UnionShape {
+  /** The property that tells them apart. */
+  readonly tag: string;
+  readonly variants: readonly Variant[];
+}
+
 export interface StructType {
   readonly kind: "struct";
   readonly name: string;
   /** `header` describes an array, which is not a value. */
-  readonly role: "record" | "result" | "optional" | "header";
+  readonly role: "record" | "result" | "optional" | "header" | "union";
+  readonly union?: UnionShape;
   readonly fields: readonly Field[];
   /** Declared by `panio_hal.h`. */
   readonly isExternal?: true;
@@ -274,6 +317,13 @@ export interface MaybeNumberFact {
   readonly type: StructType;
 }
 
+/** An array that can be `undefined`, such as an element of an array of arrays. */
+export interface MaybeArrayFact {
+  readonly kind: "maybeArray";
+  readonly type: StructType;
+  readonly array: SequenceFact;
+}
+
 export interface ChannelFact {
   readonly kind: "channel";
   readonly element: CType;
@@ -282,7 +332,7 @@ export interface ChannelFact {
 /** An array or a tuple whose members share one type. */
 export interface SequenceFact {
   readonly kind: "sequence";
-  readonly element: CType | NumberFact;
+  readonly element: CType | NumberFact | SequenceFact;
   readonly isReadonly: boolean;
 }
 
@@ -295,6 +345,7 @@ export type TypeFact =
   | CType
   | NumberFact
   | MaybeNumberFact
+  | MaybeArrayFact
   | ChannelFact
   | SequenceFact
   | UnsupportedFact;
@@ -309,6 +360,8 @@ export interface TypeFacts {
   readonly ofFunction: ReadonlyMap<Node, FunctionFact>;
   /** Expressions with a method call on them whose type is a JavaScript array. */
   readonly arrays: ReadonlySet<Node>;
+  /** What every `string` of the program is. */
+  readonly text: ScalarType;
 }
 
 /** Structs are interned by shape, so equal shapes share one C type. */
@@ -433,14 +486,16 @@ export interface ArrayParamRef {
 
 /**
  * What can stand for one array and later for another: a `let`, a name for what one of these held, a
- * choice, the result of a function, or a state field.
+ * choice, the result of a function, a state field, or an expression that reads an array out of an
+ * element or a field. The first module stands for all arrays that elements and fields hold.
  */
 export type ArrayPointer =
   | VariableDeclaration
   | BindingElement
-  | ConditionalExpression
+  | Expression
   | FunctionNode
-  | PropertyAssignment;
+  | PropertyAssignment
+  | SourceFile;
 
 export interface ArrayPointerRef {
   readonly kind: "arrayPointer";
@@ -523,6 +578,8 @@ export interface ElementClass {
   readonly node: Node;
   /** The type that the source names. */
   readonly type?: CType;
+  /** What the elements are if they are arrays of plain numbers. */
+  readonly nested?: SequenceFact;
   /** What TypeScript infers for all of them. */
   readonly guess?: ScalarType;
 }
@@ -787,6 +844,8 @@ export interface FunctionUsage {
   readonly devices: ReadonlyMap<Device, Node>;
   readonly channels: readonly ChannelUse[];
   readonly arrays: ReadonlyMap<ArraySource, ArrayUse>;
+  /** Strings that the function builds. */
+  readonly texts: readonly Node[];
 }
 
 export interface OwnershipModel {
@@ -1066,11 +1125,12 @@ export interface Codegen {
   readonly checkedElements: Map<ArraySource, ScalarType>;
   /** Pointers that live as long as the program, by the array or the name that they are for. */
   readonly pointers: Map<Node, ArrayParam>;
-  /** Element types of arrays that go through the helpers for the heap, by name. */
-  readonly heapElements: Map<string, CType>;
+  /** Types that go through the helpers for the heap; each one comes after those that it holds. */
+  readonly counted: Map<string, CountedType>;
   /** Shared by all passes. */
   readonly inferences: PerUnit<Inference>;
   readonly flows: ValueFlow[];
+  readonly matches: SizeMatch[];
   /** C names of the texts that static arrays point to, by literal text. */
   readonly texts: Map<string, string>;
   /** Element types that are read from flash, by the name of the function that does it. */
@@ -1160,6 +1220,8 @@ export interface FunctionScope {
   readonly regions: Region[];
   /** The arrays that expressions stood for when their code ran. */
   readonly views: Map<Node, ArrayView>;
+  /** The elements that an array needs for its place, where its own code tells nothing: `[]`. */
+  readonly expected: Map<Node, CType>;
 }
 
 export interface OperandPair {
@@ -1174,13 +1236,27 @@ export interface Captured<T> {
 }
 
 /** One formatted piece of a string: a `panio_text_*` helper and what it appends. */
-export interface TextPart {
+export interface TextValue {
+  readonly kind: "value";
   readonly helper: string;
   readonly args: string;
   /** Lines that have to run before `args`. */
   readonly setup?: readonly string[];
   readonly isConstant?: true;
 }
+
+/** The elements of an array, as `join` lists them. */
+export interface TextList {
+  readonly kind: "list";
+  readonly setup?: readonly string[];
+  readonly index: string;
+  readonly count: string;
+  readonly separator: TextValue | undefined;
+  readonly element: TextValue;
+  readonly isConstant?: never;
+}
+
+export type TextPart = TextValue | TextList;
 
 /** Static memory that keeps a text while an operation runs. */
 export interface TextTarget {

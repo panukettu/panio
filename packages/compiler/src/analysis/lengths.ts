@@ -345,14 +345,24 @@ function argumentTerms(
   });
 }
 
+/** A callback gets elements; those that are arrays are on the heap. */
 function callbackSteps(draft: Draft, node: Node): LengthSteps {
-  const ref = resolveRef(draft.analysis, node);
+  const { analysis } = draft;
+  const ref = resolveRef(analysis, node);
   if (ref?.kind !== "function") {
     return [];
   }
-  return isInlineCallback(draft.analysis.project, ref.node)
-    ? stepsOf(draft, ref.node.body)
-    : [{ kind: "call", helper: helperOf(draft, ref.node), args: [], node }];
+  const { body, parameters } = ref.node;
+  if (isInlineCallback(analysis.project, ref.node)) {
+    return stepsOf(draft, body);
+  }
+  const elements = analysis.heap === undefined ? [] : [...parameters];
+  const args = elements.map((parameter) =>
+    arraySource(resolveRef(analysis, parameter.name)) === parameter
+      ? indexOf(draft, parameter)
+      : undefined,
+  );
+  return [{ kind: "call", helper: helperOf(draft, ref.node), args, node }];
 }
 
 /**

@@ -7,7 +7,7 @@ import {
   arrayCallAt,
 } from "../analysis/callbacks.ts";
 import { evaluate } from "../analysis/constants.ts";
-import { BOOL, I32, U16, VOID, isNumeric, isScalar, valueType } from "../ctypes.ts";
+import { BOOL, I32, U16, VOID, isNumeric, isScalar, valueType, isManaged } from "../ctypes.ts";
 import type {
   ArrayView,
   CallbackResult,
@@ -29,7 +29,9 @@ import {
 } from "./elements.ts";
 import { compareValues, lowerAs, lowerExpression } from "./expressions.ts";
 import { pop, push, shift } from "./growth.ts";
+import { defineOwned, putValue, statementVariable } from "./managed.ts";
 import { placeType, widenTotal } from "./sizes.ts";
+import { buildText, listPart } from "./text.ts";
 import { unshift } from "./transforms.ts";
 import { INVALID, coerce, fail, localName, temporary, ungroup, use, zeroOf } from "./values.ts";
 
@@ -80,6 +82,23 @@ export function callbackArguments({ index, element }: Round): readonly Expr[] {
   return [element, { code: index, type: U16 }];
 }
 
+/** A variable for the current element, which the callback can take out of the array. */
+export function keptElement(
+  scope: FunctionScope,
+  node: Node,
+  { element }: ArrayView,
+): (source: Expr) => Expr {
+  const type = valueType(element);
+  const isCounted = isManaged(type);
+  const code = isCounted
+    ? defineOwned(scope, "statement", { name: "element", type, isCounted })
+    : temporary(scope, "element", type);
+  return ({ code: value }) => {
+    scope.lines.push(`${putValue(scope.codegen, code, { node, type, value })};`);
+    return { code, type };
+  };
+}
+
 /** Calls the callback for each element until `end` holds, and then runs `found`. */
 interface Search {
   readonly callback: FunctionNode;
@@ -87,17 +106,14 @@ interface Search {
   readonly end: boolean;
   readonly found: (round: Round) => readonly string[];
   /** Keeps the element while the callback runs. */
-  readonly element?: string;
+  readonly keep?: (element: Expr) => Expr;
 }
 
 function search(scope: FunctionScope, { call, array }: MethodCall, options: Search): void {
-  const { callback, end, found, element: copy } = options;
+  const { callback, end, found, keep } = options;
   const isMatch = temporary(scope, "match", BOOL);
   eachElement(scope, array, (round) => {
-    if (copy !== undefined) {
-      scope.lines.push(`${copy} = ${round.element.code};`);
-    }
-    const element = copy === undefined ? round.element : { ...round.element, code: copy };
+    const element = keep?.(round.element) ?? round.element;
     const args = callbackArguments({ ...round, element });
     const result: CallbackResult = { kind: "test", code: isMatch };
     runCallback(scope, { callback, node: call, args, result });
@@ -151,21 +167,18 @@ function findIndex(scope: FunctionScope, method: MethodCall): Expr {
 /** The value that `reduce` starts with, in the variable that collects the result. */
 function initialResult(scope: FunctionScope, call: CallExpression): Expr {
   const [, initial] = call.arguments;
-  if (initial === undefined) {
-    return fail(scope, call, "`reduce` needs an initial value; without one, an empty array throws");
-  }
   const { codegen, unit } = scope;
   const fact = codegen.analysis.project.facts.ofNode.get(call) ?? VOID;
   const type = placeType(codegen, { node: call, key: unit?.key ?? "", fact, isAnnotated: false });
-  if (type === undefined || type.kind === "void") {
-    return fail(
-      scope,
-      call,
-      "`reduce` can only result in a number, a boolean, a string or a struct",
-    );
+  if (initial === undefined || type === undefined || type.kind === "void") {
+    const message = initial
+      ? "`reduce` can only result in a number, a boolean, a string or a struct"
+      : "`reduce` needs an initial value; without one, an empty array throws";
+    return fail(scope, call, message);
   }
-  const code = temporary(scope, "result", type);
-  scope.lines.push(`${code} = ${lowerAs(scope, initial, type)};`);
+  const code = statementVariable(scope, "result", type);
+  const value = lowerAs(scope, initial, type);
+  scope.lines.push(`${putValue(scope.codegen, code, { node: initial, type, value })};`);
   return { code, type };
 }
 
@@ -256,7 +269,11 @@ function lookUp({ type, missing, found, isEqual }: Match): Method {
   };
 }
 
+/** `xs.join(separator)` for a place that keeps the result. */
+const join: Method = (scope, method) => buildText(scope, method.call, [listPart(scope, method)]);
+
 const METHODS: Readonly<Record<string, Method>> = {
+  join,
   push: (scope, { call, array }) => push(scope, call, array),
   unshift: (scope, call) => unshift(scope, call),
   forEach,
@@ -281,12 +298,13 @@ function find(scope: FunctionScope, method: MethodCall): OptionalExpr {
     return { value: INVALID };
   }
   const type = valueType(method.array.element);
-  const element = temporary(scope, "element", type);
+  const keep = keptElement(scope, method.call, method.array);
   const isFound = temporary(scope, "found", BOOL);
-  scope.lines.push(`${element} = ${zeroOf(type)};`, `${isFound} = false;`);
-  search(scope, method, { callback, end: true, element, found: () => [`${isFound} = true;`] });
-  scope.lines.push(`(void)${element};`);
-  return { isPresent: isFound, value: { code: element, type } };
+  const { code } = keep({ code: zeroOf(scope.codegen, type), type });
+  scope.lines.push(`${isFound} = false;`);
+  search(scope, method, { callback, end: true, keep, found: () => [`${isFound} = true;`] });
+  scope.lines.push(`(void)${code};`);
+  return { isPresent: isFound, value: { code, type } };
 }
 
 function headerAt(scope: FunctionScope, array: ArrayView, position: number): OptionalExpr {
@@ -306,7 +324,7 @@ function constantAt(scope: FunctionScope, array: ArrayView, position: number): O
   const length = maxLength(array);
   if (position < -length || position >= length) {
     const type = valueType(array.element);
-    return { isPresent: "false", value: { code: zeroOf(type), type } };
+    return { isPresent: "false", value: { code: zeroOf(scope.codegen, type), type } };
   }
   return hasHeader(array)
     ? headerAt(scope, array, position)
@@ -351,7 +369,7 @@ export function returnsOptional({ codegen }: FunctionScope, node: Node): node is
 
 /* ---- Calls ---- */
 
-function methodCall(scope: FunctionScope, node: CallExpression): MethodCall | undefined {
+export function methodCall(scope: FunctionScope, node: CallExpression): MethodCall | undefined {
   const call = arrayCallAt(scope.codegen.analysis.project, node);
   const array = call && arrayView(scope, call.receiver);
   return call && array && { ...call, array };

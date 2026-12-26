@@ -10,6 +10,7 @@ import {
 import { canBeOnHeap } from "../analysis/pointers.ts";
 import { isReadonlySource } from "../analysis/refs.ts";
 import { returnedArray } from "../analysis/results.ts";
+import { descendants, writtenTarget } from "../ast.ts";
 import {
   I32,
   U8,
@@ -22,7 +23,10 @@ import {
   pointerTo,
   sizedType,
   typeName,
+  withLog,
+  isManaged,
 } from "../ctypes.ts";
+import { resolveBinding } from "../scope.ts";
 import type {
   ArrayParam,
   CType,
@@ -36,6 +40,7 @@ import type {
   LoweredFunction,
   OutParam,
   StructType,
+  Analysis,
 } from "../types.ts";
 import { lowerEffect } from "./assignments.ts";
 import { findUnit, saveUnit } from "./per-unit.ts";
@@ -46,6 +51,7 @@ import { returnsArray } from "./results.ts";
 import { placeType } from "./sizes.ts";
 import { lowerBody, lowerReturnValue } from "./statements.ts";
 import { uniqueName, zeroOf } from "./values.ts";
+import { defineLocal } from "./variables.ts";
 
 const MAX_STATES = 255;
 
@@ -142,11 +148,6 @@ export function declaredName(node: FunctionNode): string | undefined {
   return isVariableDeclaration(parent) && isIdentifier(parent.name) ? parent.name.text : undefined;
 }
 
-/** Writes through a parameter count for the array of the caller. */
-function loggedElement(element: CType): CType {
-  return element.kind === "scalar" ? { ...element, log: { values: [] } } : element;
-}
-
 /** What the array parameters point to. */
 function arrayParams(
   codegen: Codegen,
@@ -165,7 +166,7 @@ function arrayParams(
       storage: "param",
       name: node.name.getText(),
       code: `${owner}${name}`,
-      element: loggedElement(element),
+      element: withLog(element),
       isReadonly: isReadonlySource(analysis, node),
       isHeap: canBeOnHeap(analysis, node),
       isObserved: analysis.observed.has(node),
@@ -183,7 +184,7 @@ function outParam({ analysis: { heap } }: Codegen, element: CType, owner: string
       storage: "param",
       name,
       code: `${owner}${name}`,
-      element: loggedElement(bare(element)),
+      element: withLog(bare(element)),
       isReadonly: false,
       isHeap: heap !== undefined && heap.arrays.size > 0,
       isObserved: false,
@@ -241,7 +242,7 @@ function valueParams({ params, node, suspends }: FunctionUnit): ReadonlyMap<Node
   const owner = suspends ? "f->" : "";
   const values = params.flatMap(({ name, type }, index) => {
     const declaration: Node | undefined = node.parameters[index];
-    return declaration && type.kind !== "pointer"
+    return declaration && headerElement(type) === undefined
       ? [[declaration, { code: `${owner}${name}`, type }] as const]
       : [];
   });
@@ -269,25 +270,52 @@ export function createScope(codegen: Codegen, unit?: FunctionUnit): FunctionScop
     callbacks: [],
     regions: [],
     views: new Map(),
+    expected: new Map(),
   };
 }
 
-function lowerFunctionBody(scope: FunctionScope, { node, returns, suspends }: FunctionUnit): void {
-  const { body } = node;
-  if (body === undefined) {
-    return;
+function isReassigned({ project }: Analysis, body: Node, declaration: Node): boolean {
+  return descendants(body).some((node) => {
+    const target = writtenTarget(node);
+    const binding = target && isIdentifier(target) ? resolveBinding(project, target) : undefined;
+    return binding?.kind === "declaration" && binding.node === declaration;
+  });
+}
+
+/** Callers keep what they pass, so a parameter that gets another value needs its own variable. */
+function ownParameters(scope: FunctionScope, { parameters }: FunctionNode, body: Node): void {
+  for (const parameter of parameters) {
+    const { name } = parameter;
+    const passed = scope.locals.get(parameter);
+    if (
+      passed !== undefined &&
+      isIdentifier(name) &&
+      isManaged(passed.type) &&
+      isReassigned(scope.codegen.analysis, body, parameter)
+    ) {
+      defineLocal(scope, name, passed.type, passed.code);
+    }
   }
+}
+
+function lowerBodyOf(scope: FunctionScope, { returns, suspends }: FunctionUnit, body: Node): void {
   if (isBlock(body)) {
     lowerBody(scope, body);
-    return;
+  } else if (returns.kind === "void" && !suspends && !returnsArray(scope)) {
+    lowerEffect(scope, body);
+  } else {
+    lowerReturnValue(scope, body);
   }
-  inRegion(scope, "block", body, () => {
-    if (returns.kind === "void" && !suspends && !returnsArray(scope)) {
-      lowerEffect(scope, body);
-    } else {
-      lowerReturnValue(scope, body);
-    }
-  });
+}
+
+function lowerFunctionBody(scope: FunctionScope, unit: FunctionUnit): void {
+  const { body } = unit.node;
+  if (body !== undefined) {
+    inRegion(scope, "block", body, () => {
+      ownParameters(scope, unit.node, body);
+      lowerBodyOf(scope, unit, body);
+    });
+  }
 }
 
 function frameType(scope: FunctionScope, unit: FunctionUnit): StructType {
@@ -329,7 +357,7 @@ function lowerSuspending(scope: FunctionScope, unit: FunctionUnit): LoweredFunct
     "case 0:;",
     ...scope.resets,
     ...scope.lines,
-    ...(isOpen(scope, unit) ? [`f->ret = ${zeroOf(unit.returns)};`] : []),
+    ...(isOpen(scope, unit) ? [`f->ret = ${zeroOf(scope.codegen, unit.returns)};`] : []),
     "}",
     "return PANIO_POLL_READY;",
   ];
@@ -338,7 +366,7 @@ function lowerSuspending(scope: FunctionScope, unit: FunctionUnit): LoweredFunct
 
 function lowerPlain(scope: FunctionScope, unit: FunctionUnit): LoweredFunction {
   const unused = inputsOf(unit).map(({ name }) => `(void)${name};`);
-  const end = isOpen(scope, unit) ? [`return ${zeroOf(unit.returns)};`] : [];
+  const end = isOpen(scope, unit) ? [`return ${zeroOf(scope.codegen, unit.returns)};`] : [];
   return { unit, body: [...unused, ...scope.temporaries, ...scope.lines, ...end] };
 }
 

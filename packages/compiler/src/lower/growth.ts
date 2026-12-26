@@ -5,7 +5,8 @@ import { U16, valueType } from "../ctypes.ts";
 import type { ArrayView, Expr, FunctionScope, OptionalExpr } from "../types.ts";
 import { lengthOf, markChange, placeAt } from "./elements.ts";
 import { lowerAs } from "./expressions.ts";
-import { appendItem, growCall, markAdded, storedItems } from "./items.ts";
+import { appendItem, growCall, markAdded, storedItems, discardElements } from "./items.ts";
+import { moveValue, sharedValue, statementVariable } from "./managed.ts";
 import { checkLateReads, checkOperandOrder } from "./order.ts";
 import { temporary } from "./values.ts";
 
@@ -40,30 +41,34 @@ function pushArrays(scope: FunctionScope, call: CallExpression, array: ArrayView
 }
 
 /** Evaluates all items before it looks at the length, which they can read and change. */
-export function push(scope: FunctionScope, call: CallExpression, array: ArrayView): Expr {
+function pushValues(scope: FunctionScope, call: CallExpression, array: ArrayView): string {
   const nodes = [...call.arguments];
-  const length = { code: lengthOf(array), type: U16 };
-  if (nodes.some(isSpreadElement)) {
-    pushArrays(scope, call, array);
-    return length;
-  }
-  if (nodes.length === 0) {
-    return length;
-  }
   checkOperandOrder(scope, call, nodes);
-  const items = nodes.map((node) => lowerItem(scope, node, array));
+  const items = nodes.map((node) => ({ ...lowerItem(scope, node, array), node }));
+  const { element: type } = array;
   const at = temporary(scope, "at", U16);
-  const code = sequence([
+  return sequence([
     ...items.map(({ setup }) => setup),
     `${at} = ${growCall(scope, call, array, String(items.length))}`,
-    ...items.map((item, index) => `${placeAt(array, `${at} + ${index}`)} = ${item.code}`),
+    ...items.map(({ node, code: value }, index) => {
+      const place = placeAt(array, `${at} + ${index}`);
+      return `${place} = ${sharedValue(scope.codegen, { node, type, value })}`;
+    }),
     markChange(scope, array),
-    length.code,
+    lengthOf(array),
   ]);
-  return { ...length, code };
 }
 
-/** Takes an element out if there is one; `take` removes it after it was copied to `item`. */
+export function push(scope: FunctionScope, call: CallExpression, array: ArrayView): Expr {
+  if (call.arguments.some(isSpreadElement)) {
+    pushArrays(scope, call, array);
+    return { code: lengthOf(array), type: U16 };
+  }
+  const isEmpty = call.arguments.length === 0;
+  return { code: isEmpty ? lengthOf(array) : pushValues(scope, call, array), type: U16 };
+}
+
+/** Takes an element out if there is one, which then belongs to `item` instead of the array. */
 function remove(
   scope: FunctionScope,
   array: ArrayView,
@@ -71,23 +76,25 @@ function remove(
 ): OptionalExpr {
   const type = valueType(array.element);
   const length = lengthOf(array);
-  const item = temporary(scope, "item", type);
+  const item = statementVariable(scope, "item", type);
   scope.temporaries.push(`(void)${item};`);
   const steps = sequence([...take(item, length), markChange(scope, array), "true"]);
   return { isPresent: `(${length} > 0 && ${steps})`, value: { code: item, type } };
 }
 
 export function pop(scope: FunctionScope, array: ArrayView): OptionalExpr {
+  const { codegen } = scope;
   return remove(scope, array, (item, length) => [
     `${length} -= 1`,
-    `${item} = ${placeAt(array, length)}`,
+    moveValue(codegen, item, array.element, placeAt(array, length)),
   ]);
 }
 
 export function shift(scope: FunctionScope, array: ArrayView): OptionalExpr {
+  const { codegen } = scope;
   const first = placeAt(array, "0");
   return remove(scope, array, (item, length) => [
-    `${item} = ${first}`,
+    moveValue(codegen, item, array.element, first),
     `${length} -= 1`,
     `memmove(&${first}, &${placeAt(array, "1")}, ${length} * sizeof ${first})`,
   ]);
@@ -97,6 +104,7 @@ export function shift(scope: FunctionScope, array: ArrayView): OptionalExpr {
 export function clear(scope: FunctionScope, array: ArrayView): void {
   const length = lengthOf(array);
   const mark = markChange(scope, array);
-  const change = [`${length} = 0;`, ...(mark === "" ? [] : [`${mark};`])];
+  const released = discardElements(scope, array, { at: "0", count: length });
+  const change = [...released, `${length} = 0;`, ...(mark === "" ? [] : [`${mark};`])];
   scope.lines.push(`if (${length} > 0) {`, ...change, "}");
 }

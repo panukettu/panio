@@ -8,6 +8,7 @@ import { lowerHandlers } from "./lower/handlers.ts";
 import { inRegion } from "./lower/regions.ts";
 import { forgetValues, settle } from "./lower/sizes.ts";
 import { lowerStatement } from "./lower/statements.ts";
+import { tagCode } from "./lower/unions.ts";
 import type {
   Codegen,
   DiagnosticCode,
@@ -56,8 +57,9 @@ function createCodegen(input: Input): Codegen {
     arrays: new Map(),
     checkedElements: new Map(),
     pointers: new Map(),
-    heapElements: new Map(),
+    counted: new Map(),
     flows: [],
+    matches: [],
     texts: new Map(),
     flashReads: new Map(),
     headerReads: new Map(),
@@ -103,10 +105,19 @@ function collectInto(problems: Problem[]): Reporter {
   };
 }
 
+/** Code can ask for variants that the program never creates. */
+function nameTags(codegen: Codegen): void {
+  const shapes = [...codegen.analysis.project.structs.values()].flatMap(({ union }) => union ?? []);
+  for (const tag of shapes.flatMap(({ variants }) => variants.flatMap(({ tags }) => tags))) {
+    tagCode(codegen, tag);
+  }
+}
+
 function runPass(input: Input): Pass {
   const problems: Problem[] = [];
   const analysis = { ...input.analysis, reporter: collectInto(problems) };
   const codegen = createCodegen({ ...input, analysis });
+  nameTags(codegen);
   const boot = lowerBoot(codegen);
   return { codegen, boot, handlers: lowerHandlers(codegen), problems };
 }

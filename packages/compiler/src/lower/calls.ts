@@ -3,10 +3,12 @@ import type { CallExpression, Node, ParameterDeclaration } from "typescript/ast"
 import { arraySource } from "../analysis/arrays.ts";
 import { arrayCallAt } from "../analysis/callbacks.ts";
 import { evaluate, isPure } from "../analysis/constants.ts";
+import { isHeldRead } from "../analysis/held.ts";
 import { registrationMethod } from "../analysis/program.ts";
 import { boundChar } from "../analysis/radios.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { returnedArray } from "../analysis/results.ts";
+import { unwrap } from "../ast.ts";
 import {
   BOOL,
   DURATION,
@@ -23,6 +25,8 @@ import {
   isScalar,
   spell,
   valueType,
+  headerElement,
+  arrayPointer,
 } from "../ctypes.ts";
 import type {
   ArrayView,
@@ -42,9 +46,10 @@ import type {
 import { restart, slotOf } from "./arrays.ts";
 import { channelOf, receivedType } from "./channels.ts";
 import { lowerCanvasCall, lowerDeviceCall } from "./devices.ts";
-import { arrayArgument, connectArrays, passArray, pointerOf } from "./elements.ts";
+import { arrayArgument, connectArrays, passArray, pointerOf, arrayView } from "./elements.ts";
 import { lowerAs, lowerExpression } from "./expressions.ts";
 import { unitOf } from "./functions.ts";
+import { ownValue } from "./managed.ts";
 import { lowerMath } from "./math.ts";
 import { returnsOptional, lowerArrayCall } from "./methods.ts";
 import { lowerPresent } from "./optionals.ts";
@@ -215,6 +220,8 @@ interface Argument {
   readonly node: Node | undefined;
   /** Set for a plain number next to an array, which decides what copy of the function is called. */
   readonly number?: Captured<Expr>;
+  /** Set for an array out of another value, whose type decides the same. */
+  readonly array?: Captured<ArrayView | undefined>;
 }
 
 /** The copy of a function for one call, and the C code of everything that it gets. */
@@ -236,8 +243,13 @@ function argumentsOf(
     parameters.some(({ name }) => ofNode.get(name)?.kind === "sequence");
   return parameters.map((parameter, index) => {
     const node = call.arguments[index] ?? parameter.initializer;
-    const isPlainNumber = ofNode.get(parameter.name)?.kind === "number";
-    return hasArray && isPlainNumber && node !== undefined
+    if (node === undefined) {
+      return { parameter, node };
+    }
+    if (isHeldRead(analysis, unwrap(node))) {
+      return { parameter, node, array: capture(scope, () => arrayView(scope, node)) };
+    }
+    return hasArray && ofNode.get(parameter.name)?.kind === "number"
       ? { parameter, node, number: capture(scope, () => lowerExpression(scope, node)) }
       : { parameter, node };
   });
@@ -246,8 +258,11 @@ function argumentsOf(
 /** Integers share one copy; a fraction in it would turn the arrays of all its callers into `f32`. */
 function specializingType(
   scope: FunctionScope,
-  { parameter, node, number }: Argument,
+  { parameter, node, number, array }: Argument,
 ): CType | undefined {
+  if (array !== undefined) {
+    return array.value && arrayPointer(array.value.element);
+  }
   if (number !== undefined) {
     return isScalar(number.value.type, "f32") ? F32 : undefined;
   }
@@ -270,16 +285,17 @@ function computesDefault(
 
 function lowerArgument(
   scope: FunctionScope,
-  { parameter, node, number }: Argument,
+  { parameter, node, number, array: held }: Argument,
   { arrayParams }: FunctionUnit,
   type: CType,
 ): string {
+  scope.lines.push(...(held?.setup ?? []));
   if (node === undefined) {
     return `(${spell(type)}){.some = false}`;
   }
   const array = arrayParams.get(parameter);
   if (array !== undefined) {
-    return passArray(scope, node, array);
+    return passArray(scope, node, array, held?.value);
   }
   if (number === undefined) {
     return lowerAs(scope, node, type);
@@ -355,6 +371,11 @@ export function prepareCall(
 
 export function callFunction({ unit, args }: PreparedCall): Expr {
   return { code: `${unit.cName}(${args.join(", ")})`, type: valueType(unit.returns) };
+}
+
+/** What a call gives belongs to the statement around it; arrays get a variable of their own. */
+export function calledValue(scope: FunctionScope, value: Expr): Expr {
+  return headerElement(value.type) === undefined ? ownValue(scope, value) : value;
 }
 
 /* ---- Channels ---- */
@@ -435,7 +456,7 @@ function rejectedCall(scope: FunctionScope, node: CallExpression): Expr | undefi
 function lowerCallee(scope: FunctionScope, node: CallExpression, callee: Ref): Expr | undefined {
   switch (callee.kind) {
     case "function": {
-      return callFunction(prepareCall(scope, node, callee.node));
+      return calledValue(scope, callFunction(prepareCall(scope, node, callee.node)));
     }
     case "member": {
       return lowerMemberCall(scope, node, callee);

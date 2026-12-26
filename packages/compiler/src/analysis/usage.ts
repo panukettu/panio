@@ -1,6 +1,7 @@
 import {
   type CallExpression,
   type Node,
+  type ParameterDeclaration,
   isBindingElement,
   isCallExpression,
   isIdentifier,
@@ -9,6 +10,7 @@ import {
 } from "typescript/ast";
 
 import { descendants, isAsync, isCreatedArray, isFunctionNode, isMemberName } from "../ast.ts";
+import { isManaged } from "../ctypes.ts";
 import type {
   Analysis,
   ArrayBindings,
@@ -38,11 +40,13 @@ import {
   recordArray,
 } from "./arrays.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback } from "./callbacks.ts";
+import { heldArrays } from "./held.ts";
 import { addAll } from "./length-steps.ts";
 import { pointerBindings } from "./pointers.ts";
 import { isRadioDevice } from "./radios.ts";
 import { arrayName, bindingElementRef, dynamicField, resolveRef, rootOf } from "./refs.ts";
 import { returnedArray } from "./results.ts";
+import { buildsText } from "./texts.ts";
 
 /** One independently scheduled piece of code: a registration, or the boot statements. */
 interface Root {
@@ -57,6 +61,7 @@ interface UsageDraft {
   readonly devices: Map<Device, Node>;
   readonly channels: ChannelUse[];
   readonly arrays: Map<ArraySource, ArrayUse>;
+  readonly texts: Node[];
 }
 
 /** An array, and the parameter or the pointer that gets it. */
@@ -98,13 +103,25 @@ function passedArrays(
   return new Map(entries);
 }
 
+/** Elements that are arrays themselves, for a function that is called for each of them. */
+function heldArguments({ project }: Analysis, { parameters }: FunctionNode): CallEdge["arrays"] {
+  const root = heldArrays(project);
+  const isArray = (parameter: ParameterDeclaration): boolean =>
+    project.facts.ofNode.get(parameter.name)?.kind === "sequence";
+  return new Map(
+    [...parameters].flatMap((parameter) =>
+      root && isArray(parameter) ? [[parameter, root] as const] : [],
+    ),
+  );
+}
+
 /** An array method calls the functions that it gets by name. */
 function namedCallbacks(analysis: Analysis, node: CallExpression): readonly CallEdge[] {
   const { project } = analysis;
   return [...node.arguments].flatMap((argument) => {
     const ref = resolveRef(analysis, argument);
     const isNamed = ref?.kind === "function" && !isInlineCallback(project, ref.node);
-    return isNamed ? [{ callee: ref.node, node, arrays: new Map() }] : [];
+    return isNamed ? [{ callee: ref.node, node, arrays: heldArguments(analysis, ref.node) }] : [];
   });
 }
 
@@ -158,6 +175,7 @@ function emptyUsage(): UsageDraft {
     devices: new Map(),
     channels: [],
     arrays: new Map(),
+    texts: [],
   };
 }
 
@@ -173,6 +191,9 @@ function usageOf(analysis: Analysis, model: ProgramModel, nodes: readonly Node[]
       recordChannel(analysis, draft, node);
     }
     recordArray(analysis, draft.arrays, node);
+    if (buildsText(analysis, node)) {
+      draft.texts.push(node);
+    }
   }
   return draft;
 }
@@ -467,7 +488,7 @@ function heapUses(
   return usages.flatMap(({ arrays }) =>
     [...arrays].flatMap(([source, { node }]) => {
       const array = heapArray(analysis, bindings, source);
-      const isLocal = source === array && arrayHome(analysis, array) !== undefined;
+      const isLocal = array !== undefined && source === array && arrayHome(analysis, array);
       return array ? [[array, isLocal ? array : node] as const] : [];
     }),
   );
@@ -480,6 +501,27 @@ function checkHeap(analysis: Analysis, roots: readonly Root[]): void {
   for (const [array, node] of firstUses) {
     const message = `\`${arrayName(analysis, array)}\` needs the heap, which only core 0 can use; limit its length, or send its values through a \`Channel\``;
     analysis.reporter.error(node, "CROSS_CORE_ARRAY", message);
+  }
+}
+
+/** The same for strings: those that core 1 builds, and state fields that keep one. */
+function checkCore1Texts(
+  { project, reporter }: Analysis,
+  model: ProgramModel,
+  usages: readonly FunctionUsage[],
+): void {
+  const isText = (name: string): boolean => {
+    const field = model.state.get(name);
+    return field?.kind === "scalar" && isManaged(field.type);
+  };
+  const fields = usages.flatMap(({ state }) =>
+    [...state].flatMap(([name, node]) => (isText(name) ? [node] : [])),
+  );
+  if (project.facts.text.name === "text") {
+    for (const node of new Set([...usages.flatMap(({ texts }) => texts), ...fields])) {
+      const message = `\`${node.getText()}\` needs the heap, which only core 0 can use; send its values through a \`Channel\``;
+      reporter.error(node, "DYNAMIC_ALLOC", message);
+    }
   }
 }
 
@@ -496,6 +538,7 @@ export function analyzeUsage(analysis: Analysis, model: ProgramModel): Ownership
   checkSharedArrays(analysis, roots);
   checkHeap(analysis, roots);
   const core1 = roots.filter(({ core }) => core === 1).flatMap((root) => root.usages);
+  checkCore1Texts(analysis, model, core1);
   return {
     sharedState: new Set(core1.flatMap(({ state }) => [...state.keys()])),
     core1Devices: checkDevices(analysis, roots),

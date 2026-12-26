@@ -12,6 +12,7 @@ import {
 } from "typescript/ast";
 import type { Program } from "typescript/async";
 
+import { STRING, TEXT } from "./ctypes.ts";
 import { collectFacts } from "./facts.ts";
 import { isPanioModule } from "./scope.ts";
 import type { Module, Project, ProjectOptions, Reporter, Session } from "./types.ts";
@@ -83,6 +84,13 @@ export async function loadProject(
   const loader: Loader = { program, reporter, visited: new Set(), modules: new Map() };
   await loadModule(loader, path.join(projectRoot, entry));
   const structs = new Map();
-  const facts = await collectFacts(checker, loader.modules.values(), structs);
+  const facts = await collectFacts(checker, loader.modules.values(), structs, STRING);
   return { board, root: projectRoot, modules: loader.modules, facts, structs };
+}
+
+/** The same project, whose strings can also be on the heap. */
+export async function withTexts({ checker }: Session, project: Project): Promise<Project> {
+  const structs = new Map();
+  const facts = await collectFacts(checker, project.modules.values(), structs, TEXT);
+  return { ...project, facts, structs };
 }

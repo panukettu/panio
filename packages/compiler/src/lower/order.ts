@@ -184,6 +184,23 @@ export function checkOperandOrder(
   }
 }
 
+/** What changes if operands are used one by one, before those behind them run. */
+export interface LateEffects {
+  readonly isVisible: boolean;
+  /** Operands that one behind them can change. */
+  readonly changed: readonly Node[];
+}
+
+export function lateEffects({ codegen }: FunctionScope, operands: readonly Node[]): LateEffects {
+  const effects = operands.map((operand) => effectsOf(codegen, operand));
+  const changed = operands.filter((_, index) => {
+    const [own, ...later] = effects.slice(index);
+    return own !== undefined && later.some((other) => dependsOn(own, other));
+  });
+  const isImpure = effects.slice(1).some((effect) => effect.isImpure);
+  return { isVisible: isImpure || changed.length > 0, changed };
+}
+
 /** Whether `operand` spreads an array that an operand behind it can change. */
 function isReadLate(codegen: Codegen, operand: Node, later: readonly Node[]): boolean {
   const spread = isSpreadElement(operand) ? operand.expression : undefined;

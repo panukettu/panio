@@ -1,11 +1,12 @@
 import { dynamicField } from "../analysis/refs.ts";
 import { VOID, byAlignment, declare, headerOf, pointerTo } from "../ctypes.ts";
-import { arrayOf, arrayType, headerInitializer } from "../lower/arrays.ts";
+import { arrayOf, arrayType, headerInitializer, staticConstant } from "../lower/arrays.ts";
 import { pointerOf } from "../lower/elements.ts";
 import { createScope } from "../lower/functions.ts";
+import { putValue } from "../lower/managed.ts";
 import { allUnits } from "../lower/per-unit.ts";
 import { fieldPointer } from "../lower/pointers.ts";
-import { coerce, constantExpr } from "../lower/values.ts";
+import { isSameValue } from "../lower/values.ts";
 import type {
   ArrayParam,
   CType,
@@ -46,7 +47,7 @@ function fieldValue(codegen: Codegen, field: StateField): FieldValue {
   const scope = createScope(codegen);
   if (field.kind === "scalar") {
     const { initial, type, node } = field;
-    return { type, initial: coerce(scope, node, constantExpr(scope, initial), type) };
+    return { type, initial: staticConstant(scope, node, initial, type) };
   }
   const pointer = fieldPointer(codegen, dynamicField(codegen.analysis, field.array));
   if (pointer !== undefined) {
@@ -93,11 +94,13 @@ function stateObject(
   return { name: `g_${name}`, category: "state", type, initializer: initial, label };
 }
 
-function setter({ cName, type }: StateScalar, bit: number): readonly string[] {
+function setter(codegen: Codegen, field: StateScalar): readonly string[] {
+  const { name, cName, type, node } = field;
+  const place = `g_state.${cName}`;
   return defineFunction(`static void state_set_${cName}(${declare(type, "value")})`, [
-    `if (g_state.${cName} == value) return;`,
-    `g_state.${cName} = value;`,
-    `panio_rt_mark_dirty(&g_rt0, ${bit});`,
+    `if (${isSameValue(codegen, type, place, "value")}) return;`,
+    `${putValue(codegen, place, { node, type, value: "value" })};`,
+    `panio_rt_mark_dirty(&g_rt0, ${codegen.watched.get(name) ?? 0});`,
   ]);
 }
 
@@ -118,7 +121,7 @@ export function emitState(codegen: Codegen, isWritten: (setter: string) => boole
         : [stateObject(codegen, "prev", "previous values of watched state", watched)]),
     ],
     prototypes: [],
-    functions: written.flatMap((field) => setter(field, codegen.watched.get(field.name) ?? 0)),
+    functions: written.flatMap((field) => setter(codegen, field)),
     init: { 0: [], 1: [] },
   };
 }

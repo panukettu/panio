@@ -20,6 +20,7 @@ import {
   isBindingElement,
   isCallExpression,
   isConditionalExpression,
+  isExpression,
   isIdentifier,
   isNewExpression,
   isObjectLiteralExpression,
@@ -28,6 +29,7 @@ import {
   isPropertyAssignment,
   isReturnStatement,
   isShorthandPropertyAssignment,
+  isSourceFile,
   isStringLiteral,
   isVariableDeclaration,
 } from "typescript/ast";
@@ -60,6 +62,7 @@ import type {
   FunctionNode,
   InstanceRef,
   PanioExport,
+  Project,
   RadioKind,
   Ref,
   SequenceFact,
@@ -69,6 +72,7 @@ import type {
 import { arraySource } from "./arrays.ts";
 import { type ArrayCall, COPYING_METHODS, IN_PLACE_METHODS, arrayCallAt } from "./callbacks.ts";
 import { isPure } from "./constants.ts";
+import { heldArrays, isArrayValue, isGroupEntry } from "./held.ts";
 import { returnedArray, returnsArrays } from "./results.ts";
 import { arraysFor } from "./usage.ts";
 
@@ -179,10 +183,13 @@ function pointerTo(node: ArrayPointer): ArrayPointerRef {
 }
 
 /** The state field that starts with `array`, if it only keeps a pointer to what it holds. */
-export function dynamicField({ heap }: Analysis, array: ArrayNode): PropertyAssignment | undefined {
+export function dynamicField(analysis: Analysis, array: ArrayNode): PropertyAssignment | undefined {
+  const { heap } = analysis;
   const { parent } = outermost(array);
   const isDynamic = heap?.fields.has(parent) === true || heap?.arrays.has(array) === true;
-  return isDynamic && isPropertyAssignment(parent) ? parent : undefined;
+  return isDynamic && isPropertyAssignment(parent) && isGroupEntry(analysis, parent)
+    ? parent
+    : undefined;
 }
 
 /** A state field with an array stands for that array, any other for the value it holds. */
@@ -264,6 +271,15 @@ function namedRef(
   return isPointer ? pointerTo(node) : ref;
 }
 
+/** A name for an array that comes out of another value, such as the variable of a `for` loop. */
+function heldName(
+  { project, heap }: Analysis,
+  node: BindingElement | VariableDeclaration,
+): Ref | undefined {
+  const isArray = project.facts.ofNode.get(node.name ?? node)?.kind === "sequence";
+  return isArray && heap !== undefined ? pointerTo(node) : undefined;
+}
+
 /** Whether a variable can get another array, which needs a heap. */
 function isAssignableArray({ project, heap }: Analysis, node: VariableDeclaration): boolean {
   const isArray = project.facts.ofNode.get(node.name)?.kind === "sequence";
@@ -275,7 +291,10 @@ function variableRef(analysis: Analysis, node: VariableDeclaration): Ref | undef
   if (isAssignableArray(analysis, node)) {
     return pointerTo(node);
   }
-  if (!isConst(node) || node.initializer === undefined || resolving.has(node)) {
+  if (node.initializer === undefined) {
+    return heldName(analysis, node);
+  }
+  if (!isConst(node) || resolving.has(node)) {
     return undefined;
   }
   resolving.add(node);
@@ -297,7 +316,8 @@ export function declarationRef(analysis: Analysis, node: Node): Ref | undefined 
     return parameterRef(analysis, node);
   }
   if (isBindingElement(node)) {
-    return namedRef(analysis, aliased(bindingElementRef(analysis, node), node), node);
+    const ref = aliased(bindingElementRef(analysis, node), node);
+    return ref ? namedRef(analysis, ref, node) : heldName(analysis, node);
   }
   return isFunctionNode(node) ? { kind: "function", node } : undefined;
 }
@@ -411,9 +431,12 @@ const REFS: NodeHandlers<Analysis, Ref | undefined> = {
 
 /** What an expression stands for, without running it. */
 export function resolveRef(analysis: Analysis, node: Node): Ref | undefined {
+  const { project, heap } = analysis;
   const target = unwrap(node);
   const resolve = REFS[target.kind];
-  return resolve === undefined ? literalRef(target) : resolve(analysis, target);
+  const ref = resolve === undefined ? literalRef(target) : resolve(analysis, target);
+  const isRead = ref === undefined && heap !== undefined && isExpression(target);
+  return isRead && isArrayValue(project, target) ? pointerTo(target) : ref;
 }
 
 /** The variable, property or parameter that an array was created for; other arrays have no name. */
@@ -486,7 +509,7 @@ export function replacedArray(analysis: Analysis, node: Node): ArrayNode | undef
 export function assignedPointer(analysis: Analysis, node: Node): ArrayPointer | undefined {
   const target = assignedTarget(node);
   const ref = target && resolveRef(analysis, target);
-  return ref?.kind === "arrayPointer" ? ref.node : undefined;
+  return ref?.kind === "arrayPointer" && ref.node !== target ? ref.node : undefined;
 }
 
 /** Where an array goes, and what the source says about that place. */
@@ -525,14 +548,23 @@ function ownFact(analysis: Analysis, node: ArrayNode): TypeFact | undefined {
     .find((fact) => fact !== undefined);
 }
 
+/** The array that an expression reads, whether or not there is one. */
+function readFact({ facts }: Project, node: Expression): TypeFact | undefined {
+  const fact = facts.ofNode.get(node);
+  return fact?.kind === "maybeArray" ? fact.array : fact;
+}
+
 /** What the source says about the arrays that a pointer can stand for. */
 export function pointerFact({ project }: Analysis, node: ArrayPointer): TypeFact | undefined {
   if (isFunctionNode(node)) {
     return project.facts.ofFunction.get(node)?.returns;
   }
-  return isConditionalExpression(node) || node.name === undefined
-    ? undefined
-    : project.facts.ofNode.get(node.name);
+  if (isSourceFile(node) || isConditionalExpression(node)) {
+    return undefined;
+  }
+  return isExpression(node)
+    ? readFact(project, node)
+    : node.name && project.facts.ofNode.get(node.name);
 }
 
 export function isAnnotatedPointer(pointer: ArrayPointer): boolean {
@@ -593,7 +625,9 @@ export function sequenceOf(analysis: Analysis, node: ArrayNode): SequenceFact | 
 
 /** A call or an assignment to an unannotated pointer can inherit a size that is too small. */
 export function hasGuessedElements(analysis: Analysis, node: ArrayNode): boolean {
-  if (!isListed(node)) {
+  const root = heldArrays(analysis.project);
+  const isHeld = root !== undefined && analysis.bindings.get(root)?.has(node) === true;
+  if (isHeld || !isListed(node)) {
     return targetOf(analysis, node)?.isAnnotated !== true;
   }
   const pointer = analysis.heap && assignedPointer(analysis, carrierOf(analysis, node).parent);
@@ -641,10 +675,13 @@ export function isReadonlySource(analysis: Analysis, source: ArraySource): boole
   if (isParameterDeclaration(source)) {
     return isReadonlyName(analysis, source.name);
   }
+  const { bindings, project } = analysis;
   const fact = pointerFact(analysis, source);
+  const root = heldArrays(project);
+  const held = new Set(root && bindings.get(root));
   return (
     (fact?.kind === "sequence" && fact.isReadonly) ||
-    arraysFor(analysis.bindings, source).some((array) => isImmutable(analysis, array))
+    arraysFor(bindings, source).some((array) => !held.has(array) && isImmutable(analysis, array))
   );
 }
 

@@ -9,23 +9,33 @@ import {
   isPostfixUnaryExpression,
   isPrefixUnaryExpression,
   isPropertyAccessExpression,
+  isExpression,
 } from "typescript/ast";
 
 import { arraySource, assignedLength } from "../analysis/arrays.ts";
 import { evaluate } from "../analysis/constants.ts";
+import { isHeldRead } from "../analysis/held.ts";
 import { assignedPointer, replacedArray, resolveRef } from "../analysis/refs.ts";
 import { containsAwait, containsCall, unwrap } from "../ast.ts";
-import { valueType } from "../ctypes.ts";
+import { valueType, isString } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, Expr, FunctionScope } from "../types.ts";
 import { arrayView, elementTarget } from "./elements.ts";
-import { combineNumbers, lowerAs, lowerCondition, lowerExpression } from "./expressions.ts";
+import {
+  combineNumbers,
+  lowerAs,
+  lowerCondition,
+  lowerExpression,
+  lowerRead,
+} from "./expressions.ts";
 import { clear } from "./growth.ts";
+import { putValue } from "./managed.ts";
 import { outcomeOf, returnsOptional } from "./methods.ts";
 import { checkOperandOrder } from "./order.ts";
 import { assignPointer } from "./pointers.ts";
 import { lowerArrayEffect, replaceArray } from "./results.ts";
 import { isUnshared } from "./sharing.ts";
+import { buildText, textParts, valuePart } from "./text.ts";
 import {
   INVALID,
   capture,
@@ -69,7 +79,7 @@ const STEPS: Partial<Record<SyntaxKind, SyntaxKind>> = {
   [SyntaxKind.MinusMinusToken]: SyntaxKind.MinusToken,
 };
 
-function statePlace(scope: FunctionScope, name: string): Place | undefined {
+function statePlace(scope: FunctionScope, node: Node, name: string): Place | undefined {
   const { model, watched } = scope.codegen;
   const field = model.state.get(name);
   if (field?.kind !== "scalar") {
@@ -77,7 +87,9 @@ function statePlace(scope: FunctionScope, name: string): Place | undefined {
   }
   const { cName, type } = field;
   const store = (value: string): string =>
-    watched.has(name) ? `state_set_${cName}(${value});` : `g_state.${cName} = ${value};`;
+    watched.has(name)
+      ? `state_set_${cName}(${value});`
+      : `${putValue(scope.codegen, `g_state.${cName}`, { node, type, value })};`;
   return { type, store };
 }
 
@@ -92,15 +104,23 @@ function memberPlace(scope: FunctionScope, target: Node): Place | undefined {
   if (binding?.kind !== "declaration" || !isUnshared(scope, binding.node)) {
     return undefined;
   }
-  const { code, type } = lowerExpression(scope, target);
-  return { type, store: (value) => `${code} = ${value};` };
+  const { code, type } = lowerRead(scope, target);
+  return { type, store: storeIn(scope, target, { code, type }) };
 }
 
 function localPlace(scope: FunctionScope, target: Node): Place | undefined {
   const { project } = scope.codegen.analysis;
   const binding = isIdentifier(target) ? resolveBinding(project, target) : undefined;
   const local = binding?.kind === "declaration" ? scope.locals.get(binding.node) : undefined;
-  return local && { type: local.type, store: (value) => `${local.code} = ${value};` };
+  return local && { type: local.type, store: storeIn(scope, target, local) };
+}
+
+function storeIn(
+  { codegen }: FunctionScope,
+  node: Node,
+  { code, type }: Expr,
+): (value: string) => string {
+  return (value) => `${putValue(codegen, code, { node, type, value })};`;
 }
 
 /** Outside the array, JavaScript would grow it; the device leaves it alone. */
@@ -111,7 +131,8 @@ function elementPlace(scope: FunctionScope, node: ElementAccessExpression): Plac
   }
   const { type, code, isInside, mark } = target;
   const store = (value: string): string => {
-    const change = `${code} = ${value};${mark && ` ${mark};`}`;
+    const stored = putValue(scope.codegen, code, { node, type, value });
+    const change = `${stored};${mark && ` ${mark};`}`;
     return isInside === undefined ? change : `if (${isInside}) { ${change} }`;
   };
   const current = { code, type: valueType(type) };
@@ -131,6 +152,9 @@ function evaluateFirst(scope: FunctionScope, place: Place, value: Expr, source: 
 
 /** Why an assignment to an array, or to its length, cannot be compiled. */
 function arrayProblem({ codegen }: FunctionScope, node: Node): string | undefined {
+  if (isExpression(node) && isHeldRead(codegen.analysis, node)) {
+    return undefined;
+  }
   if (arraySource(resolveRef(codegen.analysis, node)) !== undefined) {
     return codegen.analysis.heap === undefined
       ? "only `program.state.<field> = ...` can replace a whole array"
@@ -143,11 +167,13 @@ function arrayProblem({ codegen }: FunctionScope, node: Node): string | undefine
 }
 
 function namedPlace(scope: FunctionScope, target: Node): Place | undefined {
-  const ref = resolveRef(scope.codegen.analysis, target);
+  const { analysis } = scope.codegen;
+  const ref = resolveRef(analysis, target);
   if (ref?.kind === "stateField") {
-    return statePlace(scope, ref.name);
+    return statePlace(scope, target, ref.name);
   }
-  const isMember = ref === undefined && isPropertyAccessExpression(target);
+  const isField = ref === undefined || (isExpression(target) && isHeldRead(analysis, target));
+  const isMember = isField && isPropertyAccessExpression(target);
   return isMember ? memberPlace(scope, target) : localPlace(scope, target);
 }
 
@@ -172,6 +198,11 @@ function update(scope: FunctionScope, target: Node, operator: SyntaxKind, source
     return;
   }
   const left = place.current ?? lowerExpression(scope, target);
+  if (source !== undefined && isString(place.type)) {
+    const parts = [valuePart(scope, target, left), ...textParts(scope, source)];
+    scope.lines.push(place.store(buildText(scope, source, parts).code));
+    return;
+  }
   const right = source
     ? evaluateFirst(scope, place, lowerExpression(scope, source), source)
     : constantExpr(scope, 1);

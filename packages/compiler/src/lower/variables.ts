@@ -27,15 +27,17 @@ import {
   resolveRef,
 } from "../analysis/refs.ts";
 import { contains, isArrayNode, unwrap } from "../ast.ts";
-import { cIdentifier, declare } from "../ctypes.ts";
+import { declare, isManaged } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, Expr, FunctionScope, TypeFact } from "../types.ts";
 import { declareArray } from "./arrays.ts";
 import { lowerEffect } from "./assignments.ts";
 import { arrayView, lowerLength, viewOf } from "./elements.ts";
-import { lowerAs, lowerExpression, memberType, stateExpr } from "./expressions.ts";
-import { definePointer } from "./pointers.ts";
+import { lowerAs, lowerExpression, stateExpr } from "./expressions.ts";
+import { defineOwned, putValue } from "./managed.ts";
+import { definePointer, defineHeldName } from "./pointers.ts";
 import { placeType } from "./sizes.ts";
+import { fieldOf } from "./unions.ts";
 import { INVALID, coerce, fail, localName, zeroOf } from "./values.ts";
 
 const LEXICAL_SCOPES = new Set([
@@ -81,17 +83,35 @@ function outlivesAwait({ codegen }: FunctionScope, declaration: Node): boolean {
     .some((use) => pauses.some((pause) => canFollow(use, pause, loops)));
 }
 
-function defineLocal(scope: FunctionScope, name: Identifier, type: CType, value: string): void {
-  const declaration = name.parent;
+/** Stores a value that nothing has to give back, and returns the code of its variable. */
+function storeLocal(scope: FunctionScope, name: Identifier, type: CType, value: string): string {
+  const { frameFields, lines, unit } = scope;
   const cName = localName(scope, name.text);
-  if (scope.unit?.suspends === true && outlivesAwait(scope, declaration)) {
-    scope.frameFields.push({ name: cName, type });
-    scope.locals.set(declaration, { code: `f->${cName}`, type });
-    scope.lines.push(`f->${cName} = ${value};`);
-    return;
+  if (unit?.suspends === true && outlivesAwait(scope, name.parent)) {
+    frameFields.push({ name: cName, type });
+    lines.push(`f->${cName} = ${value};`);
+    return `f->${cName}`;
   }
-  scope.locals.set(declaration, { code: cName, type });
-  scope.lines.push(`${declare(type, cName)} = ${value};`, `(void)${cName};`);
+  lines.push(`${declare(type, cName)} = ${value};`, `(void)${cName};`);
+  return cName;
+}
+
+/** Stores a value that the block gives back when it ends. */
+function ownLocal(scope: FunctionScope, name: Identifier, type: CType, value: string): string {
+  const code = defineOwned(scope, "block", { name: name.text, type, isCounted: true });
+  scope.lines.push(`${putValue(scope.codegen, code, { node: name, type, value })};`);
+  return code;
+}
+
+/** Declares a variable for a value that is already lowered to its type. */
+export function defineLocal(
+  scope: FunctionScope,
+  name: Identifier,
+  type: CType,
+  value: string,
+): void {
+  const define = isManaged(type) ? ownLocal : storeLocal;
+  scope.locals.set(name.parent, { code: define(scope, name, type, value), type });
 }
 
 /** Whether the source names the type: `const x: u8 = ...` or `const x = ... as u8`. */
@@ -139,7 +159,7 @@ export function defineFromValue(
 function lowerNamed(scope: FunctionScope, name: Identifier, value: Node | undefined): void {
   const type = variableType(scope, name);
   if (type !== undefined) {
-    const code = value === undefined ? zeroOf(type) : lowerAs(scope, value, type);
+    const code = value === undefined ? zeroOf(scope.codegen, type) : lowerAs(scope, value, type);
     defineLocal(scope, name, type, code);
   }
 }
@@ -152,11 +172,14 @@ function elementKey({ propertyName, name, initializer }: BindingElement): string
   return key && initializer === undefined ? propertyKey(key) : undefined;
 }
 
-function fieldValue(owner: Expr, key: string | undefined): Expr | undefined {
-  const type = key === undefined ? undefined : memberType(owner.type, key);
-  return key === undefined || type === undefined
+function fieldValue(scope: FunctionScope, element: BindingElement, owner: Expr): Expr | undefined {
+  const key = elementKey(element);
+  const declaration = element.parent.parent;
+  const value = isVariableDeclaration(declaration) ? declaration.initializer : undefined;
+  const { ofNode } = scope.codegen.analysis.project.facts;
+  return key === undefined
     ? undefined
-    : { code: `${owner.code}.${cIdentifier(key)}`, type };
+    : fieldOf(scope, owner, key, value && ofNode.get(unwrap(value)));
 }
 
 function elementValue(
@@ -168,7 +191,14 @@ function elementValue(
   if (ref?.kind === "stateField") {
     return stateExpr(scope, ref.name);
   }
-  return fieldValue(source(), elementKey(element));
+  return fieldValue(scope, element, source());
+}
+
+/** Keeps a value until the statement ends. */
+function storeOwned(scope: FunctionScope, node: Node, type: CType, value: string): string {
+  const code = defineOwned(scope, "statement", { name: "source", type, isCounted: true });
+  scope.lines.push(`${putValue(scope.codegen, code, { node, type, value })};`);
+  return code;
 }
 
 /** Evaluates the destructured value once, when the first element needs it. */
@@ -177,6 +207,10 @@ function sharedSource(scope: FunctionScope, value: Node): () => Expr {
   return () => {
     if (source === undefined) {
       const { code, type } = lowerExpression(scope, value);
+      if (isManaged(type)) {
+        source = { code: storeOwned(scope, value, type, code), type };
+        return source;
+      }
       const cName = localName(scope, "source");
       scope.lines.push(`${declare(type, cName)} = ${code};`);
       source = { code: cName, type };
@@ -208,9 +242,13 @@ export function lowerPattern(
 ): void {
   const { analysis } = scope.codegen;
   for (const element of pattern.elements) {
-    if (declarationRef(analysis, element)?.kind === "arrayPointer") {
-      const array = viewOf(scope, element, bindingElementRef(analysis, element));
-      definePointer(scope, element, array);
+    const ref = bindingElementRef(analysis, element);
+    const isArray = declarationRef(analysis, element)?.kind === "arrayPointer";
+    const held = isArray && !ref ? fieldValue(scope, element, source()) : undefined;
+    if (held !== undefined) {
+      defineHeldName(scope, element, held);
+    } else if (isArray) {
+      definePointer(scope, element, viewOf(scope, element, ref));
     } else {
       lowerElement(scope, element, source);
     }

@@ -1,9 +1,16 @@
 /* One copy per element type, whose name replaces the T. An array that is not on the heap has no
- * reference count, so any pointer can go through these. */
+ * reference count, so any pointer can go through these. PANIO_RELEASE_T gives back what an element
+ * holds; lines with it are left out where elements hold nothing. */
+
+/* @snippet panio_arr_discard_T */
+static void panio_arr_discard_T(const panio_array_T_t *array, uint16_t at, uint16_t count) {
+  for (uint16_t i = 0; i < count; i++) PANIO_RELEASE_T(array->data[at + i]);
+}
 
 /* @snippet panio_arr_release_T */
 static void panio_arr_release_T(panio_array_T_t *array) {
   if (array != NULL && (array->flags & PANIO_ARR_HEAP) != 0 && panio_heap_dec(array)) {
+    for (uint16_t i = 0; i < array->length; i++) PANIO_RELEASE_T(array->data[i]);
     panio_heap_free(array->data);
     panio_heap_free(array);
   }
@@ -21,15 +28,16 @@ static void panio_arr_move_T(panio_array_T_t **slot, panio_array_T_t *next) {
 static void panio_arr_drop_T(panio_array_T_t **slot) { panio_arr_move_T(slot, NULL); }
 
 /* @snippet panio_arr_retain_T */
-static void panio_arr_retain_T(panio_array_T_t *array, const char *file, uint16_t line) {
-  if ((array->flags & PANIO_ARR_HEAP) != 0) panio_heap_retain(array, file, line);
+static panio_array_T_t *panio_arr_retain_T(panio_array_T_t *array, const char *file,
+                                           uint16_t line) {
+  if (array != NULL && (array->flags & PANIO_ARR_HEAP) != 0) panio_heap_retain(array, file, line);
+  return array;
 }
 
 /* @snippet panio_arr_put_T */
 static void panio_arr_put_T(panio_array_T_t **slot, panio_array_T_t *next, const char *file,
                             uint16_t line) {
-  panio_arr_retain_T(next, file, line);
-  panio_arr_move_T(slot, next);
+  panio_arr_move_T(slot, panio_arr_retain_T(next, file, line));
 }
 
 /* @snippet panio_arr_renew_T */
@@ -77,7 +85,7 @@ static void panio_arr_gap_T(panio_array_T_t *array, uint16_t at, uint16_t remove
 static void panio_arr_replace_T(panio_array_T_t **field, panio_array_T_t *next, uint8_t watch,
                                 const char *file, uint16_t line) {
   if (*field == next) return;
-  panio_arr_retain_T(next, file, line);
+  (void)panio_arr_retain_T(next, file, line);
   (*field)->watch = PANIO_ARR_UNWATCHED;
   next->watch = watch;
   panio_arr_move_T(field, next);

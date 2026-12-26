@@ -117,6 +117,16 @@ static bool panio_text_equal(const char *a, const char *b) {
   return PANIO_READ_U8(a) == PANIO_READ_U8(b);
 }
 
+/* @snippet panio_text_length */
+/* JavaScript counts UTF-16 units, of which UTF-8 needs four bytes for two. */
+static uint16_t panio_text_length(const char *flash) {
+  uint16_t length = 0;
+  for (uint8_t byte; (byte = PANIO_READ_U8(flash)) != 0; flash++) {
+    if ((byte & 0xC0u) != 0x80u) length += byte >= 0xF0u ? 2 : 1;
+  }
+  return length;
+}
+
 /* @snippet panio_text_bool */
 static void panio_text_bool(panio_text_t *text, bool value) {
   panio_text_flash(text, value ? PANIO_STR("true") : PANIO_STR("false"));

@@ -1,4 +1,4 @@
-import { declare, headerOf, spell } from "../ctypes.ts";
+import { declare, headerOf, spell, TEXT, TEXT_FIELDS, defineStruct } from "../ctypes.ts";
 import { selectSnippets } from "../drivers/snippets.ts";
 import { SSD1306_MIN_TX } from "../drivers/structs.ts";
 import { inputsOf } from "../lower/functions.ts";
@@ -18,6 +18,7 @@ import type {
   LoweredFunction,
   ProgramModel,
   StaticObject,
+  CType,
 } from "../types.ts";
 import {
   arrayObjects,
@@ -36,7 +37,7 @@ import {
 import { emitDevices } from "./devices.ts";
 import { defineFunction } from "./format.ts";
 import { emitHandlers } from "./handlers.ts";
-import { emitHeap } from "./heap.ts";
+import { emitHeap, emptyArrays } from "./heap.ts";
 import { emitState } from "./state.ts";
 
 export interface ProgramParts {
@@ -211,8 +212,22 @@ const HEADER_MACROS = ["#define PANIO_ARR_FLASH 1u", "#define PANIO_ARR_UNWATCHE
 
 const HEAP_MACROS = ["#define PANIO_ARR_HEAP 2u"];
 
-function hasHeaders({ ownership, analysis, heapElements }: Codegen): boolean {
-  return ownership.passedArrays.size > 0 || analysis.resized.size > 0 || heapElements.size > 0;
+/** Strings without the flag are in flash. */
+const STRING_TYPE = [
+  "#define PANIO_STR_HEAP 2u",
+  ...defineStruct({ kind: "struct", role: "record", name: spell(TEXT), fields: TEXT_FIELDS }),
+];
+
+function buildsStrings({ analysis }: Codegen): boolean {
+  return analysis.project.facts.text.name === "text";
+}
+
+function usesHeap(codegen: Codegen): boolean {
+  return codegen.counted.size > 0 || buildsStrings(codegen);
+}
+
+function hasHeaders({ ownership, analysis, counted }: Codegen): boolean {
+  return ownership.passedArrays.size > 0 || analysis.resized.size > 0 || counted.size > 0;
 }
 
 function featuresOf({ devices }: ProgramModel): Features {
@@ -237,6 +252,12 @@ const CORE1_DECLARATIONS = [
   "panio_rt_t *panio_app_rt1(void);",
 ];
 
+function countedTypes({ counted }: Codegen): readonly CType[] {
+  return [...counted.values()].map((entry) =>
+    entry.kind === "array" ? headerOf(entry.element) : entry.type,
+  );
+}
+
 function structNames(
   codegen: Codegen,
   statics: readonly StaticObject[],
@@ -256,7 +277,8 @@ function structNames(
     ...named,
     ...elements,
     ...objects.map(({ type }) => type),
-    ...[...codegen.heapElements.values(), ...pointers].map(headerOf),
+    ...countedTypes(codegen),
+    ...pointers.map(headerOf),
     ...inputs,
     ...frames,
   ]);
@@ -273,7 +295,7 @@ function includes(codegen: Codegen, used: ReadonlySet<string>): readonly string[
     "#include <string.h>",
     "",
     '#include "panio_rt.h"',
-    ...(codegen.heapElements.size > 0 ? ['#include "panio_heap.h"'] : []),
+    ...(usesHeap(codegen) ? ['#include "panio_heap.h"'] : []),
     "",
   ];
 }
@@ -284,7 +306,7 @@ function emitHeader(
   used: ReadonlySet<string>,
   { usage }: ProgramParts,
 ): string {
-  const { symbols, analysis, heapElements } = codegen;
+  const { symbols, analysis, counted } = codegen;
   const channels = declareChannels(codegen, used);
   const structs = structNames(codegen, statics, new Set([...used, ...wordsOf(channels)]));
   const names = [...symbols.values()].join(", ");
@@ -297,7 +319,8 @@ function emitHeader(
     ...includes(codegen, used),
     ...FLASH_MACROS,
     ...(hasHeaders(codegen) ? HEADER_MACROS : []),
-    ...(heapElements.size > 0 ? HEAP_MACROS : []),
+    ...(counted.size > 0 ? HEAP_MACROS : []),
+    ...(buildsStrings(codegen) ? STRING_TYPE : []),
     "",
     ...tableChecks(usage),
     "",
@@ -323,7 +346,7 @@ interface SourceParts {
 function emitSource(codegen: Codegen, parts: SourceParts): string {
   const { prototypes, statics, code, helpers, used } = parts;
   const needed = wordsOf(helpers.map((helper) => helper.code));
-  const snippets = selectSnippets([...codegen.snippets, ...needed]);
+  const snippets = selectSnippets([...codegen.snippets, ...needed], buildsStrings(codegen));
   internDriverSymbols(codegen, snippets);
   const rts = hasCore1(codegen) ? ["g_rt0", "g_rt1"] : ["g_rt0"];
   const lines = [
@@ -332,6 +355,7 @@ function emitSource(codegen: Codegen, parts: SourceParts): string {
     ...driverSwitches(codegen),
     ...[...snippets, ...helpers].flatMap((snippet) => ["", snippet.code]),
     "",
+    ...emptyArrays(structNames(codegen, statics, used).values(), used),
     ...prototypes,
     "",
     ...rts.map((name) => `static panio_rt_t ${name};`),

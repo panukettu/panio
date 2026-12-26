@@ -19,6 +19,7 @@ import {
   runsOnce,
 } from "../analysis/arrays.ts";
 import { MAX_ELEMENTS, arrayLength, evaluate } from "../analysis/constants.ts";
+import { isGroupEntry } from "../analysis/held.ts";
 import {
   arrayName,
   arrayOwner,
@@ -38,11 +39,11 @@ import {
   cIdentifier,
   declare,
   headerOf,
-  isNumeric,
   isScalar,
   pointerTo,
   spell,
   valueType,
+  isString,
 } from "../ctypes.ts";
 import type {
   Analysis,
@@ -56,12 +57,15 @@ import type {
   DiagnosticCode,
   FunctionScope,
   Registration,
-  SequenceFact,
   StateArray,
+  Constant,
+  UnionShape,
+  Variant,
 } from "../types.ts";
 import { lengthOf, placeAt } from "./elements.ts";
 import { lowerAs } from "./expressions.ts";
 import { appendItem, reserve, visitItem } from "./items.ts";
+import { putValue, sharedValue } from "./managed.ts";
 import { findUnit, saveUnit } from "./per-unit.ts";
 import {
   type Pointer,
@@ -73,7 +77,8 @@ import {
   sharedElement,
   stemOf,
 } from "./pointers.ts";
-import { inferredType } from "./sizes.ts";
+import { sizedElement } from "./sizes.ts";
+import { fieldList } from "./unions.ts";
 import { coerce, constantExpr, fail, localName, uniqueName } from "./values.ts";
 
 const UNKNOWN_ELEMENTS = "the elements need one type of a known size, e.g. `const xs: u8[] = ...`";
@@ -89,15 +94,6 @@ const NAMES = new Set([
 ]);
 
 type ArrayDraft = Pick<ArrayInstance, "element" | "length" | "capacity" | "isGrowable" | "storage">;
-
-/** What tells the type of the elements of an array. */
-interface ElementSource {
-  readonly node: ArrayNode;
-  readonly key: string;
-  readonly fact: SequenceFact | undefined;
-  /** Whether TypeScript only guesses their size. */
-  readonly isGuessed: boolean;
-}
 
 /* ---- Places ---- */
 
@@ -133,33 +129,24 @@ function instanceKey(scope: FunctionScope, node: ArrayNode): string {
   return arrayHome(scope.codegen.analysis, node) === undefined ? "" : scope.unit.key;
 }
 
-/** Plain numbers take the size of all values that the array ever gets. */
-function sizedElement(
-  codegen: Codegen,
-  { node, key, fact, isGuessed }: ElementSource,
-): CType | undefined {
-  const element = fact?.element;
-  if (element?.kind === "number") {
-    return inferredType(codegen, node, key);
-  }
-  const isInferred = isGuessed && element?.kind === "scalar" && isNumeric(element);
-  return isInferred ? inferredType(codegen, node, key, element) : element;
+/** The type that the elements have by themselves, wherever the array goes. */
+function ownElement(scope: FunctionScope, node: ArrayNode): CType | undefined {
+  const { codegen } = scope;
+  const { analysis } = codegen;
+  const { element } = sequenceOf(analysis, node) ?? {};
+  const isGuessed = hasGuessedElements(analysis, node);
+  const shared = sharedElement(codegen, node, isGuessed || element?.kind === "number");
+  const key = instanceKey(scope, node);
+  return shared ?? (element && sizedElement(codegen, { node, key, element, isGuessed }));
 }
 
 export function elementType(scope: FunctionScope, node: ArrayNode): CType | undefined {
-  const { codegen, unit } = scope;
-  const { analysis } = codegen;
-  if (isElided(analysis, node)) {
-    return unit?.out?.array.element;
+  if (isElided(scope.codegen.analysis, node)) {
+    return scope.unit?.out?.array.element;
   }
-  const source = {
-    node,
-    key: instanceKey(scope, node),
-    fact: sequenceOf(analysis, node),
-    isGuessed: hasGuessedElements(analysis, node),
-  };
-  const inferred = source.isGuessed || source.fact?.element.kind === "number";
-  return sharedElement(codegen, node, inferred) ?? sizedElement(codegen, source);
+  const expected = scope.expected.get(node);
+  const isFixed = expected?.kind === "scalar" && expected.log === undefined;
+  return isFixed ? expected : (ownElement(scope, node) ?? expected);
 }
 
 /* ---- Values that exist before the program starts ---- */
@@ -169,6 +156,16 @@ export function namedText({ texts }: Codegen, literal: string): string {
   const name = texts.get(literal) ?? `text_${texts.size}`;
   texts.set(literal, name);
   return name;
+}
+
+function staticVariant(
+  { codegen }: FunctionScope,
+  { tag, variants }: UnionShape,
+  values: ReadonlyMap<string, Node>,
+): Variant | undefined {
+  const node = values.get(tag);
+  const constant = node && evaluate(codegen.analysis, node);
+  return variants.find(({ tags }) => tags.some((entry) => entry === constant));
 }
 
 function staticRecord(scope: FunctionScope, node: Node, type: CType): string | undefined {
@@ -181,21 +178,35 @@ function staticRecord(scope: FunctionScope, node: Node, type: CType): string | u
   const values = new Map(
     entries.map(({ name, value }) => [cIdentifier(propertyKey(name) ?? ""), value]),
   );
-  const fields = type.fields.map(({ name, type: field }) => {
-    const value = values.get(name);
-    return `.${name} = ${value ? staticValue(scope, value, field) : "0"}`;
-  });
-  return `{${fields.join(", ")}}`;
+  const variant = type.union && staticVariant(scope, type.union, values);
+  const codes = new Map(
+    (variant?.record ?? type).fields.flatMap(({ name, type: field }) => {
+      const value = values.get(name);
+      return value ? [[name, staticValue(scope, value, field)] as const] : [];
+    }),
+  );
+  return `{${fieldList(type, codes, variant)}}`;
+}
+
+/** A constant for a place that has its value from the start. */
+export function staticConstant(
+  scope: FunctionScope,
+  node: Node,
+  value: Constant,
+  type: CType,
+): string {
+  if (typeof value !== "string" || !isString(type)) {
+    return coerce(scope, node, constantExpr(scope, value), type);
+  }
+  const name = namedText(scope.codegen, value);
+  return isScalar(type, "text") ? `{${name}, ${value.length}, 0}` : name;
 }
 
 function staticValue(scope: FunctionScope, node: Node, type: CType): string {
   const value = evaluate(scope.codegen.analysis, node);
-  if (value === undefined) {
-    return staticRecord(scope, node, type) ?? fail(scope, node, "not a constant").code;
-  }
-  return typeof value === "string" && isScalar(type, "string")
-    ? namedText(scope.codegen, value)
-    : coerce(scope, node, constantExpr(scope, value), type);
+  return value === undefined
+    ? (staticRecord(scope, node, type) ?? fail(scope, node, "not a constant").code)
+    : staticConstant(scope, node, value, type);
 }
 
 function staticInitializer(
@@ -270,7 +281,10 @@ function isReady({ codegen }: FunctionScope, node: ArrayNode, storage: ArrayStor
 function hasNoCreator({ codegen }: FunctionScope, node: ArrayNode): boolean {
   const owner = arrayOwner(node);
   return (
-    owner !== undefined && isPropertyAssignment(owner) && !isConstantArray(codegen.analysis, node)
+    owner !== undefined &&
+    isPropertyAssignment(owner) &&
+    isGroupEntry(codegen.analysis, owner) &&
+    !isConstantArray(codegen.analysis, node)
   );
 }
 
@@ -408,6 +422,7 @@ function isNamed({ codegen: { analysis } }: FunctionScope, node: ArrayNode): boo
   return isVariable
     ? arraySource(declarationRef(analysis, parent)) === node
     : isPropertyAssignment(parent) &&
+        isGroupEntry(analysis, parent) &&
         arraySource(resolveRef(analysis, parent.initializer)) === node;
 }
 
@@ -486,9 +501,11 @@ export function handlerSlot(
 ): ArrayView | undefined {
   const { analysis, arrays, capacities } = codegen;
   const returns = analysis.project.facts.ofFunction.get(handler)?.returns;
-  const fact = returns?.kind === "sequence" ? returns : undefined;
   const isGuessed = handler.type === undefined;
-  const element = sizedElement(codegen, { node, key: "", fact, isGuessed });
+  const element =
+    returns?.kind === "sequence"
+      ? sizedElement(codegen, { node, key: "", element: returns.element, isGuessed })
+      : undefined;
   if (element === undefined) {
     return undefined;
   }
@@ -526,8 +543,10 @@ export function slotOf(
 
 function listElements(scope: FunctionScope, node: ArrayNode, array: ArrayView): void {
   for (const [index, element] of arrayElements(node).entries()) {
-    const value = lowerAs(scope, element, array.element);
-    scope.lines.push(`${placeAt(array, String(index))} = ${value};`);
+    const { element: type } = array;
+    const value = lowerAs(scope, element, type);
+    const kept = sharedValue(scope.codegen, { node: element, type, value });
+    scope.lines.push(`${placeAt(array, String(index))} = ${kept};`);
   }
 }
 
@@ -548,6 +567,8 @@ function repeatElement(scope: FunctionScope, node: ArrayNode, array: ArrayView):
     scope.lines.push(`memset(&${place}, 0, ${length} * sizeof ${place});`);
   } else {
     fillElements(scope, array, {
+      node: element,
+      isNew: true,
       value: lowerAs(scope, element, array.element),
       start: "0",
       end: String(length),
@@ -557,6 +578,9 @@ function repeatElement(scope: FunctionScope, node: ArrayNode, array: ArrayView):
 
 /** What `fill` writes, and where. */
 export interface Filling {
+  readonly node: Node;
+  /** Whether the slots hold nothing yet. */
+  readonly isNew: boolean;
   readonly value: string;
   readonly start: string;
   readonly end: string;
@@ -565,15 +589,20 @@ export interface Filling {
 export function fillElements(
   scope: FunctionScope,
   array: ArrayView,
-  { value, start, end }: Filling,
+  { node, isNew, value, start, end }: Filling,
 ): void {
+  const { element: type } = array;
   const filler = localName(scope, "filler");
   const index = localName(scope, "index");
+  const storing = { node, type, value: filler };
+  const place = placeAt(array, index);
   scope.lines.push(
     "{",
-    `${declare(valueType(array.element), filler)} = ${value};`,
+    `${declare(valueType(type), filler)} = ${value};`,
     `for (uint16_t ${index} = ${start}; ${index} < ${end}; ${index}++) {`,
-    `${placeAt(array, index)} = ${filler};`,
+    isNew
+      ? `${place} = ${sharedValue(scope.codegen, storing)};`
+      : `${putValue(scope.codegen, place, storing)};`,
     "}",
     "}",
   );

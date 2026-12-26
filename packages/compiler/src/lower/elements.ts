@@ -7,11 +7,13 @@ import {
   isBinaryExpression,
   isCallExpression,
   isConditionalExpression,
+  isExpression,
   isPropertyAccessExpression,
 } from "typescript/ast";
 
 import { arraySource } from "../analysis/arrays.ts";
 import { MAX_ELEMENTS, evaluate } from "../analysis/constants.ts";
+import { isHeldRead } from "../analysis/held.ts";
 import { isImmutable, namesReadonly, resolveRef } from "../analysis/refs.ts";
 import { canBeSame } from "../analysis/resizes.ts";
 import { descendants, isArrayNode, isFunctionNode, outermost, unwrap } from "../ast.ts";
@@ -22,6 +24,7 @@ import {
   abiOf,
   bare,
   describeType,
+  headerElement,
   headerOf,
   intOf,
   layoutOf,
@@ -38,12 +41,13 @@ import type {
   OptionalExpr,
   Ref,
   ScalarType,
+  ValueLog,
 } from "../types.ts";
 import { createElements, elementType, slotOf } from "./arrays.ts";
 import { combineNumbers, lowerExpression } from "./expressions.ts";
 import { commonNumber, isWide } from "./numbers.ts";
 import { checkOperandOrder } from "./order.ts";
-import { chosenArray, currentArray, describePointer } from "./pointers.ts";
+import { chosenArray, currentArray, describePointer, findSlot, heldView } from "./pointers.ts";
 import { calledArray } from "./results.ts";
 import { INVALID, cast, constantExpr, fail, group, temporary, use } from "./values.ts";
 
@@ -68,7 +72,7 @@ function paramView(
   node: Node,
   parameter: ParameterDeclaration,
 ): ArrayParam | undefined {
-  const view = scope.unit?.arrayParams.get(parameter);
+  const view = scope.unit?.arrayParams.get(parameter) ?? findSlot(scope, parameter);
   if (view === undefined) {
     fail(scope, node, "this array belongs to another function");
   }
@@ -104,16 +108,23 @@ export function arrayView(scope: FunctionScope, node: Node): ArrayView | undefin
   return view;
 }
 
+/** The array that an expression itself makes or chooses. */
+function ownView(scope: FunctionScope, node: Node, ref: Ref | undefined): ArrayView | undefined {
+  if (isConditionalExpression(node)) {
+    return chosenArray(scope, node);
+  }
+  return isArrayNode(node) ? createElements(scope, node) : viewOf(scope, node, ref);
+}
+
 function evaluatedView(scope: FunctionScope, target: Node): ArrayView | undefined {
+  if (isExpression(target) && isHeldRead(scope.codegen.analysis, target)) {
+    return heldView(scope, target);
+  }
   if (isAwaitExpression(target) || (isCallExpression(target) && !isArrayNode(target))) {
     return calledArray(scope, target);
   }
   const ref = resolveRef(scope.codegen.analysis, target);
-  const isOwn = arraySource(ref) === target;
-  if (isOwn && isConditionalExpression(target)) {
-    return chosenArray(scope, target);
-  }
-  return isOwn && isArrayNode(target) ? createElements(scope, target) : viewOf(scope, target, ref);
+  return arraySource(ref) === target ? ownView(scope, target, ref) : viewOf(scope, target, ref);
 }
 
 /** Whether only the header knows how many elements there are. */
@@ -286,8 +297,8 @@ function slotAt(
 export function elementAt(
   scope: FunctionScope,
   node: ElementAccessExpression,
+  view = arrayView(scope, node.expression),
 ): OptionalExpr | undefined {
-  const view = arrayView(scope, node.expression);
   const slot = view && slotAt(scope, node, view, (code) => `(${code})`);
   return (
     slot && {
@@ -424,22 +435,34 @@ export function headerPointer(view: ArrayView): Expr {
   return { code: pointerOf(view), type: pointerTo(headerOf(view.element)) };
 }
 
+/** What records the numbers in elements, also in those of arrays inside them. */
+function logOf(element: CType): ValueLog | undefined {
+  const inner = headerElement(element);
+  if (inner !== undefined) {
+    return logOf(inner);
+  }
+  return element.kind === "scalar" ? element.log : undefined;
+}
+
 /** What a function stores in `parameter` belongs to the array that was passed. */
 export function connectArrays(
   { codegen }: FunctionScope,
   view: ArrayView,
   { element }: ArrayParam,
 ): void {
-  const from = element.kind === "scalar" ? element.log : undefined;
-  const to = view.element.kind === "scalar" ? view.element.log : undefined;
+  const [from, to] = [logOf(element), logOf(view.element)];
   if (from !== undefined && to !== undefined) {
     codegen.flows.push({ from, to });
   }
 }
 
 /** Passes an array to a function, which gets a pointer to the header. */
-export function passArray(scope: FunctionScope, node: Node, parameter: ArrayParam): string {
-  const view = arrayView(scope, node);
+export function passArray(
+  scope: FunctionScope,
+  node: Node,
+  parameter: ArrayParam,
+  view = arrayView(scope, node),
+): string {
   if (view === undefined) {
     return INVALID.code;
   }

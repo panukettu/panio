@@ -8,9 +8,11 @@ import {
 } from "typescript/ast";
 
 import { containsAwait } from "../ast.ts";
-import { U16, declare } from "../ctypes.ts";
+import { U16, declare, headerElement } from "../ctypes.ts";
 import type { Expr, FunctionScope } from "../types.ts";
 import { arrayView, hasHeader, lengthOf, readElement } from "./elements.ts";
+import { defineHeldName } from "./pointers.ts";
+import { inRegion } from "./regions.ts";
 import { lowerLoopBody } from "./statements.ts";
 import { fail, localName } from "./values.ts";
 import { defineFromValue, lowerPattern } from "./variables.ts";
@@ -35,8 +37,11 @@ export function readOnce(scope: FunctionScope, value: Expr): Expr {
   return { code, type: value.type };
 }
 
-function defineElement(scope: FunctionScope, { name }: VariableDeclaration, value: Expr): void {
-  if (isObjectBindingPattern(name)) {
+function defineElement(scope: FunctionScope, node: VariableDeclaration, value: Expr): void {
+  const { name } = node;
+  if (headerElement(value.type) !== undefined) {
+    defineHeldName(scope, node, value);
+  } else if (isObjectBindingPattern(name)) {
     const source = readOnce(scope, value);
     lowerPattern(scope, name, () => source);
   } else if (isIdentifier(name)) {
@@ -70,5 +75,5 @@ export function lowerForOf(scope: FunctionScope, node: ForOfStatement): void {
     fail(scope, node, "write this loop as `for (const value of values)`");
     return;
   }
-  lowerElements(scope, node, variable);
+  inRegion(scope, "block", node, () => lowerElements(scope, node, variable));
 }

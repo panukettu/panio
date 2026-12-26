@@ -14,6 +14,8 @@ import type {
   StructType,
   TypeFact,
   VoidType,
+  UnionShape,
+  Variant,
 } from "./types.ts";
 
 export const VOID: VoidType = { kind: "void" };
@@ -36,6 +38,7 @@ export const F32 = scalar("f32");
 export const DURATION = scalar("duration");
 export const SYMBOL = scalar("symbol");
 export const STRING = scalar("string");
+export const TEXT = scalar("text");
 export const SIZE = scalar("size");
 export const CHAR = scalar("char");
 export const ERROR = scalar("error");
@@ -56,6 +59,7 @@ const SCALAR_NAMES: Readonly<Record<ScalarName, string>> = {
   duration: "uint32_t",
   symbol: "uint8_t",
   string: "const char *",
+  text: "panio_string_t",
   size: "size_t",
   char: "char",
   error: "panio_err_t",
@@ -101,6 +105,10 @@ export function isIntName(name: string): name is SizedIntName {
 
 /** The type without anything that belongs to one place. */
 export function bare(type: CType): CType {
+  const element = headerElement(type);
+  if (element !== undefined) {
+    return arrayPointer(bare(element));
+  }
   return type.kind === "scalar" ? scalar(type.name) : type;
 }
 
@@ -125,13 +133,18 @@ export function isScalar(type: TypeFact, name: ScalarName): boolean {
   return type.kind === "scalar" && type.name === name;
 }
 
+/** Whether a value is any string, and not one of a few that the program knows. */
+export function isString(type: TypeFact): boolean {
+  return isScalar(type, "string") || isScalar(type, "text");
+}
+
 export function isOptional(type: TypeFact | undefined): type is StructType {
   return type?.kind === "struct" && type.role === "optional";
 }
 
 /** Whether TypeScript says that a value can be `undefined`. */
 export function isMaybe(fact: TypeFact | undefined): boolean {
-  return fact?.kind === "maybeNumber" || isOptional(fact);
+  return fact?.kind === "maybeNumber" || fact?.kind === "maybeArray" || isOptional(fact);
 }
 
 /** The place inside an optional that holds the value. */
@@ -197,8 +210,8 @@ function alignUp(offset: number, align: number): number {
   return Math.ceil(offset / align) * align;
 }
 
-function scalarBytes(name: ScalarName, abi: Abi): number {
-  const sizes: Readonly<Record<ScalarName, number>> = {
+function scalarBytes(name: Exclude<ScalarName, "text">, abi: Abi): number {
+  const sizes: Readonly<Record<typeof name, number>> = {
     bool: 1,
     char: 1,
     u8: 1,
@@ -242,10 +255,19 @@ function unionLayout(fields: readonly Field[], abi: Abi): Layout {
   return { size: alignUp(Math.max(0, ...members.map(({ size }) => size)), align), align };
 }
 
+/** `panio_string_t` */
+export const TEXT_FIELDS: readonly Field[] = [
+  { name: "chars", type: STRING },
+  { name: "length", type: U16 },
+  { name: "flags", type: U8 },
+];
+
 export function layoutOf(type: CType, abi: Abi): Layout {
   switch (type.kind) {
     case "scalar": {
-      return plainLayout(scalarBytes(type.name, abi), abi);
+      return type.name === "text"
+        ? structLayout(TEXT_FIELDS, abi)
+        : plainLayout(scalarBytes(type.name, abi), abi);
     }
     case "pointer": {
       return plainLayout(abi.pointerBytes, abi);
@@ -292,33 +314,95 @@ function uniqueName(registry: StructRegistry, name: string): string {
   return candidate;
 }
 
+function describeShape({ tag, variants }: UnionShape): string {
+  const texts = variants.map(({ tags, record }) => `${JSON.stringify(tags)}=${record.name}`);
+  return `${tag}:${texts.toSorted().join(";")}`;
+}
+
+function intern(registry: StructRegistry, name: string, type: Omit<StructType, "kind" | "name">) {
+  const { role, fields, union } = type;
+  const sorted = fields
+    .map((field): Field => ({ ...field, type: bare(field.type) }))
+    .toSorted((a, b) => a.name.localeCompare(b.name));
+  const shape = union
+    ? describeShape(union)
+    : sorted.map((field) => `${field.name}=${typeName(field.type)}`).join(";");
+  const key = `${role}:${shape}`;
+  const known = registry.get(key);
+  if (known !== undefined) {
+    return known;
+  }
+  const struct: StructType = {
+    ...type,
+    kind: "struct",
+    name: uniqueName(registry, name),
+    fields: sorted,
+  };
+  registry.set(key, struct);
+  return struct;
+}
+
 export function internStruct(
   registry: StructRegistry,
   role: StructType["role"],
   name: string,
   fields: readonly Field[],
 ): StructType {
-  const sorted = fields
-    .map((field): Field => ({ ...field, type: bare(field.type) }))
-    .toSorted((a, b) => a.name.localeCompare(b.name));
-  const key = `${role}:${sorted.map((field) => `${field.name}=${typeName(field.type)}`).join(";")}`;
-  const known = registry.get(key);
-  if (known !== undefined) {
-    return known;
-  }
-  const type: StructType = {
-    kind: "struct",
-    role,
-    name: uniqueName(registry, name),
-    fields: sorted,
-  };
-  registry.set(key, type);
-  return type;
+  return intern(registry, name, { role, fields });
+}
+
+/** The field of a union that tells which variant it holds. */
+export const TAG = "tag";
+
+/** Fields that all variants have can be read without knowing which one it is. */
+function commonFields(tag: string, records: readonly StructType[]): readonly Field[] {
+  const [first, ...others] = records;
+  const isCommon = ({ name, type }: Field): boolean =>
+    others.every(({ fields }) =>
+      fields.some((field) => field.name === name && typeName(field.type) === typeName(type)),
+    );
+  const reserved = new Set([tag, TAG, "as"]);
+  return first?.fields.filter((field) => !reserved.has(field.name) && isCommon(field)) ?? [];
+}
+
+function withPayload(
+  registry: StructRegistry,
+  { tags, record }: Variant,
+  shared: ReadonlySet<string>,
+): Variant {
+  const fields = record.fields.filter(({ name }) => !shared.has(name));
+  const type = internStruct(registry, "record", `${suffixOf(record)}_part`, fields);
+  return fields.length === 0
+    ? { tags, record }
+    : { tags, record, payload: { name: cIdentifier(`is_${tags[0] ?? ""}`), type } };
+}
+
+/** A tagged union; C has no empty structs, so a variant without fields of its own has no member. */
+export function unionOf(registry: StructRegistry, name: string, shape: UnionShape): StructType {
+  const { tag } = shape;
+  const records = shape.variants.map(({ record }) => record);
+  const common = commonFields(tag, records);
+  const shared = new Set([tag, ...common.map((field) => field.name)]);
+  const variants = shape.variants.map((variant) => withPayload(registry, variant, shared));
+  const payloads = variants.flatMap(({ payload }) => payload ?? []);
+  const type = records[0]?.fields.find((field) => field.name === tag)?.type ?? SYMBOL;
+  return intern(registry, name, {
+    role: "union",
+    union: { tag, variants },
+    fields: [
+      { name: TAG, type },
+      ...common,
+      ...(payloads.length === 0
+        ? []
+        : [{ name: "as", type: { kind: "union", fields: payloads } } as const]),
+    ],
+  });
 }
 
 function suffixOf(type: CType): string {
   return shapeOf(type)
     .replaceAll(/\W+/gu, "_")
+    .replace(/_+$/u, "")
     .replaceAll(/^panio_|_t$/gu, "");
 }
 
@@ -367,7 +451,7 @@ export function headerOf(element: CType): StructType {
     role: "header",
     name: `panio_array_${describeType(element)}_t`,
     fields: [
-      { name: "data", type: pointerTo(bare(element)) },
+      { name: "data", type: pointerTo(element) },
       { name: "length", type: U16 },
       { name: "capacity", type: U16 },
       { name: "flags", type: U8 },
@@ -376,11 +460,46 @@ export function headerOf(element: CType): StructType {
   };
 }
 
+/** An array as a value: what elements and fields that hold one keep. */
+export function arrayPointer(element: CType): PointerType {
+  return pointerTo(headerOf(element));
+}
+
+/** The header without elements that stands for a missing array. */
+export function emptyArray(element: CType): string {
+  return `panio_empty_arr_${describeType(element)}`;
+}
+
 /** The element type of a pointer to an array header. */
 export function headerElement(type: CType): CType | undefined {
   const header = type.kind === "pointer" ? type.target : undefined;
-  const data = header?.kind === "struct" ? header.fields[0]?.type : undefined;
-  return data?.kind === "pointer" ? data.target : undefined;
+  const data = header?.kind === "struct" && header.role === "header" ? header.fields[0] : undefined;
+  return data?.type.kind === "pointer" ? data.type.target : undefined;
+}
+
+/** The type for another place, which records what is stored in it. */
+export function withLog(type: CType): CType {
+  const element = headerElement(type);
+  if (element !== undefined) {
+    return arrayPointer(withLog(element));
+  }
+  return type.kind === "scalar" ? { ...type, log: { values: [] } } : type;
+}
+
+/** Whether a value of the type can keep something on the heap, which counts its users. */
+export function isManaged(type: CType): boolean {
+  switch (type.kind) {
+    case "pointer": {
+      return headerElement(type) !== undefined;
+    }
+    case "struct":
+    case "union": {
+      return type.fields.some((field) => isManaged(field.type));
+    }
+    default: {
+      return type.kind === "scalar" && type.name === "text";
+    }
+  }
 }
 
 /** The C type of a fact; a plain `number` defaults to `i32`. */
@@ -389,12 +508,16 @@ export function sizedType(fact: TypeFact): CType | undefined {
     case "number": {
       return I32;
     }
-    case "maybeNumber": {
+    case "maybeNumber":
+    case "maybeArray": {
       return fact.type;
     }
-    case "unsupported":
-    case "channel":
     case "sequence": {
+      const element = sizedType(fact.element);
+      return element && arrayPointer(element);
+    }
+    case "unsupported":
+    case "channel": {
       return undefined;
     }
     default: {

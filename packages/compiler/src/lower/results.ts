@@ -17,7 +17,7 @@ import type { Analysis, ArrayNode, ArrayParam, ArrayView, Expr, FunctionScope } 
 import { arrayOf, restart } from "./arrays.ts";
 import { awaitCall, lowerAwait } from "./await.ts";
 import { lowerCall } from "./calls.ts";
-import { arrayView, lengthOf, pointerOf, viewOf } from "./elements.ts";
+import { arrayView, lengthOf, viewOf } from "./elements.ts";
 import { appendArray, markIf } from "./items.ts";
 import { keepResult, setPointer } from "./pointers.ts";
 import { isPromiseCall } from "./promises.ts";
@@ -51,7 +51,7 @@ export function resultOf(scope: FunctionScope, node: Node, result: Expr): ArrayV
   const { code, type } = result;
   const ref = resolveRef(scope.codegen.analysis, node);
   if (type.kind === "pointer" && ref?.kind === "arrayPointer") {
-    return keepResult(scope, node, ref.node, code);
+    return keepResult(scope, node, ref.node, result);
   }
   if (code !== "") {
     scope.lines.push(`${code};`);
@@ -110,7 +110,7 @@ function returnPointer(
   if (unit?.suspends !== true && !temporaries.includes(declared)) {
     temporaries.push(declared);
   }
-  setPointer(scope, node, result, pointerOf(array));
+  setPointer(scope, node, result, array);
   return unit?.suspends === true ? "" : result.code;
 }
 

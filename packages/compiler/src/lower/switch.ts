@@ -6,12 +6,14 @@ import {
   isBlock,
   isBreakStatement,
   isCaseClause,
+  type Node,
 } from "typescript/ast";
 
 import { isPure } from "../analysis/constants.ts";
-import { BOOL, declare } from "../ctypes.ts";
-import type { Expr, FunctionScope } from "../types.ts";
+import { BOOL, declare, isManaged } from "../ctypes.ts";
+import type { Expr, FunctionScope, CType } from "../types.ts";
 import { compareValues, lowerExpression } from "./expressions.ts";
+import { defineOwned, putValue } from "./managed.ts";
 import { inRegion, openRegion, testInRegion } from "./regions.ts";
 import { lowerStatement } from "./statements.ts";
 import { capture, chooseCode, localName, plain, ungroup } from "./values.ts";
@@ -123,6 +125,24 @@ function lowerCases(
   scope.lines.push(...(rest.length === 0 ? [] : ["} else {", ...rest]), "}");
 }
 
+/** A string has to stay until the last `case` is compared with it. */
+function subjectVariable(scope: FunctionScope, type: CType): string {
+  return isManaged(type)
+    ? defineOwned(scope, "block", { name: "subject", type, isCounted: true })
+    : localName(scope, "subject");
+}
+
+function storeSubject(
+  { codegen }: FunctionScope,
+  node: Node,
+  { type, code }: Expr,
+  value: string,
+): readonly string[] {
+  return isManaged(type)
+    ? [`${putValue(codegen, code, { node, type, value })};`]
+    : [`${declare(type, code)} = ${value};`, `(void)${code};`];
+}
+
 /**
  * Becomes an `if` chain: the `case` labels where a task resumes belong to the `switch` over its
  * state, so no other `switch` may enclose them.
@@ -133,13 +153,8 @@ export function lowerSwitch(scope: FunctionScope, node: SwitchStatement): void {
     lowerExpression(scope, expression),
   );
   const { code, type } = value;
-  const subject = { code: localName(scope, "subject"), type };
-  scope.lines.push(
-    "{",
-    `${declare(type, subject.code)} = ${code};`,
-    `(void)${subject.code};`,
-    ...drops,
-  );
+  const subject = { code: subjectVariable(scope, type), type };
+  scope.lines.push("{", ...storeSubject(scope, node, subject, code), ...drops);
   scope.breakTargets.push({ kind: "switch" });
   const groups = branchesOf([...node.caseBlock.clauses]);
   const cases = groups.filter(({ tests }) => tests.length > 0);

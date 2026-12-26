@@ -1,6 +1,6 @@
-/** Compares random programs over arrays. `bun .agents/array-fuzz.ts <seed> [programs] [heap]`; rejected statements are dropped. */
+/** Compares random programs over arrays. `bun .agents/array-fuzz.ts <seed> [programs] [heap|rich]`; rejected statements are dropped. `rich` adds arrays of arrays, objects that hold arrays, unions and built strings. */
 import { compare } from "./compare-with-bun.ts";
-let seed = Number(process.argv[2]); const programs = Number(process.argv[3] ?? 6); const hasHeap = process.argv[4] === "heap";
+let seed = Number(process.argv[2]); const programs = Number(process.argv[3] ?? 6); const isRich = process.argv[4] === "rich"; const hasHeap = isRich || process.argv[4] === "heap";
 const r = (n: number) => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >>> 8) % n; };
 const pick = <T>(xs: readonly T[]): T => xs[r(xs.length)]!;
 const TOP = `interface P { x: i32; y: i32 }
@@ -183,7 +183,64 @@ const heapStmt = (d: number): string => { const v = `h${id++}`; const inner = ()
   () => `program.state.su = program.state.sh;`, () => (d > 0 ? `{ const ${v} = ${src()}.slice(); program.state.sw = ${v}; await sleep(ms(5)); ${v}.push(k); const old = program.state.sw; program.state.sw = ${src()}.slice(); old.push(7); await sleep(ms(30)); show(old); }` : `log("j");`), () => `program.state.sh = program.state.sh;`, () => `{ let ${v} = [1, i]; ${v} = ${choice()} ? [2, 5] : ${v}.concat(3); show(${v}); }`, () => `{ let ${v} = names(${choice()}); if (${choice()}) ${v} = names(${choice()}).slice(0, 2); log(\`\${${v}.length} \${${v}[0] ?? "-"} \`); }`, () => `{ let ${v} = GP; if (${choice()}) ${v} = ${v}.slice(1); log(\`\${${v}.length} \${${v}[0]?.x ?? -1} \`); }`,
   () => (d > 0 ? `A = await ${pick(["lazyPick", "lazySwap"])}(${src()}, ${int(0)});` : `log("a");`), () => (d > 0 ? `show(await ${pick(["lazyPick", "lazySwap"])}(${src()}, ${int(0)}));` : `log("b");`), () => (d > 0 ? `await lazyKeep(${src()});` : `log("c");`), () => (d > 0 ? `{ const ${v} = ${src()}; await sleep(ms(4)); ${inner()} show(${v}); }` : `log("e");`), () => (d > 0 ? `for (const x of ${seen()}) { await sleep(ms(4)); ${inner()} log(\`\${x}!\`); }` : `log("g");`), () => (d > 0 ? `{ const ${v} = await lazyPick(${src()}, k); program.state.sh = ${v}; await sleep(ms(4)); ${inner()} show(${v}); }` : `log("i");`),
 ])()} ${trim}`; };
-const stmt = (d = 1): string => (hasHeap && r(3) > 0 ? heapStmt(d) : plainStmt(d));
+/* Arrays, objects and strings inside arrays, objects and unions. */
+const RICH_TOP = `
+interface S { name: string; xs: i32[] }
+type E = { kind: "a"; at: i32; v: f32 } | { kind: "b"; at: i32; xs: i32[]; s: string } | { kind: "c" } | { kind: "d"; at: i32; rows: i32[][] };
+type A1 = Extract<E, { kind: "a" }>;
+const WORDS: readonly string[] = ["p", "qq", "r"]; const RT: readonly S[] = [];
+function rowsOf(rows: readonly (readonly number[])[]): void { for (const row of rows) log(\`[\${row.join(" ")}]\`); log(\`#\${rows.length} \`); }
+function allOf(all: readonly S[]): void { for (const { name, xs } of all) log(\`\${name}:\${xs.join("+")};\`); log("# "); }
+function half(a: A1): string { return \`\${a.at}/\${a.v}\`; }
+function tellE(e: E): string { switch (e.kind) { case "a": return half(e); case "b": return e.s + e.xs.join("."); case "c": return "c"; case "d": return "d" + e.at + e.rows.map((row) => row.length).join(); } }
+function mkE(n: i32): E { if (n === 1) return { kind: "a", at: n, v: 0.5 }; if (n === 2) return { kind: "b", at: n, xs: [n], s: \`s\${n}\` }; if (n > 2) return { kind: "d", at: n, rows: [[n], []] }; return { kind: "c" }; }
+function mkS(n: i32): S { return { name: n > 2 ? "big" : \`n\${n}\`, xs: [n, n + 1] }; }
+function mkRows(n: i32): i32[][] { const rows: i32[][] = []; for (let i = 0; i < n && i < 4; i++) rows.push(rec(i)); return rows; }
+function firstRow(rows: i32[][]): i32[] { if (rows.length > 1) return rows[1]!; return rows[0] ?? [7]; }
+function pickText(isFirst: boolean, a: string, b: string): string { return isFirst ? a : b; }
+function keepRow(rows: i32[][], xs: i32[]): i32 { if (rows.length < 6) rows.push(xs); program.state.sm = rows; return rows.length; }
+function tidy(s: string): string { let t = s; if (t.length > 20) t = t.length + "."; return t; }
+function grow(e: E): E { if (e.kind === "b") { e.xs.push(e.at); return { ...e, s: e.s + "+" }; } if (e.kind === "d") return { ...e, rows: [...e.rows, [e.at]] }; return e; }
+async function lazyRows(rows: i32[][], n: i32): Promise<i32[][]> { await sleep(ms(4)); return n > 2 ? rows : [...rows.slice(-2), [n]]; }
+async function lazyText(s: string): Promise<string> { const t = s + "~"; await sleep(ms(4)); return t; }
+async function lazyE(e: E, n: i32): Promise<E> { await sleep(ms(4)); return n > 2 ? e : mkE(n); }
+async function lazyS(n: i32): Promise<S> { const one = mkS(n); await sleep(ms(4)); return { ...one, name: one.name + "'" }; }`;
+const ROWS = ["R", "R", "program.state.sm"]; const TEXTS = ["T", "T", "program.state.st"]; const LISTS = ["TL", "TL", "program.state.sn"];
+const again2 = <T>(d: number, make: (d: number) => T, plain: () => T): T => (d > 0 ? make(d - 1) : plain());
+const row = (d = 1): string => pick([() => src(0), () => src(0), () => `[${int(0)}, ${int(0)}]`, () => `[${int(0)}]`, () => `firstRow(${rows(d - 1)})`, () => `(${pick(ROWS)}[${idx()}] ?? ${src(0)})`, () => `(SS[${idx()}]?.xs ?? [])`])();
+const rows = (d = 1): string => (d < 0 ? pick(ROWS) : pick([
+  () => pick(ROWS), () => pick(ROWS), () => `[${row(d - 1)}, ${row(d - 1)}]`, () => `[[k], ${row(d - 1)}]`, () => `mkRows(${int(0)})`, () => `${rows(d - 1)}.slice(${range()})`, () => `${rows(d - 1)}.filter((row) => row.length > ${r(3)})`,
+  () => `${rows(d - 1)}.map((row) => ${pick(["row.slice(1)", "[...row.slice(-2), k]", "row", "row.map((x) => x + 1)"])})`, () => `${rows(d - 1)}.concat([${row(d - 1)}])`, () => `(${choice()} ? ${rows(d - 1)} : ${rows(d - 1)})`, () => `[...${rows(d - 1)}, ${row(d - 1)}]`,
+  () => `${rows(d - 1)}.slice().${pick(["reverse()", "sort((a, b) => a.length - b.length)", "sort((a, b) => (b[0] ?? 0) - (a[0] ?? 0))", "fill([k], 1)"])}`,
+])());
+const text = (d = 1): string => (d < 0 ? pick(TEXTS) : pick([
+  () => pick(TEXTS), () => pick(TEXTS), () => pick(['"p"', '"qq"', '""', '"h\u00e9"']), () => `\`v\${${int(0)}}\``, () => `(${text(d - 1)} + ${text(d - 1)})`, () => `(${text(d - 1)} + k)`, () => `\`\${${text(d - 1)}}-\${${oldCond()}}\``,
+  () => `${pick([row(0), any(), "GB"])}.join(${pick(["", '"-"', '", "', '""', "T"])})`, () => `${pick(LISTS)}.join(${pick(["", '"|"'])})`, () => `pickText(${choice()}, ${text(d - 1)}, ${text(d - 1)})`, () => `(WORDS[${idx()}] ?? "-")`, () => `(${pick(LISTS)}[${idx()}] ?? ${text(d - 1)})`,
+  () => `tellE(${ev(0)})`, () => `(SS[${idx()}]?.name ?? ${text(d - 1)})`, () => `(${choice()} ? ${text(d - 1)} : ${text(d - 1)})`, () => `tidy(${text(d - 1)})`, () => `${rows(0)}.map((row) => row.join("")).join("/")`,
+])());
+const ev = (d = 1): string => pick([
+  () => `mkE(${int(0)})`, () => `{ kind: "a", at: ${int(0)}, v: ${pick(["0.25", "i", "2.5"])} }`, () => (d > 0 ? `{ kind: "b", at: k, xs: ${row(0)}, s: ${text(0)} }` : '{ kind: "c" }'), () => `(ES[${idx()}] ?? mkE(k))`, () => (d > 0 ? `{ kind: "d", at: i, rows: ${rows(0)} }` : "mkE(3)"), () => (d > 0 ? `grow(${ev(0)})` : "mkE(2)"),
+])();
+const one = (): string => pick([() => `mkS(${int(0)})`, () => `{ name: ${text(0)}, xs: ${row(0)} }`, () => `(SS[${idx()}] ?? mkS(k))`, () => `{ ...mkS(k), ${pick([`name: ${text(0)}`, `xs: ${row(0)}`])} }`])();
+const RICH_TRIM = "if (R.length > 5) R.splice(2); if (T.length > 24) T = T.length + '!'; if (SS.length > 4) SS.splice(1, 2); if (ES.length > 4) ES.shift(); if (TL.length > 5) TL.splice(1); if (program.state.sm.length > 5) program.state.sm = []; if (program.state.st.length > 24) program.state.st = ''; if (program.state.sn.length > 5) program.state.sn = []; ";
+const richStmt = (d: number): string => { const v = `q${id++}`; const inner = () => (d > 0 ? stmt(d - 1) : "k = (k + 1) % 5;"); const q = pick(ROWS); const l = pick(LISTS); return `${pick([
+  () => `R = ${rows()};`, () => `program.state.sm = ${rows()};`, () => `rowsOf(${rows()});`, () => `${q}.${pick(["push", "unshift"])}(${row()});`, () => `${q}.${pick(["pop()", "shift()", "splice(0, 1)", "splice(1, 1, [k], [])", "reverse()", "length = 0", "fill([i, k])"])};`, () => `if (${q}.length > 1) ${q}[${r(2)}] = ${row()};`, () => `if (${q}.length > 0) ${q}[0]!.${pick(["push(k)", "pop()", "reverse()", "length = 0", "unshift(i)"])};`,
+  () => `log(\`\${${rows()}[${idx()}]?.length ?? -1} \${${q}[${idx()}]?.[${idx()}] ?? -2} \`);`, () => `for (const row of ${rows()}) { ${inner()} log(row.join() + ";"); }`, () => `{ const ${v} = ${q}.${pick(["pop()", "shift()", "at(-1)"])}; ${inner()} if (${v} !== undefined) show(${v}); }`, () => `{ const ${v} = ${q}[0] ?? []; ${inner()} show(${v}); }`, () => `${pick(["A", "program.state.sh"])} = ${row()};`, () => `log(\`\${keepRow(${rows()}, ${row()})} \`);`,
+  () => `{ const ${v} = ${rows()}; ${inner()} rowsOf(${v}); }`, () => `rowsOf(${q}.splice(${start()}, ${r(3)}, ${row()}));`, () => `{ let ${v} = ${row()}; for (const row of ${rows()}) { if (row.length > 2) ${pick(["break", "continue"])}; ${v} = row; ${inner()} } show(${v}); }`, () => `{ const m = [[0.5], [i, 1]]; m.push([k]); log(\`\${m.map((x) => x.join("_")).join()} \`); }`,
+  () => `SS.${pick(["push", "unshift"])}(${one()});`, () => `SS.push(${one()});`, () => `allOf(SS);`, () => `if (SS.length > 0) { const { name, xs } = SS[0]!; ${inner()} log(name + xs.length); }`, () => `{ let ${v} = ${one()}; ${inner()} ${v} = { ...${v}, name: ${text()} }; ${pick(["", `${v}.xs.push(k);`, `${v} = { ...${v}, xs: ${row()} };`])} ${inner()} log(${v}.name + ${v}.xs.join()); }`, () => `SS.${pick(["pop()", "shift()", "splice(0, 1)", "reverse()", "sort((a, b) => a.xs.length - b.xs.length)"])};`,
+  () => `log(SS.find((s) => s.name === ${text(0)})?.name ?? "?");`, () => `log(SS.map((s) => s.name).join() + SS.filter((s) => s.xs.length > 1).length);`, () => `if (SS.length > 0) SS[0] = { ...SS[0]!, ${pick([`name: ${text(0)}`, `xs: ${row(0)}`])} };`,
+  () => `ES.${pick(["push", "unshift"])}(${ev()});`, () => `ES.push(${ev()});`, () => `for (const e of ES) { log(tellE(e) + ";"); }`, () => `for (const e of ES) { if (e.kind === "c") continue; ${inner()} log(\`\${e.at}@\`); if (e.kind === "b") e.xs.push(k); }`, () => `{ let ${v}: E = ${ev()}; ${inner()} log(tellE(${v})); ${v} = ${ev()}; ${inner()} if (${v}.kind === "b") show(${v}.xs); else if (${v}.kind === "d") rowsOf(${v}.rows); }`, () => `log(ES[${idx()}]?.kind ?? "-");`, () => `ES.${pick(["pop()", "shift()", "reverse()"])};`,
+  () => `if (ES.length > 0) ES[0] = ${ev()};`, () => `{ const ${v} = ES.pop(); ${inner()} if (${v}?.kind === "b") log(${v}.s); else if (${v} !== undefined) log(tellE(${v})); }`, () => `log(\`\${ES.filter((e) => e.kind === "${pick(["a", "b", "c", "d"])}").length} \${ES.map((e) => e.kind).join("")}\`);`, () => `switch (mkE(${int(0)}).kind) { case "a": ${inner()} break; case "c": log("C"); break; default: ${inner()} }`,
+  () => `T = ${text()};`, () => `T += ${text(0)};`, () => `program.state.st = ${text()};`, () => `program.state.st += ${pick(['"x"', "T", "k"])};`, () => `log(${text()});`, () => `log(\`\${${text()}} \${${text()}} \${${text(0)}.length}\`);`, () => `if (${text()} ${pick(["===", "!=="])} ${text()}) { log("="); } else { ${inner()} }`, () => `switch (${text()}) { case "p": log("P"); break; case "v1": ${inner()} break; default: log("D"); }`,
+  () => `${l}.${pick(["push", "unshift"])}(${text()});`, () => `log(\`\${${l}.includes(${text(0)})} \${${l}.indexOf(${text(0)})} \${${l}.length}\`);`, () => `${l}.${pick(["pop()", "shift()", "splice(0, 2)", "reverse()"])};`, () => `program.state.sn = [...${pick(LISTS)}.slice(-2), ${text()}];`, () => `for (const s of ${l}) { ${inner()} log(s + ","); }`, () => `{ const ${v} = ${text()}; ${inner()} log(${v}); }`, () => `{ let ${v} = ""; for (let j = 0; j < 4; j++) { if (j === k) continue; ${v} += ${text(0)}; } log(${v}); }`,
+  () => (d > 0 ? `R = await lazyRows(${rows()}, ${int(0)});` : 'log("A");'), () => (d > 0 ? `T = await lazyText(${text()});` : 'log("B");'), () => (d > 0 ? `ES.push(await lazyE(${ev()}, ${int(0)}));` : 'log("E");'), () => (d > 0 ? `SS.push(await lazyS(${int(0)}));` : 'log("G");'), () => (d > 0 ? `for (const row of ${rows()}) { await sleep(ms(4)); ${inner()} show(row); }` : 'log("I");'), () => (d > 0 ? `{ const ${v} = ${text()}; const e: E = ${ev()}; await sleep(ms(4)); ${inner()} log(${v} + tellE(e)); }` : 'log("J");'),
+])()} ${RICH_TRIM}`; };
+const RICH_WATCHERS = `
+program.watch("sm", (sm) => { log(\`[sh \${sm.length} 0]\`); });
+program.watch("st", (st, before) => { log(\`[st \${before}>\${st}]\`); });
+program.watch("sn", async (sn) => { const n = sn.join(); await sleep(ms(3)); log(\`[sn \${n}]\`); });
+program.spawn(async () => { await sleep(ms(1900)); program.state.sm = []; program.state.st = ""; program.state.sn = []; });`;
+const stmt = (d = 1): string => (isRich && r(4) > 0 ? richStmt(d) : hasHeap && r(3) > 0 ? heapStmt(d) : plainStmt(d));
 const plainStmt = (d: number): string => (r(8) === 0 ? holdStmt() : r(5) < 2 ? resultStmt(d) : r(3) === 0 ? growStmt(d) : r(5) < 3 ? newStmt(d) : oldStmt(d));
 const oldStmt = (d = 1): string => pick([
   () => `log(\`\${${num()}} \`);`, () => `log(\`\${B32[${idx()}] ?? 1} \${TF[${idx()}] ?? 0} \`);`, () => `log(TS[${idx()}] ?? "-"); log(GS[${idx()}] ?? "+");`,
@@ -212,15 +269,15 @@ let same = 0, dropped = 0, kept = 0, notified = 0;
 for (let n = 0; n < programs; n++) {
   let lines = Array.from({ length: hasHeap ? 30 : 40 }, () => stmt()); let board: "arduino-nano" | "pico" = pick(["arduino-nano", "pico"]);
   for (let attempt = 0; attempt < 20; attempt++) {
-    const head = `${TOP}${hasHeap ? HEAP_TOP : ""}\nconst program = new Program(board, { state: { n: 2, seen: 0, sa: [1, 2, 3], sb: new Array<u8>(4).fill(0), sp: [{ x: 1, y: 2 }, ORIGIN] as P[], sq: [4] as i32[], sr: [] as number[]${hasHeap ? ", sh: [1, 2] as i32[], su: [] as i32[], sw: [4] as i32[]" : ""} } });${hasHeap ? HEAP_WATCHERS : ""}
+    const head = `${TOP}${hasHeap ? HEAP_TOP : ""}${isRich ? RICH_TOP : ""}\nconst program = new Program(board, { state: { n: 2, seen: 0, sa: [1, 2, 3], sb: new Array<u8>(4).fill(0), sp: [{ x: 1, y: 2 }, ORIGIN] as P[], sq: [4] as i32[], sr: [] as number[]${hasHeap ? ", sh: [1, 2] as i32[], su: [] as i32[], sw: [4] as i32[]" : ""}${isRich ? ", sm: [] as i32[][], st: 's' as string, sn: [] as string[]" : ""} } });${hasHeap ? HEAP_WATCHERS : ""}${isRich ? RICH_WATCHERS : ""}
 program.watch("sq", (sq) => { log(\`[sq \${sum(sq)} \${sq.length}]\`); });
 program.watch("sr", (sr) => { log(\`[sr \${sum(sr)} \${sr.length}]\`); });
-program.watch("sa", (sa) => { log(\`[sa \${sum(sa)} \${sa.length}]\`); });
-program.watch("sb", async (sb) => { const before = sum(sb); await sleep(ms(1)); log(\`[sb \${before} \${total(sb)}]\`); });
+${isRich ? "" : `program.watch("sa", (sa) => { log(\`[sa \${sum(sa)} \${sa.length}]\`); });
 program.watch("sp", () => { log(\`[sp \${program.state.sp.reduce((s, { x }) => s + x, 0)}]\`); });
-program.spawn(async () => {\nlet k = 1; let last = 0; const { sa, sq } = program.state;\nfor (let i = 0; i < 3; i++) {\nconst L: i32[] = [i, 4, 2]; const M = [2, i]; const LF: f32[] = [i, 0.5]; const LQ: i32[] = [i];\n${hasHeap ? "let A: i32[] = [i, 1]; let B: readonly i32[] = HF; const LA: i32[] = [i];\n" : ""}`;
+`}program.watch("sb", async (sb) => { const before = sum(sb); await sleep(ms(1)); log(\`[sb \${before} \${total(sb)}]\`); });
+program.spawn(async () => {\nlet k = 1; let last = 0; const { sa, sq } = program.state;\nfor (let i = 0; i < 3; i++) {\nconst L: i32[] = [i, 4, 2]; const M = [2, i]; const LF: f32[] = [i, 0.5]; const LQ: i32[] = [i];\n${hasHeap ? "let A: i32[] = [i, 1]; let B: readonly i32[] = HF; const LA: i32[] = [i];\n" : ""}${isRich ? "let R: i32[][] = [[i], []]; let T = `t${i}`; const TL: string[] = ['k', T]; const SS: S[] = [mkS(i)]; const ES: E[] = [mkE(i)];\n" : ""}`;
     const source = `${head}${lines.join("\n")}\n}\nlog(\`end \${k} \${last}\`);\n});`;
-    const id = `${hasHeap ? "heap" : "fuzz"}${process.argv[2]}_${n}_${attempt}`;
+    const id = `${process.argv[4] ?? "fuzz"}${process.argv[2]}_${n}_${attempt}`;
     const result = await compare(id, source, board, hasHeap ? 400 : undefined);
     /* GCC 7 warns of an index past the capacity, also behind the length check that skips it. The sanitizers still look. */
     const warnings = [...result.matchAll(/-Werror=([a-z-]+)/g)]; const isSkipped = warnings.length > 0 && warnings.every(([, name]) => name === "array-bounds" || name === "aggressive-loop-optimizations");

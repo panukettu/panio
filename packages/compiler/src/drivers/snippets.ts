@@ -10,6 +10,7 @@ import math from "./math.c" with { type: "text" };
 import neopixel from "./neopixel.c" with { type: "text" };
 import ssd1306 from "./ssd1306.c" with { type: "text" };
 import st7789 from "./st7789.c" with { type: "text" };
+import strings from "./strings.c" with { type: "text" };
 import text from "./text.c" with { type: "text" };
 import wifi from "./wifi.c" with { type: "text" };
 
@@ -39,17 +40,30 @@ const SNIPPETS: readonly CSnippet[] = [
   ble,
 ].flatMap(splitSnippets);
 
+/** Programs that build strings and keep them have other versions of some of the helpers. */
+const STRING_SNIPPETS: readonly CSnippet[] = [math, text, strings].flatMap(splitSnippets);
+
+function withStrings(): readonly CSnippet[] {
+  const versions = new Map(STRING_SNIPPETS.map((snippet) => [snippet.name, snippet]));
+  const others = SNIPPETS.filter(({ name }) => !versions.has(name));
+  return [...versions.values(), ...others];
+}
+
 function identifiers(code: string): readonly string[] {
   return code.match(/\w+/gu) ?? [];
 }
 
 /** The requested snippets plus everything they reference, in definition order. */
-export function selectSnippets(requested: Iterable<string>): readonly CSnippet[] {
+export function selectSnippets(
+  requested: Iterable<string>,
+  hasStrings: boolean,
+): readonly CSnippet[] {
+  const snippets = hasStrings ? withStrings() : SNIPPETS;
   const wanted = new Set(requested);
-  for (const { name, code } of SNIPPETS.toReversed()) {
+  for (const { name, code } of snippets.toReversed()) {
     for (const dependency of wanted.has(name) ? identifiers(code) : []) {
       wanted.add(dependency);
     }
   }
-  return SNIPPETS.filter(({ name }) => wanted.has(name));
+  return snippets.filter(({ name }) => wanted.has(name));
 }

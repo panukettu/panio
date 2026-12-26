@@ -78,7 +78,10 @@ static panio_poll_t panio_wifi_http(panio_wifi_t *wifi, panio_wifi_http_op_t *op
     if (panio_wifi_waits(wifi, &op->call, err)) return PANIO_POLL_PENDING;
   }
   op->result.ok = op->call.err == PANIO_WIFI_OK;
-  op->result.value.body = wifi->rx_buf;
-  if (!op->result.ok) op->result.error = panio_wifi_error(op->call.err);
+  if (op->result.ok) {
+    op->result.value.body = wifi->rx_buf;
+  } else {
+    op->result.error = panio_wifi_error(op->call.err);
+  }
   return PANIO_POLL_READY;
 }

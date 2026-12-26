@@ -14,6 +14,7 @@ import {
   isBindingElement,
   isCallExpression,
   isConditionalExpression,
+  isElementAccessExpression,
   isFunctionDeclaration,
   isFunctionExpression,
   isIdentifier,
@@ -125,10 +126,10 @@ export function arrayElements(node: ArrayNode): readonly Expression[] {
   return isArrayLiteralExpression(node) ? [...node.elements] : [...node.arguments];
 }
 
-/** Whether `a?.b` or `a?.b.c` can be `undefined` because of its `?.`. */
+/** Whether `a?.b`, `a?.[i]` or `a?.b.c` can be `undefined` because of its `?.`. */
 export function isOptionalChain(node: Node): boolean {
   return (
-    isPropertyAccessExpression(node) &&
+    (isPropertyAccessExpression(node) || isElementAccessExpression(node)) &&
     (node.questionDotToken !== undefined || isOptionalChain(node.expression))
   );
 }

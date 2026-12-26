@@ -16,6 +16,7 @@ import { isMemberName, unwrap } from "../ast.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, FunctionScope, TypeFact } from "../types.ts";
 import { memberType } from "./expressions.ts";
+import { recordsOf } from "./unions.ts";
 
 /** Whether JavaScript passes a value of this type by reference. */
 function isReference(type: CType | TypeFact | undefined): boolean {
@@ -27,7 +28,10 @@ function isReference(type: CType | TypeFact | undefined): boolean {
 
 /** Whether a copy of the struct still shares some of its parts. */
 function holdsReference(type: CType | TypeFact | undefined): boolean {
-  return type?.kind !== "struct" || type.fields.some((field) => isReference(field.type));
+  return (
+    type?.kind !== "struct" ||
+    recordsOf(type).some(({ fields }) => fields.some((field) => isReference(field.type)))
+  );
 }
 
 /** A literal of literals: nothing else can hold any part of it. */
