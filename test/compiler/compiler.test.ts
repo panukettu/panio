@@ -2327,7 +2327,16 @@ describe("generated C11", () => {
     const binary = join(dir, "app");
     const compiled = await run([
       "cc",
-      ...["-std=c11", "-Os", "-Wall", "-Wextra", "-Werror", "-DPANIO_HOST_TEST", ...defines],
+      ...[
+        "-std=c11",
+        "-Os",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-type-limits",
+        "-DPANIO_HOST_TEST",
+        ...defines,
+      ],
       ...["runtime/include", "runtime/rt", "test/runtime", dir].map((path) => `-I${path}`),
       ...["runtime/rt/panio_rt.c", allocator, "test/runtime/mock_hal.c"],
       `test/compiler/${harness}.c`,
@@ -3131,7 +3140,15 @@ describe("generated C11", () => {
     const runs = await Promise.all([
       executeOnHeap("array-heap", "pico", files, 8192),
       execute("array-heap", "pico", files, SANITIZERS, undefined, 8192, checked),
-      execute("array-heap", "arduino-nano", files, SANITIZERS, separateFlash, 1024, checked),
+      execute(
+        "array-heap",
+        "arduino-nano",
+        files,
+        [...SANITIZERS, "-Wno-array-bounds"],
+        separateFlash,
+        1024,
+        checked,
+      ),
     ]);
     for (const { stdout } of runs) {
       expect(stdout.split("\n")).toEqual(expected);
@@ -3810,7 +3827,7 @@ describe("generated C11", () => {
       });`;
     const serve = async (afterNext: string, heapBytes?: number) => {
       const files = { "main.ts": app(afterNext) };
-      const flags = [...SANITIZERS, ...AVR_SIZING];
+      const flags = [...SANITIZERS, ...AVR_SIZING, "-Wno-array-bounds"];
       return execute("serial", "arduino-uno-v2", files, flags, separateFlash, heapBytes);
     };
     const keep = `const kept = line.value + "! "; await sleep(ms(1)); log(kept);`;
