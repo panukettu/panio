@@ -9,6 +9,7 @@ import {
   sizedType,
   typeName,
   U16,
+  isFlagged,
   isScalar,
 } from "../ctypes.ts";
 import type {
@@ -23,6 +24,7 @@ import type {
   Variant,
 } from "../types.ts";
 import {
+  borrowedText,
   coerce,
   fail,
   floatLiteral,
@@ -172,12 +174,16 @@ function textLength(codegen: Codegen, { type, code, constant }: Expr): Expr | un
   if (typeof constant === "string") {
     return { code: String(constant.length), type: U16, constant: constant.length };
   }
-  if (isScalar(type, "text")) {
+  if (isFlagged(type)) {
     return { code: `${code}.length`, type: U16 };
   }
-  return isScalar(type, "string")
-    ? { code: `${use(codegen, "panio_text_length")}(${code})`, type: U16 }
-    : undefined;
+  if (!isScalar(type, "string")) {
+    return undefined;
+  }
+  const length = isFlagged(codegen.analysis.project.facts.text)
+    ? `${borrowedText(codegen, code)}.length`
+    : `${use(codegen, "panio_text_length")}(${code})`;
+  return { code: length, type: U16 };
 }
 
 /** Reads a field, which code that never runs can expect in a value that does not have it. */
@@ -249,7 +255,7 @@ function convertRecord(
 /** Whether a driver returned the value, with strings of its own that it uses again later. */
 function isDriverResult(type: CType, target: CType): boolean {
   if (type.kind !== "struct" || target.kind !== "struct") {
-    return isScalar(type, "string") && isScalar(target, "text");
+    return isScalar(type, "string") && isFlagged(target);
   }
   return target.fields.some(({ name, type: kept }) => {
     const field = type.fields.find((entry) => entry.name === name);

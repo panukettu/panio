@@ -9,6 +9,7 @@ import {
   type CoreDevHandle,
   type FlasherClientOptions,
   type PanioEvent,
+  type ProgramReport,
   type SearchPaths,
   build,
   check,
@@ -259,6 +260,16 @@ test("check reports the target board's memory and source positions", async () =>
   const { events, onEvent } = recorder();
   const nano = await check({ projectRoot: root, board: "arduino-nano" }, onEvent);
   expect(nano).toMatchObject({ ok: true, board: "arduino-nano", diagnostics: [] });
+  const report: ProgramReport | undefined = nano.report;
+  expect(report).toMatchObject({
+    cores: 1,
+    events: 1,
+    devices: [
+      { name: "led", kind: "Led", pins: ["D13"] },
+      { name: "btn", kind: "Button", pins: ["D2"] },
+    ],
+    memory: { sramLimitBytes: 2048, fits: true },
+  });
   expect(events.map(({ type }) => type)).toEqual([
     "board_dts_written",
     "diagnostics",
@@ -267,6 +278,7 @@ test("check reports the target board's memory and source positions", async () =>
 
   const pico = await check({ projectRoot: root });
   expect(pico.ok).toBe(false);
+  expect(pico.report).toBeUndefined();
   expect(pico.diagnostics).toContainEqual(
     expect.objectContaining({ file: "src/main.ts", line: 10, code: "TS2339" }),
   );

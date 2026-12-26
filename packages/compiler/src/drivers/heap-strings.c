@@ -1,0 +1,89 @@
+/* Replaces some helpers of text.c, and adds more, in programs that build strings and keep them. */
+
+/* @snippet panio_text_t */
+/* Formats into chars, which hold cap bytes including the NUL. Without a place in the source for
+ * running out of memory, anything past that is cut off; with one, chars are on the heap and grow. */
+typedef struct {
+  char *chars;
+  const char *file;
+  uint16_t line;
+  uint16_t cap;
+  uint16_t len;
+  bool cut;
+} panio_text_t;
+
+/* @snippet panio_text_begin */
+static void panio_text_begin(panio_text_t *text, char *chars, uint16_t cap) {
+  *text = (panio_text_t){.chars = chars, .cap = cap};
+  if (cap > 0) chars[0] = '\0';
+}
+
+/* @snippet panio_text_char */
+static void panio_text_char(panio_text_t *text, char symbol) {
+  if (text->len + 1u >= text->cap) {
+    if (text->file == NULL) {
+      text->cut = true;
+      return;
+    }
+    text->chars = panio_heap_grow_array(text->chars, &text->cap, (uint16_t)(text->len + 2u), 1,
+                                        text->file, text->line);
+  }
+  text->chars[text->len] = symbol;
+  text->len += 1;
+  text->chars[text->len] = '\0';
+}
+
+/* @snippet panio_text_build */
+static void panio_text_build(panio_text_t *text, const char *file, uint16_t line) {
+  *text = (panio_text_t){.file = file, .line = line};
+}
+
+/* @snippet panio_text_finish */
+static panio_string_t panio_text_finish(panio_text_t *text) {
+  if (text->len == 0) return (panio_string_t){PANIO_STR(""), 0, 0};
+  char *chars = panio_heap_realloc(text->chars, text->len + 1u, text->file, text->line);
+  return panio_string_of(chars, PANIO_STR_HEAP);
+}
+
+/* @snippet panio_string_copy */
+/* Devices keep their strings in RAM that they use again. */
+static panio_string_t panio_string_copy(const char *chars, const char *file, uint16_t line) {
+  panio_text_t text;
+  panio_text_build(&text, file, line);
+  for (; chars != NULL && *chars != '\0'; chars++) panio_text_char(&text, *chars);
+  return panio_text_finish(&text);
+}
+
+/* @snippet panio_string_release */
+static void panio_string_release(panio_string_t string) {
+  if ((string.flags & PANIO_STR_HEAP) != 0) {
+    (void)panio_heap_release((void *)(uintptr_t)string.chars);
+  }
+}
+
+/* @snippet panio_string_retain */
+static panio_string_t panio_string_retain(panio_string_t string, const char *file, uint16_t line) {
+  if ((string.flags & PANIO_STR_HEAP) != 0) {
+    panio_heap_retain((void *)(uintptr_t)string.chars, file, line);
+  }
+  return string;
+}
+
+/* @snippet panio_string_move */
+/* Stores a string that the caller gives up. */
+static void panio_string_move(panio_string_t *slot, panio_string_t next) {
+  panio_string_t old = *slot;
+  *slot = next;
+  panio_string_release(old);
+}
+
+/* @snippet panio_string_drop */
+static void panio_string_drop(panio_string_t *slot) {
+  panio_string_move(slot, (panio_string_t){0});
+}
+
+/* @snippet panio_string_put */
+static void panio_string_put(panio_string_t *slot, panio_string_t next, const char *file,
+                             uint16_t line) {
+  panio_string_move(slot, panio_string_retain(next, file, line));
+}

@@ -1,17 +1,29 @@
 import type { CSnippet } from "../types.ts";
+import ads1115 from "./ads1115.c" with { type: "text" };
+import analog from "./analog.c" with { type: "text" };
 import array from "./array.c" with { type: "text" };
 import ble from "./ble.c" with { type: "text" };
 import bme280 from "./bme280.c" with { type: "text" };
 import button from "./button.c" with { type: "text" };
+import buzzer from "./buzzer.c" with { type: "text" };
 import canvas from "./canvas.c" with { type: "text" };
+import ds3231 from "./ds3231.c" with { type: "text" };
+import encoder from "./encoder.c" with { type: "text" };
+import heapStrings from "./heap-strings.c" with { type: "text" };
 import i2c from "./i2c.c" with { type: "text" };
+import ina219 from "./ina219.c" with { type: "text" };
 import led from "./led.c" with { type: "text" };
 import math from "./math.c" with { type: "text" };
+import motor from "./motor.c" with { type: "text" };
+import mpu6050 from "./mpu6050.c" with { type: "text" };
 import neopixel from "./neopixel.c" with { type: "text" };
+import pca9685 from "./pca9685.c" with { type: "text" };
 import ssd1306 from "./ssd1306.c" with { type: "text" };
 import st7789 from "./st7789.c" with { type: "text" };
 import strings from "./strings.c" with { type: "text" };
 import text from "./text.c" with { type: "text" };
+import uart from "./uart.c" with { type: "text" };
+import ultrasonic from "./ultrasonic.c" with { type: "text" };
 import wifi from "./wifi.c" with { type: "text" };
 
 const MARKER = /^\/\* @snippet (?<name>\w+) \*\/\n/mu;
@@ -27,21 +39,35 @@ export function splitSnippets(source: string): readonly CSnippet[] {
 const SNIPPETS: readonly CSnippet[] = [
   math,
   text,
+  strings,
   array,
   canvas,
   led,
   button,
   neopixel,
+  analog,
+  uart,
+  motor,
+  buzzer,
+  encoder,
+  ultrasonic,
   i2c,
   ssd1306,
   st7789,
   bme280,
+  mpu6050,
+  ds3231,
+  ina219,
+  ads1115,
+  pca9685,
   wifi,
   ble,
 ].flatMap(splitSnippets);
 
 /** Programs that build strings and keep them have other versions of some of the helpers. */
-const STRING_SNIPPETS: readonly CSnippet[] = [math, text, strings].flatMap(splitSnippets);
+const STRING_SNIPPETS: readonly CSnippet[] = [math, text, strings, heapStrings].flatMap(
+  splitSnippets,
+);
 
 function withStrings(): readonly CSnippet[] {
   const versions = new Map(STRING_SNIPPETS.map((snippet) => [snippet.name, snippet]));

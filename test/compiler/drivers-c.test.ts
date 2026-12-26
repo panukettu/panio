@@ -46,18 +46,13 @@ typedef struct {
   panio_err_t err;
 } panio_analog_op_t;
 
-#ifdef __AVR__
-enum { RX_SIZE = 64, TX_SIZE = 32 };
-#else
-enum { RX_SIZE = 4, TX_SIZE = 2 };
-#endif
 typedef struct {
+  uint8_t *rx_buf;
+  char *line_buf, *tx_buf;
   uint32_t baud;
+  uint16_t rx_cap, head, count;
   uint8_t bus, tx, rx;
   bool tx_busy, rx_busy, cut, discard_line;
-  uint16_t head, count;
-  uint8_t rx_buf[RX_SIZE];
-  char line_buf[RX_SIZE + 1], tx_buf[TX_SIZE + 1];
 } panio_uart_t;
 typedef struct {
   panio_err_t err;
@@ -67,7 +62,7 @@ typedef struct {
 } panio_uart_write_op_t;
 typedef struct {
   panio_uart_write_op_t write;
-  uint8_t bytes[TX_SIZE];
+  uint8_t *bytes;
   uint16_t len;
 } panio_uart_text_op_t;
 typedef struct {
@@ -314,7 +309,13 @@ static void check_adc(void) {
   assert(read.result == 32768);
 }
 
-static panio_uart_t uart = {.tx = 0, .rx = 1, .baud = 9600};
+enum { RX_SIZE = 4, TX_SIZE = 2 };
+static uint8_t received[RX_SIZE], sent[TX_SIZE];
+static char line_chars[RX_SIZE + 1], tx_chars[TX_SIZE + 1];
+#define NEW_UART {.rx_buf = received, .line_buf = line_chars, .tx_buf = tx_chars, \
+                  .rx_cap = RX_SIZE, .tx = 0, .rx = 1, .baud = 9600}
+
+static panio_uart_t uart = NEW_UART;
 TASK(uart_write, uart)
 TASK(uart_write_byte, uart)
 TASK(uart_read_byte, uart)
@@ -328,13 +329,13 @@ static void input(const char *chunk) {
 static void check_uart(void) {
   reset();
   panio_uart_init(&uart);
-  panio_uart_text_op_t text = {0};
+  panio_uart_text_op_t text = {.bytes = sent};
   panio_uart_write_op_t byte = {.value = 255};
   panio_uart_read_op_t first = {0}, line = {0}, next = {0};
   uart.cut = true;
   start(uart_write, &text);
   assert(text.write.result.error == PANIO_SYM_buffer_overflow && !mock.uart_tx.len);
-  text = (panio_uart_text_op_t){0};
+  text = (panio_uart_text_op_t){.bytes = sent};
   input("*\xc3");
   start(uart_read_byte, &first);
   strcpy(uart.tx_buf, "\xc3\xa9");
@@ -363,7 +364,7 @@ static void check_uart(void) {
 
 static void check_lines(void) {
   reset();
-  uart = (panio_uart_t){.tx = 0, .rx = 1, .baud = 9600};
+  uart = (panio_uart_t)NEW_UART;
   panio_uart_init(&uart);
   panio_uart_read_op_t line = {0}, over = {0}, next = {0};
   input("abcd");
@@ -383,7 +384,7 @@ static void check_lines(void) {
 
 static void check_byte_after_overflow(void) {
   reset();
-  uart = (panio_uart_t){.tx = 0, .rx = 1, .baud = 9600};
+  uart = (panio_uart_t)NEW_UART;
   panio_uart_init(&uart);
   panio_uart_read_op_t over = {0}, byte = {0};
   input("123456\n!");
@@ -396,7 +397,7 @@ static void check_byte_after_overflow(void) {
 
 static void check_uart_recovery(void) {
   reset();
-  uart = (panio_uart_t){.tx = 0, .rx = 1, .baud = 9600};
+  uart = (panio_uart_t)NEW_UART;
   panio_uart_init(&uart);
   panio_uart_read_op_t partial = {0}, byte = {0}, line = {0};
   input("a");

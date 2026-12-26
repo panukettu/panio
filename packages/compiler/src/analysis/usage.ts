@@ -47,7 +47,7 @@ import { pointerBindings } from "./pointers.ts";
 import { isRadioDevice } from "./radios.ts";
 import { arrayName, bindingElementRef, dynamicField, resolveRef, rootOf } from "./refs.ts";
 import { returnedArray } from "./results.ts";
-import { buildsText } from "./texts.ts";
+import { buildsText, isReadLine } from "./texts.ts";
 
 /** One independently scheduled piece of code: a registration, or the boot statements. */
 interface Root {
@@ -218,7 +218,7 @@ function usageOf(analysis: Analysis, model: ProgramModel, nodes: readonly Node[]
       recordChannel(analysis, draft, node);
     }
     recordArray(analysis, draft.arrays, node);
-    if (buildsText(analysis, node)) {
+    if (buildsText(analysis, node) || isReadLine(analysis, node)) {
       draft.texts.push(node);
     }
   }

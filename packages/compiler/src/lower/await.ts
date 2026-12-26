@@ -9,7 +9,8 @@ import { evaluate } from "../analysis/constants.ts";
 import { wholeMs } from "../analysis/program.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { unwrap } from "../ast.ts";
-import { DURATION, VOID, valueType } from "../ctypes.ts";
+import { DURATION, VOID, resultOf, valueType } from "../ctypes.ts";
+import { uartTextFrame } from "../drivers/structs.ts";
 import type {
   CType,
   ChannelInstance,
@@ -20,6 +21,7 @@ import type {
   MemberRef,
   MethodSpec,
   StructType,
+  UartDevice,
 } from "../types.ts";
 import { type PreparedCall, callFunction, prepareCall, calledValue } from "./calls.ts";
 import { channelOf } from "./channels.ts";
@@ -28,6 +30,7 @@ import { lowerAs } from "./expressions.ts";
 import { inputsOf } from "./functions.ts";
 import { isAwaitFirst } from "./order.ts";
 import { isPromiseCall } from "./promises.ts";
+import { lowerTextInto } from "./text.ts";
 import { INVALID, fail, temporary, use } from "./values.ts";
 
 const DONE: Expr = { code: "", type: VOID };
@@ -126,6 +129,21 @@ function awaitOperation(
   return { code: returns.kind === "void" ? "" : `${child}.${resultField}`, type: returns };
 }
 
+/** The text goes into the device first, because its own `await`s share the frame of the operation. */
+function awaitSerial(scope: FunctionScope, call: CallExpression, device: UartDevice): Expr {
+  const { codegen } = scope;
+  const { structs } = codegen.analysis.project;
+  const { cName, txBytes } = device;
+  const [text = call] = call.arguments;
+  const target = { chars: `${cName}.tx_buf`, capacity: `${txBytes + 1}`, overflow: `${cName}.cut` };
+  lowerTextInto(scope, text, target);
+  const child = childFrame(scope, `${cName}_text`, uartTextFrame(structs, device));
+  const poll = `${use(codegen, "panio_uart_write")}(&${cName}, &${child}.op, ctx)`;
+  scope.lines.push(`${child}.op = (panio_uart_text_op_t){.bytes = ${child}.bytes};`);
+  awaitWhile(scope, call, `${poll} == PANIO_POLL_PENDING`);
+  return { code: `${child}.op.write.result`, type: resultOf(structs, VOID) };
+}
+
 function awaitSend(
   scope: FunctionScope,
   call: CallExpression,
@@ -185,11 +203,23 @@ function awaitDevice(
   return DONE;
 }
 
-function awaitMember(scope: FunctionScope, call: CallExpression, { owner, name }: MemberRef): Expr {
-  if (owner.kind === "instance" && owner.className === "Channel") {
+function awaitInstance(
+  scope: FunctionScope,
+  call: CallExpression,
+  owner: InstanceRef,
+  name: string,
+): Expr | undefined {
+  if (owner.className === "Channel") {
     return awaitChannel(scope, call, owner, name);
   }
-  const awaited = owner.kind === "instance" ? awaitDevice(scope, call, owner, name) : undefined;
+  const device = scope.codegen.model.devices.get(owner.node);
+  return device?.kind === "Uart" && name === "write"
+    ? awaitSerial(scope, call, device)
+    : awaitDevice(scope, call, owner, name);
+}
+
+function awaitMember(scope: FunctionScope, call: CallExpression, { owner, name }: MemberRef): Expr {
+  const awaited = owner.kind === "instance" ? awaitInstance(scope, call, owner, name) : undefined;
   return (
     awaited ?? fail(scope, call, `\`${call.expression.getText()}\` cannot be awaited on the device`)
   );

@@ -1,10 +1,11 @@
-import { declare, headerOf, spell, TEXT, TEXT_FIELDS, defineStruct } from "../ctypes.ts";
+import { declare, headerOf, isFlagged, spell, TEXT, TEXT_FIELDS, defineStruct } from "../ctypes.ts";
 import { selectSnippets } from "../drivers/snippets.ts";
 import { SSD1306_MIN_TX } from "../drivers/structs.ts";
 import { inputsOf } from "../lower/functions.ts";
 import { LIBM_FUNCTIONS } from "../lower/math.ts";
 import { sharedElement } from "../lower/pointers.ts";
 import { stringLiteral, symbolName } from "../lower/values.ts";
+import { outlineProgram } from "../report.ts";
 import type {
   CSnippet,
   CodeUnit,
@@ -212,8 +213,9 @@ const HEADER_MACROS = ["#define PANIO_ARR_FLASH 1u", "#define PANIO_ARR_UNWATCHE
 
 const HEAP_MACROS = ["#define PANIO_ARR_HEAP 2u"];
 
-/** Strings without the flag are in flash. */
+/** Strings without a flag are in flash; those in RAM without an owner belong to a device. */
 const STRING_TYPE = [
+  "#define PANIO_STR_RAM 1u",
   "#define PANIO_STR_HEAP 2u",
   ...defineStruct({ kind: "struct", role: "record", name: spell(TEXT), fields: TEXT_FIELDS }),
 ];
@@ -320,7 +322,7 @@ function emitHeader(
     ...FLASH_MACROS,
     ...(hasHeaders(codegen) ? HEADER_MACROS : []),
     ...(counted.size > 0 ? HEAP_MACROS : []),
-    ...(buildsStrings(codegen) ? STRING_TYPE : []),
+    ...(isFlagged(codegen.analysis.project.facts.text) ? STRING_TYPE : []),
     "",
     ...tableChecks(usage),
     "",
@@ -384,11 +386,18 @@ export function emitProgram(codegen: Codegen, parts: ProgramParts): GeneratedPro
   const objects = [...regions, ...[state, ...units].flatMap((unit) => unit.statics)];
   const used = wordsWithStatics(wordsOf(code), objects);
   const statics = objects.filter(isReferenced(used));
-  const prototypes = units.flatMap((unit) => unit.prototypes);
+  const features = featuresOf(codegen.model);
   return {
-    source: emitSource(codegen, { prototypes, statics, code, helpers, used }),
+    source: emitSource(codegen, {
+      prototypes: units.flatMap((unit) => unit.prototypes),
+      statics,
+      code,
+      helpers,
+      used,
+    }),
     header: emitHeader(codegen, statics, used, parts),
-    features: featuresOf(codegen.model),
+    features,
+    outline: outlineProgram(codegen, parts.usage, features),
     statics,
     arrays: usedArrays(codegen, used),
   };

@@ -23,6 +23,20 @@ export interface IntRule {
   readonly max: number;
 }
 
+export interface FloatRule {
+  readonly key: string;
+  readonly fallback: number;
+  /** Completes the message "`key` must be …". */
+  readonly range: string;
+  readonly isValid: (value: number) => boolean;
+}
+
+export interface NumberChoice {
+  readonly key: string;
+  readonly values: readonly number[];
+  readonly fallback: number;
+}
+
 const MAX_HZ = 0x7f_ff_ff_ff;
 
 /** The object literal that `node` refers to. Spreads would hide properties from `option`. */
@@ -79,6 +93,37 @@ export function checkedInt(context: OptionContext, node: Node | undefined, rule:
 
 export function intOption(context: OptionContext, rule: IntRule): number {
   return checkedInt(context, option(context, rule.key), rule);
+}
+
+/** The value is checked and returned with the precision that it has on the device. */
+export function floatOption(
+  context: OptionContext,
+  { key, fallback, range, isValid }: FloatRule,
+): number {
+  const node = option(context, key);
+  const value = constant(context, node);
+  if (node === undefined || value === undefined) {
+    return Math.fround(fallback);
+  }
+  if (typeof value === "number" && isValid(Math.fround(value))) {
+    return Math.fround(value);
+  }
+  context.analysis.reporter.error(node, "DEVICE_OPTION", `\`${key}\` must be ${range}`);
+  return Math.fround(fallback);
+}
+
+export function numberChoice(
+  context: OptionContext,
+  { key, values, fallback }: NumberChoice,
+): number {
+  const node = option(context, key);
+  const value = constant(context, node);
+  const chosen = values.find((candidate) => candidate === value);
+  if (node !== undefined && value !== undefined && chosen === undefined) {
+    const message = `\`${key}\` must be one of ${values.join(", ")}`;
+    context.analysis.reporter.error(node, "DEVICE_OPTION", message);
+  }
+  return chosen ?? fallback;
 }
 
 export function boolOption(context: OptionContext, key: string, fallback: boolean): boolean {

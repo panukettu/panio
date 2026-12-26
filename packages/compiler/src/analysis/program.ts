@@ -83,7 +83,8 @@ function stateType(fact: TypeFact | undefined, initial: Constant): ScalarType | 
   }
   const isPrimitive =
     fact?.kind === "scalar" &&
-    (isIntName(fact.name) || ["bool", "f32", "symbol", "string", "text"].includes(fact.name));
+    (isIntName(fact.name) ||
+      ["bool", "f32", "symbol", "string", "text", "view"].includes(fact.name));
   return isPrimitive ? fact : undefined;
 }
 
@@ -165,13 +166,16 @@ function buildDevices(
 
 /* ---- Registrations ---- */
 
-function deviceEvent(device: Device | undefined, name: string): EventOrigin | undefined {
-  if (device?.kind === "Button") {
+function deviceEvent(device: Device, name: string): EventOrigin | undefined {
+  if (device.kind === "Button") {
     const event = BUTTON_EVENTS.find((candidate) => candidate === name);
     return event && { kind: "button", device, event };
   }
+  if (device.kind === "RotaryEncoder") {
+    return name === "turn" ? { kind: "turn", device, event: name } : undefined;
+  }
   const event = LINK_EVENTS.find((candidate) => candidate === name);
-  return device && isRadioDevice(device) ? event && { kind: "link", device, event } : undefined;
+  return isRadioDevice(device) ? event && { kind: "link", device, event } : undefined;
 }
 
 function eventOrigin({ devices }: Draft, ref: Ref | undefined): EventOrigin | undefined {
@@ -180,9 +184,11 @@ function eventOrigin({ devices }: Draft, ref: Ref | undefined): EventOrigin | un
   }
   const { owner, name } = ref;
   const written = name === "write" ? boundChar(devices, owner) : undefined;
-  return written === undefined
-    ? deviceEvent(owner.kind === "instance" ? devices.get(owner.node) : undefined, name)
-    : { kind: "write", ...written };
+  if (written !== undefined) {
+    return { kind: "write", ...written };
+  }
+  const device = owner.kind === "instance" ? devices.get(owner.node) : undefined;
+  return device && deviceEvent(device, name);
 }
 
 function registerOn(

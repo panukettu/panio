@@ -15,6 +15,7 @@ import {
   declare,
   intOf,
   intRange,
+  isFlagged,
   isNumeric,
   isOptional,
   isScalar,
@@ -141,7 +142,7 @@ export function constantExpr(scope: FunctionScope, value: Constant): Expr {
   if (typeof value === "string") {
     const { text } = scope.codegen.analysis.project.facts;
     const chars = `PANIO_STR(${stringLiteral(value)})`;
-    const code = text.name === "text" ? flashText(chars, value) : chars;
+    const code = isFlagged(text) ? flashText(chars, value) : chars;
     return { code, type: text, constant: value };
   }
   if (value.kind === "duration") {
@@ -225,8 +226,18 @@ function coerceNumber(scope: FunctionScope, node: Node, expr: Expr, target: Scal
   return cast(expr, target);
 }
 
-/** Strings of devices are copied, because the devices use the memory again. */
-function toText(scope: FunctionScope, node: Node, { type, code }: Expr): string | undefined {
+/** A string that a device keeps in its RAM until it needs the memory again. */
+export function borrowedText(codegen: Codegen, code: string): string {
+  return `${use(codegen, "panio_string_ram")}(${code})`;
+}
+
+/** Strings of devices are copied if there is a heap, because the devices use the memory again. */
+function toText(
+  scope: FunctionScope,
+  node: Node,
+  { type, code }: Expr,
+  target: ScalarType,
+): string | undefined {
   const { codegen } = scope;
   if (isScalar(type, "symbol")) {
     const name = `${use(codegen, "panio_symbol_name")}(${code})`;
@@ -234,6 +245,9 @@ function toText(scope: FunctionScope, node: Node, { type, code }: Expr): string 
   }
   if (!isScalar(type, "string")) {
     return undefined;
+  }
+  if (!isManaged(target)) {
+    return borrowedText(codegen, code);
   }
   const copy = `${use(codegen, "panio_string_copy")}(${code}, ${heapPlace(codegen, node)})`;
   return ownValue(scope, { code: copy, type: TEXT }).code;
@@ -273,8 +287,9 @@ function coerceText(
       const isNamed = isScalar(type, "symbol");
       return isNamed ? `${use(codegen, "panio_symbol_name")}(${code})` : undefined;
     }
-    case "text": {
-      return toText(scope, node, expr);
+    case "text":
+    case "view": {
+      return toText(scope, node, expr, target);
     }
     default: {
       return undefined;
@@ -284,7 +299,7 @@ function coerceText(
 
 /** Whether two values of one type are the same, in C. */
 export function isSameValue(codegen: Codegen, type: CType, a: string, b: string): string {
-  if (isScalar(type, "text")) {
+  if (isFlagged(type)) {
     return `${use(codegen, "panio_string_equal")}(${a}, ${b})`;
   }
   return isScalar(type, "string")
@@ -378,7 +393,7 @@ export function zeroOf(codegen: Codegen, type: CType): string {
     const isPlain = type.union === undefined && !holdsPointer(type);
     return isPlain ? `(${type.name}){0}` : zeroStruct(codegen, type);
   }
-  if (isScalar(type, "text")) {
+  if (isFlagged(type)) {
     return flashText('PANIO_STR("")', "");
   }
   return isScalar(type, "string") ? 'PANIO_STR("")' : "0";
@@ -388,7 +403,7 @@ export function zeroOf(codegen: Codegen, type: CType): string {
 export function holdsPointer(type: CType): boolean {
   return type.kind === "struct" || type.kind === "union"
     ? type.fields.some((field) => holdsPointer(field.type))
-    : isScalar(type, "string") || isManaged(type);
+    : isString(type) || isManaged(type);
 }
 
 export function localName(scope: FunctionScope, name: string): string {

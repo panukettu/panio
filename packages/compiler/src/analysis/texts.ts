@@ -57,6 +57,17 @@ function isConsumed(analysis: Analysis, node: Node): boolean {
   return root?.kind === "instance" && !["Channel", "Array"].includes(root.className);
 }
 
+/** Whether `node` is a call that gives a string out of the buffer of a device. */
+export function isReadLine(analysis: Analysis, node: Node): boolean {
+  const callee = isCallExpression(node) ? resolveRef(analysis, node.expression) : undefined;
+  return (
+    callee?.kind === "member" &&
+    callee.name === "readLine" &&
+    callee.owner.kind === "instance" &&
+    callee.owner.className === "Uart"
+  );
+}
+
 /** Whether `node` builds a string that the program keeps, for which it needs memory. */
 export function buildsText(analysis: Analysis, node: Node): boolean {
   if (isConcatenation(analysis, node, SyntaxKind.PlusEqualsToken)) {

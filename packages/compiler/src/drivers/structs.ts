@@ -2,9 +2,11 @@ import {
   BLE_ERROR,
   BOOL,
   CHAR,
+  DURATION,
   ERROR,
   F32,
   I16,
+  I32,
   SIZE,
   STRING,
   U16,
@@ -22,15 +24,19 @@ import type {
   PointerType,
   StructRegistry,
   StructType,
+  UartDevice,
   WifiDevice,
 } from "../types.ts";
 
 /** `init` is copied into the transmit buffer, which must hold it even for narrow panels. */
 export const SSD1306_MIN_TX = 27;
 
-function struct(name: string, fields: Readonly<Record<string, CType>>): StructType {
-  const list = Object.entries(fields).map(([field, type]): Field => ({ name: field, type }));
-  return { kind: "struct", role: "record", name: `panio_${name}_t`, fields: list };
+function fieldsOf(types: Readonly<Record<string, CType>>): readonly Field[] {
+  return Object.entries(types).map(([name, type]) => ({ name, type }));
+}
+
+function struct(name: string, types: Readonly<Record<string, CType>>): StructType {
+  return { kind: "struct", role: "record", name: `panio_${name}_t`, fields: fieldsOf(types) };
 }
 
 function pointer(declaration: string): PointerType {
@@ -217,3 +223,213 @@ export const BLE_CHAR_DEF: StructType = {
   ...struct("ble_char_def", { service_uuid: STRING, uuid: STRING, props: U8, max_len: U16 }),
   isExternal: true,
 };
+
+/* ---- Analog, serial and PWM ---- */
+
+export const ANALOG = struct("analog", { pin: U8, samples: U8 });
+
+export const ANALOG_OP = struct("analog_op", {
+  sum: U32,
+  sample: U16,
+  result: U16,
+  ratio: F32,
+  done: U8,
+  retries: U8,
+  err: ERROR,
+});
+
+export const UART = struct("uart", {
+  rx_buf: DATA,
+  line_buf: pointer("char *$"),
+  tx_buf: pointer("char *$"),
+  baud: U32,
+  rx_cap: U16,
+  head: U16,
+  count: U16,
+  bus: U8,
+  tx: U8,
+  rx: U8,
+  tx_busy: BOOL,
+  rx_busy: BOOL,
+  cut: BOOL,
+  discard_line: BOOL,
+});
+
+export function uartWriteOp(structs: StructRegistry): StructType {
+  return struct("uart_write_op", {
+    err: ERROR,
+    started: BOOL,
+    value: U8,
+    result: resultOf(structs, VOID),
+  });
+}
+
+function uartTextOp(structs: StructRegistry): StructType {
+  return struct("uart_text_op", { write: uartWriteOp(structs), bytes: DATA, len: U16 });
+}
+
+/** The operation together with its own copy of the text, which is as long as `device` allows. */
+export function uartTextFrame(structs: StructRegistry, { cName, txBytes }: UartDevice): StructType {
+  return struct(`${cName}_text`, { op: uartTextOp(structs), bytes: bytes(txBytes) });
+}
+
+export function uartReadOp(structs: StructRegistry): StructType {
+  return struct("uart_read_op", {
+    err: ERROR,
+    started: BOOL,
+    length: U16,
+    byte: resultOf(structs, U8),
+    line: resultOf(structs, STRING),
+  });
+}
+
+export const SERVO = struct("servo", {
+  min_us: U16,
+  max_us: U16,
+  range_deg: U16,
+  pin: U8,
+  attached: BOOL,
+});
+
+export const MOTOR = struct("motor", {
+  freq_hz: U32,
+  pwm_pin: U8,
+  in1: U8,
+  in2: U8,
+  inverted: BOOL,
+  configured: BOOL,
+});
+
+export const BUZZER = struct("buzzer", { volume: F32, generation: U32, pin: U8 });
+
+export const BUZZER_OP = struct("buzzer_op", {
+  generation: U32,
+  duration_ms: DURATION,
+  freq_hz: U16,
+  started: BOOL,
+});
+
+/* ---- Inputs ---- */
+
+export const ENCODER = struct("encoder", {
+  rt: RT,
+  emit: pointer("void (*$)(int32_t delta)"),
+  position: I32,
+  accum: I16,
+  steps_per_detent: U8,
+  pin_a: U8,
+  pin_b: U8,
+  state: U8,
+  reversed: BOOL,
+});
+
+export const ULTRASONIC = struct("ultrasonic", {
+  rt: RT,
+  max_us: U16,
+  rise_us: U16,
+  fall_us: U16,
+  trigger: U8,
+  echo: U8,
+  active_task: U8,
+  phase: U8,
+});
+
+export function ultrasonicOp(structs: StructRegistry): StructType {
+  return struct("ultrasonic_op", { result: resultOf(structs, F32) });
+}
+
+/* ---- I2C chips ---- */
+
+const TRANSFER = { err: ERROR, step: U8, retries: U8 };
+
+export const MPU6050 = struct("mpu6050", {
+  bus: U8,
+  address: U8,
+  accel_sel: U8,
+  gyro_sel: U8,
+  ready: BOOL,
+});
+
+export function mpu6050Reading(structs: StructRegistry): StructType {
+  const accel = { accelX: F32, accelY: F32, accelZ: F32 };
+  const gyro = { gyroX: F32, gyroY: F32, gyroZ: F32 };
+  const fields = fieldsOf({ ...accel, temperatureC: F32, ...gyro });
+  return internStruct(structs, "record", "Mpu6050Reading", fields);
+}
+
+export function mpu6050Op(structs: StructRegistry): StructType {
+  return struct("mpu6050_op", {
+    ...TRANSFER,
+    tx: bytes(2),
+    rx: bytes(14),
+    result: resultOf(structs, VOID),
+    reading: resultOf(structs, mpu6050Reading(structs)),
+  });
+}
+
+export const DS3231 = struct("ds3231", { bus: U8, address: U8 });
+
+export const TIME_FIELDS = { year: U16, month: U8, day: U8, hours: U8, minutes: U8, seconds: U8 };
+
+export function ds3231Time(structs: StructRegistry): StructType {
+  return internStruct(structs, "record", "Ds3231Time", fieldsOf(TIME_FIELDS));
+}
+
+export function ds3231Op(structs: StructRegistry): StructType {
+  return struct("ds3231_op", {
+    ...TRANSFER,
+    ...TIME_FIELDS,
+    tx: bytes(8),
+    rx: bytes(7),
+    result: resultOf(structs, VOID),
+    reading: resultOf(structs, ds3231Time(structs)),
+  });
+}
+
+export const INA219 = struct("ina219", { shunt_ohms: F32, bus: U8, address: U8 });
+
+export function ina219Reading(structs: StructRegistry): StructType {
+  const fields = { busVolts: F32, shuntVolts: F32, currentAmps: F32, powerWatts: F32 };
+  return internStruct(structs, "record", "Ina219Reading", fieldsOf(fields));
+}
+
+export function ina219Op(structs: StructRegistry): StructType {
+  return struct("ina219_op", {
+    ...TRANSFER,
+    tx: bytes(1),
+    rx: bytes(2),
+    result: resultOf(structs, ina219Reading(structs)),
+  });
+}
+
+export const ADS1115 = struct("ads1115", { range_mv: U16, bus: U8, address: U8, busy: BOOL });
+
+export function ads1115Op(structs: StructRegistry): StructType {
+  return struct("ads1115_op", {
+    ...TRANSFER,
+    tx: bytes(3),
+    rx: bytes(2),
+    channel: U8,
+    polls: U8,
+    result: resultOf(structs, F32),
+  });
+}
+
+export const PCA9685 = struct("pca9685", {
+  freq_hz: U32,
+  bus: U8,
+  address: U8,
+  prescale: U8,
+  ready: BOOL,
+});
+
+export function pca9685Op(structs: StructRegistry): StructType {
+  return struct("pca9685_op", {
+    ...TRANSFER,
+    tx: bytes(5),
+    channel: U8,
+    duty: F32,
+    us: U16,
+    result: resultOf(structs, VOID),
+  });
+}

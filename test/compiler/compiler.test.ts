@@ -7,7 +7,7 @@ import { API, ModuleKind, ModuleResolutionKind, ScriptTarget } from "typescript/
 import { createFileSystemLayer } from "typescript/fs";
 
 import { type BoardId, getBoard } from "#boards";
-import { type CompileResult, compileProject, generateBoardDts } from "#compiler";
+import { type CompileResult, checkProject, compileProject, generateBoardDts } from "#compiler";
 
 import { MockHal, createBoard } from "../std/mock-hal.ts";
 
@@ -119,6 +119,7 @@ type Files = Readonly<Record<string, string>>;
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
 import { BME280, Ble, Button, Channel, Led, NeoPixel, Program, SSD1306, ST7789, Wifi, err, isErr, isOk, log, ms, ok, rgb565, sec, sleep, type Result } from "@0xp/panio/std";
+import { ADS1115, AnalogInput, Buzzer, DS3231, INA219, MPU6050, Motor, PCA9685, RotaryEncoder, Servo, Uart, Ultrasonic, hz } from "@0xp/panio/std";
 import { asI16, asU8, type f32, type i32, type u8, type u16, type u32 } from "@0xp/panio/hal";
 `;
 
@@ -149,6 +150,20 @@ describe("Static Panio TS", () => {
 
   const i2c = "sda: board.pins.GP4, scl: board.pins.GP5";
   const oled = `new SSD1306(board.i2c0, { ${i2c}, width: 128, height: 64 })`;
+
+  const servos = (count: number): string =>
+    Array.from({ length: count }, (_, id) => `s${id}: new Servo(board.pins.GPIO${id})`).join(", ");
+  const encoders = (count: number): string =>
+    Array.from({ length: count }, (_, id) => {
+      const [a, b] = [2 * id, 2 * id + 1];
+      return `knob${id}: new RotaryEncoder(board.pins.GP${a}, board.pins.GP${b})`;
+    }).join(", ");
+  const EIGHT_EDGES = `
+    a: new RotaryEncoder(board.pins.D2, board.pins.D3),
+    b: new RotaryEncoder(board.pins.D4, board.pins.D5),
+    c: new RotaryEncoder(board.pins.D6, board.pins.D7),
+    d: new Ultrasonic(board.pins.D8, board.pins.D9),
+    e: new Ultrasonic(board.pins.D10, board.pins.D11)`.replaceAll("\n", "");
 
   const led = `led: { uuid: "ff01", type: "bool" }`;
   const seventeen = Array.from({ length: 17 }, (_, id) => `c${id}: { uuid: "ff01", type: "u32" }`);
@@ -1110,6 +1125,145 @@ describe("Static Panio TS", () => {
       } });`,
     },
     {
+      name: "two UARTs on one bus",
+      code: "PIN_CONFLICT",
+      source: `new Program(board, { devices: {
+        a: new Uart(board.uart0, { tx: board.pins.GP0, rx: board.pins.GP1 }),
+        b: new Uart(board.uart0, { tx: board.pins.GP12, rx: board.pins.GP13 }), //!
+      } });`,
+    },
+    {
+      name: "a servo on a pin whose PWM frequency is fixed",
+      code: "PWM_CONFLICT",
+      board: "arduino-nano",
+      source: `new Program(board, { devices: { servo: new Servo(board.pins.D3) } }); //!`,
+    },
+    {
+      name: "a buzzer on the pin of an RMT channel",
+      code: "PWM_CONFLICT",
+      board: "esp32-c3",
+      source: `new Program(board, { devices: { buzzer: new Buzzer(board.pins.GPIO8) } }); //!`,
+    },
+    {
+      name: "a dimmed LED on a pin without PWM",
+      code: "PWM_CONFLICT",
+      board: "arduino-nano",
+      source: `const p = new Program(board, { devices: { led: new Led(board.pins.LED) } }); //!
+      p.spawn(async () => p.devices.led.setBrightness(0.5));`,
+    },
+    {
+      name: "a servo and a motor of another frequency on one timer",
+      code: "PWM_CONFLICT",
+      board: "arduino-nano",
+      source: `new Program(board, { devices: {
+        servo: new Servo(board.pins.D9),
+        motor: new Motor(board.pins.D10, { in1: board.pins.D7, in2: board.pins.D8 }), //!
+      } });`,
+    },
+    {
+      name: "a motor too fast for the timer of a dimmed LED",
+      code: "PWM_CONFLICT",
+      board: "arduino-uno-v2",
+      source: `const p = new Program(board, { devices: {
+        led: new Led(board.pins.D6),
+        motor: new Motor(board.pins.D9, { in1: board.pins.D7, in2: board.pins.D8, pwmFrequency: hz(8000) }), //!
+      } });
+      p.spawn(async () => p.devices.led.setBrightness(0.5));`,
+    },
+    {
+      name: "a buzzer on the timer that drives the one of a dimmed LED",
+      code: "PWM_CONFLICT",
+      board: "arduino-uno-v2",
+      source: `const p = new Program(board, { devices: {
+        buzzer: new Buzzer(board.pins.D5), //!
+        led: new Led(board.pins.D3),
+      } });
+      p.spawn(async () => p.devices.led.setBrightness(0.5));`,
+    },
+    {
+      name: "two servos on one PWM channel",
+      code: "PWM_CONFLICT",
+      source: `new Program(board, { devices: {
+        a: new Servo(board.pins.GP0),
+        b: new Servo(board.pins.GP16), //!
+      } });`,
+    },
+    {
+      name: "a servo that shares a PWM slice with a buzzer",
+      code: "PWM_CONFLICT",
+      source: `new Program(board, { devices: {
+        buzzer: new Buzzer(board.pins.GP0),
+        servo: new Servo(board.pins.GP1), //!
+      } });`,
+    },
+    {
+      name: "more PWM frequencies than there are LEDC timers",
+      code: "PWM_CONFLICT",
+      board: "esp32-c3",
+      source: `const p = new Program(board, { devices: {
+        servo: new Servo(board.pins.GPIO0),
+        led: new Led(board.pins.GPIO1),
+        same: new Led(board.pins.GPIO2),
+        buzzer: new Buzzer(board.pins.GPIO3),
+        other: new Buzzer(board.pins.GPIO4),
+        motor: new Motor(board.pins.GPIO5, { in1: board.pins.GPIO6, in2: board.pins.GPIO7, pwmFrequency: hz(2000) }), //!
+      } });
+      p.spawn(async () => { p.devices.led.setBrightness(0.5); p.devices.same.setBrightness(1); });`,
+    },
+    {
+      name: "more PWM outputs than there are LEDC channels",
+      code: "PWM_CONFLICT",
+      board: "esp32-c3",
+      source: `new Program(board, { devices: {
+        ${servos(6)},
+        extra: new Servo(board.pins.GPIO6), //!
+      } });`,
+    },
+    ...[
+      "new Buzzer(board.pins.GP0, { volume: 1.5 })",
+      "new Servo(board.pins.GP0, { rangeDeg: 0 })",
+      "new AnalogInput(board.pins.GP26, { samples: 65 })",
+      "new RotaryEncoder(board.pins.GP0, board.pins.GP1, { stepsPerDetent: 256 })",
+      "new Ultrasonic(board.pins.GP0, board.pins.GP1, { maxDistanceCm: 1130 })",
+      `new INA219(board.i2c0, { ${i2c}, shuntOhms: 0 })`,
+    ].map((device) => ({
+      name: `an option out of range in ${device}`,
+      code: "DEVICE_OPTION",
+      source: `new Program(board, { devices: { device: ${device} } }); //!`,
+    })),
+    {
+      name: "more edges than the executor of an arduino-nano can listen to",
+      code: "LIMIT_EXCEEDED",
+      board: "arduino-nano",
+      source: `new Program(board, { devices: { ${EIGHT_EDGES}, btn: new Button(board.pins.D13) } }); //!`,
+    },
+    {
+      name: "more edges than the executor of core 1 can listen to",
+      code: "LIMIT_EXCEEDED",
+      source: `const p = new Program(board, { devices: { ${encoders(9)} } }); //!
+      p.spawn1(async () => {
+        const { ${Array.from({ length: 9 }, (_, id) => `knob${id}`).join(", ")} } = p.devices;
+        ${Array.from({ length: 9 }, (_, id) => `knob${id}.reset();`).join(" ")}
+      });`,
+    },
+    {
+      name: "a line of a UART kept on the heap by core 1",
+      code: "DYNAMIC_ALLOC",
+      heapBytes: 512,
+      source: `const p = new Program(board, { devices: {
+        port: new Uart(board.uart0, { tx: board.pins.GP0, rx: board.pins.GP1 }),
+      } });
+      p.spawn(async () => {
+        const text = [1, 2].join("-");
+        await sleep(ms(1));
+        log(text);
+      });
+      p.spawn1(async () => {
+        const line = await p.devices.port.readLine(); //!
+        if (line.ok) log(line.value);
+      });`,
+    },
+    {
       name: "pin of another I2C bus",
       code: "BUS_PIN",
       source: `new Program(board, { devices: {
@@ -1623,6 +1777,67 @@ describe("Static Panio TS", () => {
     expect((await compile("pico", { "main.ts": source })).diagnostics).toEqual([]);
   });
 
+  const outputs = (devices: string): string =>
+    `const p = new Program(board, { devices: { ${devices} } });`;
+
+  test.each<readonly [string, BoardId, string]>([
+    [
+      "LEDs that are only switched, on pins without PWM or of one channel",
+      "pico",
+      `${outputs(`
+        servo: new Servo(board.pins.GP0),
+        a: new Led(board.pins.GP16),
+        b: new Led(board.pins.GP1, { pwmFrequency: hz(700) }),
+      `)}
+      p.spawn(async () => { p.devices.a.on(); p.devices.b.toggle(); });`,
+    ],
+    [
+      "PWM outputs of equal frequency on one timer",
+      "pico",
+      outputs("a: new Servo(board.pins.GP0), b: new Servo(board.pins.GP1)"),
+    ],
+    [
+      "a motor at the fastest clock that a dimmed LED allows",
+      "arduino-uno-v2",
+      `${outputs(`
+        led: new Led(board.pins.D6),
+        motor: new Motor(board.pins.D9, { in1: board.pins.D7, in2: board.pins.D8, pwmFrequency: hz(7812) }),
+      `)}
+      p.spawn(async () => p.devices.led.setBrightness(0.5));`,
+    ],
+    ["as many PWM outputs as there are LEDC channels", "esp32-s3", outputs(servos(8))],
+    [
+      "PCA9685 outputs next to a servo",
+      "pico",
+      outputs(`
+        a: new PCA9685(board.i2c0, { ${i2c}, pwmFrequency: hz(1000) }), b: new Servo(board.pins.GP0),
+      `),
+    ],
+    ["as many edges as the executor can listen to", "arduino-nano", outputs(EIGHT_EDGES)],
+    [
+      "questions about a channel from either core",
+      "pico",
+      `const p = new Program(board);
+      const queue = new Channel<u8, 2>(2);
+      p.spawn1(async () => { while (true) if (!queue.isFull()) await queue.send(1); });
+      p.spawn(async () => { while (true) { log(\`\${queue.length}\`); await queue.recv(); } });
+      p.every(ms(5), () => log(queue.isEmpty() ? "empty" : "busy"));`,
+    ],
+  ])("accepts %s", async (_, board, source) => {
+    const { diagnostics } = await compile(board, { "main.ts": `${PRELUDE}${source}` });
+    expect(diagnostics).toEqual([]);
+  });
+
+  test("warns when `log` and a UART share the USART of an arduino-nano", async () => {
+    const source = `${PRELUDE}${outputs(
+      "port: new Uart(board.uart0, { tx: board.pins.D1, rx: board.pins.D0 })",
+    )}
+      p.spawn(async () => log("ready"));`;
+    const { diagnostics, output } = await compile("arduino-nano", { "main.ts": source });
+    expect(diagnostics).toMatchObject([{ code: "PIN_CONFLICT", severity: "warning" }]);
+    expect(output).toBeDefined();
+  });
+
   test("lets code use a state array before and after it is replaced", async () => {
     const source = `${REPLACED_STATE}
       p.watch("xs", async (xs) => { log(\`\${xs.length}\`); await sleep(ms(1)); log(\`\${p.state.xs.length}\`); });
@@ -1789,6 +2004,54 @@ const AVR_SIZING = [
   "-DPANIO_ISR_RING_CAP=16",
 ];
 
+test("reports the devices, channels and executor slots of a program", async () => {
+  const app = `${PRELUDE}
+    const program = new Program(board, {
+      state: { level: 0 as u16 },
+      devices: {
+        btn: new Button(board.pins.GP15),
+        knob: new RotaryEncoder(board.pins.GP12, board.pins.GP13),
+        port: new Uart(board.uart0, { tx: board.pins.GP0, rx: board.pins.GP1 }),
+      },
+    });
+    const { btn, knob, port } = program.devices;
+    const levels = new Channel<u16, 4>(4);
+    program.spawn(async () => { while (true) program.state.level = await levels.recv(); });
+    program.spawn1(async () => { await port.write("hi"); await levels.send(3); });
+    program.watch("level", (level) => log(\`\${level}\`));
+    program.on(btn.press, async () => { await sleep(ms(5)); log("pressed"); });
+    program.on(knob.turn, (delta) => log(\`\${delta}\`));
+    program.every(ms(10), () => log("tick"));`;
+  const options = { board: getBoard("pico"), entry: "main.ts", projectRoot: PROJECT };
+  const { diagnostics, memory, report } = await checkProject({
+    ...options,
+    virtualFiles: { "main.ts": app },
+  });
+  expect(diagnostics).toEqual([]);
+  expect(report).toEqual({
+    cores: 2,
+    tasks: 3,
+    watchers: 1,
+    events: 3,
+    timers: 1,
+    features: { wifi: false, ble: false },
+    devices: [
+      { name: "btn", kind: "Button", core: 0, pins: ["GP15"] },
+      { name: "knob", kind: "RotaryEncoder", core: 0, pins: ["GP12", "GP13"] },
+      { name: "port", kind: "Uart", core: 1, pins: ["GP0", "GP1"] },
+    ],
+    channels: [{ name: "levels", element: "u16", capacity: 4 }],
+    memory: {
+      totalSramBytes: memory?.totalSramBytes ?? 0,
+      sramLimitBytes: memory?.sramLimitBytes ?? 0,
+      sramPct: memory?.sramPct ?? 0,
+      fits: true,
+    },
+  });
+  const broken = await checkProject({ ...options, virtualFiles: { "main.ts": `${app}\nnope();` } });
+  expect(broken.report).toBeUndefined();
+});
+
 test("keeps tables in flash and reports where each array lives", async () => {
   const table = Array.from({ length: 256 }, (_, index) => index).join(", ");
   const app = (body: string) => `${PRELUDE}
@@ -1946,9 +2209,14 @@ describe("generated C11", () => {
     await rm(outDir, { recursive: true });
   });
 
-  function run(command: string[]) {
-    const { exitCode, stdout, stderr } = Bun.spawnSync(command, { cwd: ROOT, timeout: 20_000 });
-    return { exitCode, stdout: stdout.toString(), stderr: stderr.toString() };
+  async function run(command: string[]) {
+    const child = Bun.spawn(command, { cwd: ROOT, timeout: 20_000, stderr: "pipe" });
+    const [exitCode, stdout, stderr] = await Promise.all([
+      child.exited,
+      child.stdout.text(),
+      child.stderr.text(),
+    ]);
+    return { exitCode, stdout, stderr };
   }
 
   /** Compiles a project with the C harness of the same name, runs it and returns its output. */
@@ -1967,7 +2235,7 @@ describe("generated C11", () => {
     await Bun.write(join(dir, "app.c"), change(output?.source ?? ""));
     await Bun.write(join(dir, "panio_gen.h"), output?.header ?? "");
     const binary = join(dir, "app");
-    const compiled = run([
+    const compiled = await run([
       "cc",
       ...["-std=c11", "-Os", "-Wall", "-Wextra", "-Werror", "-DPANIO_HOST_TEST", ...defines],
       ...["runtime/include", "runtime/rt", "test/runtime", dir].map((path) => `-I${path}`),
@@ -1976,7 +2244,7 @@ describe("generated C11", () => {
       ...[join(dir, "app.c"), "-o", binary, "-lm"],
     ]);
     expect(compiled).toEqual({ exitCode: 0, stdout: "", stderr: "" });
-    const { exitCode, stdout, stderr } = run([binary]);
+    const { exitCode, stdout, stderr } = await run([binary]);
     expect({ exitCode, stdout }, stderr).toEqual({
       exitCode: 0,
       stdout: expect.not.stringContaining("FAIL"),
@@ -2178,7 +2446,7 @@ describe("generated C11", () => {
     const files = { "main.ts": app.replace("type f32", "type bool, type f32") };
     const { dir, header } = await execute("wifi", "picow", files, RADIOS);
     expect(header).toContain("panio_WifiConnection_t");
-    const unflagged = run([
+    const unflagged = await run([
       "cc",
       ...["-std=c11", "-fsyntax-only", "-Iruntime/include", "-Iruntime/rt"],
       join(dir, "app.c"),
@@ -2450,7 +2718,9 @@ describe("generated C11", () => {
     expect(stdout.split("\n")).toEqual((await runInBun(path)).split("\n"));
   });
 
-  test.each(["arrays", "array-results"])("runs %s.ts in C as in JavaScript", async (name) => {
+  const SCRIPTS = ["arrays", "array-results", "numbers"];
+
+  test.each(SCRIPTS)("runs %s.ts in C as in JavaScript", async (name) => {
     const path = join(ROOT, `test/compiler/${name}.ts`);
     const main = await Bun.file(path).text();
     const files = { "main.ts": main.slice(main.indexOf("\n")) };
@@ -3311,6 +3581,209 @@ describe("generated C11", () => {
     const { diagnostics, memory } = await compile("pico", { "main.ts": app });
     expect(diagnostics).toEqual([]);
     expect(memory?.arraysBytes).toBe(2 * 2 * 4);
+  });
+
+  test("drives analog, serial and PWM devices, an encoder and a distance sensor", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board, {
+        devices: {
+          light: new AnalogInput(board.pins.GP26, { samples: 4 }),
+          small: new Uart(board.uart0, {
+            tx: board.pins.GP0, rx: board.pins.GP1, rxBufferSize: 8, txBufferSize: 4,
+          }),
+          large: new Uart(board.uart1, {
+            tx: board.pins.GP8, rx: board.pins.GP9, rxBufferSize: 16, txBufferSize: 12,
+          }),
+          servo: new Servo(board.pins.GP2),
+          motor: new Motor(board.pins.GP6, { in1: board.pins.GP7, in2: board.pins.GP10 }),
+          buzzer: new Buzzer(board.pins.GP12, { volume: 0.5 }),
+          knob: new RotaryEncoder(board.pins.GP14, board.pins.GP15),
+          sonar: new Ultrasonic(board.pins.GP16, board.pins.GP17),
+        },
+      });
+      const { light, small, large, servo, motor, buzzer, knob, sonar } = program.devices;
+      program.spawn(async () => {
+        const raw = await light.read();
+        const ratio = await light.readRatio();
+        log(\`\${raw} \${ratio.toFixed(1)};\`);
+      });
+      async function readSmall(): Promise<void> {
+        const line = await small.readLine();
+        if (line.ok) log(\`small [\${line.value}];\`);
+        else log(\`small \${line.error};\`);
+      }
+      program.spawn(async () => {
+        await sleep(ms(12));
+        await readSmall();
+        const line = await large.readLine();
+        if (line.ok) log(\`large \${line.value} \${line.value.length};\`);
+        await small.writeByte(7);
+        const cut = await small.write("too long");
+        if (!cut.ok) log(\`cut \${cut.error};\`);
+        await small.write(\`hi\${answer()}\`);
+        if (line.ok) await large.write(\`>\${line.value}\`);
+        await sleep(ms(20));
+        await readSmall();
+      });
+      function answer(): u8 { return 42; }
+      program.spawn(async () => {
+        await sleep(ms(100));
+        servo.write(90);
+        motor.drive(-0.5);
+        await buzzer.beep(440, ms(20));
+        log("beeped;");
+        servo.writeUs(1000);
+        motor.brake();
+        await sleep(ms(20));
+        servo.detach();
+        motor.coast();
+      });
+      program.on(knob.turn, (delta) => log(\`turn \${delta} at \${knob.position()};\`));
+      program.on(knob.turn, async (delta) => {
+        await sleep(ms(4));
+        log(\`later \${delta};\`);
+      });
+      program.spawn(async () => {
+        await sleep(ms(200));
+        for (let i = 0; i < 2; i++) {
+          const distance = await sonar.read();
+          if (distance.ok) log(\`sonar \${distance.value.toFixed(1)};\`);
+          else log(\`sonar \${distance.error};\`);
+          await sleep(ms(20));
+        }
+      });`;
+    await execute("devices", "pico", { "main.ts": app }, SANITIZERS);
+  });
+
+  test("reads lines of a UART from RAM on AVR, with and without a heap", async () => {
+    const app = (afterNext: string) => `import type { Ok } from "@0xp/panio/hal";
+      ${PRELUDE}
+      const program = new Program(board, {
+        state: { last: "none" as string },
+        devices: { port: new Uart(board.uart0, { tx: board.pins.D1, rx: board.pins.D0 }) },
+      });
+      const { port } = program.devices;
+      function same(text: string): string { return text; }
+      program.watch("last", (last, prev) => log(\` \${prev}->\${last}\`));
+      program.spawn(async () => {
+        const line = await port.readLine();
+        if (!line.ok) return;
+        log(line.value);
+        log(\` <\${line.value}>\`);
+        log(line.value === "ok" ? " same" : " other");
+        log(\` \${line.value.length} \`);
+        log(same(line.value));
+        switch (line.value) {
+          case "no": log(" no"); break;
+          case "ok": log(" yes"); break;
+        }
+        const words = ["no", "ok"];
+        log(words.includes(line.value) ? " known" : " unknown");
+        const longer = line.value.length > 2 ? line.value : " short";
+        log(longer);
+        program.state.last = line.value;
+        await port.write(line.value);
+        await port.write(\`<\${line.value}>\`);
+        log(\` \${((await port.readLine()) as Ok<string>).value} \`);
+        ${afterNext}
+        log(((await port.readLine()) as Ok<string>).value);
+        program.state.last = "";
+      });`;
+    const serve = async (afterNext: string, heapBytes?: number) => {
+      const files = { "main.ts": app(afterNext) };
+      const flags = [...SANITIZERS, ...AVR_SIZING];
+      return execute("serial", "arduino-uno-v2", files, flags, separateFlash, heapBytes);
+    };
+    const keep = `const kept = line.value + "! "; await sleep(ms(1)); log(kept);`;
+    const [borrowed, managed] = await Promise.all([serve(""), serve(keep, 512)]);
+    const expected = "ok <ok> same 2 ok yes known short none->ok no ";
+    expect(borrowed.stdout).toBe(`${expected}ok ok->|ok<ok>`);
+    expect(managed.stdout).toBe(`${expected}ok! ok ok->|ok<ok>`);
+    expect(borrowed.header).not.toContain("panio_heap.h");
+    expect(managed.header).toContain("panio_heap.h");
+  });
+
+  test("draws random numbers on both cores", async () => {
+    await checkHeapApp(
+      `const program = new Program(board, { state: { peer: -1 as f32 } });
+      program.spawn1(async () => { program.state.peer = Math.random(); });
+      program.spawn(async () => {
+        const text = [1, 2].join("-");
+        await sleep(ms(1));
+        const own = Math.random();
+        const { peer } = program.state;
+        log(\`\${text} \${own >= 0 && own < 1} \${peer >= 0 && peer < 1} \${own !== peer}\`);
+      });`,
+      "1-2 true true true",
+      ["-DPANIO_CORES=2"],
+    );
+  });
+
+  test("talks to the I2C chips", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board, {
+        devices: {
+          imu: new MPU6050(board.i2c0, {
+            sda: board.pins.GP4, scl: board.pins.GP5, accelRangeG: 8, gyroRangeDps: 500,
+          }),
+          meter: new INA219(board.i2c0, {
+            sda: board.pins.GP4, scl: board.pins.GP5, shuntOhms: 0.02,
+          }),
+          converter: new ADS1115(board.i2c0, {
+            sda: board.pins.GP4, scl: board.pins.GP5, rangeMv: 2048,
+          }),
+          clock: new DS3231(board.i2c1, { sda: board.pins.GP6, scl: board.pins.GP7 }),
+          outputs: new PCA9685(board.i2c1, { sda: board.pins.GP6, scl: board.pins.GP7 }),
+        },
+      });
+      const { imu, clock, meter, converter, outputs } = program.devices;
+      program.spawn(async () => {
+        const early = await imu.read();
+        if (!early.ok) log(\`\${early.error};\`);
+        if (!(await imu.init()).ok) return;
+        const motion = await imu.read();
+        if (!motion.ok) return;
+        const { accelX, accelY, accelZ, temperatureC, gyroX, gyroY, gyroZ } = motion.value;
+        log(\`\${accelX.toFixed(1)} \${accelY.toFixed(1)} \${accelZ.toFixed(1)} \${temperatureC.toFixed(2)} \`);
+        log(\`\${gyroX.toFixed(1)} \${gyroY.toFixed(1)} \${gyroZ.toFixed(1)};\`);
+      });
+      program.spawn(async () => {
+        await sleep(ms(100));
+        const invalid = await clock.set(2023, 2, 29, 0, 0, 0);
+        if (!invalid.ok) log(\`\${invalid.error};\`);
+        await clock.set(2100, 1, 1, 23, 45, 56);
+        const time = await clock.read();
+        if (!time.ok) return;
+        const { year, month, day, hours, minutes, seconds } = time.value;
+        log(\`\${year}-\${month}-\${day} \${hours}:\${minutes}:\${seconds};\`);
+      });
+      program.spawn(async () => {
+        await sleep(ms(200));
+        const power = await meter.read();
+        if (!power.ok) return;
+        const { busVolts, shuntVolts, currentAmps, powerWatts } = power.value;
+        log(\`\${busVolts.toFixed(1)} V \${shuntVolts.toFixed(2)} V \`);
+        log(\`\${currentAmps.toFixed(1)} A \${powerWatts.toFixed(1)} W;\`);
+      });
+      program.spawn(async () => {
+        await sleep(ms(300));
+        for (const channel of [2, 4] as u8[]) {
+          const volts = await converter.read(channel);
+          if (volts.ok) log(\`\${volts.value.toFixed(3)} V;\`);
+          else log(\`\${volts.error};\`);
+        }
+      });
+      program.spawn(async () => {
+        await sleep(ms(400));
+        const started = await outputs.init();
+        const dimmed = await outputs.setDuty(0, 0.75);
+        const pulsed = await outputs.setPulseUs(3, 2400);
+        if (started.ok && dimmed.ok && pulsed.ok) log("ready;");
+        await sleep(ms(60));
+        const failed = await outputs.setDuty(1, 1);
+        if (!failed.ok) log(\`\${failed.error};\`);
+      });`;
+    await execute("chips", "pico", { "main.ts": app }, SANITIZERS);
   });
 
   test("keeps a helper called at boot and on core 1 out of shared pools", async () => {

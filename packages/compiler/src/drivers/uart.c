@@ -62,7 +62,7 @@ static panio_poll_t panio_uart_next(panio_uart_t *dev, panio_uart_read_op_t *op,
   }
   while (op->err == PANIO_OK && dev->count != 0) {
     uint8_t byte = dev->rx_buf[dev->head++];
-    if (dev->head == sizeof dev->rx_buf) dev->head = 0;
+    if (dev->head == dev->rx_cap) dev->head = 0;
     dev->count--;
     if (!dev->discard_line) {
       op->byte.value = byte;
@@ -71,8 +71,8 @@ static panio_poll_t panio_uart_next(panio_uart_t *dev, panio_uart_read_op_t *op,
     dev->discard_line = byte != '\n';
   }
   if (op->err == PANIO_OK) {
-    uint16_t cap = (uint16_t)(sizeof dev->rx_buf - dev->head);
-    panio_err_t status = panio_hal_uart_read_async(dev->bus, dev->rx_buf + dev->head, cap,
+    panio_err_t status = panio_hal_uart_read_async(dev->bus, dev->rx_buf + dev->head,
+                                                   (uint16_t)(dev->rx_cap - dev->head),
                                                    &dev->count, ctx->task_id, &op->err);
     if (status == PANIO_OK) {
       op->started = true;
@@ -111,7 +111,8 @@ static uint8_t panio_uart_width(const uint8_t *bytes, uint16_t left) {
   return width;
 }
 
-/* Preserve valid UTF-8 and replace each malformed byte with U+FFFD. */
+/* Preserve valid UTF-8 and replace each malformed byte with U+FFFD. line_buf has room for a NUL
+ * after rx_cap bytes. */
 static bool panio_uart_decode(panio_uart_t *dev, uint16_t length) {
   uint8_t *line = (uint8_t *)dev->line_buf;
   if (length && line[length - 1] == '\r') length--;
@@ -121,7 +122,7 @@ static bool panio_uart_decode(panio_uart_t *dev, uint16_t length) {
       pos += width;
       continue;
     }
-    if (sizeof dev->line_buf - length < 3) return false;
+    if (length + 2u > dev->rx_cap) return false;
     memmove(line + pos + 3, line + pos + 1, length - pos - 1);
     line[pos++] = 0xEF;
     line[pos++] = 0xBF;
@@ -148,8 +149,7 @@ static panio_poll_t panio_uart_read_line(panio_uart_t *dev, panio_uart_read_op_t
       }
       return PANIO_POLL_READY;
     }
-    size_t limit = sizeof dev->line_buf - (byte != '\r');
-    if (op->length >= limit) {
+    if (op->length >= dev->rx_cap + (byte == '\r')) {
       dev->rx_busy = false;
       dev->discard_line = true;
       op->line.error = PANIO_SYM_buffer_overflow;

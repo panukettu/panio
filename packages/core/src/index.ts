@@ -68,6 +68,8 @@ export type {
 } from "#boards";
 export type { BusKind, BusPinMapping, PinCapability, PinDefinition } from "@0xp/panio/hal";
 export type {
+  ChannelReport,
+  DeviceReport,
   Diagnostic,
   DiagnosticCode,
   MemoryBreakdownItem,
@@ -75,6 +77,7 @@ export type {
   ArrayStorage,
   MemoryCategory,
   MemoryReport,
+  ProgramReport,
   Severity,
 } from "#compiler";
 export type {

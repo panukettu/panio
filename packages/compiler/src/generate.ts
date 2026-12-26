@@ -149,10 +149,10 @@ function shareRooms(input: Input): Pass {
 
 /** Turns an analyzed program into C. The result is only valid when nothing was reported. */
 export function generate(analyzed: Omit<Input, "inferences" | "pools">): GeneratedProgram {
-  const { analysis, model } = analyzed;
+  const { analysis } = analyzed;
   const pass = shareRooms({ ...analyzed, inferences: new Map(), pools: new Map() });
   const { codegen, handlers, boot, problems } = pass;
-  const usage = checkLimits(codegen.analysis, model, handlers, codegen.symbols.size);
+  const usage = checkLimits(codegen, handlers);
   const program = emitProgram(codegen, { handlers, boot, usage });
   for (const { node, code, message, severity } of problems) {
     analysis.reporter[severity](node, code, message);

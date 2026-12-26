@@ -39,6 +39,7 @@ export const DURATION = scalar("duration");
 export const SYMBOL = scalar("symbol");
 export const STRING = scalar("string");
 export const TEXT = scalar("text");
+export const VIEW = scalar("view");
 export const SIZE = scalar("size");
 export const CHAR = scalar("char");
 export const ERROR = scalar("error");
@@ -60,6 +61,7 @@ const SCALAR_NAMES: Readonly<Record<ScalarName, string>> = {
   symbol: "uint8_t",
   string: "const char *",
   text: "panio_string_t",
+  view: "panio_string_t",
   size: "size_t",
   char: "char",
   error: "panio_err_t",
@@ -133,9 +135,14 @@ export function isScalar(type: TypeFact, name: ScalarName): boolean {
   return type.kind === "scalar" && type.name === name;
 }
 
+/** Whether a string is a `panio_string_t`, which knows where its characters are. */
+export function isFlagged(type: TypeFact): boolean {
+  return isScalar(type, "text") || isScalar(type, "view");
+}
+
 /** Whether a value is any string, and not one of a few that the program knows. */
 export function isString(type: TypeFact): boolean {
-  return isScalar(type, "string") || isScalar(type, "text");
+  return isScalar(type, "string") || isFlagged(type);
 }
 
 export function isOptional(type: TypeFact | undefined): type is StructType {
@@ -222,7 +229,7 @@ function alignUp(offset: number, align: number): number {
   return Math.ceil(offset / align) * align;
 }
 
-function scalarBytes(name: Exclude<ScalarName, "text">, abi: Abi): number {
+function scalarBytes(name: Exclude<ScalarName, "text" | "view">, abi: Abi): number {
   const sizes: Readonly<Record<typeof name, number>> = {
     bool: 1,
     char: 1,
@@ -277,7 +284,7 @@ export const TEXT_FIELDS: readonly Field[] = [
 export function layoutOf(type: CType, abi: Abi): Layout {
   switch (type.kind) {
     case "scalar": {
-      return type.name === "text"
+      return type.name === "text" || type.name === "view"
         ? structLayout(TEXT_FIELDS, abi)
         : plainLayout(scalarBytes(type.name, abi), abi);
     }

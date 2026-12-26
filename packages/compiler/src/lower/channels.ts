@@ -1,8 +1,8 @@
 import { type NewExpression, isIdentifier, isVariableDeclaration } from "typescript/ast";
 
 import { MAX_ELEMENTS, evaluate } from "../analysis/constants.ts";
-import { optionalOf, isManaged } from "../ctypes.ts";
-import type { CType, ChannelInstance, Codegen, StructType } from "../types.ts";
+import { U16, optionalOf, isManaged } from "../ctypes.ts";
+import type { CType, ChannelInstance, Codegen, Expr, StructType } from "../types.ts";
 import { uniqueName } from "./values.ts";
 
 function channelName(node: NewExpression): string {
@@ -49,13 +49,19 @@ export function channelOf(codegen: Codegen, node: NewExpression): ChannelInstanc
   if (element === undefined) {
     return undefined;
   }
+  const name = channelName(node);
   const channel = {
-    cName: uniqueName(codegen, "ch", channelName(node)),
+    name,
+    cName: uniqueName(codegen, "ch", name),
     element,
     capacity: channelCapacity(codegen, node),
   };
   codegen.channels.set(node, channel);
   return channel;
+}
+
+export function channelLength({ cName }: ChannelInstance): Expr {
+  return { code: `${cName}_len(&${cName})`, type: U16 };
 }
 
 /** What `tryRecv` returns: the element, or nothing when the channel is empty. */

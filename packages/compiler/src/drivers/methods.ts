@@ -1,4 +1,4 @@
-import { BOOL, F32, I32, STRING, U16, U8, VOID, resultOf } from "../ctypes.ts";
+import { BOOL, DURATION, F32, I32, STRING, U16, U8, VOID, resultOf } from "../ctypes.ts";
 import type {
   CanvasInfo,
   Device,
@@ -10,13 +10,27 @@ import type {
   StructType,
 } from "../types.ts";
 import {
+  ANALOG_OP,
+  BUZZER_OP,
   NEOPIXEL_OP,
+  TIME_FIELDS,
+  ads1115Op,
   bleStartOp,
   bme280Op,
   bme280Reading,
+  ds3231Op,
+  ds3231Time,
   httpResponse,
+  ina219Op,
+  ina219Reading,
+  mpu6050Op,
+  mpu6050Reading,
+  pca9685Op,
   ssd1306Op,
   st7789Op,
+  uartReadOp,
+  uartWriteOp,
+  ultrasonicOp,
   wifiConnectOp,
   wifiConnection,
   wifiHttpOp,
@@ -107,6 +121,103 @@ function bme280Methods(structs: StructRegistry): Methods {
   };
 }
 
+const ANALOG_METHODS: Methods = {
+  read: { ...method("panio_analog_read", {}, U16), op: ANALOG_OP },
+  readRatio: {
+    ...method("panio_analog_read_ratio", {}, F32),
+    op: ANALOG_OP,
+    resultField: "ratio",
+  },
+};
+
+/** `write` formats its text into the device first and is lowered separately. */
+function uartMethods(structs: StructRegistry): Methods {
+  const op = uartReadOp(structs);
+  return {
+    writeByte: operation(structs, uartWriteOp(structs), "panio_uart_write_byte", { value: U8 }),
+    readByte: {
+      ...method("panio_uart_read_byte", {}, resultOf(structs, U8)),
+      op,
+      resultField: "byte",
+    },
+    readLine: {
+      ...method("panio_uart_read_line", {}, resultOf(structs, STRING)),
+      op,
+      resultField: "line",
+    },
+  };
+}
+
+const SERVO_METHODS: Methods = {
+  write: method("panio_servo_write", { degrees: F32 }),
+  writeUs: method("panio_servo_write_us", { us: U16 }),
+  detach: method("panio_servo_detach"),
+};
+
+const MOTOR_METHODS: Methods = {
+  drive: method("panio_motor_drive", { speed: F32 }),
+  brake: method("panio_motor_brake"),
+  coast: method("panio_motor_coast"),
+};
+
+const BUZZER_METHODS: Methods = {
+  tone: method("panio_buzzer_tone", { freq_hz: U16 }),
+  off: method("panio_buzzer_off"),
+  beep: { ...method("panio_buzzer_beep", { freq_hz: U16, duration_ms: DURATION }), op: BUZZER_OP },
+};
+
+const ENCODER_METHODS: Methods = {
+  position: method("panio_encoder_position", {}, I32),
+  reset: method("panio_encoder_reset"),
+};
+
+function ultrasonicMethods(structs: StructRegistry): Methods {
+  const returns = resultOf(structs, F32);
+  return {
+    read: { ...method("panio_ultrasonic_read", {}, returns), op: ultrasonicOp(structs) },
+  };
+}
+
+function mpu6050Methods(structs: StructRegistry): Methods {
+  const op = mpu6050Op(structs);
+  const reading = resultOf(structs, mpu6050Reading(structs));
+  return {
+    init: operation(structs, op, "panio_mpu6050_init"),
+    read: { ...method("panio_mpu6050_read", {}, reading), op, resultField: "reading" },
+  };
+}
+
+function ds3231Methods(structs: StructRegistry): Methods {
+  const op = ds3231Op(structs);
+  const reading = resultOf(structs, ds3231Time(structs));
+  return {
+    read: { ...method("panio_ds3231_read", {}, reading), op, resultField: "reading" },
+    set: operation(structs, op, "panio_ds3231_set", TIME_FIELDS),
+  };
+}
+
+function ina219Methods(structs: StructRegistry): Methods {
+  const reading = resultOf(structs, ina219Reading(structs));
+  return { read: { ...method("panio_ina219_read", {}, reading), op: ina219Op(structs) } };
+}
+
+function ads1115Methods(structs: StructRegistry): Methods {
+  const volts = resultOf(structs, F32);
+  return {
+    read: { ...method("panio_ads1115_read", { channel: U8 }, volts), op: ads1115Op(structs) },
+  };
+}
+
+function pca9685Methods(structs: StructRegistry): Methods {
+  const op = pca9685Op(structs);
+  const channel = { channel: U8 };
+  return {
+    init: operation(structs, op, "panio_pca9685_init"),
+    setDuty: operation(structs, op, "panio_pca9685_set_duty", { ...channel, duty: F32 }),
+    setPulseUs: operation(structs, op, "panio_pca9685_set_pulse_us", { ...channel, us: U16 }),
+  };
+}
+
 function radioCall(fn: string, returns: MethodSpec["returns"] = VOID): MethodSpec {
   return { ...method(fn, {}, returns), takesDevice: false };
 }
@@ -164,6 +275,18 @@ const DEVICE_METHODS: Readonly<Record<DeviceKind, (structs: StructRegistry) => M
   SSD1306: ssd1306Methods,
   ST7789: st7789Methods,
   BME280: bme280Methods,
+  AnalogInput: () => ANALOG_METHODS,
+  Uart: uartMethods,
+  Servo: () => SERVO_METHODS,
+  Motor: () => MOTOR_METHODS,
+  Buzzer: () => BUZZER_METHODS,
+  RotaryEncoder: () => ENCODER_METHODS,
+  Ultrasonic: ultrasonicMethods,
+  MPU6050: mpu6050Methods,
+  DS3231: ds3231Methods,
+  INA219: ina219Methods,
+  ADS1115: ads1115Methods,
+  PCA9685: pca9685Methods,
   Wifi: wifiMethods,
   Ble: bleMethods,
 };

@@ -16,16 +16,19 @@ import {
   pointerFlows,
 } from "./analysis/pointers.ts";
 import { buildModel } from "./analysis/program.ts";
+import { checkPwm } from "./analysis/pwm.ts";
 import { checkReplacements } from "./analysis/replacements.ts";
 import { passedArrays, projectNodes, resizedArrays } from "./analysis/resizes.ts";
 import { checkReturns } from "./analysis/results.ts";
 import { ringArrays } from "./analysis/rings.ts";
 import { checkSubset } from "./analysis/subset.ts";
-import { buildsText, checkTexts } from "./analysis/texts.ts";
+import { buildsText, checkTexts, isReadLine } from "./analysis/texts.ts";
 import { analyzeUsage, bindArrays } from "./analysis/usage.ts";
+import { TEXT, VIEW } from "./ctypes.ts";
 import { generate } from "./generate.ts";
 import { reportMemory } from "./memory.ts";
 import { loadProject, withTexts } from "./project.ts";
+import { reportProgram } from "./report.ts";
 import { type DiagnosticLog, createLog, fromTypeScript, hasErrors } from "./reporter.ts";
 import { withSession } from "./session.ts";
 import type {
@@ -38,7 +41,6 @@ import type {
   FunctionNode,
   GeneratedProgram,
   HeapPlan,
-  MemoryReport,
   ProgramModel,
   Project,
   ProjectOptions,
@@ -47,7 +49,7 @@ import type {
 } from "./types.ts";
 
 interface Build {
-  readonly memory: MemoryReport;
+  readonly reports: Pick<CheckResult, "memory" | "report">;
   readonly output: CompileOutput;
 }
 
@@ -81,14 +83,17 @@ function measure(
   model: ProgramModel,
   generated: GeneratedProgram,
 ): Build {
-  const { source, header, features } = generated;
+  const { source, header, features, outline } = generated;
   const memory = reportMemory(project.board, generated);
   if (!memory.fits) {
     const used = kilobytes(memory.totalSramBytes);
     const message = `needs ${used} of SRAM, but ${project.board.name} has ${kilobytes(memory.sramLimitBytes)}`;
     reporter.error(model.node, "SRAM_OVERFLOW", message);
   }
-  return { memory, output: { source, header, features } };
+  return {
+    reports: { memory, report: reportProgram(outline, memory) },
+    output: { source, header, features },
+  };
 }
 
 function createAnalysis(project: Project, reporter: DiagnosticLog, heap?: HeapPlan): Analysis {
@@ -155,7 +160,9 @@ function analyze(
   if (model === undefined) {
     return undefined;
   }
-  checkPins(analysis, [...model.devices.values()]);
+  const devices = [...model.devices.values()];
+  checkPins(analysis, devices);
+  checkPwm(analysis, devices);
   const ownership = analyzeUsage(analysis, model);
   checkReplacements(analysis, model);
   const sizes = isSettled() ? measureArrays(analysis, log, model) : undefined;
@@ -191,16 +198,22 @@ function settle(
   }
 }
 
-/** Programs that never build and keep a string do not pay for its length and its owner. */
+/**
+ * Programs that never build and keep a string do not pay for its length and its owner. On an AVR,
+ * literals are in flash, so strings must tell where they are once one arrives in RAM.
+ */
 async function loadTexts(
   session: Session,
   project: Project,
-  { projectRoot, heapBytes }: ProjectOptions,
+  { board, projectRoot, heapBytes }: ProjectOptions,
 ): Promise<Project> {
   const analysis = createAnalysis(project, createLog(projectRoot));
-  const isKept =
-    heapBytes !== undefined && projectNodes(analysis).some((node) => buildsText(analysis, node));
-  return isKept ? withTexts(session, project) : project;
+  const nodes = projectNodes(analysis);
+  if (heapBytes !== undefined && nodes.some((node) => buildsText(analysis, node))) {
+    return withTexts(session, project, TEXT);
+  }
+  const isReceived = board.hal === "avr" && nodes.some((node) => isReadLine(analysis, node));
+  return isReceived ? withTexts(session, project, VIEW) : project;
 }
 
 /** Everything after loading is synchronous: the type facts are already collected. */
@@ -224,7 +237,7 @@ export async function compileProject(options: ProjectOptions): Promise<CompileRe
       !hasErrors(diagnostics) || diagnostics.some(({ code }) => code === "SRAM_OVERFLOW");
     return {
       diagnostics,
-      ...(result && isComplete && { memory: result.memory }),
+      ...(result && isComplete && result.reports),
       ...(result && !hasErrors(diagnostics) && { output: result.output }),
     };
   });

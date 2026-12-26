@@ -169,6 +169,61 @@ static int64_t panio_clamp_i64(int64_t value, int64_t min, int64_t max) {
   return value < min ? min : value > max ? max : value;
 }
 
+/* @snippet panio_clamp_u32 */
+static uint32_t panio_clamp_u32(uint32_t value, uint32_t min, uint32_t max) {
+  return value < min ? min : value > max ? max : value;
+}
+
+/* @snippet panio_clamp_f32 */
+/* The result is NaN if any argument is. */
+static float panio_clamp_f32(float value, float min, float max) {
+  if (min != min) return min;
+  if (max != max) return max;
+  if (value < min) return min;
+  return value > max ? max : value;
+}
+
+/* @snippet panio_map_range */
+static float panio_map_range(float value, float in_min, float in_max, float out_min,
+                             float out_max) {
+  if (in_max == in_min) return out_min;
+  return out_min + (value - in_min) * (out_max - out_min) / (in_max - in_min);
+}
+
+/* @snippet panio_sign_i32 */
+static int32_t panio_sign_i32(int32_t value) { return (value > 0) - (value < 0); }
+
+/* @snippet panio_sign_u32 */
+static int32_t panio_sign_u32(uint32_t value) { return value != 0; }
+
+/* @snippet panio_sign_i64 */
+static int32_t panio_sign_i64(int64_t value) { return (value > 0) - (value < 0); }
+
+/* @snippet panio_sign_f32 */
+/* Keeps NaN and both zeros. */
+static float panio_sign_f32(float value) {
+  if (value > 0.0f) return 1.0f;
+  return value < 0.0f ? -1.0f : value;
+}
+
+/* @snippet panio_random */
+/* A xorshift generator for each core, seeded when it is first used. */
+static float panio_random(void) {
+  static uint32_t states[PANIO_CORES];
+#if PANIO_CORES > 1
+  uint8_t core = panio_hal_core_id();
+#else
+  uint8_t core = 0;
+#endif
+  uint32_t next = states[core];
+  if (next == 0) next = (panio_hal_now_us() + core) * 2654435769u | 1u;
+  next ^= next << 13;
+  next ^= next >> 17;
+  next ^= next << 5;
+  states[core] = next;
+  return (float)(next >> 8) * (1.0f / 16777216.0f);
+}
+
 /* @snippet panio_index_i64 */
 /* No array has UINT16_MAX elements. */
 static uint16_t panio_index_i64(int64_t index) {

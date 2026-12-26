@@ -1,16 +1,17 @@
 import type { HalFamily } from "@0xp/panio/hal";
 
 import type {
-  Analysis,
   BleChar,
+  Codegen,
   CoreId,
+  DeviceKind,
   DiagnosticCode,
   ExecutorSizing,
   Handler,
-  ProgramModel,
   RadioDevice,
   Registration,
 } from "../types.ts";
+import { coreOf } from "./devices.ts";
 
 const SMALL: ExecutorSizing = { tasks: 8, watchers: 8, events: 8, timers: 4 };
 const LARGE: ExecutorSizing = { tasks: 16, watchers: 16, events: 16, timers: 8 };
@@ -25,8 +26,16 @@ const SIZING: Readonly<Record<HalFamily, ExecutorSizing>> = {
 const TABLES = {
   tasks: "tasks (including async handlers and buttons)",
   watchers: "watched state fields",
-  events: "event sources (buttons, radio links and written characteristics)",
+  events:
+    "event sources (buttons, encoders, distance sensors, radio links and written characteristics)",
   timers: "`every` timers",
+};
+
+/** Pins that a device listens to, each of which takes a slot on the core of the device. */
+const LISTENED_PINS: Readonly<Partial<Record<DeviceKind, number>>> = {
+  Button: 1,
+  RotaryEncoder: 2,
+  Ultrasonic: 1,
 };
 
 const MAX_SYMBOLS = 256;
@@ -53,42 +62,49 @@ function isCore0Task({ registration, unit }: Handler): boolean {
   return registration.kind === "spawn" || (registration.kind !== "spawn1" && unit.suspends);
 }
 
-/** What one core needs at most; each button runs one task while it settles. */
-function usageOn(core: CoreId, model: ProgramModel, handlers: readonly Handler[]): ExecutorSizing {
-  if (core === 1) {
-    return { tasks: countOf(model.registrations, "spawn1"), watchers: 0, events: 0, timers: 0 };
+/** What the devices of one core need at most; each button runs one task while it settles. */
+function deviceUsage(codegen: Codegen, core: CoreId): Pick<ExecutorSizing, "tasks" | "events"> {
+  const kinds = [...codegen.model.devices.values()]
+    .filter((device) => coreOf(codegen, device) === core)
+    .map(({ kind }) => kind);
+  let events = 0;
+  for (const kind of kinds) {
+    events += LISTENED_PINS[kind] ?? 0;
   }
-  const buttons = [...model.devices.values()].filter(({ kind }) => kind === "Button").length;
-  const watched = model.registrations.flatMap((entry) =>
-    entry.kind === "watch" ? [entry.field] : [],
-  );
+  return { tasks: kinds.filter((kind) => kind === "Button").length, events };
+}
+
+/** Timers, watchers and handlers run on core 0. */
+function usageOf(codegen: Codegen, handlers: readonly Handler[]): ExecutorSizing {
+  const { registrations } = codegen.model;
+  const [core0, core1] = [deviceUsage(codegen, 0), deviceUsage(codegen, 1)];
+  const watched = registrations.flatMap((entry) => (entry.kind === "watch" ? [entry.field] : []));
   return {
-    tasks: handlers.filter(isCore0Task).length + buttons,
+    tasks: Math.max(
+      core0.tasks + handlers.filter(isCore0Task).length,
+      core1.tasks + countOf(registrations, "spawn1"),
+    ),
     watchers: new Set(watched).size,
-    events: buttons + radioListeners(model.registrations),
-    timers: countOf(model.registrations, "every"),
+    events: Math.max(core0.events + radioListeners(registrations), core1.events),
+    timers: countOf(registrations, "every"),
   };
 }
 
 const CODE: DiagnosticCode = "LIMIT_EXCEEDED";
 
 /** Checks every fixed-size table and returns the capacity the program needs. */
-export function checkLimits(
-  { project, reporter }: Analysis,
-  model: ProgramModel,
-  handlers: readonly Handler[],
-  symbolCount: number,
-): ExecutorSizing {
+export function checkLimits(codegen: Codegen, handlers: readonly Handler[]): ExecutorSizing {
+  const { analysis, model, symbols } = codegen;
+  const { project, reporter } = analysis;
   const limits = SIZING[project.board.hal];
-  const core0 = usageOn(0, model, handlers);
-  const usage = { ...core0, tasks: Math.max(core0.tasks, usageOn(1, model, handlers).tasks) };
+  const usage = usageOf(codegen, handlers);
   for (const table of ["tasks", "watchers", "events", "timers"] as const) {
     if (usage[table] > limits[table]) {
       const message = `${usage[table]} ${TABLES[table]} exceed the ${limits[table]} that ${project.board.name} supports`;
       reporter.error(model.node, CODE, message);
     }
   }
-  if (symbolCount > MAX_SYMBOLS) {
+  if (symbols.size > MAX_SYMBOLS) {
     reporter.error(model.node, CODE, `more than ${MAX_SYMBOLS} different string values`);
   }
   return usage;

@@ -12,10 +12,10 @@ import {
 } from "typescript/ast";
 import type { Program } from "typescript/async";
 
-import { STRING, TEXT } from "./ctypes.ts";
+import { STRING } from "./ctypes.ts";
 import { collectFacts } from "./facts.ts";
 import { isPanioModule } from "./scope.ts";
-import type { Module, Project, ProjectOptions, Reporter, Session } from "./types.ts";
+import type { Module, Project, ProjectOptions, Reporter, ScalarType, Session } from "./types.ts";
 
 interface Loader {
   readonly program: Program;
@@ -88,9 +88,13 @@ export async function loadProject(
   return { board, root: projectRoot, modules: loader.modules, facts, structs };
 }
 
-/** The same project, whose strings can also be on the heap. */
-export async function withTexts({ checker }: Session, project: Project): Promise<Project> {
+/** The same project, whose strings have the type `text`. */
+export async function withTexts(
+  { checker }: Session,
+  project: Project,
+  text: ScalarType,
+): Promise<Project> {
   const structs = new Map();
-  const facts = await collectFacts(checker, project.modules.values(), structs, TEXT);
+  const facts = await collectFacts(checker, project.modules.values(), structs, text);
   return { ...project, facts, structs };
 }

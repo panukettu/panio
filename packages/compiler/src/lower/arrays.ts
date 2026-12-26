@@ -40,7 +40,7 @@ import {
   cIdentifier,
   declare,
   headerOf,
-  isScalar,
+  isFlagged,
   pointerTo,
   spell,
   typeName,
@@ -201,7 +201,7 @@ export function staticConstant(
     return coerce(scope, node, constantExpr(scope, value), type);
   }
   const name = namedText(scope.codegen, value);
-  return isScalar(type, "text") ? `{${name}, ${value.length}, 0}` : name;
+  return isFlagged(type) ? `{${name}, ${value.length}, 0}` : name;
 }
 
 function staticValue(scope: FunctionScope, node: Node, type: CType): string {

@@ -112,6 +112,35 @@ function libm(fn: string): MathLowering {
   });
 }
 
+/** The sign of an integer is one too; that of a fraction can be NaN. */
+function lowerSign(
+  { codegen }: FunctionScope,
+  _: CallExpression,
+  [value]: readonly Expr[],
+): Expr | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const type = commonNumber([value]);
+  const helper = use(codegen, `panio_sign_${type.name === "i33" ? "i64" : type.name}`);
+  return { code: `${helper}(${cast(value, type)})`, type: type.name === "f32" ? F32 : I32 };
+}
+
+function lowerHypot(
+  { codegen }: FunctionScope,
+  _: CallExpression,
+  [first, ...others]: readonly Expr[],
+): Expr {
+  if (first === undefined) {
+    return { code: "0.0f", type: F32 };
+  }
+  let code = cast(first, F32);
+  for (const side of others) {
+    code = `${use(codegen, "hypotf")}(${code}, ${cast(side, F32)})`;
+  }
+  return { code: others.length === 0 ? `${use(codegen, "fabsf")}(${code})` : code, type: F32 };
+}
+
 const MATH: Readonly<Record<string, MathLowering>> = {
   floor: rounding("panio_floor_i32"),
   ceil: rounding("panio_ceil_i32"),
@@ -124,11 +153,36 @@ const MATH: Readonly<Record<string, MathLowering>> = {
   sin: libm("sinf"),
   cos: libm("cosf"),
   tan: libm("tanf"),
+  asin: libm("asinf"),
+  acos: libm("acosf"),
+  atan: libm("atanf"),
   atan2: libm("atan2f"),
   pow: libm("powf"),
+  exp: libm("expf"),
+  log: libm("logf"),
+  log10: libm("log10f"),
+  hypot: lowerHypot,
+  sign: lowerSign,
+  random: ({ codegen }) => ({ code: `${use(codegen, "panio_random")}()`, type: F32 }),
 };
 
-export const LIBM_FUNCTIONS = ["sqrtf", "sinf", "cosf", "tanf", "atan2f", "powf", "fmodf"];
+export const LIBM_FUNCTIONS = [
+  "sqrtf",
+  "sinf",
+  "cosf",
+  "tanf",
+  "asinf",
+  "acosf",
+  "atanf",
+  "atan2f",
+  "powf",
+  "expf",
+  "logf",
+  "log10f",
+  "hypotf",
+  "fabsf",
+  "fmodf",
+];
 
 export function lowerMath(scope: FunctionScope, node: CallExpression, name: string): Expr {
   const [first] = node.arguments;

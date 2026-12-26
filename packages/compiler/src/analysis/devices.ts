@@ -1,7 +1,15 @@
 import type { NeoPixelOrder, PinDefinition } from "@0xp/panio/hal";
 import type { NewExpression, Node } from "typescript/ast";
 
-import type { Analysis, BusRef, Device, I2cSettings, PinClaim, PinRole } from "../types.ts";
+import type {
+  Analysis,
+  BusRef,
+  Device,
+  I2cSettings,
+  PinClaim,
+  PinPull,
+  PinRole,
+} from "../types.ts";
 import {
   type DeviceContext,
   argument,
@@ -9,9 +17,11 @@ import {
   checkedInt,
   choice,
   deviceBase,
+  floatOption,
   hzOption,
   intOption,
   literalAt,
+  numberChoice,
   option,
 } from "./options.ts";
 import { buildBle, buildWifi } from "./radios.ts";
@@ -20,6 +30,16 @@ import { resolveRef } from "./refs.ts";
 type DeviceBuilder = (context: DeviceContext) => Device | undefined;
 
 const MAX_U16 = 0xff_ff;
+const MAX_BAUD = 5_000_000;
+const SERVO_PERIOD_US = 20_000;
+/** An echo takes 58 us per cm and is timed with 16 bits. */
+const MAX_DISTANCE_CM = Math.floor(MAX_U16 / 58);
+const PULLS: readonly PinPull[] = ["none", "up", "down"];
+
+/** In the order of their register values. */
+const ACCEL_RANGES_G = [2, 4, 8, 16];
+const GYRO_RANGES_DPS = [250, 500, 1000, 2000];
+const ADC_RANGES_MV = [256, 512, 1024, 2048, 4096, 6144];
 
 function pinAt({ analysis }: DeviceContext, node: Node | undefined): PinDefinition | undefined {
   const ref = node && resolveRef(analysis, node);
@@ -65,7 +85,7 @@ function buildLed(context: DeviceContext): Device | undefined {
 
 function buildButton(context: DeviceContext): Device | undefined {
   const pin = claim(context, argument(context, 0), "input");
-  const pull = choice(context, "pull", ["none", "up", "down"]) ?? "none";
+  const pull = choice(context, "pull", PULLS) ?? "none";
   const limits = { min: 0, max: MAX_U16 };
   return (
     pin && {
@@ -143,6 +163,184 @@ function buildBme280(context: DeviceContext): Device | undefined {
   return wiring && { ...deviceBase(context, wiring.pins), kind: "BME280", i2c: wiring.i2c };
 }
 
+function buildAnalog(context: DeviceContext): Device | undefined {
+  const pin = claim(context, argument(context, 0), "adc");
+  return (
+    pin && {
+      ...deviceBase(context, [pin]),
+      kind: "AnalogInput",
+      pin: pin.pin.id,
+      samples: intOption(context, { key: "samples", min: 1, max: 64 }),
+    }
+  );
+}
+
+function buildUart(context: DeviceContext): Device | undefined {
+  const bus = busAt(context);
+  const tx = claim(context, option(context, "tx"), "uart_tx", bus);
+  const rx = claim(context, option(context, "rx"), "uart_rx", bus);
+  const buffer = { min: 1, max: MAX_U16 - 1 };
+  if (!bus || !tx || !rx) {
+    return undefined;
+  }
+  return {
+    ...deviceBase(context, [tx, rx]),
+    kind: "Uart",
+    bus,
+    tx: tx.pin.id,
+    rx: rx.pin.id,
+    baud: intOption(context, { key: "baud", fallback: 9600, min: 1, max: MAX_BAUD }),
+    rxBytes: intOption(context, { ...buffer, key: "rxBufferSize", fallback: 64 }),
+    txBytes: intOption(context, { ...buffer, key: "txBufferSize", fallback: 32 }),
+  };
+}
+
+function buildServo(context: DeviceContext): Device | undefined {
+  const pin = claim(context, argument(context, 0), "pwm");
+  const pulse = { min: 0, max: SERVO_PERIOD_US };
+  return (
+    pin && {
+      ...deviceBase(context, [pin]),
+      kind: "Servo",
+      pin: pin.pin.id,
+      minUs: intOption(context, { ...pulse, key: "minUs", fallback: 500 }),
+      maxUs: intOption(context, { ...pulse, key: "maxUs", fallback: 2500 }),
+      rangeDeg: intOption(context, { key: "rangeDeg", fallback: 180, min: 1, max: MAX_U16 }),
+    }
+  );
+}
+
+function buildMotor(context: DeviceContext): Device | undefined {
+  const pwm = claim(context, argument(context, 0), "pwm");
+  const in1 = claim(context, option(context, "in1"), "output");
+  const in2 = claim(context, option(context, "in2"), "output");
+  if (!pwm || !in1 || !in2) {
+    return undefined;
+  }
+  return {
+    ...deviceBase(context, [pwm, in1, in2]),
+    kind: "Motor",
+    pwm: pwm.pin.id,
+    in1: in1.pin.id,
+    in2: in2.pin.id,
+    pwmHz: hzOption(context, "pwmFrequency", 1000),
+    inverted: boolOption(context, "inverted", false),
+  };
+}
+
+function buildBuzzer(context: DeviceContext): Device | undefined {
+  const pin = claim(context, argument(context, 0), "pwm");
+  const volume = {
+    key: "volume",
+    fallback: 1,
+    range: "a number in 0..1",
+    isValid: (value: number) => value >= 0 && value <= 1,
+  };
+  return (
+    pin && {
+      ...deviceBase(context, [pin]),
+      kind: "Buzzer",
+      pin: pin.pin.id,
+      volume: floatOption(context, volume),
+    }
+  );
+}
+
+function buildEncoder(context: DeviceContext): Device | undefined {
+  const pinA = claim(context, argument(context, 0), "input");
+  const pinB = claim(context, argument(context, 1), "input");
+  return (
+    pinA &&
+    pinB && {
+      ...deviceBase(context, [pinA, pinB]),
+      kind: "RotaryEncoder",
+      pinA: pinA.pin.id,
+      pinB: pinB.pin.id,
+      pull: choice(context, "pull", PULLS) ?? "up",
+      stepsPerDetent: intOption(context, { key: "stepsPerDetent", fallback: 4, min: 1, max: 255 }),
+      reversed: boolOption(context, "reversed", false),
+    }
+  );
+}
+
+function buildUltrasonic(context: DeviceContext): Device | undefined {
+  const trigger = claim(context, argument(context, 0), "output");
+  const echo = claim(context, argument(context, 1), "input");
+  const distance = { key: "maxDistanceCm", fallback: 400, min: 1, max: MAX_DISTANCE_CM };
+  return (
+    trigger &&
+    echo && {
+      ...deviceBase(context, [trigger, echo]),
+      kind: "Ultrasonic",
+      trigger: trigger.pin.id,
+      echo: echo.pin.id,
+      maxDistanceCm: intOption(context, distance),
+    }
+  );
+}
+
+function buildMpu6050(context: DeviceContext): Device | undefined {
+  const wiring = i2cWiring(context, 0x68);
+  const accel = { key: "accelRangeG", values: ACCEL_RANGES_G, fallback: 2 };
+  const gyro = { key: "gyroRangeDps", values: GYRO_RANGES_DPS, fallback: 250 };
+  return (
+    wiring && {
+      ...deviceBase(context, wiring.pins),
+      kind: "MPU6050",
+      i2c: wiring.i2c,
+      accelSelect: ACCEL_RANGES_G.indexOf(numberChoice(context, accel)),
+      gyroSelect: GYRO_RANGES_DPS.indexOf(numberChoice(context, gyro)),
+    }
+  );
+}
+
+function buildDs3231(context: DeviceContext): Device | undefined {
+  const wiring = i2cWiring(context, 0x68);
+  return wiring && { ...deviceBase(context, wiring.pins), kind: "DS3231", i2c: wiring.i2c };
+}
+
+function buildIna219(context: DeviceContext): Device | undefined {
+  const wiring = i2cWiring(context, 0x40);
+  const shunt = {
+    key: "shuntOhms",
+    fallback: 0.1,
+    range: "a finite number above 0",
+    isValid: (value: number) => value > 0 && Number.isFinite(value),
+  };
+  return (
+    wiring && {
+      ...deviceBase(context, wiring.pins),
+      kind: "INA219",
+      i2c: wiring.i2c,
+      shuntOhms: floatOption(context, shunt),
+    }
+  );
+}
+
+function buildAds1115(context: DeviceContext): Device | undefined {
+  const wiring = i2cWiring(context, 0x48);
+  return (
+    wiring && {
+      ...deviceBase(context, wiring.pins),
+      kind: "ADS1115",
+      i2c: wiring.i2c,
+      rangeMv: numberChoice(context, { key: "rangeMv", values: ADC_RANGES_MV, fallback: 4096 }),
+    }
+  );
+}
+
+function buildPca9685(context: DeviceContext): Device | undefined {
+  const wiring = i2cWiring(context, 0x40);
+  return (
+    wiring && {
+      ...deviceBase(context, wiring.pins),
+      kind: "PCA9685",
+      i2c: wiring.i2c,
+      pwmHz: hzOption(context, "pwmFrequency", 50),
+    }
+  );
+}
+
 function wired(
   key: "cs" | "rst" | "bl",
   pin: PinClaim | undefined,
@@ -191,13 +389,27 @@ const BUILDERS: Readonly<Record<string, DeviceBuilder>> = {
   SSD1306: buildSsd1306,
   ST7789: buildSt7789,
   BME280: buildBme280,
+  AnalogInput: buildAnalog,
+  Uart: buildUart,
+  Servo: buildServo,
+  Motor: buildMotor,
+  Buzzer: buildBuzzer,
+  RotaryEncoder: buildEncoder,
+  Ultrasonic: buildUltrasonic,
+  MPU6050: buildMpu6050,
+  DS3231: buildDs3231,
+  INA219: buildIna219,
+  ADS1115: buildAds1115,
+  PCA9685: buildPca9685,
   Wifi: buildWifi,
   Ble: buildBle,
 };
 
-/** Options are the second argument, but a strip takes its pixel count there. */
+/** Classes that take a second pin or a count before their options. */
+const OPTIONS_THIRD: ReadonlySet<string> = new Set(["NeoPixel", "RotaryEncoder", "Ultrasonic"]);
+
 function optionsArgument(className: string, node: NewExpression): Node | undefined {
-  return node.arguments?.[className === "NeoPixel" ? 2 : 1];
+  return node.arguments?.[OPTIONS_THIRD.has(className) ? 2 : 1];
 }
 
 export function buildDevice(

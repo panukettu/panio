@@ -1,6 +1,9 @@
 import type { PinDefinition } from "@0xp/panio/hal";
+import { isCallExpression } from "typescript/ast";
 
 import type { Analysis, BusRef, Device, I2cSettings, PinClaim, PinRole } from "../types.ts";
+import { resolveRef } from "./refs.ts";
+import { projectNodes } from "./resizes.ts";
 
 interface BusPort {
   readonly id: number;
@@ -46,6 +49,9 @@ function checkInput({ reporter }: Analysis, { pin, role, node }: PinClaim): void
     const message = `${RADIO_LED} is an output of the radio chip and cannot be read`;
     reporter.error(node, "INPUT_UNSUPPORTED", message);
   }
+  if (role === "adc" && !pin.capabilities.includes("adc")) {
+    reporter.error(node, "INPUT_UNSUPPORTED", `${pin.name} has no analog input`);
+  }
 }
 
 function isShared(a: PinClaim, b: PinClaim): boolean {
@@ -73,7 +79,7 @@ function checkBusWiring({ reporter }: Analysis, first: OwnedClaim, second: Owned
   }
 }
 
-function pairs<T>(items: readonly T[]): readonly (readonly [T, T])[] {
+export function pairs<T>(items: readonly T[]): readonly (readonly [T, T])[] {
   return items.flatMap((first, index) =>
     items.slice(index + 1).map((second): readonly [T, T] => [first, second]),
   );
@@ -102,6 +108,33 @@ function checkChipSelect({ reporter }: Analysis, first: Device, second: Device):
   }
 }
 
+function checkSerial({ reporter }: Analysis, first: Device, second: Device): void {
+  if (first.kind === "Uart" && second.kind === "Uart" && isSameBus(first.bus, second.bus)) {
+    const message = `\`${first.name}\` already uses ${busName(first.bus)}`;
+    reporter.error(second.node, "PIN_CONFLICT", message);
+  }
+}
+
+/** The classic AVRs log through the same USART; the ATmega4809 has one of its own for that. */
+function checkLogPort(analysis: Analysis, devices: readonly Device[]): void {
+  const { project, reporter } = analysis;
+  const { hal, mcu } = project.board;
+  const serial = devices.find((device) => device.kind === "Uart" && device.bus.id === 0);
+  if (serial === undefined || hal !== "avr" || mcu === "atmega4809") {
+    return;
+  }
+  const isLog = projectNodes(analysis)
+    .filter(isCallExpression)
+    .some((call) => {
+      const callee = resolveRef(analysis, call.expression);
+      return callee?.kind === "builtin" && callee.name === "log";
+    });
+  if (isLog) {
+    const message = `\`log\` writes to uart0 too, so its lines mix with those of \`${serial.name}\``;
+    reporter.warn(serial.node, "PIN_CONFLICT", message);
+  }
+}
+
 /** Pins are compared by id, so aliases such as `LED` and `GP25` count as one pin. */
 export function checkPins(analysis: Analysis, devices: readonly Device[]): void {
   const claims = devices.flatMap((device) => device.pins.map((claim) => ({ device, claim })));
@@ -116,5 +149,7 @@ export function checkPins(analysis: Analysis, devices: readonly Device[]): void 
   for (const [first, second] of pairs(devices)) {
     checkAddress(analysis, first, second);
     checkChipSelect(analysis, first, second);
+    checkSerial(analysis, first, second);
   }
+  checkLogPort(analysis, devices);
 }

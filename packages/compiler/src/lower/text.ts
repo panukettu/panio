@@ -16,9 +16,11 @@ import {
   STRING,
   VOID,
   intOf,
+  isFlagged,
   isMaybe,
   isNumeric,
   isScalar,
+  isString,
   TEXT,
   declare,
   valueType,
@@ -47,6 +49,7 @@ import { defineNew } from "./pointers.ts";
 import { isUndefined } from "./presence.ts";
 import {
   INVALID,
+  borrowedText,
   capture,
   cast,
   coerce,
@@ -78,12 +81,22 @@ function numberPart(expr: Expr): TextValue {
   return { kind: "value", helper: `panio_text_${size.name}`, args: cast(expr, size) };
 }
 
-export function valuePart(scope: FunctionScope, node: Node, expr: Expr): TextValue {
-  const { type, code } = expr;
-  if (isScalar(type, "text")) {
+/** Where strings do not say where they are, all of them can be read like flash. */
+function stringPart({ codegen }: FunctionScope, { type, code }: Expr): TextValue {
+  if (isFlagged(type)) {
     return { kind: "value", helper: STRING_HELPER, args: code };
   }
-  if (isScalar(type, "string") || isScalar(type, "symbol")) {
+  return isFlagged(codegen.analysis.project.facts.text)
+    ? { kind: "value", helper: STRING_HELPER, args: borrowedText(codegen, code) }
+    : { kind: "value", helper: "panio_text_flash", args: code };
+}
+
+export function valuePart(scope: FunctionScope, node: Node, expr: Expr): TextValue {
+  const { type, code } = expr;
+  if (isString(type)) {
+    return stringPart(scope, expr);
+  }
+  if (isScalar(type, "symbol")) {
     const args = coerce(scope, node, expr, STRING);
     return { kind: "value", helper: "panio_text_flash", args };
   }
@@ -359,8 +372,7 @@ function printWhole(
   if (helper !== STRING_HELPER) {
     return { code: sink.flash(string), type: VOID };
   }
-  codegen.snippets.add("panio_string_byte");
-  const isInRam = "(text.flags & PANIO_STR_HEAP) != 0";
+  const isInRam = `${use(codegen, "panio_string_in_ram")}(text.flags)`;
   const lines = [
     `const ${declare(TEXT, "text")} = ${string};`,
     `if (${isInRam}) { ${sink.ram("text.chars")}; } else { ${sink.flash("text.chars")}; }`,
@@ -429,7 +441,7 @@ function lateParts(scope: FunctionScope, node: Node): LateEffects | undefined {
   const operands = operandsOf(analysis, node);
   const isInPieces = operands.some((operand) => {
     const fact = ofNode.get(operand);
-    return isJoin(analysis, operand) || (fact !== undefined && isScalar(fact, "text"));
+    return isJoin(analysis, operand) || (fact !== undefined && isFlagged(fact));
   });
   const late = isInPieces ? lateEffects(scope, operands) : undefined;
   return late?.isVisible === true ? late : undefined;

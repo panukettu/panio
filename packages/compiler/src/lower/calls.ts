@@ -32,6 +32,7 @@ import type {
   ArrayView,
   CType,
   Captured,
+  ChannelInstance,
   Expr,
   FunctionNode,
   FunctionScope,
@@ -44,7 +45,7 @@ import type {
   StructType,
 } from "../types.ts";
 import { restart, slotOf } from "./arrays.ts";
-import { channelOf, receivedType } from "./channels.ts";
+import { channelLength, channelOf, receivedType } from "./channels.ts";
 import { lowerCanvasCall, lowerDeviceCall } from "./devices.ts";
 import {
   arrayArgument,
@@ -59,6 +60,7 @@ import { unitOf } from "./functions.ts";
 import { ownValue } from "./managed.ts";
 import { lowerMath } from "./math.ts";
 import { returnsOptional, lowerArrayCall } from "./methods.ts";
+import { commonNumber } from "./numbers.ts";
 import { lowerPresent } from "./optionals.ts";
 import { checkOperandOrder } from "./order.ts";
 import { isPromiseCall } from "./promises.ts";
@@ -169,6 +171,23 @@ function lowerRgb565(scope: FunctionScope, node: CallExpression, args: readonly 
   return { code: `${use(scope.codegen, "panio_rgb565")}(${channels.join(", ")})`, type: U16 };
 }
 
+function lowerClamp(scope: FunctionScope, node: CallExpression, args: readonly Node[]): Expr {
+  checkOperandOrder(scope, node, args);
+  const values = args.map((argument) => lowerExpression(scope, argument));
+  if (!values.every(({ type }) => isNumeric(type))) {
+    return fail(scope, node, "only numbers can be clamped");
+  }
+  const type = commonNumber(values);
+  const helper = use(scope.codegen, `panio_clamp_${type.name === "i33" ? "i64" : type.name}`);
+  return { code: `${helper}(${values.map((value) => cast(value, type)).join(", ")})`, type };
+}
+
+function lowerMapRange(scope: FunctionScope, node: CallExpression, args: readonly Node[]): Expr {
+  checkOperandOrder(scope, node, args);
+  const values = args.map((argument) => lowerAs(scope, argument, F32));
+  return { code: `${use(scope.codegen, "panio_map_range")}(${values.join(", ")})`, type: F32 };
+}
+
 function untypedResult(scope: FunctionScope, node: CallExpression): Expr {
   return fail(scope, node, "declare the type of this `Result`, e.g. as the return type");
 }
@@ -176,6 +195,9 @@ function untypedResult(scope: FunctionScope, node: CallExpression): Expr {
 const BUILTINS: Readonly<Record<string, BuiltinCall>> = {
   log: lowerLog,
   now: () => ({ code: "panio_hal_now_ms()", type: U32 }),
+  nowUs: () => ({ code: "panio_hal_now_us()", type: U32 }),
+  clamp: lowerClamp,
+  mapRange: lowerMapRange,
   us: lowerDuration(1),
   ms: lowerDuration(1000),
   sec: lowerDuration(1_000_000),
@@ -396,6 +418,16 @@ export function calledValue(scope: FunctionScope, value: Expr): Expr {
 
 /* ---- Channels ---- */
 
+function lowerSend(
+  scope: FunctionScope,
+  call: CallExpression,
+  { cName, element }: ChannelInstance,
+): Expr {
+  const [argument = call] = call.arguments;
+  const value = lowerAs(scope, argument, element);
+  return { code: `${cName}_try_send(&${cName}, NULL, ${value})`, type: BOOL };
+}
+
 function lowerChannelCall(
   scope: FunctionScope,
   call: CallExpression,
@@ -406,15 +438,24 @@ function lowerChannelCall(
   if (channel === undefined) {
     return INVALID;
   }
-  const { cName, element } = channel;
-  const [argument] = call.arguments;
-  if (name === "trySend" && argument !== undefined) {
-    const value = lowerAs(scope, argument, element);
-    return { code: `${cName}_try_send(&${cName}, NULL, ${value})`, type: BOOL };
+  const { cName, capacity } = channel;
+  switch (name) {
+    case "trySend": {
+      return lowerSend(scope, call, channel);
+    }
+    case "tryRecv": {
+      return { code: `${cName}_take(&${cName})`, type: receivedType(scope.codegen, channel) };
+    }
+    case "isFull": {
+      return { code: `(${channelLength(channel).code} >= ${capacity})`, type: BOOL };
+    }
+    case "isEmpty": {
+      return { code: `(${channelLength(channel).code} == 0)`, type: BOOL };
+    }
+    default: {
+      return fail(scope, call, `\`Channel.${name}\` is not available on the device`);
+    }
   }
-  return name === "tryRecv"
-    ? { code: `${cName}_take(&${cName})`, type: receivedType(scope.codegen, channel) }
-    : fail(scope, call, `\`Channel.${name}\` is not available on the device`);
 }
 
 /* ---- Dispatch ---- */

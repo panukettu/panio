@@ -32,6 +32,7 @@ import {
   optionalPlace,
   valueType,
   headerElement,
+  isFlagged,
   isString,
   sizedType,
   typeName,
@@ -50,6 +51,7 @@ import type {
 } from "../types.ts";
 import { lowerAwait } from "./await.ts";
 import { lowerCall, lowerResultCall } from "./calls.ts";
+import { channelLength, channelOf } from "./channels.ts";
 import { lowerLength, arrayView, headerPointer } from "./elements.ts";
 import { holdValue } from "./managed.ts";
 import { lowerQuotient } from "./math.ts";
@@ -70,6 +72,7 @@ import { lowerBuilt } from "./text.ts";
 import { fieldOf, recordsOf } from "./unions.ts";
 import {
   INVALID,
+  borrowedText,
   capture,
   chooseCode,
   coerce,
@@ -125,9 +128,13 @@ export function stateExpr(scope: FunctionScope, name: string): Expr | undefined 
 
 function instanceProperty(
   scope: FunctionScope,
-  { node }: InstanceRef,
+  { className, node }: InstanceRef,
   name: string,
 ): Expr | undefined {
+  if (className === "Channel" && name === "length") {
+    const channel = channelOf(scope.codegen, node);
+    return channel ? channelLength(channel) : INVALID;
+  }
   const device = scope.codegen.model.devices.get(node);
   const count = device?.kind === "NeoPixel" && name === "count" ? device.count : undefined;
   return count === undefined ? undefined : constantExpr(scope, count);
@@ -231,7 +238,11 @@ function compareTexts(
     return undefined;
   }
   const { text } = scope.codegen.analysis.project.facts;
-  const [first = "", second = ""] = sides.map((side) => coerce(scope, node, side, text));
+  const [first = "", second = ""] = sides.map((side) =>
+    isFlagged(text) && isScalar(side.type, "string")
+      ? borrowedText(scope.codegen, side.code)
+      : coerce(scope, node, side, text),
+  );
   const equal = isSameValue(scope.codegen, text, first, second);
   return { code: `${operator === "==" ? "" : "!"}${equal}`, type: BOOL };
 }

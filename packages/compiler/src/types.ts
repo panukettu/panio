@@ -18,7 +18,7 @@ import type {
 } from "typescript/ast";
 import type { Checker, Program } from "typescript/async";
 
-import type { BoardManifest } from "#boards";
+import type { BoardManifest, PwmPin } from "#boards";
 
 /* ---- Public API ---- */
 
@@ -76,6 +76,7 @@ export type DiagnosticCode =
   | "NUMBER_RANGE"
   | "PIN_CONFLICT"
   | "PROGRAM_SHAPE"
+  | "PWM_CONFLICT"
   | "SINGLE_CORE"
   | "SRAM_OVERFLOW"
   | "STATE_TYPE"
@@ -143,10 +144,37 @@ export interface MemoryReport {
   readonly arrays: readonly ArrayReport[];
 }
 
+export interface DeviceReport {
+  readonly name: string;
+  readonly kind: DeviceKind;
+  readonly core: CoreId;
+  readonly pins: readonly string[];
+}
+
+export interface ChannelReport {
+  readonly name: string;
+  readonly element: string;
+  readonly capacity: number;
+}
+
+/** What a program is made of, with the executor slots of the core that needs the most. */
+export interface ProgramReport extends ExecutorSizing {
+  /** Cores that run code of the program. */
+  readonly cores: 1 | 2;
+  readonly features: Features;
+  readonly devices: readonly DeviceReport[];
+  readonly channels: readonly ChannelReport[];
+  readonly memory: Pick<MemoryReport, "totalSramBytes" | "sramLimitBytes" | "sramPct" | "fits">;
+}
+
+export type ProgramOutline = Omit<ProgramReport, "memory">;
+
 export interface CheckResult {
   readonly diagnostics: readonly Diagnostic[];
   /** Absent when errors prevented static analysis from completing. */
   readonly memory?: MemoryReport;
+  /** Present whenever `memory` is. */
+  readonly report?: ProgramReport;
 }
 
 export type RadioKind = "wifi" | "ble";
@@ -188,6 +216,8 @@ export type ScalarName =
   | "string"
   /** The same with its length and its owner, for programs that build strings at runtime. */
   | "text"
+  /** Like `text` without an owner, where only its flags tell RAM and flash apart. */
+  | "view"
   | "size"
   | "char"
   | "error"
@@ -622,7 +652,11 @@ export type StateField = StateScalar | StateArray;
 export type PinRole =
   | "output"
   | "input"
+  | "pwm"
+  | "adc"
   | "neopixel"
+  | "uart_tx"
+  | "uart_rx"
   | "i2c_sda"
   | "i2c_scl"
   | "spi_sck"
@@ -643,6 +677,21 @@ export interface DeviceBase {
   readonly pins: readonly PinClaim[];
 }
 
+/** What a device asks of the timer behind its pin. */
+export interface PwmTiming {
+  /** Absent when the device changes the frequency while it runs. */
+  readonly hz?: number;
+  readonly isExact: boolean;
+}
+
+export interface PwmUser {
+  readonly device: Device;
+  readonly pin: PinDefinition;
+  readonly node: Node;
+  readonly output: PwmPin;
+  readonly timing: PwmTiming;
+}
+
 export interface LedDevice extends DeviceBase {
   readonly kind: "Led";
   readonly pin: number;
@@ -650,10 +699,12 @@ export interface LedDevice extends DeviceBase {
   readonly pwmHz: number;
 }
 
+export type PinPull = "none" | "up" | "down";
+
 export interface ButtonDevice extends DeviceBase {
   readonly kind: "Button";
   readonly pin: number;
-  readonly pull: "none" | "up" | "down";
+  readonly pull: PinPull;
   readonly debounceMs: number;
   readonly longPressMs: number;
   readonly activeLow: boolean;
@@ -684,6 +735,93 @@ export interface Ssd1306Device extends DeviceBase {
 export interface Bme280Device extends DeviceBase {
   readonly kind: "BME280";
   readonly i2c: I2cSettings;
+}
+
+export interface AnalogDevice extends DeviceBase {
+  readonly kind: "AnalogInput";
+  readonly pin: number;
+  readonly samples: number;
+}
+
+/** Buffer capacities are in bytes, without the NUL. */
+export interface UartDevice extends DeviceBase {
+  readonly kind: "Uart";
+  readonly bus: BusRef;
+  readonly tx: number;
+  readonly rx: number;
+  readonly baud: number;
+  readonly rxBytes: number;
+  readonly txBytes: number;
+}
+
+export interface ServoDevice extends DeviceBase {
+  readonly kind: "Servo";
+  readonly pin: number;
+  readonly minUs: number;
+  readonly maxUs: number;
+  readonly rangeDeg: number;
+}
+
+export interface MotorDevice extends DeviceBase {
+  readonly kind: "Motor";
+  readonly pwm: number;
+  readonly in1: number;
+  readonly in2: number;
+  readonly pwmHz: number;
+  readonly inverted: boolean;
+}
+
+export interface BuzzerDevice extends DeviceBase {
+  readonly kind: "Buzzer";
+  readonly pin: number;
+  readonly volume: number;
+}
+
+export interface EncoderDevice extends DeviceBase {
+  readonly kind: "RotaryEncoder";
+  readonly pinA: number;
+  readonly pinB: number;
+  readonly pull: PinPull;
+  readonly stepsPerDetent: number;
+  readonly reversed: boolean;
+}
+
+export interface UltrasonicDevice extends DeviceBase {
+  readonly kind: "Ultrasonic";
+  readonly trigger: number;
+  readonly echo: number;
+  readonly maxDistanceCm: number;
+}
+
+/** The ranges as register values. */
+export interface Mpu6050Device extends DeviceBase {
+  readonly kind: "MPU6050";
+  readonly i2c: I2cSettings;
+  readonly accelSelect: number;
+  readonly gyroSelect: number;
+}
+
+export interface Ds3231Device extends DeviceBase {
+  readonly kind: "DS3231";
+  readonly i2c: I2cSettings;
+}
+
+export interface Ina219Device extends DeviceBase {
+  readonly kind: "INA219";
+  readonly i2c: I2cSettings;
+  readonly shuntOhms: number;
+}
+
+export interface Ads1115Device extends DeviceBase {
+  readonly kind: "ADS1115";
+  readonly i2c: I2cSettings;
+  readonly rangeMv: number;
+}
+
+export interface Pca9685Device extends DeviceBase {
+  readonly kind: "PCA9685";
+  readonly i2c: I2cSettings;
+  readonly pwmHz: number;
 }
 
 /** Pin ids; optional pins are absent when not wired. */
@@ -736,6 +874,18 @@ export type Device =
   | Ssd1306Device
   | St7789Device
   | Bme280Device
+  | AnalogDevice
+  | UartDevice
+  | ServoDevice
+  | MotorDevice
+  | BuzzerDevice
+  | EncoderDevice
+  | UltrasonicDevice
+  | Mpu6050Device
+  | Ds3231Device
+  | Ina219Device
+  | Ads1115Device
+  | Pca9685Device
   | RadioDevice;
 
 export type DeviceKind = Device["kind"];
@@ -756,6 +906,12 @@ export interface LinkOrigin {
   readonly event: LinkEvent;
 }
 
+export interface TurnOrigin {
+  readonly kind: "turn";
+  readonly device: EncoderDevice;
+  readonly event: "turn";
+}
+
 /** One characteristic of a `Ble` device. */
 export interface BoundChar {
   readonly device: BleDevice;
@@ -767,7 +923,7 @@ export interface WriteOrigin extends BoundChar {
   readonly kind: "write";
 }
 
-export type EventOrigin = ButtonOrigin | LinkOrigin | WriteOrigin;
+export type EventOrigin = ButtonOrigin | LinkOrigin | TurnOrigin | WriteOrigin;
 
 export interface RegistrationBase {
   readonly handler: FunctionNode;
@@ -1102,6 +1258,7 @@ export interface LoweredFunction {
 }
 
 export interface ChannelInstance {
+  readonly name: string;
   readonly cName: string;
   readonly element: CType;
   readonly capacity: number;
@@ -1345,6 +1502,7 @@ export interface CodeUnit {
 }
 
 export interface GeneratedProgram extends CompileOutput {
+  readonly outline: ProgramOutline;
   /** Every static object that ends up in the firmware. */
   readonly statics: readonly StaticObject[];
   readonly arrays: readonly ArrayInstance[];

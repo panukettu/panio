@@ -1,6 +1,7 @@
 import {
   BOOL,
   CHAR,
+  I32,
   U8,
   cIdentifier,
   declare,
@@ -36,6 +37,7 @@ import type {
   Codegen,
   CoreId,
   Device,
+  EncoderDevice,
   EventOrigin,
   EveryRegistration,
   Expr,
@@ -205,8 +207,15 @@ function writtenText({ name }: Handler): string {
   return `written_${name}`;
 }
 
+function latestTurn({ name }: EncoderDevice): string {
+  return `turned_${cIdentifier(name)}`;
+}
+
 function latestPayload(codegen: Codegen, handler: Handler, origin: EventOrigin): readonly Expr[] {
   switch (origin.kind) {
+    case "turn": {
+      return [{ code: latestTurn(origin.device), type: I32 }];
+    }
     case "button": {
       return [{ code: `${origin.device.cName}.pressed`, type: BOOL }];
     }
@@ -431,7 +440,7 @@ function deviceCalls(
   payload: readonly Expr[],
 ): readonly string[] {
   return subscribers.flatMap(({ handler, origin }) =>
-    origin.kind !== "write" && origin.device === device
+    (origin.kind === "button" || origin.kind === "link") && origin.device === device
       ? [`if (${EVENT_TESTS[origin.event]}) ${call(codegen, handler, payload)}`]
       : [],
   );
@@ -451,6 +460,30 @@ function button(
     functions: defineFunction(signature, calls.length === 0 ? ["(void)event;"] : calls),
     init: NO_INIT,
   };
+}
+
+/** An async handler can start later, when the argument of the emitter is gone. */
+function encoder(
+  codegen: Codegen,
+  device: EncoderDevice,
+  subscribers: readonly Subscriber[],
+): readonly CodeUnit[] {
+  const own = subscribers
+    .filter(({ origin }) => origin.kind === "turn" && origin.device === device)
+    .map(({ handler }) => handler);
+  const isKept = own.some(({ unit }) => unit.suspends && unit.params.length > 0);
+  const latest = latestTurn(device);
+  const signature = `static void ${emitterOf(device)}(int32_t delta)`;
+  const calls = own.map((handler) => call(codegen, handler, [{ code: "delta", type: I32 }]));
+  const store = isKept ? `${latest} = delta;` : "(void)delta;";
+  const label = `last turn of ${device.name}`;
+  const unit: CodeUnit = {
+    statics: isKept ? [{ name: latest, category: "tasks", type: I32, label }] : [],
+    prototypes: [`${signature};`],
+    functions: defineFunction(signature, [store, ...calls]),
+    init: NO_INIT,
+  };
+  return own.length === 0 ? [] : [unit];
 }
 
 /** `source` is the event type and the id of what emits it. */
@@ -506,6 +539,9 @@ function eventUnits(
   switch (device.kind) {
     case "Button": {
       return [button(codegen, device, subscribers)];
+    }
+    case "RotaryEncoder": {
+      return encoder(codegen, device, subscribers);
     }
     case "Wifi": {
       return link(codegen, device, subscribers);

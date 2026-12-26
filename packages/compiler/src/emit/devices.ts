@@ -2,39 +2,68 @@ import type { NeoPixelOrder } from "@0xp/panio/hal";
 
 import { CHAR, U8, cIdentifier } from "../ctypes.ts";
 import {
+  ADS1115,
+  ANALOG,
   BLE_CHAR_DEF,
   BME280,
   BUTTON,
+  BUZZER,
+  DS3231,
+  ENCODER,
+  INA219,
   LED,
+  MOTOR,
+  MPU6050,
   NEOPIXEL,
+  PCA9685,
+  SERVO,
   SSD1306,
   SSD1306_MIN_TX,
   ST7789,
+  UART,
+  ULTRASONIC,
   wifiStruct,
 } from "../drivers/structs.ts";
 import { textBuffer } from "../lower/radios.ts";
-import { stringLiteral, use } from "../lower/values.ts";
+import { floatLiteral, stringLiteral, use } from "../lower/values.ts";
 import type {
+  AnalogDevice,
   BleChar,
   BleDevice,
-  Bme280Device,
   ButtonDevice,
+  BuzzerDevice,
   CodeUnit,
   Codegen,
   CoreId,
   Device,
+  DeviceKind,
+  EncoderDevice,
   I2cSettings,
   LedDevice,
+  MotorDevice,
   NeoPixelDevice,
+  ScalarType,
+  ServoDevice,
   Ssd1306Device,
   St7789Device,
   StaticObject,
   StructType,
+  UartDevice,
+  UltrasonicDevice,
   WifiDevice,
 } from "../types.ts";
 import { initializer } from "./format.ts";
 
 type Values = Readonly<Record<string, string | number | boolean>>;
+
+/** The struct of a device, and the fields that are not zero at the start. */
+type DeviceState = readonly [StructType, Values];
+
+type ChipDevice = Exclude<Extract<Device, { readonly i2c: I2cSettings }>, Ssd1306Device>;
+type PinDevice = AnalogDevice | BuzzerDevice | LedDevice | MotorDevice | ServoDevice;
+
+/** Sound travels 1 cm there and back in this time. */
+const US_PER_CM = 58;
 
 const ORDERS: Readonly<Record<NeoPixelOrder, string>> = {
   rgb: "PANIO_NEOPIXEL_RGB",
@@ -47,7 +76,11 @@ export function coreOf({ ownership }: Codegen, device: Device): CoreId {
   return ownership.core1Devices.has(device) ? 1 : 0;
 }
 
-/** Name of the function that passes the events of a button on to its handlers. */
+function runtimeOf(codegen: Codegen, device: Device): string {
+  return `&g_rt${coreOf(codegen, device)}`;
+}
+
+/** Name of the function that passes the events of an input on to its handlers. */
 export function emitterOf({ name }: Device): string {
   return `emit_${cIdentifier(name)}`;
 }
@@ -61,39 +94,59 @@ function deviceObject(
   return { name: cName, category: "devices", type, initializer: initializer(values), label };
 }
 
-function buffer({ name }: Device, prefix: string, length: number, purpose: string): StaticObject {
+function buffer(
+  { name }: Device,
+  prefix: string,
+  length: number,
+  purpose: string,
+  element: ScalarType = U8,
+): StaticObject {
   return {
     name: `${prefix}_${cIdentifier(name)}`,
     category: "devices",
-    type: { kind: "array", element: U8, length },
+    type: { kind: "array", element, length },
     label: `${name} ${purpose}`,
   };
 }
 
-function ledObjects(device: LedDevice): readonly StaticObject[] {
-  return [deviceObject(device, LED, { pin: device.pin, active_low: device.activeLow })];
-}
-
-function hasLongPress({ model }: Codegen, device: ButtonDevice): boolean {
+function hasHandler({ model }: Codegen, device: Device, event: "longPress" | "turn"): boolean {
   return model.registrations.some(
     (entry) =>
       entry.kind === "on" &&
-      entry.origin.kind === "button" &&
+      entry.origin.kind !== "write" &&
       entry.origin.device === device &&
-      entry.origin.event === "longPress",
+      entry.origin.event === event,
   );
 }
 
-function buttonObjects(device: ButtonDevice, codegen: Codegen): readonly StaticObject[] {
+function buttonState(codegen: Codegen, device: ButtonDevice): DeviceState {
   const values = {
-    rt: `&g_rt${coreOf(codegen, device)}`,
+    rt: runtimeOf(codegen, device),
     emit: emitterOf(device),
     debounce_ms: device.debounceMs,
-    long_press_ms: hasLongPress(codegen, device) ? device.longPressMs : 0,
+    long_press_ms: hasHandler(codegen, device, "longPress") ? device.longPressMs : 0,
     pin: device.pin,
     active_low: device.activeLow,
   };
-  return [deviceObject(device, BUTTON, values)];
+  return [BUTTON, values];
+}
+
+function encoderState(codegen: Codegen, device: EncoderDevice): DeviceState {
+  const values = {
+    rt: runtimeOf(codegen, device),
+    emit: hasHandler(codegen, device, "turn") ? emitterOf(device) : "NULL",
+    steps_per_detent: device.stepsPerDetent,
+    pin_a: device.pinA,
+    pin_b: device.pinB,
+    reversed: device.reversed,
+  };
+  return [ENCODER, values];
+}
+
+function ultrasonicState(codegen: Codegen, device: UltrasonicDevice): DeviceState {
+  const { trigger, echo, maxDistanceCm } = device;
+  const values = { rt: runtimeOf(codegen, device), max_us: maxDistanceCm * US_PER_CM };
+  return [ULTRASONIC, { ...values, trigger, echo }];
 }
 
 function neoPixelObjects(device: NeoPixelDevice): readonly StaticObject[] {
@@ -133,9 +186,95 @@ function st7789Objects(device: St7789Device): readonly StaticObject[] {
   return [pixels, deviceObject(device, ST7789, values)];
 }
 
-function bme280Objects(device: Bme280Device): readonly StaticObject[] {
-  const { bus, address } = device.i2c;
-  return [deviceObject(device, BME280, { bus: bus.id, address })];
+/** Only the methods that the program calls need their buffers. */
+function uartObjects(device: UartDevice, { snippets }: Codegen): readonly StaticObject[] {
+  const { rxBytes, txBytes, bus, tx, rx, baud } = device;
+  const buffers = {
+    rx_buf: buffer(device, "rx", rxBytes, "receive buffer"),
+    line_buf: buffer(device, "line", rxBytes + 1, "line", CHAR),
+    tx_buf: buffer(device, "tx", txBytes + 1, "transmit buffer", CHAR),
+  };
+  const isLine = snippets.has("panio_uart_read_line");
+  const isUsed: Readonly<Record<keyof typeof buffers, boolean>> = {
+    rx_buf: isLine || snippets.has("panio_uart_read_byte"),
+    line_buf: isLine,
+    tx_buf: snippets.has("panio_uart_write"),
+  };
+  const used = Object.entries(buffers).filter(([key]) => Reflect.get(isUsed, key));
+  const names = Object.fromEntries(used.map(([key, { name }]) => [key, name]));
+  const values = { ...names, baud: `${baud}u`, rx_cap: rxBytes, bus: bus.id, tx, rx };
+  return [...used.map(([, object]) => object), deviceObject(device, UART, values)];
+}
+
+/** Devices on an I2C bus that need nothing but their own state. */
+function chipState(device: ChipDevice): DeviceState {
+  switch (device.kind) {
+    case "BME280": {
+      return [BME280, {}];
+    }
+    case "MPU6050": {
+      return [MPU6050, { accel_sel: device.accelSelect, gyro_sel: device.gyroSelect }];
+    }
+    case "DS3231": {
+      return [DS3231, {}];
+    }
+    case "INA219": {
+      return [INA219, { shunt_ohms: floatLiteral(device.shuntOhms) }];
+    }
+    case "ADS1115": {
+      return [ADS1115, { range_mv: device.rangeMv }];
+    }
+    default: {
+      return [PCA9685, { freq_hz: `${device.pwmHz}u` }];
+    }
+  }
+}
+
+function pinState(device: PinDevice): DeviceState {
+  switch (device.kind) {
+    case "Led": {
+      return [LED, { pin: device.pin, active_low: device.activeLow }];
+    }
+    case "AnalogInput": {
+      return [ANALOG, { pin: device.pin, samples: device.samples }];
+    }
+    case "Servo": {
+      const { pin, minUs, maxUs, rangeDeg } = device;
+      return [SERVO, { min_us: minUs, max_us: maxUs, range_deg: rangeDeg, pin }];
+    }
+    case "Motor": {
+      const { pwm, in1, in2, pwmHz, inverted } = device;
+      return [MOTOR, { freq_hz: `${pwmHz}u`, pwm_pin: pwm, in1, in2, inverted }];
+    }
+    default: {
+      return [BUZZER, { volume: floatLiteral(device.volume), pin: device.pin }];
+    }
+  }
+}
+
+function stateOf(
+  codegen: Codegen,
+  device: ButtonDevice | ChipDevice | EncoderDevice | PinDevice | UltrasonicDevice,
+): DeviceState {
+  if ("i2c" in device) {
+    const [type, values] = chipState(device);
+    const { bus, address } = device.i2c;
+    return [type, { ...values, bus: bus.id, address }];
+  }
+  switch (device.kind) {
+    case "Button": {
+      return buttonState(codegen, device);
+    }
+    case "RotaryEncoder": {
+      return encoderState(codegen, device);
+    }
+    case "Ultrasonic": {
+      return ultrasonicState(codegen, device);
+    }
+    default: {
+      return pinState(device);
+    }
+  }
 }
 
 /** Only operations with texts or a response use the buffers. */
@@ -187,12 +326,6 @@ function bleObjects(device: BleDevice, { snippets }: Codegen): readonly StaticOb
 
 function objectsOf(codegen: Codegen, device: Device): readonly StaticObject[] {
   switch (device.kind) {
-    case "Led": {
-      return ledObjects(device);
-    }
-    case "Button": {
-      return buttonObjects(device, codegen);
-    }
     case "NeoPixel": {
       return neoPixelObjects(device);
     }
@@ -202,14 +335,17 @@ function objectsOf(codegen: Codegen, device: Device): readonly StaticObject[] {
     case "ST7789": {
       return st7789Objects(device);
     }
-    case "BME280": {
-      return bme280Objects(device);
+    case "Uart": {
+      return uartObjects(device, codegen);
     }
     case "Wifi": {
       return wifiObjects(device, codegen);
     }
-    default: {
+    case "Ble": {
       return bleObjects(device, codegen);
+    }
+    default: {
+      return [deviceObject(device, ...stateOf(codegen, device))];
     }
   }
 }
@@ -220,25 +356,25 @@ function configureBle(device: BleDevice): string {
   return `panio_hal_ble_configure(${stringLiteral(advertisedName)}, ${table}, ${chars.length});`;
 }
 
+/** Sets up devices before the program starts; the others do that when they are first used. */
+const ATTACH: Readonly<Partial<Record<DeviceKind, string>>> = {
+  Led: "panio_led_init",
+  Button: "panio_button_init",
+  ST7789: "panio_st7789_attach",
+  Uart: "panio_uart_init",
+  Motor: "panio_motor_coast",
+  RotaryEncoder: "panio_encoder_init",
+  Ultrasonic: "panio_ultrasonic_init",
+};
+
 function attach(codegen: Codegen, device: Device): readonly string[] {
-  switch (device.kind) {
-    case "Led": {
-      return [`${use(codegen, "panio_led_init")}(&${device.cName});`];
-    }
-    case "Button": {
-      const pull = `PANIO_GPIO_PULL_${device.pull.toUpperCase()}`;
-      return [`${use(codegen, "panio_button_init")}(&${device.cName}, ${pull});`];
-    }
-    case "ST7789": {
-      return [`${use(codegen, "panio_st7789_attach")}(&${device.cName});`];
-    }
-    case "Ble": {
-      return [configureBle(device)];
-    }
-    default: {
-      return [];
-    }
+  if (device.kind === "Ble") {
+    return [configureBle(device)];
   }
+  const fn = ATTACH[device.kind];
+  const pull = "pull" in device ? [`PANIO_GPIO_PULL_${device.pull.toUpperCase()}`] : [];
+  const args = [`&${device.cName}`, ...pull].join(", ");
+  return fn === undefined ? [] : [`${use(codegen, fn)}(${args});`];
 }
 
 /** One bus has one clock, so it runs at the speed of its slowest device. */

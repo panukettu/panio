@@ -1,7 +1,7 @@
 import { dynamicField, isReadonlySource } from "../analysis/refs.ts";
 import { returnedArray } from "../analysis/results.ts";
 import { fieldSource } from "../analysis/usage.ts";
-import { BOOL } from "../ctypes.ts";
+import { BOOL, I32 } from "../ctypes.ts";
 import type {
   ArrayView,
   CType,
@@ -43,10 +43,17 @@ function stemOf(codegen: Codegen, registration: Registration): string {
 }
 
 function payloadTypes(origin: EventOrigin): readonly CType[] {
-  if (origin.kind === "write") {
-    return [CHAR_TYPES[origin.char.type]];
+  switch (origin.kind) {
+    case "write": {
+      return [CHAR_TYPES[origin.char.type]];
+    }
+    case "turn": {
+      return [I32];
+    }
+    default: {
+      return origin.event === "change" ? [BOOL] : [];
+    }
   }
-  return origin.event === "change" ? [BOOL] : [];
 }
 
 /** The array behind a state field, which a watcher gets instead of a copy. */
