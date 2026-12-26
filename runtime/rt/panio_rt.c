@@ -330,3 +330,16 @@ void panio_channel_release(panio_channel_t *ch, uint16_t cap) {
   ch->tail = next_position(ch->tail, cap);
   unpark(&ch->sender);
 }
+
+uint16_t panio_channel_len(panio_channel_t *ch, uint16_t cap) {
+#if PANIO_CORES > 1
+  uint16_t head, tail;
+  do {
+    head = atomic_load(&ch->head);
+    tail = atomic_load(&ch->tail);
+  } while (head != atomic_load(&ch->head));
+  return used_slots(head, tail, cap);
+#else
+  return used_slots(ch->head, ch->tail, cap);
+#endif
+}

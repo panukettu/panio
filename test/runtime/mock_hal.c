@@ -1,6 +1,5 @@
 #include "mock_hal.h"
 
-#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -157,7 +156,7 @@ void mock_gpio_edge(uint8_t pin, bool level) {
   panio_rt_isr_push((panio_isr_event_t){.type = PANIO_EVENT_GPIO_EDGE,
                                         .id = pin,
                                         .arg0 = level,
-                                        .arg1 = (uint16_t)mock.now_ms});
+                                        .arg1 = (uint16_t)panio_hal_now_us()});
 }
 
 void mock_gpio_edge_at(uint32_t at_ms, uint8_t pin, bool level) {
@@ -171,6 +170,14 @@ void mock_gpio_edge_before_sleep(uint8_t pin, bool level) {
 }
 
 void panio_hal_init(void) {}
+
+_Noreturn void panio_hal_reset(void) {
+  mock.reset = true;
+  if (mock.reset_jmp != NULL) longjmp(*mock.reset_jmp, 1);
+  fwrite(mock.log.bytes, 1, mock.log.len, stderr);
+  _Exit(2);
+}
+
 uint32_t panio_hal_now_ms(void) { return mock.now_ms; }
 uint32_t panio_hal_now_us(void) { return mock.now_ms * 1000; }
 

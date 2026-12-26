@@ -8,6 +8,7 @@
 #include "hal_esp32_internal.h"
 
 #include <stdio.h>
+#include <unistd.h>
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
@@ -18,6 +19,8 @@
 #include "esp_adc/adc_oneshot.h"
 #include "esp_log.h"
 #include "esp_rom_gpio.h"
+#include "esp_rom_uart.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -466,7 +469,7 @@ static void on_gpio_edge(void *context) {
   panio_esp32_push(watches[pin].core, (panio_isr_event_t){.type = PANIO_EVENT_GPIO_EDGE,
                                                           .id = pin,
                                                           .arg0 = edge_level(pin),
-                                                          .arg1 = (uint16_t)panio_hal_now_ms()});
+                                                          .arg1 = (uint16_t)panio_hal_now_us()});
 }
 
 static gpio_int_type_t gpio_edge_of(panio_gpio_edge_t edge) {
@@ -914,6 +917,14 @@ esp_err_t panio_esp32_event_loop_init(void) {
 void panio_hal_init(void) {
   esp_log_level_set("gpio", ESP_LOG_NONE);
   executors[0] = xTaskGetCurrentTaskHandle();
+}
+
+/* fsync waits for UART0 and USB-Serial-JTAG alike and needs no installed driver. */
+_Noreturn void panio_hal_reset(void) {
+  fflush(stdout);
+  fsync(fileno(stdout));
+  esp_rom_output_tx_wait_idle(0);
+  esp_restart();
 }
 
 /* Weak, so that an application may define app_main itself. */

@@ -45,7 +45,7 @@ typedef enum {
 
 typedef enum {
   PANIO_EVENT_TASK_WAKE = 0, /* id = task_id of the async operation that completed */
-  PANIO_EVENT_GPIO_EDGE,     /* id = pin, arg0 = level, arg1 = low 16 bits of now_ms at the edge */
+  PANIO_EVENT_GPIO_EDGE,     /* id = pin, arg0 = level, arg1 = low 16 bits of now_us at the edge */
   PANIO_EVENT_WIFI,          /* id = 0, arg0 = 1 connected, 0 disconnected */
   PANIO_EVENT_BLE,           /* id = 0, arg0 = 1 connected, 0 disconnected */
   PANIO_EVENT_BLE_WRITE      /* id = characteristic index, arg0 = byte length of the new value */
@@ -65,6 +65,8 @@ bool panio_rt_isr_push(panio_isr_event_t event);
 /* ---- Lifecycle & timing ---- */
 
 void panio_hal_init(void);
+/* Sends any buffered log output, then resets the MCU. */
+_Noreturn void panio_hal_reset(void);
 uint32_t panio_hal_now_ms(void);
 uint32_t panio_hal_now_us(void);
 

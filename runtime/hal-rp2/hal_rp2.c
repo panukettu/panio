@@ -19,9 +19,11 @@
 #include "hardware/sync.h"
 #include "hardware/timer.h"
 #include "hardware/uart.h"
+#include "hardware/watchdog.h"
 #include "pico/multicore.h"
 #include "pico/stdio/driver.h"
 #include "pico/stdio_usb.h"
+#include "tusb.h"
 
 #ifdef PANIO_BOARD_CYW43
 #include "pico/cyw43_arch.h"
@@ -38,6 +40,8 @@
 #define NEOPIXEL_BIT_CYCLES 16
 #define NEOPIXEL_BIT_HZ 800000
 #define NEOPIXEL_LATCH_US 300
+#define LOG_FLUSH_US 50000
+#define LOG_LAST_PACKET_US 10000
 
 /* ---- C11 atomics for Cortex-M0+, which has no exclusive access instructions ----
  * Read-modify-write sequences and stores share one hardware spinlock across both cores. */
@@ -271,7 +275,7 @@ static void push_edge(uint pin, bool level) {
   panio_rt_isr_push((panio_isr_event_t){.type = PANIO_EVENT_GPIO_EDGE,
                                         .id = (uint8_t)pin,
                                         .arg0 = level,
-                                        .arg1 = (uint16_t)panio_hal_now_ms()});
+                                        .arg1 = (uint16_t)panio_hal_now_us()});
 }
 
 static void on_gpio_irq(uint pin, uint32_t events) {
@@ -313,6 +317,9 @@ static bool pwm_timing(uint32_t freq_hz, pwm_timing_t *timing) {
   return true;
 }
 
+/* Pins 16 apart are the same channel of the same slice, whose duty only one of them can set. */
+static bool pwm_channel_taken(uint8_t pin) { return pwm_pins & (1u << (pin ^ 16)); }
+
 static bool pwm_slice_shared(uint8_t pin) {
   for (uint8_t other = 0; other < 32; other++) {
     if (other == pin || (pwm_pins & (1u << other)) == 0) continue;
@@ -324,6 +331,7 @@ static bool pwm_slice_shared(uint8_t pin) {
 panio_err_t panio_hal_pwm_configure(uint8_t pin, uint32_t freq_hz) {
   pwm_timing_t timing;
   if (!is_gpio(pin) || freq_hz == 0 || !pwm_timing(freq_hz, &timing)) return PANIO_ERR_INVALID;
+  if (pwm_channel_taken(pin)) return PANIO_ERR_BUSY;
   uint slice = pwm_gpio_to_slice_num(pin);
   if (!pwm_slice_shared(pin)) {
     pwm_config config = pwm_get_default_config();
@@ -906,7 +914,24 @@ void panio_hal_uart_log(const char *msg) {
   stdio_usb.out_chars("\n", 1);
 }
 
+/* The SDK's background interrupt feeds the USB controller, so IRQs stay enabled. */
+static void log_flush(void) {
+  if (stdio_usb.out_flush) stdio_usb.out_flush();
+  if (!stdio_usb_connected()) return;
+  uint64_t give_up = time_us_64() + LOG_FLUSH_US;
+  while (tud_cdc_write_available() != CFG_TUD_CDC_TX_BUFSIZE && time_us_64() < give_up) {
+    tight_loop_contents();
+  }
+  busy_wait_us(LOG_LAST_PACKET_US);
+}
+
 /* ---- Lifecycle & dual-core ---- */
+
+_Noreturn void panio_hal_reset(void) {
+  log_flush();
+  watchdog_reboot(0, 0, 0);
+  for (;;) __wfi();
+}
 
 void panio_hal_init(void) {
   stdio_usb_init();

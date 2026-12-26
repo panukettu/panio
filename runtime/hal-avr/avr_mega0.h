@@ -47,6 +47,13 @@ static void avr_board_init(void) {
   PORTMUX.TCBROUTEA = PORTMUX_TCB0_bm | PORTMUX_TCB1_bm;
 }
 
+static _Noreturn void mcu_reset(void) {
+  cli();
+  _PROTECTED_WRITE(RSTCTRL.SWRR, RSTCTRL_SWRE_bm);
+  for (;;) {
+  }
+}
+
 /* ---- Timebase: TCB3 interrupts every millisecond ---- */
 
 #define TICK_VECTOR TCB3_INT_vect
@@ -351,8 +358,13 @@ static void uart_tx_irq(bool on) {
 
 static void uart_send(uint8_t byte) { USART1.TXDATAL = byte; }
 static void log_tx_irq(bool on) { USART3.CTRLA = on ? USART_DREIE_bm : 0; }
-static void log_send(uint8_t byte) { USART3.TXDATAL = byte; }
+static void log_send(uint8_t byte) {
+  USART3.STATUS = USART_TXCIF_bm;
+  USART3.TXDATAL = byte;
+  log_active = true;
+}
 static bool log_can_send(void) { return USART3.STATUS & USART_DREIF_bm; }
+static bool log_sent(void) { return USART3.STATUS & USART_TXCIF_bm; }
 
 ISR(USART1_DRE_vect) { uart_service(); }
 ISR(USART3_DRE_vect) { log_service(); }

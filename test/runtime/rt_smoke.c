@@ -163,7 +163,7 @@ static void test_gpio_edge_reaches_listener(void) {
   mock_gpio_edge_at(8, 16, true);
   mock_gpio_edge_at(30, 15, true);
   mock_run_for(&rt, 50);
-  CHECK_TRACE("btn:15=0@7 btn:15=1@30 ");
+  CHECK_TRACE("btn:15=0@7000 btn:15=1@30000 ");
 }
 
 static void test_edge_racing_with_sleep_is_not_lost(void) {
@@ -325,6 +325,47 @@ static void test_channel_blocks_and_wakes_both_ends(void) {
   CHECK(samples_try_send(&channel, NULL, 6));
   mock_run_for(&rt, 1);
   CHECK(strstr(trace, "6@44 ") != NULL);
+}
+
+static void test_channel_len_counts_queued_items(void) {
+  uint16_t value;
+  for (uint8_t offset = 0; offset < 6; offset++) {
+    samples_t channel = {0};
+    for (uint8_t i = 0; i < offset; i++) {
+      CHECK(samples_try_send(&channel, NULL, i) && samples_try_recv(&channel, NULL, &value));
+    }
+    for (uint16_t queued = 0; queued < 3; queued++) {
+      CHECK(samples_len(&channel) == queued);
+      CHECK(samples_try_send(&channel, NULL, queued));
+    }
+    for (uint16_t queued = 3; queued > 0; queued--) {
+      CHECK(samples_len(&channel) == queued);
+      CHECK(samples_try_recv(&channel, NULL, &value));
+    }
+    CHECK(samples_len(&channel) == 0);
+  }
+}
+
+/* ---- Reset ---- */
+
+static void fault(void *user_ctx) {
+  trace_time(user_ctx);
+  panio_hal_uart_log("index 9");
+  panio_hal_reset();
+}
+
+static void test_reset_ends_the_run(void) {
+  boot(0);
+  jmp_buf caught;
+  mock.reset_jmp = &caught;
+  panio_rt_every(&rt, 10, fault, "fault");
+  panio_rt_every(&rt, 10, trace_time, "after");
+  if (setjmp(caught) == 0) mock_run_for(&rt, 50);
+  CHECK(mock.reset);
+  CHECK_TRACE("fault@10 ");
+  CHECK(mock.log.len == 7 && memcmp(mock.log.bytes, "index 9", 7) == 0);
+  boot(0);
+  CHECK(!mock.reset && mock.reset_jmp == NULL);
 }
 
 /* ---- Wi-Fi ---- */
@@ -527,6 +568,36 @@ static void test_channel_streams_across_cores(void) {
   mock_core1_join();
   CHECK(stream_in_order);
 }
+
+static samples_t shared;
+static bool drained_in_order = true;
+
+/* A nonzero length promises the receiver an item, a length below N promises the sender a slot. */
+static void drain_shared(void) {
+  uint16_t value = 0;
+  for (uint16_t received = 0; received < STREAM_LEN;) {
+    uint16_t len = samples_len(&shared);
+    if (len == 0) continue;
+    bool taken = len <= 3 && samples_try_recv(&shared, NULL, &value);
+    drained_in_order = drained_in_order && taken && value == received;
+    received++;
+  }
+}
+
+static void test_channel_len_is_exact_at_both_ends_across_cores(void) {
+  boot(0);
+  bool filled = true;
+  panio_hal_core1_launch(drain_shared);
+  for (uint16_t sent = 0; sent < STREAM_LEN;) {
+    uint16_t len = samples_len(&shared);
+    if (len == 3) continue;
+    filled = filled && len < 3 && samples_try_send(&shared, NULL, sent);
+    sent++;
+  }
+  mock_core1_join();
+  CHECK(filled && drained_in_order);
+  CHECK(samples_len(&shared) == 0);
+}
 #endif
 
 /* AVR has 2-byte pointers and no padding, so shrinking the pointers gives an upper bound there. */
@@ -562,6 +633,8 @@ int main(void) {
   RUN(async_hal_completion_wakes_task);
   RUN(edge_storm_does_not_drop_task_wakes);
   RUN(channel_blocks_and_wakes_both_ends);
+  RUN(channel_len_counts_queued_items);
+  RUN(reset_ends_the_run);
 #if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
   RUN(wifi_link_and_http);
   RUN(wifi_errors_reach_the_task);
@@ -572,6 +645,7 @@ int main(void) {
 #if PANIO_CORES > 1
   RUN(dirty_bit_crosses_cores);
   RUN(channel_streams_across_cores);
+  RUN(channel_len_is_exact_at_both_ends_across_cores);
 #endif
   RUN(fits_avr_sram);
   printf("%s cores=%d\n", failures == 0 ? "PASS" : "FAILED", PANIO_CORES);

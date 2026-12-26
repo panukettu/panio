@@ -74,6 +74,7 @@ static uint8_t uart_ring[UART_RING];
 static uint8_t uart_head, uart_tail; /* free-running */
 static char log_ring[LOG_RING];
 static volatile uint8_t log_head, log_tail; /* free-running */
+static bool log_active;                     /* a byte was sent, so the transmitter reports its end */
 
 static volatile bool woken; /* an event was pushed since the CPU went to sleep */
 
@@ -268,7 +269,7 @@ void panio_hal_gpio_watch_edge(uint8_t id, panio_gpio_edge_t edge) {
   panio_hal_irq_restore(irq);
 }
 
-static void push_edges(uint8_t port, uint8_t fired, uint8_t levels) {
+static void push_edges(uint8_t port, uint8_t fired, uint8_t levels, uint16_t now_us) {
   for (uint8_t id = 0; id < sizeof pin_slots; id++) {
     uint8_t slot = pgm_read_byte(&pin_slots[id]);
     if (slot == NO_SLOT || slot >> 3 != port) continue;
@@ -277,11 +278,12 @@ static void push_edges(uint8_t port, uint8_t fired, uint8_t levels) {
     push((panio_isr_event_t){.type = PANIO_EVENT_GPIO_EDGE,
                              .id = id,
                              .arg0 = (levels & mask) != 0,
-                             .arg1 = (uint16_t)clock_ms});
+                             .arg1 = now_us});
   }
 }
 
 static void scan_edges(void) {
+  uint16_t now_us = (uint16_t)clock_us_locked();
   edges_ack();
   for (uint8_t port = 0; port < AVR_PORTS; port++) {
     if ((edge_rise[port] | edge_fall[port]) == 0) continue;
@@ -289,7 +291,7 @@ static void scan_edges(void) {
     uint8_t changed = levels ^ edge_level[port];
     edge_level[port] = levels;
     uint8_t fired = (changed & levels & edge_rise[port]) | (changed & ~levels & edge_fall[port]);
-    if (fired != 0) push_edges(port, fired, levels);
+    if (fired != 0) push_edges(port, fired, levels, now_us);
   }
 }
 
@@ -543,6 +545,23 @@ void panio_hal_uart_log_p(PGM_P msg) {
   if (!log_ready()) log_enable();
   for (char byte = pgm_read_byte(msg); byte != '\0'; byte = pgm_read_byte(++msg)) log_put(byte);
   log_put('\n');
+}
+
+/* Polls with IRQs masked, and does not wait for an async write that owns the shared USART. */
+static void log_flush(void) {
+  cli();
+  log_tx_irq(false);
+  if (!log_ready()) return;
+  while (log_tail != log_head) {
+    if (log_can_send()) log_send((uint8_t)log_ring[log_tail++ % LOG_RING]);
+  }
+  while (log_active && !log_sent()) {
+  }
+}
+
+_Noreturn void panio_hal_reset(void) {
+  log_flush();
+  mcu_reset();
 }
 
 /* ---- NeoPixel: bit-banged with IRQs masked, 20 cycles (1.25 us) per bit ----

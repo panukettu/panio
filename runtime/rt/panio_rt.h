@@ -140,8 +140,10 @@ bool panio_channel_reserve(panio_channel_t *ch, uint16_t cap, const panio_ctx_t 
 void panio_channel_publish(panio_channel_t *ch, uint16_t cap);
 bool panio_channel_peek(panio_channel_t *ch, uint16_t cap, const panio_ctx_t *ctx, uint16_t *slot);
 void panio_channel_release(panio_channel_t *ch, uint16_t cap);
+/* Number of queued items. */
+uint16_t panio_channel_len(panio_channel_t *ch, uint16_t cap);
 
-/* Declares name_t, name_try_send and name_try_recv.
+/* Declares name_t, name_try_send, name_try_recv and name_len.
  * When a call returns false, a non-NULL ctx has parked that task: return PENDING and retry once
  * polled again. Pass NULL to not wait (required outside tasks). */
 #define PANIO_CHANNEL_DECL(name, T, N)                                                             \
@@ -162,6 +164,9 @@ void panio_channel_release(panio_channel_t *ch, uint16_t cap);
     *out = ch->slots[slot];                                                                        \
     panio_channel_release(&ch->core, (N));                                                         \
     return true;                                                                                   \
+  }                                                                                                \
+  __attribute__((unused)) static inline uint16_t name##_len(name##_t *ch) {                        \
+    return panio_channel_len(&ch->core, (N));                                                      \
   }                                                                                                \
   _Static_assert((N) >= 1 && (N) <= 32767, "channel capacity must be 1..32767")
 

@@ -1,6 +1,8 @@
 #ifndef PANIO_MOCK_HAL_H
 #define PANIO_MOCK_HAL_H
 
+#include <setjmp.h>
+
 #include "panio_rt.h"
 
 #define MOCK_PINS 65
@@ -68,6 +70,8 @@ typedef struct {
   mock_capture_t uart_rx;
   mock_capture_t neopixel_tx;
   mock_capture_t log;
+  bool reset;
+  jmp_buf *reset_jmp; /* where panio_hal_reset lands; NULL prints the log and exits with 2 */
 #if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
   mock_wifi_t wifi;
 #endif

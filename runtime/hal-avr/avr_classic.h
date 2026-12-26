@@ -1,5 +1,6 @@
 /* Register layer for ATmega328P and ATmega32U4. Included once, by hal_avr.c. */
 
+#include <avr/wdt.h>
 #include <util/twi.h>
 
 #if defined(__AVR_ATmega328P__)
@@ -50,7 +51,7 @@ enum { PIN_SDA = 2, PIN_SCL = 3, PIN_MOSI = 16, PIN_MISO = 14, PIN_SCK = 15, PIN
 enum { PIN_UART_RX = 0, PIN_UART_TX = 1 };
 
 /* USART bit positions are identical in every classic USART. */
-enum { BIT_U2X = 1, BIT_DOR = 3, BIT_FE = 4, BIT_UDRE = 5 };
+enum { BIT_U2X = 1, BIT_DOR = 3, BIT_FE = 4, BIT_UDRE = 5, BIT_TXC = 6 };
 enum { BIT_TXEN = 3, BIT_RXEN = 4, BIT_UDRIE = 5, BIT_RXCIE = 7 };
 
 /* ---- Board bring-up ---- */
@@ -64,6 +65,19 @@ static void avr_board_init(void) {
   PLLCSR = 0;
   TIMSK1 = 0;
 #endif
+}
+
+/* The watchdog stays on at 15 ms after it reset the chip, so it is stopped before main. */
+__attribute__((naked, used, section(".init3"))) static void watchdog_stop(void) {
+  MCUSR = 0;
+  wdt_disable();
+}
+
+static _Noreturn void mcu_reset(void) {
+  cli();
+  wdt_enable(WDTO_15MS);
+  for (;;) {
+  }
 }
 
 /* ---- Timebase: Timer0 overflows every 1.024 ms and keeps OC0A/OC0B usable for PWM ---- */
@@ -225,8 +239,9 @@ static panio_err_t pwm_timer0(uint32_t freq_hz) {
   return near_octave(F_CPU / 64 / 256, freq_hz) ? PANIO_OK : PANIO_ERR_INVALID;
 }
 
-static panio_err_t pwm_timer16(volatile uint8_t *control, volatile uint16_t *top, bool shared,
-                               uint32_t freq_hz) {
+/* The counter restarts from 0: one above the new top would run on to 65535 first. */
+static panio_err_t pwm_timer16(volatile uint8_t *control, volatile uint16_t *top,
+                               volatile uint16_t *counter, bool shared, uint32_t freq_hz) {
   static const uint8_t shifts[] PROGMEM = {0, 3, 6, 8, 10};
   for (uint8_t i = 0; i < sizeof shifts; i++) {
     uint32_t steps = (F_CPU >> pgm_read_byte(&shifts[i])) / freq_hz;
@@ -234,9 +249,11 @@ static panio_err_t pwm_timer16(volatile uint8_t *control, volatile uint16_t *top
     if (steps < 2) return PANIO_ERR_INVALID;
     uint8_t mode = _BV(WGM13) | _BV(WGM12) | (uint8_t)(i + 1);
     if (shared) return *top == steps - 1 && control[1] == mode ? PANIO_OK : PANIO_ERR_BUSY;
+    control[1] = 0;
     control[0] = _BV(WGM11);
-    control[1] = mode;
     *top = (uint16_t)(steps - 1);
+    *counter = 0;
+    control[1] = mode;
     return PANIO_OK;
   }
   return PANIO_ERR_INVALID;
@@ -260,7 +277,7 @@ static panio_err_t pwm_timer2(bool shared, uint32_t freq_hz) {
 
 static panio_err_t pwm_timer_setup(uint8_t timer, bool shared, uint32_t freq_hz) {
   if (timer == 0) return pwm_timer0(freq_hz);
-  if (timer == 1) return pwm_timer16(&TCCR1A, &ICR1, shared, freq_hz);
+  if (timer == 1) return pwm_timer16(&TCCR1A, &ICR1, &TCNT1, shared, freq_hz);
   return pwm_timer2(shared, freq_hz);
 }
 
@@ -285,8 +302,8 @@ static panio_err_t pwm_timer4(bool shared, uint32_t freq_hz) {
 
 static panio_err_t pwm_timer_setup(uint8_t timer, bool shared, uint32_t freq_hz) {
   if (timer == 0) return pwm_timer0(freq_hz);
-  if (timer == 1) return pwm_timer16(&TCCR1A, &ICR1, shared, freq_hz);
-  if (timer == 3) return pwm_timer16(&TCCR3A, &ICR3, shared, freq_hz);
+  if (timer == 1) return pwm_timer16(&TCCR1A, &ICR1, &TCNT1, shared, freq_hz);
+  if (timer == 3) return pwm_timer16(&TCCR3A, &ICR3, &TCNT3, shared, freq_hz);
   return pwm_timer4(shared, freq_hz);
 }
 
@@ -488,8 +505,13 @@ static void log_enable(void) {
 static void uart_tx_irq(bool on) { set_bits(&UART_CONTROL, _BV(BIT_UDRIE), on); }
 static void uart_send(uint8_t byte) { UART_DATA = byte; }
 static void log_tx_irq(bool on) { uart_tx_irq(on); }
-static void log_send(uint8_t byte) { uart_send(byte); }
+static void log_send(uint8_t byte) {
+  UART_STATUS = _BV(BIT_U2X) | _BV(BIT_TXC);
+  uart_send(byte);
+  log_active = true;
+}
 static bool log_can_send(void) { return UART_STATUS & _BV(BIT_UDRE); }
+static bool log_sent(void) { return UART_STATUS & _BV(BIT_TXC); }
 
 ISR(USART_UDRE_VECTOR) { log_service(); }
 

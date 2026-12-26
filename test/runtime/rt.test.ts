@@ -29,9 +29,15 @@ const SINGLE_CORE_TESTS = [
   "async_hal_completion_wakes_task",
   "edge_storm_does_not_drop_task_wakes",
   "channel_blocks_and_wakes_both_ends",
+  "channel_len_counts_queued_items",
+  "reset_ends_the_run",
   "fits_avr_sram",
 ];
-const DUAL_CORE_TESTS = ["dirty_bit_crosses_cores", "channel_streams_across_cores"];
+const DUAL_CORE_TESTS = [
+  "dirty_bit_crosses_cores",
+  "channel_streams_across_cores",
+  "channel_len_is_exact_at_both_ends_across_cores",
+];
 const RADIO_TESTS = [
   "wifi_link_and_http",
   "wifi_errors_reach_the_task",
