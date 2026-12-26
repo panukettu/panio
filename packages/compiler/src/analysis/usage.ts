@@ -1,23 +1,19 @@
 import {
   type CallExpression,
   type Node,
+  type ParameterDeclaration,
   isBindingElement,
   isCallExpression,
   isIdentifier,
+  isParameterDeclaration,
   isPropertyAccessExpression,
 } from "typescript/ast";
 
-import {
-  descendants,
-  enclosingFunction,
-  isAsync,
-  isFunctionNode,
-  isMemberName,
-  ownDescendants,
-} from "../ast.ts";
+import { descendants, isAsync, isFunctionNode, isMemberName } from "../ast.ts";
 import type {
   Analysis,
   ArrayNode,
+  ArraySource,
   ArrayUse,
   BusRef,
   CallEdge,
@@ -29,8 +25,10 @@ import type {
   OwnershipModel,
   ProgramModel,
   Ref,
+  Registration,
 } from "../types.ts";
-import { isSharedSlot, recordArray } from "./arrays.ts";
+import { arrayHome, arraySource, isDefaultValue, isSharedSlot, recordArray } from "./arrays.ts";
+import { arrayCallAt, bodyDescendants, isInlineCallback } from "./callbacks.ts";
 import { isRadioDevice } from "./radios.ts";
 import { arrayOwner, bindingElementRef, resolveRef, rootOf } from "./refs.ts";
 
@@ -46,8 +44,10 @@ interface UsageDraft {
   readonly state: Map<string, Node>;
   readonly devices: Map<Device, Node>;
   readonly channels: ChannelUse[];
-  readonly arrays: Map<ArrayNode, ArrayUse>;
+  readonly arrays: Map<ArraySource, ArrayUse>;
 }
+
+type ArrayBindings = Map<ParameterDeclaration, Set<ArrayNode>>;
 
 const CHANNEL_METHODS: Readonly<Record<string, Pick<ChannelUse, "side" | "waits">>> = {
   send: { side: "sender", waits: true },
@@ -71,11 +71,42 @@ function recordRef(model: ProgramModel, draft: UsageDraft, ref: Ref, node: Node)
   }
 }
 
-function recordCall(analysis: Analysis, draft: UsageDraft, node: CallExpression): void {
-  const callee = resolveRef(analysis, node.expression);
-  if (callee?.kind === "function") {
-    draft.calls.push({ callee: callee.node, node });
+/** Which arrays a call passes; a missing argument stands for the default value. */
+function passedArrays(
+  analysis: Analysis,
+  { arguments: values }: CallExpression,
+  { parameters }: FunctionNode,
+): CallEdge["arrays"] {
+  const entries = [...parameters].flatMap((parameter, index) => {
+    const value = values[index] ?? parameter.initializer;
+    const source = arraySource(value && resolveRef(analysis, value));
+    return source === undefined ? [] : [[parameter, source] as const];
+  });
+  return new Map(entries);
+}
+
+/** An array method calls the functions that it gets by name. */
+function namedCallbacks(analysis: Analysis, node: CallExpression): readonly CallEdge[] {
+  const { project } = analysis;
+  return [...node.arguments].flatMap((argument) => {
+    const ref = resolveRef(analysis, argument);
+    const isNamed = ref?.kind === "function" && !isInlineCallback(project, ref.node);
+    return isNamed ? [{ callee: ref.node, node, arrays: new Map() }] : [];
+  });
+}
+
+function callsAt(analysis: Analysis, node: CallExpression): readonly CallEdge[] {
+  if (arrayCallAt(analysis.project, node) !== undefined) {
+    return namedCallbacks(analysis, node);
   }
+  const ref = resolveRef(analysis, node.expression);
+  return ref?.kind === "function"
+    ? [{ callee: ref.node, node, arrays: passedArrays(analysis, node, ref.node) }]
+    : [];
+}
+
+function recordChannel(analysis: Analysis, draft: UsageDraft, node: CallExpression): void {
+  const callee = resolveRef(analysis, node.expression);
   if (callee?.kind !== "member" || callee.owner.kind !== "instance") {
     return;
   }
@@ -109,7 +140,8 @@ function usageOf(analysis: Analysis, model: ProgramModel, nodes: readonly Node[]
       recordRef(model, draft, ref, node);
     }
     if (isCallExpression(node)) {
-      recordCall(analysis, draft, node);
+      draft.calls.push(...callsAt(analysis, node));
+      recordChannel(analysis, draft, node);
     }
     recordArray(analysis, draft.arrays, node);
   }
@@ -120,10 +152,14 @@ function functionUsages(
   analysis: Analysis,
   model: ProgramModel,
 ): ReadonlyMap<FunctionNode, FunctionUsage> {
-  const functions = [...analysis.project.modules.values()]
+  const { project } = analysis;
+  const functions = [...project.modules.values()]
     .flatMap(({ file }) => descendants(file))
-    .filter(isFunctionNode);
-  return new Map(functions.map((node) => [node, usageOf(analysis, model, ownDescendants(node))]));
+    .filter(isFunctionNode)
+    .filter((node) => !isInlineCallback(project, node));
+  return new Map(
+    functions.map((node) => [node, usageOf(analysis, model, bodyDescendants(project, node))]),
+  );
 }
 
 function reachable(
@@ -155,6 +191,33 @@ function checkRecursion(
   }
 }
 
+const NO_USAGE: FunctionUsage = {
+  calls: [],
+  state: new Map(),
+  devices: new Map(),
+  channels: [],
+  arrays: new Map(),
+};
+
+/** What a registration uses before its handler runs; watchers get the array itself. */
+function triggerUsage(registration: Registration, { state, channels }: FunctionUsage) {
+  const { kind, node, handler } = registration;
+  if (kind === "on") {
+    return { ...NO_USAGE, state, channels, devices: new Map([[registration.origin.device, node]]) };
+  }
+  if (kind !== "watch" || registration.field.kind !== "array") {
+    return NO_USAGE;
+  }
+  const { array } = registration.field;
+  const [parameter] = handler.parameters;
+  const arrays = new Map(parameter ? [[parameter, array] as const] : []);
+  return {
+    ...NO_USAGE,
+    calls: [{ callee: handler, node, arrays }],
+    arrays: new Map([[array, { node, isWritten: false }]]),
+  };
+}
+
 function buildRoots(
   model: ProgramModel,
   usages: ReadonlyMap<FunctionNode, FunctionUsage>,
@@ -162,23 +225,10 @@ function buildRoots(
 ): readonly Root[] {
   const follow = (start: readonly FunctionNode[]): FunctionUsage[] =>
     [...reachable(usages, start)].flatMap((node) => usages.get(node) ?? []);
-  const { state, channels } = boot;
-  const registered = model.registrations.map((registration): Root => {
-    const own = follow([registration.handler]);
-    const source: FunctionUsage[] =
-      registration.kind === "on"
-        ? [
-            {
-              calls: [],
-              state,
-              devices: new Map([[registration.origin.device, registration.node]]),
-              channels,
-              arrays: new Map(),
-            },
-          ]
-        : [];
-    return { core: registration.kind === "spawn1" ? 1 : 0, usages: [...own, ...source] };
-  });
+  const registered = model.registrations.map((registration): Root => ({
+    core: registration.kind === "spawn1" ? 1 : 0,
+    usages: [...follow([registration.handler]), triggerUsage(registration, boot)],
+  }));
   const booted = [boot, ...follow(boot.calls.map(({ callee }) => callee))];
   return [...registered, { core: 0, usages: booted, isBoot: true }];
 }
@@ -270,6 +320,45 @@ function arrayName(node: ArrayNode): string {
   return arrayOwner(node)?.name.getText() ?? "array";
 }
 
+function arraysFor(bindings: ArrayBindings, source: ArraySource): readonly ArrayNode[] {
+  return isParameterDeclaration(source) ? [...(bindings.get(source) ?? [])] : [source];
+}
+
+/** The arrays that each parameter stands for, also when it is passed on. */
+function bindArrays(usages: readonly FunctionUsage[]): ArrayBindings {
+  const bindings: ArrayBindings = new Map();
+  const passed = usages.flatMap(({ calls }) => calls.flatMap(({ arrays }) => [...arrays]));
+  let found = -1;
+  let known = 0;
+  while (found !== known) {
+    found = known;
+    for (const [parameter, source] of passed) {
+      const arrays = [...(bindings.get(parameter) ?? []), ...arraysFor(bindings, source)];
+      bindings.set(parameter, new Set(arrays));
+    }
+    known = [...bindings.values()].flatMap((arrays) => [...arrays]).length;
+  }
+  return bindings;
+}
+
+interface RootArrayUse extends ArrayUse {
+  readonly array: ArrayNode;
+  readonly core: CoreId;
+}
+
+function arrayUses({ usages, core }: Root): readonly RootArrayUse[] {
+  const bindings = bindArrays(usages);
+  return usages.flatMap(({ arrays }) =>
+    [...arrays].flatMap(([source, use]) =>
+      arraysFor(bindings, source).map((array) => ({ ...use, array, core })),
+    ),
+  );
+}
+
+function isCreatedBy(analysis: Analysis, node: FunctionNode, array: ArrayNode): boolean {
+  return isDefaultValue(array) || arrayHome(analysis, array) === node;
+}
+
 /** An array of a function has one static slot, so two runs cannot use it at the same time. */
 function checkArrayRecursion(
   analysis: Analysis,
@@ -280,9 +369,10 @@ function checkArrayRecursion(
       usages,
       calls.map(({ callee }) => callee),
     ).has(node);
-    const slot = [...arrays.keys()].find(
-      (array) => enclosingFunction(array) === node && isSharedSlot(analysis, array),
-    );
+    const defaults = calls.flatMap((call) => [...call.arrays.values()]);
+    const slot = [...arrays.keys(), ...defaults]
+      .filter((source) => !isParameterDeclaration(source))
+      .find((array) => isSharedSlot(analysis, array) && isCreatedBy(analysis, node, array));
     if (isRecursive && slot !== undefined) {
       const message = `this function calls itself, and all its runs would share \`${arrayName(slot)}\`; keep the values in variables, or the array at module level`;
       analysis.reporter.error(slot, "ARRAY_RECURSION", message);
@@ -296,9 +386,7 @@ function checkArrayRecursion(
  */
 function checkSharedArrays(analysis: Analysis, roots: readonly Root[]): void {
   const running = roots.filter(({ isBoot }) => isBoot !== true);
-  const uses = running.flatMap(({ core, usages }) =>
-    usages.flatMap(({ arrays }) => [...arrays].map(([array, use]) => ({ ...use, array, core }))),
-  );
+  const uses = running.flatMap(arrayUses);
   for (const [array, group] of Map.groupBy(uses, (use) => use.array)) {
     const isChanged = group.some(({ isWritten }) => isWritten) || isSharedSlot(analysis, array);
     const other = group.find(({ core }) => core === 1);
@@ -314,7 +402,10 @@ export function analyzeUsage(analysis: Analysis, model: ProgramModel): Ownership
   const usages = functionUsages(analysis, model);
   checkRecursion(analysis, usages);
   checkArrayRecursion(analysis, usages);
-  const bootNodes = model.boot.flatMap((node) => [node, ...ownDescendants(node)]);
+  const bootNodes = model.boot.flatMap((node) => [
+    node,
+    ...bodyDescendants(analysis.project, node),
+  ]);
   const roots = buildRoots(model, usages, usageOf(analysis, model, bootNodes));
   checkChannels(analysis, roots);
   checkSharedArrays(analysis, roots);
@@ -322,5 +413,10 @@ export function analyzeUsage(analysis: Analysis, model: ProgramModel): Ownership
   return {
     sharedState: new Set(core1.flatMap(({ state }) => [...state.keys()])),
     core1Devices: checkDevices(analysis, roots),
+    passedArrays: new Set(
+      roots.flatMap(({ usages: used }) =>
+        [...bindArrays(used).values()].flatMap((set) => [...set]),
+      ),
+    ),
   };
 }

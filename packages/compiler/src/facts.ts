@@ -147,13 +147,15 @@ async function convertUnion(conversion: Conversion, type: Type): Promise<TypeFac
   const present = members.filter(({ flags }) => (flags & TypeFlags.Undefined) === 0);
   const facts = await Promise.all(present.map(async (member) => convert(conversion, member)));
   const common = commonFact(facts);
-  if (common === undefined || present.length === members.length) {
-    return common ?? unsupported(conversion, type);
-  }
+  const isOptional = present.length < members.length;
+  const fact = common && isOptional ? optionalFact(conversion, common) : common;
+  return fact ?? unsupported(conversion, type);
+}
+
+function optionalFact({ structs }: Conversion, common: TypeFact): TypeFact | undefined {
   const value = sizedType(common);
-  return value === undefined
-    ? unsupported(conversion, type)
-    : optionalOf(conversion.structs, value);
+  const optional = value && optionalOf(structs, value);
+  return optional && common.kind === "number" ? { kind: "maybeNumber", type: optional } : optional;
 }
 
 async function convertField(conversion: Conversion, symbol: TsSymbol): Promise<Field | undefined> {
@@ -285,6 +287,13 @@ async function functionFact(conversion: Conversion, node: FunctionNode): Promise
   };
 }
 
+const TYPED_VALUES: readonly ((node: Node) => boolean)[] = [
+  isElementAccessExpression,
+  isArrayNode,
+  isOptionalChain,
+  (node) => callReceiver(node) !== undefined,
+];
+
 /** Values whose type tells whether they were checked for `undefined`, or how they are laid out. */
 function typedValues(node: Node): readonly Node[] {
   if (isTemplateSpan(node) || isSpreadAssignment(node)) {
@@ -293,8 +302,7 @@ function typedValues(node: Node): readonly Node[] {
   if (isBinaryExpression(node)) {
     return node.operatorToken.kind === SyntaxKind.PlusToken ? [node.left, node.right] : [];
   }
-  const isValue = isElementAccessExpression(node) || isArrayNode(node) || isOptionalChain(node);
-  return isValue ? [node] : [];
+  return TYPED_VALUES.some((isTyped) => isTyped(node)) ? [node] : [];
 }
 
 function typedName(node: Node): Node | undefined {
@@ -332,7 +340,9 @@ async function arrayReceivers(
 ): Promise<ReadonlySet<Node>> {
   const receivers = nodes.map(callReceiver).filter((receiver) => receiver !== undefined);
   const types = await checker.getTypeAtLocation(receivers);
-  const isArray = await Promise.all(types.map(async (type) => checker.isArrayType(type)));
+  const isArray = await Promise.all(
+    types.map(async (type) => type.isTupleType() || checker.isArrayType(type)),
+  );
   return new Set(receivers.filter((_, index) => isArray[index]));
 }
 

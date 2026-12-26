@@ -27,6 +27,7 @@ import type {
   Registration,
   ScalarType,
   StateField,
+  StateFieldBase,
   TypeFact,
 } from "../types.ts";
 import { isConstantArray } from "./arrays.ts";
@@ -88,32 +89,45 @@ function stateType(fact: TypeFact | undefined, initial: Constant): ScalarType | 
 
 function buildStateField(analysis: Analysis, property: Node): StateField | undefined {
   const entry = entryOf(property);
-  if (entry === undefined) {
+  const name = entry && propertyKey(entry.name);
+  if (entry === undefined || name === undefined) {
     analysis.reporter.error(property, "STATE_TYPE", "state fields must be listed individually");
     return undefined;
   }
-  const initial = evaluate(analysis, entry.value);
-  if (initial === undefined) {
-    const message = "initial state must be a compile-time constant";
-    analysis.reporter.error(entry.value, "NOT_CONSTANT", message);
-    return undefined;
-  }
-  return typedStateField(analysis, entry, initial);
+  const base = { name, cName: cIdentifier(name), node: entry.node };
+  const created = unwrap(entry.value);
+  return isArrayNode(created)
+    ? { ...base, kind: "array", array: created }
+    : buildStateScalar(analysis, base, entry);
 }
 
-function typedStateField(
+function reportInitial(analysis: Analysis, value: Node): void {
+  const { reporter } = analysis;
+  if (resolveRef(analysis, value)?.kind === "array") {
+    const message = "write the array here; a variable would be a second name for the same array";
+    reporter.error(value, "STATE_TYPE", message);
+  } else {
+    reporter.error(value, "NOT_CONSTANT", "initial state must be a compile-time constant");
+  }
+}
+
+function buildStateScalar(
   analysis: Analysis,
-  { node, name }: Entry,
-  initial: Constant,
+  base: StateFieldBase,
+  { name, value }: Entry,
 ): StateField | undefined {
-  const type = stateType(analysis.project.facts.ofNode.get(name), initial);
-  const key = propertyKey(name);
-  if (type === undefined || key === undefined) {
-    const message = "state fields must be booleans, numbers or unions of string literals";
-    analysis.reporter.error(node, "STATE_TYPE", message);
+  const { project, reporter } = analysis;
+  const initial = evaluate(analysis, value);
+  if (initial === undefined) {
+    reportInitial(analysis, value);
     return undefined;
   }
-  return { name: key, cName: cIdentifier(key), type, initial, node };
+  const type = stateType(project.facts.ofNode.get(name), initial);
+  if (type === undefined) {
+    const message = "state fields must be booleans, numbers, unions of string literals or arrays";
+    reporter.error(base.node, "STATE_TYPE", message);
+  }
+  return type && { ...base, kind: "scalar", type, initial };
 }
 
 function buildState(

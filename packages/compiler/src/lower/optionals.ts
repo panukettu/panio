@@ -7,7 +7,6 @@ import {
   isAwaitExpression,
   isBinaryExpression,
   isCallExpression,
-  isConditionalExpression,
   isElementAccessExpression,
   isIdentifier,
   isNonNullExpression,
@@ -18,26 +17,43 @@ import {
 import { evaluate } from "../analysis/constants.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { isOptionalChain, unwrap } from "../ast.ts";
-import { cIdentifier, declare, intOf, intRange, isNumeric } from "../ctypes.ts";
+import {
+  bare,
+  cIdentifier,
+  isMaybe,
+  isNumeric,
+  isOptional,
+  optionalPlace,
+  valueType,
+} from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type {
   CType,
+  Captured,
   Expr,
   FunctionScope,
   Local,
   OptionalExpr,
   StructType,
-  TypeFact,
 } from "../types.ts";
-import { accessedType, elementAt } from "./arrays.ts";
+import { elementAt } from "./elements.ts";
 import { lowerAs, lowerExpression, memberType } from "./expressions.ts";
-import { commonNumber, variableNumber } from "./numbers.ts";
+import { isSearch, lowerSearch } from "./methods.ts";
+import { commonNumber } from "./numbers.ts";
 import { isUndefined } from "./presence.ts";
-import { INVALID, cast, coerce, constantExpr, fail, localName, zeroOf } from "./values.ts";
-
-export function isOptional(type: CType | TypeFact | undefined): type is StructType {
-  return type?.kind === "struct" && type.role === "optional";
-}
+import { fits } from "./sizes.ts";
+import {
+  INVALID,
+  capture,
+  chooseCode,
+  coerce,
+  constantExpr,
+  emptyOptional,
+  fail,
+  plain,
+  temporary,
+  zeroOf,
+} from "./values.ts";
 
 /** The variable that `node` names, if it holds an optional value. */
 export function optionalLocal(scope: FunctionScope, node: Node): Local | undefined {
@@ -49,11 +65,12 @@ export function optionalLocal(scope: FunctionScope, node: Node): Local | undefin
   return isOptional(local?.type) ? local : undefined;
 }
 
-function returnsOptional({ codegen: { analysis } }: FunctionScope, node: Node): boolean {
+/** Whether a call returns a struct that says if there is a value. */
+function returnsWhole({ codegen: { analysis } }: FunctionScope, node: Node): boolean {
   const call = isAwaitExpression(node) ? unwrap(node.expression) : node;
   const callee = isCallExpression(call) ? resolveRef(analysis, call.expression) : undefined;
   if (callee?.kind === "function") {
-    return isOptional(analysis.project.facts.ofFunction.get(callee.node)?.returns);
+    return isMaybe(analysis.project.facts.ofFunction.get(callee.node)?.returns);
   }
   return callee?.kind === "member" && callee.name === "tryRecv";
 }
@@ -62,14 +79,13 @@ function returnsOptional({ codegen: { analysis } }: FunctionScope, node: Node): 
 export function mayBeMissing(scope: FunctionScope, node: Node): boolean {
   const target = unwrap(node);
   const isAccess = isElementAccessExpression(target) || isOptionalChain(target);
-  return isAccess || optionalLocal(scope, target) !== undefined || returnsOptional(scope, target);
+  const isCall = isSearch(scope, target) || returnsWhole(scope, target);
+  return isAccess || isCall || optionalLocal(scope, target) !== undefined;
 }
 
-function optionalPart({ code, type }: Local): OptionalExpr {
-  const value = memberType(type, "value");
-  return value === undefined
-    ? { value: INVALID }
-    : { isPresent: `${code}.some`, value: { code: `${code}.value`, type: value } };
+function optionalPart(code: string, type: StructType): OptionalExpr {
+  const value = { code: `${code}.value`, type: valueType(optionalPlace(type)) };
+  return { isPresent: `${code}.some`, value };
 }
 
 /** `a?.b`, where a missing `a` makes the whole chain missing. */
@@ -97,19 +113,25 @@ export function optionalValue(scope: FunctionScope, node: Node): OptionalExpr {
   if (isPropertyAccessExpression(target) && isOptionalChain(target)) {
     return chainPart(scope, target);
   }
-  const local = optionalLocal(scope, target);
-  return local === undefined ? evaluatedOnce(scope, target) : optionalPart(local);
+  return isSearch(scope, target) ? lowerSearch(scope, target) : wholeValue(scope, target);
+}
+
+/** A variable is already stored; anything else is evaluated once. */
+function wholeValue(scope: FunctionScope, node: Node): OptionalExpr {
+  const local = optionalLocal(scope, node);
+  return isOptional(local?.type)
+    ? optionalPart(local.code, local.type)
+    : evaluatedOnce(scope, node);
 }
 
 function evaluatedOnce(scope: FunctionScope, node: Node): OptionalExpr {
-  const { code, type } = lowerExpression(scope, node);
-  if (!isOptional(type)) {
-    return { value: { code, type } };
+  const whole = lowerExpression(scope, node);
+  if (!isOptional(whole.type)) {
+    return { value: whole };
   }
-  const name = localName(scope, "maybe");
-  scope.temporaries.push(`${declare(type, name)};`);
-  const { value } = optionalPart({ code: name, type });
-  return { isPresent: `(${name} = ${code}).some`, value };
+  const name = temporary(scope, "maybe", whole.type);
+  const { value } = optionalPart(name, whole.type);
+  return { isPresent: `(${name} = ${whole.code}).some`, value };
 }
 
 /* ---- Uses ---- */
@@ -130,7 +152,7 @@ export function lowerPresent(scope: FunctionScope, node: Node): Expr {
     return value;
   }
   const fact = scope.codegen.analysis.project.facts.ofNode.get(node);
-  if (isOptional(fact) && !isAsserted(node)) {
+  if (isMaybe(fact) && !isAsserted(node)) {
     return failMissing(scope, node);
   }
   return { ...value, code: `(${isPresent} ? ${value.code} : ${zeroOf(value.type)})` };
@@ -150,53 +172,28 @@ function nullishOperands(node: Node): readonly Node[] {
     : [node];
 }
 
-/** The expressions that `node` can evaluate to. */
-function outcomes(node: Node): readonly Node[] {
-  const target = unwrap(node);
-  if (isConditionalExpression(target)) {
-    return [target.whenTrue, target.whenFalse].flatMap(outcomes);
-  }
-  const operands = nullishOperands(target);
-  return operands.length === 1 ? [target] : operands.flatMap(outcomes);
+/** The value of `first`, or else `other`. */
+function choose(
+  scope: FunctionScope,
+  { isPresent = "true", value }: OptionalExpr,
+  node: Node,
+  other: Captured<Expr>,
+): Expr {
+  const type = chosenType(value, other.value);
+  const whenPresent = plain(coerce(scope, node, value, type));
+  const whenMissing = { ...other, value: coerce(scope, node, other.value, type) };
+  return { code: chooseCode(scope, type, isPresent, whenPresent, whenMissing), type };
 }
 
-/** What is known about a value without lowering it; `undefined` when only TypeScript can tell. */
-function outcomeOf(scope: FunctionScope, node: Node): Expr | undefined {
-  const constant = evaluate(scope.codegen.analysis, node);
-  if (constant !== undefined) {
-    return constantExpr(scope, constant);
+/** A constant takes the size of a smaller other side if it can: `xs[i] ?? 0` stays a `u8`. */
+function chosenType(value: Expr, other: Expr): CType {
+  const { type } = value;
+  if (type.kind !== "scalar" || !isNumeric(type) || !isNumeric(other.type)) {
+    return type;
   }
-  const local = optionalLocal(scope, node);
-  const type = isElementAccessExpression(node)
-    ? accessedType(scope, node)
-    : local && memberType(local.type, "value");
-  return type && { code: "", type };
-}
-
-/** The type of an optional value where it exists; `undefined` when only TypeScript can tell. */
-export function presentType(scope: FunctionScope, node: Node): CType | undefined {
-  const present = outcomes(node).filter((outcome) => !isUndefined(scope, outcome));
-  const known = present.map((outcome) => outcomeOf(scope, outcome));
-  const values = known.filter((value) => value !== undefined);
-  if (values.length < known.length) {
-    return undefined;
-  }
-  const [first] = values;
-  const isSame = values.every(({ type }) => type === first?.type);
-  return isSame || !values.every(({ type }) => isNumeric(type))
-    ? first?.type
-    : variableNumber(values);
-}
-
-function choose(scope: FunctionScope, first: OptionalExpr, node: Node, other: Expr): Expr {
-  const { isPresent = "true", value } = first;
-  if (!isNumeric(value.type) || !isNumeric(other.type)) {
-    const code = coerce(scope, node, other, value.type);
-    return { code: `(${isPresent} ? ${value.code} : ${code})`, type: value.type };
-  }
-  const isSmall = value.type.kind === "scalar" && fits(other, value.type);
-  const type = isSmall ? value.type : commonNumber([value, other]);
-  return { code: `(${isPresent} ? ${cast(value, type)} : ${cast(other, type)})`, type };
+  return other.constant !== undefined && fits(other, type) && type.name !== "i32"
+    ? bare(type)
+    : commonNumber([value, other]);
 }
 
 /** The last operand; it takes the type of the values before it, which also types literals. */
@@ -212,11 +209,12 @@ function lowerFirstPresent(scope: FunctionScope, node: Node, others: readonly No
   if (first.value === INVALID || next === undefined) {
     return first.value;
   }
-  const other =
+  const other = capture(scope, () =>
     rest.length === 0
       ? lowerFallback(scope, next, first.value.type)
-      : lowerFirstPresent(scope, next, rest);
-  return other === INVALID ? INVALID : choose(scope, first, next, other);
+      : lowerFirstPresent(scope, next, rest),
+  );
+  return other.value === INVALID ? INVALID : choose(scope, first, next, other);
 }
 
 /** The right side of `??` only runs when it is needed. */
@@ -225,49 +223,41 @@ export function lowerNullish(scope: FunctionScope, node: BinaryExpression): Expr
   return lowerFirstPresent(scope, first, others);
 }
 
-/** Whether a constant can take the size of the other side: `xs[i] ?? 0` stays a `u8`. */
-function fits({ constant }: Expr, type: CType): boolean {
-  const name = intOf(type);
-  const [min, max] = name === undefined ? [0, 0] : intRange(name);
-  return (
-    name !== undefined &&
-    typeof constant === "number" &&
-    Number.isInteger(constant) &&
-    constant >= min &&
-    constant <= max
-  );
-}
-
 function lowerFirstMaybe(
   scope: FunctionScope,
   [node, ...others]: readonly Node[],
   type: StructType,
 ): string {
-  const none = `(${type.name}){.some = false}`;
   if (node === undefined || isUndefined(scope, node)) {
-    return none;
+    return emptyOptional(type);
   }
   const { isPresent, value } = optionalValue(scope, node);
-  const target = memberType(type, "value");
-  if (target === undefined || value === INVALID) {
-    return none;
+  if (value === INVALID) {
+    return emptyOptional(type);
   }
-  const some = `(${type.name}){.some = true, .value = ${coerce(scope, node, value, target)}}`;
-  return isPresent === undefined
-    ? some
-    : `(${isPresent} ? ${some} : ${lowerFirstMaybe(scope, others, type)})`;
+  const some = plain(coerce(scope, node, value, type));
+  if (isPresent === undefined) {
+    return some.value;
+  }
+  const other = capture(scope, () => lowerFirstMaybe(scope, others, type));
+  return chooseCode(scope, type, isPresent, some, other);
 }
 
 /** A value for a place that can be empty. */
 export function lowerMaybe(scope: FunctionScope, node: Node, type: StructType): string {
-  const local = optionalLocal(scope, node);
-  if (local?.type === type) {
-    return local.code;
+  const target = unwrap(node);
+  const local = optionalLocal(scope, target);
+  const whole = local ?? (returnsWhole(scope, target) ? lowerExpression(scope, target) : undefined);
+  if (whole !== undefined) {
+    return coerce(scope, node, whole, type);
   }
-  if (!returnsOptional(scope, unwrap(node))) {
-    return lowerFirstMaybe(scope, nullishOperands(node), type);
-  }
-  const whole = lowerExpression(scope, node);
-  const isSame = whole === INVALID || whole.type === type;
-  return isSame ? whole.code : fail(scope, node, "both values need the same type").code;
+  return isPlainStruct(scope, target, type)
+    ? `(${type.name}){.some = true, .value = ${lowerAs(scope, target, optionalPlace(type))}}`
+    : lowerFirstMaybe(scope, nullishOperands(target), type);
+}
+
+/** Literals take their type from the place that they are stored in. */
+function isPlainStruct({ codegen }: FunctionScope, node: Node, type: StructType): boolean {
+  const isLiteral = resolveRef(codegen.analysis, node)?.kind === "record";
+  return isLiteral && optionalPlace(type).kind === "struct";
 }

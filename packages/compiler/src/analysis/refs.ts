@@ -6,13 +6,16 @@ import {
   type NewExpression,
   type Node,
   type ObjectLiteralExpression,
+  type ParameterDeclaration,
   type PropertyAssignment,
   type PropertyName,
   type VariableDeclaration,
   isBindingElement,
+  isCallExpression,
   isIdentifier,
   isNewExpression,
   isObjectLiteralExpression,
+  isParameterDeclaration,
   isPropertyAccessExpression,
   isPropertyAssignment,
   isShorthandPropertyAssignment,
@@ -22,20 +25,27 @@ import {
 
 import { getPinByName } from "#boards";
 
-import { enclosingFunction, isArrayNode, isConst, isFunctionNode, unwrap } from "../ast.ts";
+import {
+  enclosingFunction,
+  isArrayNode,
+  isConst,
+  isFunctionNode,
+  outermost,
+  unwrap,
+} from "../ast.ts";
 import { resolveBinding } from "../scope.ts";
 import type {
   Analysis,
   ArrayNode,
-  BuiltinRef,
   InstanceRef,
   PanioExport,
-  Project,
   RadioKind,
   Ref,
   SequenceFact,
   ValueDeclaration,
 } from "../types.ts";
+
+type ArrayOwner = VariableDeclaration | PropertyAssignment | ParameterDeclaration;
 
 const BUS_NAME = /^(?<bus>i2c|spi|uart)(?<id>\d+)$/u;
 
@@ -137,6 +147,16 @@ function namedValue(
   return value && resolveRef(analysis, value);
 }
 
+/** A state field with an array stands for that array, any other for the value it holds. */
+function stateMember(analysis: Analysis, program: NewExpression, name: string): Ref {
+  const section = programConfig(analysis, program, "state");
+  const value = section && recordProperty(section, name);
+  const created = value && unwrap(value);
+  return created !== undefined && isArrayNode(created)
+    ? { kind: "array", node: created }
+    : { kind: "stateField", name };
+}
+
 function objectMember(owner: Ref, name: string): Ref | undefined {
   if (owner.kind === "instance") {
     return instanceMember(owner, name);
@@ -155,7 +175,7 @@ export function memberOf(analysis: Analysis, owner: Ref, name: string): Ref | un
       return pinMember(analysis, name);
     }
     case "state": {
-      return { kind: "stateField", name };
+      return stateMember(analysis, owner.program, name);
     }
     case "devices": {
       return namedValue(analysis, programConfig(analysis, owner.program, "devices"), name);
@@ -196,9 +216,17 @@ function variableRef(analysis: Analysis, node: VariableDeclaration): Ref | undef
   return ref;
 }
 
+function parameterRef({ project }: Analysis, node: ParameterDeclaration): Ref | undefined {
+  const isArray = project.facts.ofNode.get(node.name)?.kind === "sequence";
+  return isArray ? { kind: "arrayParam", node } : undefined;
+}
+
 export function declarationRef(analysis: Analysis, node: Node): Ref | undefined {
   if (isVariableDeclaration(node)) {
     return variableRef(analysis, node);
+  }
+  if (isParameterDeclaration(node)) {
+    return parameterRef(analysis, node);
   }
   if (isBindingElement(node)) {
     return aliased(bindingElementRef(analysis, node), node);
@@ -242,24 +270,40 @@ export function resolveRef(analysis: Analysis, node: Node): Ref | undefined {
   return isNewExpression(target) ? instanceRef(analysis, target) : literalRef(target);
 }
 
-/** The variable or property that an array was created for; other arrays have no name. */
-export function arrayOwner(node: ArrayNode): VariableDeclaration | PropertyAssignment | undefined {
-  let child: Node = node;
-  while (unwrap(child.parent) === node) {
-    child = child.parent;
-  }
-  const { parent } = child;
-  return isVariableDeclaration(parent) || isPropertyAssignment(parent) ? parent : undefined;
+/** The variable, property or parameter that an array was created for; other arrays have no name. */
+export function arrayOwner(node: ArrayNode): ArrayOwner | undefined {
+  const { parent } = outermost(node);
+  const isOwner =
+    isVariableDeclaration(parent) || isPropertyAssignment(parent) || isParameterDeclaration(parent);
+  return isOwner ? parent : undefined;
 }
 
-export function sequenceOf({ facts }: Project, node: ArrayNode): SequenceFact | undefined {
-  const fact = facts.ofNode.get(arrayOwner(node)?.name ?? node);
+/** The parameter that `node` is the argument for, if it is one of a user function. */
+function parameterOf(analysis: Analysis, node: Node): ParameterDeclaration | undefined {
+  const argument = outermost(node);
+  const { parent } = argument;
+  const callee = isCallExpression(parent) ? resolveRef(analysis, parent.expression) : undefined;
+  if (!isCallExpression(parent) || callee?.kind !== "function") {
+    return undefined;
+  }
+  const values: readonly Node[] = parent.arguments;
+  return callee.node.parameters[values.indexOf(argument)];
+}
+
+/** Where an array without a name goes counts like the name that others have. */
+function arrayTarget(analysis: Analysis, node: ArrayNode): ArrayOwner | undefined {
+  return arrayOwner(node) ?? parameterOf(analysis, node);
+}
+
+export function sequenceOf(analysis: Analysis, node: ArrayNode): SequenceFact | undefined {
+  const fact = analysis.project.facts.ofNode.get(arrayTarget(analysis, node)?.name ?? node);
   return fact?.kind === "sequence" ? fact : undefined;
 }
 
-/** Whether no expression may change the array: it is declared readonly, or has no name. */
-export function isImmutable(project: Project, node: ArrayNode): boolean {
-  return arrayOwner(node) === undefined || sequenceOf(project, node)?.isReadonly === true;
+/** Whether no expression may change the array: it is declared readonly, or nothing names it. */
+export function isImmutable(analysis: Analysis, node: ArrayNode): boolean {
+  const isNamed = arrayTarget(analysis, node) !== undefined;
+  return !isNamed || sequenceOf(analysis, node)?.isReadonly === true;
 }
 
 /** The object a member belongs to, however deep it is nested. */
@@ -269,10 +313,6 @@ export function rootOf(ref: Ref): Ref {
     root = root.owner;
   }
   return root;
-}
-
-export function isBuiltin(ref: Ref | undefined, name: string): ref is BuiltinRef {
-  return ref?.kind === "builtin" && ref.name === name;
 }
 
 export function resolveInstance(

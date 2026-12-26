@@ -1,8 +1,8 @@
 # Handoff: `T[]` arrays
 
-Status: P1 is implemented, the rest is designed. Spec: `specs/architecture.md` §3 "Arrays".
+Status: P1 and P2 are implemented, the rest is designed. Spec: `specs/architecture.md` §3 "Arrays".
 Designed by the user, Claude and Codex; the plan was reviewed twice by Codex and agy, the code of P1 twice
-by agy only. The number rules (`i33`, `i64`) came after that and no other agent has reviewed their code. `.agents/array-lengths-prototype.ts`
+by agy only. The number rules (`i33`, `i64`) and P2 came after that and no other agent has reviewed their code. `.agents/array-lengths-prototype.ts`
 implements and tests the length rules in §4.
 
 ## 1. Outcome
@@ -140,8 +140,8 @@ program.watch("history", (history) => draw(history)); // no `prev`
   parameter, `async` callbacks and `await` inside are errors. `reduce` has `(result, element, index)`, and its
   result is not an array. The comparator of `sort` may not change any array: how often it runs differs
   between Bun and the device.
-- **Numbers**: arrays of plain numbers take the size of the values they start with, and 64 bits if those
-  mix a `u32` with negative numbers (`variableNumber` in `packages/compiler/src/lower/numbers.ts`).
+- **Numbers**: arrays of plain numbers take the size of all values that they ever get, also through helpers,
+  and 64 bits if those mix a `u32` with negative numbers (`packages/compiler/src/lower/sizes.ts`).
   Methods that calculate with elements follow the same rules. Index arithmetic with a `u32` is exact
   (`lowerIndex`), so that a sum that wrapped never names an existing element.
 - **Equality**: `includes` and `indexOf` work on primitives and strings. On objects they are errors,
@@ -302,19 +302,30 @@ Where to continue:
   `xs.find(f)` should return through it.
 - `xs.length` is a compile-time constant today (`arrayLength` in `analysis/constants.ts`). P3 must limit that
   to arrays whose length never changes.
-- Arrays of plain numbers get their element size from their first values (`createElements`), so it is unknown
-  before those are lowered. `generate.ts` therefore lowers the module body before the handlers, which can
-  then use module-level arrays. Keep that order.
+- `generate.ts` lowers the whole program again until no size changes (`runPasses`). Every place without a size in
+  the source (`inferredType` in `lower/sizes.ts`) records what is stored in it, and `settle` sizes it for the
+  next pass. Only the last pass is emitted and reports problems. Sizes only grow, or the passes would not
+  settle. Only a place can be known to hold no negative number (`isPositive`); the result of an operator on
+  `i32`s never is, so that it meets a `u32` in 64 bits.
 - `i33` and `i64` (`types.ts`) exist only inside the compiler; both are `int64_t`. An `i33` is a sign and 32
-  bits, so it prints and divides without 64-bit division, which costs about 1 KB on AVR. Elements and `let`
-  variables are never `i33`, since a later value can be larger (`variableNumber`).
-- `order.ts` treats elements of local arrays as private. That ends when arrays can be passed to functions.
+  bits, so it prints and divides without 64-bit division, which costs about 1 KB on AVR.
+- `order.ts` treats elements of local arrays as private unless they are passed to a function, and the length
+  of an array as constant. The latter ends with P3.
 - Expressions that need a variable of their own put its declaration in `scope.temporaries`, never in
   `scope.lines`: lines would run too early in `a && b` and be out of scope in `do ... while`.
 
-### P2: references, callbacks and state
+### P2: references, callbacks and state (done)
 
-- Array parameters, headers as in §3.
+- Array parameters, headers as in §3. `lower/elements.ts` reads, writes and passes them; `ArrayParam` stands for
+  one inside a function, `ArrayInstance` for an array with storage.
+- Functions are lowered per `FunctionUnit`: a node and the types of its array arguments, or of the elements for
+  a named callback (`unitOf` in `lower/functions.ts`).
+- `lower/methods.ts` turns methods into loops, `lower/callbacks.ts` puts the callback inside. Expressions can
+  therefore need statements before them. `capture` (`lower/values.ts`) collects those, so that `a && b`,
+  `a ?? b`, conditions of loops and texts run them only when JavaScript would.
+- A negative `fromIndex` counts from the end, as in JavaScript.
+- In Bun, watchers run `JOBS_PER_CYCLE` promise jobs after a change (`packages/std/src/core.ts`), because a task
+  that goes on after an `await` still belongs to the same cycle on the device.
 - **Decided by the user: `xs: number[]` accepts every array that TypeScript accepts.** Its elements can be
   `i32`, `u32`, `f32`, `i64` or, for a `u8[]` argument, `u8`, and one C function cannot read them all. So the
   function is compiled once per element type it is called with. Most programs use one and pay nothing; every

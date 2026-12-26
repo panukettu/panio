@@ -16,18 +16,37 @@ import {
   isPropertyAccessExpression,
 } from "typescript/ast";
 
+import { arraySource } from "../analysis/arrays.ts";
 import { evaluate } from "../analysis/constants.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { type NodeHandlers, handle, isOptionalChain, unwrap } from "../ast.ts";
-import { BOOL, STRING, cIdentifier, isNumeric, isScalar } from "../ctypes.ts";
+import {
+  BOOL,
+  STRING,
+  cIdentifier,
+  isNumeric,
+  isOptional,
+  isScalar,
+  optionalPlace,
+  valueType,
+} from "../ctypes.ts";
 import { canvasOf } from "../drivers/methods.ts";
 import { resolveBinding } from "../scope.ts";
-import type { CType, Expr, FunctionScope, InstanceRef, OperandPair, StructType } from "../types.ts";
+import type {
+  CType,
+  Expr,
+  FunctionScope,
+  InstanceRef,
+  OperandPair,
+  Ref,
+  StructType,
+} from "../types.ts";
 import { lowerAwait } from "./await.ts";
 import { lowerCall, lowerResultCall } from "./calls.ts";
-import { integerDivision } from "./math.ts";
+import { paramLength } from "./elements.ts";
+import { lowerQuotient } from "./math.ts";
 import { COMPARISONS, NUMBER_OPERATORS, commonNumber, compareNumbers, toInt32 } from "./numbers.ts";
-import { isOptional, lowerMaybe, lowerNullish, lowerPresent, mayBeMissing } from "./optionals.ts";
+import { lowerMaybe, lowerNullish, lowerPresent, mayBeMissing } from "./optionals.ts";
 import { checkOperandOrder } from "./order.ts";
 import {
   isUndefined,
@@ -36,14 +55,28 @@ import {
   lowerPresence,
 } from "./presence.ts";
 import { lowerRecord } from "./records.ts";
-import { INVALID, cast, coerce, constantExpr, fail, group, symbolName, use } from "./values.ts";
+import {
+  INVALID,
+  capture,
+  chooseCode,
+  coerce,
+  constantExpr,
+  emptyOptional,
+  fail,
+  group,
+  plain,
+  symbolName,
+  use,
+} from "./values.ts";
 
 /* ---- Names and members ---- */
 
 function missingLocal(scope: FunctionScope, node: Identifier): Expr {
   const { analysis } = scope.codegen;
-  if (resolveRef(analysis, node)?.kind === "array") {
-    return fail(scope, node, "arrays can only be read by index, iterated, or asked for `length`");
+  if (arraySource(resolveRef(analysis, node)) !== undefined) {
+    const message =
+      "a whole array is not a value; read its elements, call its methods, or pass it to a function";
+    return fail(scope, node, message);
   }
   const message = `\`${node.text}\` has no value on the device; module-level values must be compile-time constants`;
   analysis.reporter.error(node, "NOT_CONSTANT", message);
@@ -57,8 +90,9 @@ function lowerIdentifier(scope: FunctionScope, node: Identifier): Expr {
     return missingLocal(scope, node);
   }
   const { type, code } = local;
-  const value = isOptional(type) ? memberType(type, "value") : undefined;
-  return value === undefined ? { code, type } : { code: `${code}.value`, type: value };
+  return isOptional(type)
+    ? { code: `${code}.value`, type: valueType(optionalPlace(type)) }
+    : { code, type: valueType(type) };
 }
 
 export function memberType(type: CType, name: string): CType | undefined {
@@ -69,7 +103,9 @@ export function memberType(type: CType, name: string): CType | undefined {
 
 export function stateExpr(scope: FunctionScope, name: string): Expr | undefined {
   const field = scope.codegen.model.state.get(name);
-  return field && { code: `g_state.${field.cName}`, type: field.type };
+  return field?.kind === "scalar"
+    ? { code: `g_state.${field.cName}`, type: field.type }
+    : undefined;
 }
 
 function instanceProperty(
@@ -117,9 +153,18 @@ function lowerProperty(scope: FunctionScope, node: PropertyAccessExpression): Ex
   if (isOptionalChain(node)) {
     return lowerPresent(scope, node);
   }
-  if (resolveRef(scope.codegen.analysis, node.expression) !== undefined) {
-    return fail(scope, node, `\`${node.getText()}\` cannot be read on the device`);
-  }
+  const ref = resolveRef(scope.codegen.analysis, node.expression);
+  return ref === undefined ? lowerField(scope, node) : lowerNamedMember(scope, node, ref);
+}
+
+/** A member of something that is not a value; only the length of a parameter is one. */
+function lowerNamedMember(scope: FunctionScope, node: PropertyAccessExpression, ref: Ref): Expr {
+  return ref.kind === "arrayParam" && node.name.text === "length"
+    ? (paramLength(scope, ref.node) ?? INVALID)
+    : fail(scope, node, `\`${node.getText()}\` cannot be read on the device`);
+}
+
+function lowerField(scope: FunctionScope, node: PropertyAccessExpression): Expr {
   const owner = lowerExpression(scope, node.expression);
   const type = memberType(owner.type, node.name.text);
   if (type === undefined) {
@@ -213,7 +258,15 @@ function lowerFlag(scope: FunctionScope, node: Node): string {
 
 function lowerLogical(scope: FunctionScope, node: BinaryExpression, operator: string): Expr {
   const left = lowerFlag(scope, node.left);
-  return { code: `(${left} ${operator} ${lowerFlag(scope, node.right)})`, type: BOOL };
+  const right = capture(scope, () => lowerFlag(scope, node.right));
+  if (right.setup.length === 0) {
+    return { code: `(${left} ${operator} ${right.value})`, type: BOOL };
+  }
+  const code =
+    operator === "&&"
+      ? chooseCode(scope, BOOL, left, right, plain("false"))
+      : chooseCode(scope, BOOL, left, plain("true"), right);
+  return { code, type: BOOL };
 }
 
 const LOGICAL: Partial<Record<SyntaxKind, string>> = {
@@ -221,7 +274,7 @@ const LOGICAL: Partial<Record<SyntaxKind, string>> = {
   [SyntaxKind.BarBarToken]: "||",
 };
 
-function lowerOperands(scope: FunctionScope, node: BinaryExpression): OperandPair {
+export function lowerOperands(scope: FunctionScope, node: BinaryExpression): OperandPair {
   checkOperandOrder(scope, node, [node.left, node.right]);
   return { left: lowerExpression(scope, node.left), right: lowerExpression(scope, node.right) };
 }
@@ -231,7 +284,7 @@ function lowerTruncation(scope: FunctionScope, node: BinaryExpression): Expr | u
   const isTruncation =
     node.operatorToken.kind === SyntaxKind.BarToken &&
     evaluate(scope.codegen.analysis, node.right) === 0;
-  const division = isTruncation ? integerDivision(scope, node.left, false) : undefined;
+  const division = isTruncation ? lowerQuotient(scope, node.left, "panio_trunc_i32") : undefined;
   return division && toInt32(scope.codegen, division);
 }
 
@@ -286,14 +339,24 @@ function lowerPrefix(scope: FunctionScope, node: PrefixUnaryExpression): Expr {
 
 function lowerConditional(scope: FunctionScope, node: ConditionalExpression): Expr {
   const condition = lowerCondition(scope, node.condition);
-  const left = lowerExpression(scope, node.whenTrue);
-  const right = lowerExpression(scope, node.whenFalse);
-  if (isNumeric(left.type) && isNumeric(right.type)) {
-    const type = commonNumber([left, right]);
-    return { code: `(${condition} ? ${cast(left, type)} : ${cast(right, type)})`, type };
+  const left = capture(scope, () => lowerExpression(scope, node.whenTrue));
+  const right = capture(scope, () => lowerExpression(scope, node.whenFalse));
+  if (left.value === INVALID || right.value === INVALID) {
+    return INVALID;
   }
-  const whenFalse = coerce(scope, node.whenFalse, right, left.type);
-  return { code: `(${condition} ? ${left.code} : ${whenFalse})`, type: left.type };
+  const type = commonType(left.value, right.value);
+  const code = chooseCode(
+    scope,
+    type,
+    condition,
+    { ...left, value: coerce(scope, node.whenTrue, left.value, type) },
+    { ...right, value: coerce(scope, node.whenFalse, right.value, type) },
+  );
+  return { code, type };
+}
+
+function commonType(left: Expr, right: Expr): CType {
+  return isNumeric(left.type) && isNumeric(right.type) ? commonNumber([left, right]) : left.type;
 }
 
 /** Numbers are true when non-zero; other types must already be boolean. */
@@ -311,7 +374,7 @@ export function lowerCondition(scope: FunctionScope, node: Node): string {
 /* ---- Structs ---- */
 
 function lowerOptional(scope: FunctionScope, node: Node, type: StructType): string {
-  return isUndefined(scope, node) ? `(${type.name}){.some = false}` : lowerMaybe(scope, node, type);
+  return isUndefined(scope, node) ? emptyOptional(type) : lowerMaybe(scope, node, type);
 }
 
 function lowerStruct(scope: FunctionScope, node: Node, type: StructType): string | undefined {
@@ -331,8 +394,9 @@ export function lowerAs(scope: FunctionScope, node: Node, type: CType): string {
   const target = unwrap(node);
   if (isConditionalExpression(target)) {
     const condition = lowerCondition(scope, target.condition);
-    const whenTrue = lowerAs(scope, target.whenTrue, type);
-    return `(${condition} ? ${whenTrue} : ${lowerAs(scope, target.whenFalse, type)})`;
+    const whenTrue = capture(scope, () => lowerAs(scope, target.whenTrue, type));
+    const whenFalse = capture(scope, () => lowerAs(scope, target.whenFalse, type));
+    return chooseCode(scope, type, condition, whenTrue, whenFalse);
   }
   const struct = type.kind === "struct" ? lowerStruct(scope, node, type) : undefined;
   return struct ?? coerce(scope, node, lowerExpression(scope, node), type);

@@ -33,7 +33,30 @@ export interface ProgramConfig<S extends object, D extends object> {
 
 export type TaskFn = () => Promise<void>;
 export type TickHandler = () => void | Promise<void>;
-export type WatchHandler<T> = (value: T, prev: T) => void | Promise<void>;
+/** An array stays the same object when it changes, so there is no previous one. */
+export type WatchHandler<T> = [T] extends [readonly unknown[]]
+  ? (value: T) => void | Promise<void>
+  : (value: T, prev: T) => void | Promise<void>;
+
+export interface WatchCall<T> {
+  readonly handler: WatchHandler<T>;
+  readonly value: T;
+}
+
+export interface ArrayWatchCall<T> extends WatchCall<T> {
+  readonly handler: WatchHandler<T> & ((value: T) => void | Promise<void>);
+}
+
+/** Gets the name of the state field that changed. */
+export type ChangeListener = (key: PropertyKey) => void;
+/** Gets the names of all fields that changed in a cycle. */
+export type DirtyListener = (keys: ReadonlySet<PropertyKey>) => void;
+
+/** An array in `program.state`, and the Proxy that programs see instead of it. */
+export interface WrappedArray {
+  readonly array: readonly unknown[];
+  readonly wrapped: readonly unknown[];
+}
 
 export interface ProgramSession {
   readonly hal: Hal;

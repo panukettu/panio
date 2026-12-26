@@ -1,93 +1,77 @@
 import {
-  type ElementAccessExpression,
   type Node,
-  SyntaxKind,
   type VariableDeclaration,
   isArrayLiteralExpression,
-  isBinaryExpression,
   isObjectLiteralExpression,
   isOmittedExpression,
   isPropertyAssignment,
   isSpreadElement,
 } from "typescript/ast";
 
-import { arrayStorage, isConstantArray, runsOnce } from "../analysis/arrays.ts";
+import {
+  arrayHome,
+  arrayStorage,
+  isConstantArray,
+  isDefaultValue,
+  runsOnce,
+} from "../analysis/arrays.ts";
 import { MAX_ELEMENTS, arrayLength, evaluate } from "../analysis/constants.ts";
-import {
-  arrayOwner,
-  entryOf,
-  isImmutable,
-  propertyKey,
-  resolveRef,
-  sequenceOf,
-} from "../analysis/refs.ts";
-import { arrayElements, enclosingFunction, isConst, unwrap } from "../ast.ts";
-import {
-  I64,
-  U16,
-  U32,
-  abiOf,
-  cIdentifier,
-  declare,
-  intOf,
-  isScalar,
-  layoutOf,
-  spell,
-} from "../ctypes.ts";
+import { arrayOwner, entryOf, propertyKey, resolveRef, sequenceOf } from "../analysis/refs.ts";
+import { arrayElements, isConst, unwrap } from "../ast.ts";
+import { cIdentifier, declare, headerOf, isScalar, pointerTo, spell } from "../ctypes.ts";
 import type {
   ArrayInstance,
   ArrayNode,
   ArrayStorage,
   CType,
+  Codegen,
   DiagnosticCode,
-  Expr,
   FunctionScope,
-  OptionalExpr,
-  PendingValue,
-  ScalarType,
+  StateArray,
 } from "../types.ts";
-import { combineNumbers, lowerAs, lowerExpression } from "./expressions.ts";
-import { commonNumber, isWide, variableNumber } from "./numbers.ts";
-import { checkOperandOrder } from "./order.ts";
-import {
-  INVALID,
-  cast,
-  coerce,
-  constantExpr,
-  fail,
-  group,
-  localName,
-  uniqueName,
-  use,
-} from "./values.ts";
+import { lowerAs } from "./expressions.ts";
+import { findUnit, saveUnit } from "./per-unit.ts";
+import { inferredType } from "./sizes.ts";
+import { coerce, constantExpr, fail, localName, uniqueName } from "./values.ts";
 
-/** A checked position in an array. */
-interface Slot {
-  readonly array: ArrayInstance;
-  readonly index: string;
-  /** C condition for an index inside the array; absent for constant indices. */
-  readonly isInside?: string;
-}
-
-type PrepareIndex = (assignment: string, index: string) => string;
 type ArrayDraft = Pick<ArrayInstance, "element" | "length" | "storage">;
 
-const STABLE_INDEX = /^(?:f->)?v_\w+$/u;
+/* ---- Places ---- */
 
-/* ---- Element types ---- */
-
-/** Plain numbers take the size that fits every constant, like a plain `number` variable. */
-function commonSize(scope: FunctionScope, elements: readonly Node[]): ScalarType {
-  const constants = elements
-    .map((element) => evaluate(scope.codegen.analysis, element))
-    .filter((value) => value !== undefined);
-  return variableNumber(constants.map((value) => constantExpr(scope, value)));
+/** The state field that an array is the value of. */
+function stateArray({ model }: Codegen, node: ArrayNode): StateArray | undefined {
+  const fields = [...model.state.values()].filter((field) => field.kind === "array");
+  return fields.find(({ array }) => array === node);
 }
 
-function elementType(scope: FunctionScope, node: ArrayNode): CType | undefined {
-  const { analysis, arrays } = scope.codegen;
-  const element = arrays.get(node)?.element ?? sequenceOf(analysis.project, node)?.element;
-  return element?.kind === "number" ? commonSize(scope, arrayElements(node)) : element;
+function storageOf({ codegen, unit }: FunctionScope, node: ArrayNode): ArrayStorage {
+  if (stateArray(codegen, node) !== undefined) {
+    return "state";
+  }
+  const storage = arrayStorage(codegen.analysis, node);
+  const isInFrame = storage === "static" && isDefaultValue(node) && unit?.suspends === true;
+  return isInFrame ? "frame" : storage;
+}
+
+/** Local arrays exist once per copy of their function, and default values once per caller. */
+function instanceKey(scope: FunctionScope, node: ArrayNode): string {
+  const storage = storageOf(scope, node);
+  if (storage === "flash" || storage === "state" || scope.unit === undefined) {
+    return "";
+  }
+  if (isDefaultValue(node)) {
+    return scope.unit.cName;
+  }
+  return arrayHome(scope.codegen.analysis, node) === undefined ? "" : scope.unit.key;
+}
+
+/** Plain numbers take the size of all values that the array ever gets. */
+export function elementType(scope: FunctionScope, node: ArrayNode): CType | undefined {
+  const { codegen } = scope;
+  const element = sequenceOf(codegen.analysis, node)?.element;
+  return element?.kind === "number"
+    ? inferredType(codegen, node, instanceKey(scope, node))
+    : element;
 }
 
 /* ---- Values that exist before the program starts ---- */
@@ -183,45 +167,70 @@ function hasNoCreator({ codegen }: FunctionScope, node: ArrayNode): boolean {
   );
 }
 
-function arrayPlace(scope: FunctionScope, name: string, array: ArrayDraft): string {
-  if (array.storage !== "frame") {
-    return uniqueName(scope.codegen, "arr", name);
-  }
+function nameOf(node: ArrayNode): string {
+  return arrayOwner(node)?.name.getText() ?? "array";
+}
+
+function frameField(scope: FunctionScope, name: string, type: CType): string {
   const field = localName(scope, name);
-  scope.frameFields.push({ name: field, type: arrayType(array) });
+  scope.frameFields.push({ name: field, type });
   return `f->${field}`;
 }
 
-function createArray(scope: FunctionScope, node: ArrayNode, element: CType): ArrayInstance {
-  const { analysis } = scope.codegen;
-  const name = arrayOwner(node)?.name.getText() ?? "array";
-  const storage = arrayStorage(analysis, node);
-  const draft = { name, storage, element, length: arrayLength(analysis, node) ?? 0 };
-  const array = { ...draft, code: arrayPlace(scope, name, draft) };
-  return isReady(scope, node, storage)
-    ? { ...array, initializer: staticInitializer(scope, node, draft) }
-    : array;
+function arrayPlace(scope: FunctionScope, node: ArrayNode, draft: ArrayDraft): string {
+  const field = stateArray(scope.codegen, node);
+  if (field !== undefined) {
+    return `g_state.${field.cName}`;
+  }
+  return draft.storage === "frame"
+    ? frameField(scope, nameOf(node), arrayType(draft))
+    : uniqueName(scope.codegen, "arr", nameOf(node));
 }
 
-function defineArray(
+/** Only arrays that are passed to functions need a header. */
+function headerPlace(
   scope: FunctionScope,
   node: ArrayNode,
-  size?: ScalarType,
-): ArrayInstance | undefined {
+  { storage, element }: ArrayDraft,
+): string | undefined {
+  if (!scope.codegen.ownership.passedArrays.has(node)) {
+    return undefined;
+  }
+  return storage === "frame"
+    ? frameField(scope, `${nameOf(node)}_header`, headerOf(element))
+    : uniqueName(scope.codegen, storage === "state" ? "hdr_state" : "hdr", nameOf(node));
+}
+
+function createArray(scope: FunctionScope, node: ArrayNode, element: CType): ArrayInstance {
+  const { codegen } = scope;
+  const storage = storageOf(scope, node);
+  const draft = { storage, element, length: arrayLength(codegen.analysis, node) ?? 0 };
+  const header = headerPlace(scope, node, draft);
+  const watchBit = codegen.watched.get(stateArray(codegen, node)?.name ?? "");
+  return {
+    ...draft,
+    name: nameOf(node),
+    code: arrayPlace(scope, node, draft),
+    ...(header !== undefined && { header }),
+    ...(watchBit !== undefined && { watchBit }),
+    ...(isReady(scope, node, storage) && { initializer: staticInitializer(scope, node, draft) }),
+  };
+}
+
+function defineArray(scope: FunctionScope, node: ArrayNode): ArrayInstance | undefined {
   const problem = problemWith(scope, node);
   if (problem !== undefined) {
     const { reporter } = scope.codegen.analysis;
     reporter.error(problem.node, problem.code, problem.message);
     return undefined;
   }
-  const element = size ?? elementType(scope, node);
+  const element = elementType(scope, node);
   if (element === undefined) {
     fail(scope, node, "the elements need one type of a known size, e.g. `const xs: u8[] = ...`");
     return undefined;
   }
-  const array = createArray(scope, node, element);
-  scope.codegen.arrays.set(node, array);
-  return array;
+  const { arrays } = scope.codegen;
+  return saveUnit(arrays, node, instanceKey(scope, node), createArray(scope, node, element));
 }
 
 /** The storage of an array, created on first use; `undefined` after reporting why there is none. */
@@ -231,13 +240,13 @@ export function arrayOf(
   user: Node = node,
 ): ArrayInstance | undefined {
   const { arrays, analysis } = scope.codegen;
-  const home = enclosingFunction(node);
+  const home = arrayHome(analysis, node);
   const isLocal = home !== undefined && arrayStorage(analysis, node) !== "flash";
   if (isLocal && home !== scope.unit?.node) {
     fail(scope, user, "this array belongs to another function");
     return undefined;
   }
-  return arrays.get(node) ?? defineArray(scope, node);
+  return findUnit(arrays, node, instanceKey(scope, node)) ?? defineArray(scope, node);
 }
 
 /* ---- Creation at run time ---- */
@@ -255,40 +264,6 @@ function fillArray(
     `for (uint16_t ${index} = 0; ${index} < ${length}; ${index}++) ${code}[${index}] = ${filler};`,
     "}",
   );
-}
-
-/** Plain numbers that only exist at run time; together they determine the size of the elements. */
-function isUnsized(scope: FunctionScope, node: ArrayNode): boolean {
-  const { analysis, arrays } = scope.codegen;
-  const isPlain = sequenceOf(analysis.project, node)?.element.kind === "number";
-  const isLate = isPlain && !arrays.has(node) && !isConstantArray(analysis, node);
-  return isLate && problemWith(scope, node) === undefined;
-}
-
-function fillWithNumber(scope: FunctionScope, node: ArrayNode): ArrayInstance | undefined {
-  const [element = node] = arrayElements(node);
-  const value = lowerExpression(scope, element);
-  const array = defineArray(scope, node, variableNumber([value]));
-  if (array !== undefined) {
-    fillArray(scope, array, coerce(scope, element, value, array.element));
-  }
-  return array;
-}
-
-function listNumbers(scope: FunctionScope, node: ArrayNode): ArrayInstance | undefined {
-  const pending = arrayElements(node).map((element): PendingValue => {
-    const value = lowerExpression(scope, element);
-    return { node: element, value, line: scope.lines.push("") - 1 };
-  });
-  const array = defineArray(scope, node, variableNumber(pending.map(({ value }) => value)));
-  if (array === undefined) {
-    return undefined;
-  }
-  for (const [index, { node: element, value, line }] of pending.entries()) {
-    const code = coerce(scope, element, value, array.element);
-    scope.lines[line] = `${array.code}[${index}] = ${code};`;
-  }
-  return array;
 }
 
 function listElements(scope: FunctionScope, node: ArrayNode, array: ArrayInstance): void {
@@ -309,16 +284,25 @@ function repeatElement(scope: FunctionScope, node: ArrayNode, array: ArrayInstan
 
 /** Emits the code that gives an array its first elements, unless they are there from the start. */
 export function createElements(scope: FunctionScope, node: ArrayNode): ArrayInstance | undefined {
-  const isList = isArrayLiteralExpression(node);
-  if (isUnsized(scope, node)) {
-    return isList ? listNumbers(scope, node) : fillWithNumber(scope, node);
-  }
   const array = arrayOf(scope, node);
-  if (array !== undefined && array.initializer === undefined) {
-    const create = isList ? listElements : repeatElement;
-    create(scope, node, array);
+  if (array === undefined || array.initializer !== undefined) {
+    return array;
+  }
+  const create = isArrayLiteralExpression(node) ? listElements : repeatElement;
+  create(scope, node, array);
+  if (array.storage === "frame" && array.header !== undefined) {
+    const type = headerOf(array.element).name;
+    scope.lines.push(`${array.header} = (${type})${headerInitializer(array)};`);
   }
   return array;
+}
+
+/** Only elements that nothing writes to are in flash, but the header has one type for both. */
+export function headerInitializer(array: ArrayInstance): string {
+  const { code, element, length, storage, watchBit = "PANIO_ARR_UNWATCHED" } = array;
+  const isInFlash = storage === "flash";
+  const data = isInFlash ? `(${spell(pointerTo(element))})${code}` : code;
+  return `{${data}, ${length}, ${length}, ${isInFlash ? "PANIO_ARR_FLASH" : "0"}, ${watchBit}}`;
 }
 
 export function declareArray(
@@ -331,160 +315,4 @@ export function declareArray(
   } else {
     fail(scope, declaration, "declare arrays with `const`; their elements can still change");
   }
-}
-
-/* ---- Elements ---- */
-
-function constantSlot(scope: FunctionScope, node: Node, array: ArrayInstance, index: number): Slot {
-  if (!Number.isInteger(index) || index < 0 || index >= array.length) {
-    const message = `\`${array.name}\` has ${array.length} elements, so there is none at ${index}`;
-    scope.codegen.analysis.reporter.error(node, "ARRAY_INDEX", message);
-    return { array, index: "0" };
-  }
-  return { array, index: String(index) };
-}
-
-/** Negative indices become large ones, so that one comparison finds both. */
-function unsignedType(type: CType): ScalarType {
-  const name = intOf(type);
-  return name === "u32" || name === "i32" ? U32 : U16;
-}
-
-const EXACT = new Set([SyntaxKind.PlusToken, SyntaxKind.MinusToken, SyntaxKind.AsteriskToken]);
-
-/** Calculates with a `u32` in 64 bits: a sum that wrapped could name an existing element. */
-function lowerIndex(scope: FunctionScope, node: Node): Expr {
-  const target = unwrap(node);
-  const isExact = isBinaryExpression(target) && EXACT.has(target.operatorToken.kind);
-  if (!isExact || evaluate(scope.codegen.analysis, target) !== undefined) {
-    return lowerExpression(scope, target);
-  }
-  checkOperandOrder(scope, target, [target.left, target.right]);
-  const left = lowerIndex(scope, target.left);
-  const right = lowerIndex(scope, target.right);
-  const isUnsigned = commonNumber([left, right]).name === "u32";
-  const operands = { left: isUnsigned ? { code: cast(left, I64), type: I64 } : left, right };
-  return combineNumbers(scope, target, target.operatorToken.kind, operands);
-}
-
-function checkedIndex(scope: FunctionScope, node: Node): Expr {
-  const index = lowerIndex(scope, node);
-  if (isWide(index)) {
-    return { code: `${use(scope.codegen, "panio_index_i64")}(${index.code})`, type: U16 };
-  }
-  if (index === INVALID || intOf(index.type) !== undefined) {
-    return index;
-  }
-  const message = "an index must be an integer; use `Math.floor` or `| 0`";
-  scope.codegen.analysis.reporter.error(node, "LOSSY_NUMBER", message);
-  return INVALID;
-}
-
-function arrayAt(scope: FunctionScope, node: Node): ArrayInstance | undefined {
-  const { analysis } = scope.codegen;
-  const ref = resolveRef(analysis, node);
-  const isNew = ref?.kind === "array" && ref.node === unwrap(node);
-  if (isNew && arrayStorage(analysis, ref.node) !== "flash") {
-    fail(scope, node, "store this array in a `const` before reading its elements");
-    return undefined;
-  }
-  if (ref?.kind === "array") {
-    return arrayOf(scope, ref.node, node);
-  }
-  fail(scope, node, "only elements of arrays can be read by index");
-  return undefined;
-}
-
-/** An index that is only known at run time; `prepare` returns code that evaluates it once. */
-function dynamicSlot(
-  scope: FunctionScope,
-  node: Node,
-  array: ArrayInstance,
-  prepare: PrepareIndex,
-): Slot {
-  const { code, type } = checkedIndex(scope, node);
-  if (array.length === 0) {
-    return { array, index: "0", isInside: "false" };
-  }
-  const unsigned = unsignedType(type);
-  if (STABLE_INDEX.test(code)) {
-    return { array, index: code, isInside: `(${spell(unsigned)})${code} < ${array.length}` };
-  }
-  const index = localName(scope, "at");
-  scope.temporaries.push(`${declare(unsigned, index)};`);
-  const value = prepare(`${index} = (${spell(unsigned)})${group(code)}`, index);
-  return { array, index, isInside: `${value} < ${array.length}` };
-}
-
-function slotAt(
-  scope: FunctionScope,
-  { expression, argumentExpression }: ElementAccessExpression,
-  prepare: PrepareIndex,
-): Slot | undefined {
-  const array = arrayAt(scope, expression);
-  if (array === undefined) {
-    return undefined;
-  }
-  const constant = evaluate(scope.codegen.analysis, argumentExpression);
-  return typeof constant === "number"
-    ? constantSlot(scope, argumentExpression, array, constant)
-    : dynamicSlot(scope, argumentExpression, array, prepare);
-}
-
-/** On AVR, flash has its own address space and needs its own instructions. */
-export function readElement(
-  { codegen }: FunctionScope,
-  { code, element, storage }: ArrayInstance,
-  index: string,
-): Expr {
-  const place = `${code}[${index}]`;
-  const { hal } = codegen.analysis.project.board;
-  if (storage !== "flash" || hal !== "avr") {
-    return { code: place, type: element };
-  }
-  if (element.kind === "scalar" && layoutOf(element, abiOf(hal)).size === 1) {
-    return { code: `(${spell(element)})PANIO_READ_U8(&${place})`, type: element };
-  }
-  const reader = `panio_read_${spell(element).replaceAll(/\W+/gu, "_")}`;
-  codegen.flashReads.set(reader, element);
-  return { code: `${reader}(&${place})`, type: element };
-}
-
-/** `xs[i]` as a value that is missing outside the array. */
-export function elementAt(
-  scope: FunctionScope,
-  node: ElementAccessExpression,
-): OptionalExpr | undefined {
-  const slot = slotAt(scope, node, (assignment) => `(${assignment})`);
-  return (
-    slot && {
-      value: readElement(scope, slot.array, slot.index),
-      ...(slot.isInside !== undefined && { isPresent: `(${slot.isInside})` }),
-    }
-  );
-}
-
-/** The type of the elements that `xs[i]` reads. */
-export function accessedType(
-  scope: FunctionScope,
-  { expression }: ElementAccessExpression,
-): CType | undefined {
-  const ref = resolveRef(scope.codegen.analysis, expression);
-  return ref?.kind === "array" ? elementType(scope, ref.node) : undefined;
-}
-
-/** `xs[i]` as the target of an assignment, whose index is evaluated first. */
-export function elementTarget(
-  scope: FunctionScope,
-  node: ElementAccessExpression,
-): Slot | undefined {
-  const ref = resolveRef(scope.codegen.analysis, node.expression);
-  if (ref?.kind === "array" && isImmutable(scope.codegen.analysis.project, ref.node)) {
-    fail(scope, node, "this array is `readonly` or has no name, so its elements cannot change");
-    return undefined;
-  }
-  return slotAt(scope, node, (assignment, index) => {
-    scope.lines.push(`${assignment};`);
-    return index;
-  });
 }

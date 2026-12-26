@@ -29,35 +29,24 @@ import {
 
 import { evaluate } from "../analysis/constants.ts";
 import { type NodeHandlers, handle, ownDescendants, unwrap } from "../ast.ts";
-import type { FunctionScope, FunctionUnit } from "../types.ts";
+import { VOID } from "../ctypes.ts";
+import type { Captured, FunctionScope } from "../types.ts";
 import { lowerEffect } from "./assignments.ts";
 import { awaitCall } from "./await.ts";
+import { returnFromCallback } from "./callbacks.ts";
 import { checkCounter } from "./counters.ts";
-import { lowerAs, lowerCondition, lowerExpression } from "./expressions.ts";
+import { lowerAs, lowerCondition } from "./expressions.ts";
 import { lowerForOf } from "./for-of.ts";
-import { commonNumber } from "./numbers.ts";
 import { isPromiseCall } from "./promises.ts";
 import { lowerSwitch } from "./switch.ts";
-import { coerce, fail, ungroup } from "./values.ts";
+import { capture, coerce, fail, group, localName, ungroup } from "./values.ts";
 import { lowerVariable } from "./variables.ts";
-
-/** Runs `lower` and returns the lines it added instead of keeping them. */
-function capture(scope: FunctionScope, lower: () => void): readonly string[] {
-  const start = scope.lines.length;
-  lower();
-  return scope.lines.splice(start);
-}
 
 /* ---- Return ---- */
 
-function returnsNumber({ codegen }: FunctionScope, { node, returns }: FunctionUnit): boolean {
-  const fact = codegen.analysis.project.facts.ofFunction.get(node)?.returns;
-  return fact?.kind === "number" && returns.kind !== "void";
-}
-
 function returnedValue(scope: FunctionScope, node: Node): string {
   const target = unwrap(node);
-  const { returns = { kind: "void" } } = scope.unit ?? {};
+  const { returns = VOID } = scope.unit ?? {};
   if (isPromiseCall(scope.codegen.analysis, target)) {
     const value = awaitCall(scope, target);
     return returns.kind === "void" ? "" : coerce(scope, node, value, returns);
@@ -69,7 +58,8 @@ function returnedValue(scope: FunctionScope, node: Node): string {
   return lowerAs(scope, target, returns);
 }
 
-function pushReturn(scope: FunctionScope, value: string): void {
+export function lowerReturnValue(scope: FunctionScope, node: Node | undefined): void {
+  const value = node === undefined ? "" : returnedValue(scope, node);
   if (scope.unit?.suspends === true) {
     scope.lines.push(...(value === "" ? [] : [`f->ret = ${value};`]), "return PANIO_POLL_READY;");
   } else {
@@ -77,33 +67,13 @@ function pushReturn(scope: FunctionScope, value: string): void {
   }
 }
 
-/** `settleReturns` fills in the value, whose cast depends on everything the function returns. */
-function returnNumber(scope: FunctionScope, node: Node): void {
-  const target = unwrap(node);
-  const isPromise = isPromiseCall(scope.codegen.analysis, target);
-  const value = isPromise ? awaitCall(scope, target) : lowerExpression(scope, target);
-  scope.returned.push({ node, value, line: scope.lines.length });
-  pushReturn(scope, "0");
-}
-
-export function lowerReturnValue(scope: FunctionScope, node: Node | undefined): void {
-  if (node !== undefined && scope.unit !== undefined && returnsNumber(scope, scope.unit)) {
-    returnNumber(scope, node);
+function lowerReturn(scope: FunctionScope, { expression }: ReturnStatement): void {
+  const callback = scope.callbacks.at(-1);
+  if (callback === undefined) {
+    lowerReturnValue(scope, expression);
   } else {
-    pushReturn(scope, node === undefined ? "" : returnedValue(scope, node));
+    returnFromCallback(scope, callback, expression);
   }
-}
-
-/** Gives a function that returns plain numbers the size that holds all of them. */
-export function settleReturns(scope: FunctionScope, unit: FunctionUnit): FunctionUnit {
-  const { returned, lines } = scope;
-  const common = commonNumber(returned.map(({ value }) => value));
-  const returns = common.name === "f32" ? unit.returns : common;
-  const start = unit.suspends ? "f->ret =" : "return";
-  for (const { node, value, line } of returned) {
-    lines[line] = `${start} ${ungroup(coerce(scope, node, value, returns))};`;
-  }
-  return returned.length === 0 ? unit : { ...unit, returns };
 }
 
 /* ---- Branches ---- */
@@ -126,10 +96,15 @@ function lowerIf(scope: FunctionScope, node: IfStatement): void {
 }
 
 function lowerBreak(scope: FunctionScope, node: BreakStatement): void {
-  if (scope.breakTargets.at(-1) === "switch") {
+  if (scope.breakTargets.at(-1)?.kind === "switch") {
     fail(scope, node, "`break` must be the last statement of a `case`");
   }
   scope.lines.push("break;");
+}
+
+function lowerContinue({ breakTargets, lines }: FunctionScope): void {
+  const loop = breakTargets.findLast((target) => target.kind === "loop");
+  lines.push(loop?.next === undefined ? "continue;" : `goto ${loop.next};`);
 }
 
 /* ---- Loops ---- */
@@ -151,31 +126,45 @@ function checkBlocking(scope: FunctionScope, loop: Node, condition: Expression |
 }
 
 export function lowerLoopBody(scope: FunctionScope, body: Statement): void {
-  scope.breakTargets.push("loop");
+  scope.breakTargets.push({ kind: "loop" });
   lowerBody(scope, body);
   scope.breakTargets.pop();
 }
 
+/** Runs `end` after every round, also after a `continue`. */
+function lowerRound(scope: FunctionScope, body: Statement, end: readonly string[]): void {
+  const next = localName(scope, "next");
+  scope.breakTargets.push({ kind: "loop", next });
+  const { setup } = capture(scope, () => lowerBody(scope, body));
+  scope.breakTargets.pop();
+  const label = setup.includes(`goto ${next};`) ? [`${next}:;`] : [];
+  scope.lines.push(...setup, ...label, ...end);
+}
+
+/** The code before the body that leaves the loop once the condition is false. */
+function loopTest(scope: FunctionScope, condition: Expression | undefined): Captured<string> {
+  const { setup, value } = capture(scope, () =>
+    condition ? lowerCondition(scope, condition) : "",
+  );
+  return setup.length === 0
+    ? { setup, value: ungroup(value) }
+    : { setup: [...setup, `if (!${group(value)}) break;`], value: "" };
+}
+
 function lowerWhile(scope: FunctionScope, node: WhileStatement): void {
   checkBlocking(scope, node, node.expression);
-  let condition = "";
-  const setup = capture(scope, () => {
-    condition = lowerCondition(scope, node.expression);
-  });
-  if (setup.length === 0) {
-    scope.lines.push(`while (${ungroup(condition)}) {`);
-  } else {
-    scope.lines.push("for (;;) {", ...setup, `if (!${condition}) break;`);
-  }
+  const { setup, value } = loopTest(scope, node.expression);
+  scope.lines.push(setup.length === 0 ? `while (${value}) {` : "for (;;) {", ...setup);
   lowerLoopBody(scope, node.statement);
   scope.lines.push("}");
 }
 
 function lowerDo(scope: FunctionScope, node: DoStatement): void {
   checkBlocking(scope, node, node.expression);
-  scope.lines.push("do {");
-  lowerLoopBody(scope, node.statement);
-  scope.lines.push(`} while (${ungroup(lowerCondition(scope, node.expression))});`);
+  const { setup, value } = loopTest(scope, node.expression);
+  scope.lines.push(setup.length === 0 ? "do {" : "for (;;) {");
+  lowerRound(scope, node.statement, setup);
+  scope.lines.push(setup.length === 0 ? `} while (${value});` : "}");
 }
 
 function lowerForInitializer(scope: FunctionScope, node: Node): void {
@@ -188,28 +177,35 @@ function lowerForInitializer(scope: FunctionScope, node: Node): void {
   }
 }
 
-function lowerIncrement(scope: FunctionScope, node: Expression | undefined): string {
-  const lines = node ? capture(scope, () => lowerEffect(scope, node)) : [];
-  const [step = "", ...rest] = lines;
-  if (node !== undefined && rest.length > 0) {
-    fail(scope, node, "the update of a `for` loop must be a single assignment or call");
+/** An assignment or a call that fits the head of a C loop. */
+const SINGLE_STEP = /^(?!if |\{)[^;]*;$/u;
+
+function lowerRounds(scope: FunctionScope, node: ForStatement): void {
+  const { condition, incrementor, statement } = node;
+  const { setup, value } = loopTest(scope, condition);
+  const { setup: steps } = capture(scope, () =>
+    incrementor ? lowerEffect(scope, incrementor) : undefined,
+  );
+  const [step = ";"] = steps;
+  const isSingle = steps.length <= 1 && SINGLE_STEP.test(step);
+  scope.lines.push(`for (; ${value}; ${isSingle ? step.slice(0, -1) : ""}) {`, ...setup);
+  if (isSingle) {
+    lowerLoopBody(scope, statement);
+  } else {
+    lowerRound(scope, statement, steps);
   }
-  return step.replace(/;$/u, "");
+  scope.lines.push("}");
 }
 
 function lowerFor(scope: FunctionScope, node: ForStatement): void {
-  const { initializer, condition, incrementor, statement } = node;
-  checkBlocking(scope, node, condition);
+  checkBlocking(scope, node, node.condition);
   scope.lines.push("{");
-  if (initializer !== undefined) {
-    lowerForInitializer(scope, initializer);
+  if (node.initializer !== undefined) {
+    lowerForInitializer(scope, node.initializer);
   }
   checkCounter(scope, node);
-  const test = condition ? ungroup(lowerCondition(scope, condition)) : "";
-  const step = lowerIncrement(scope, incrementor);
-  scope.lines.push(`for (; ${test}; ${step}) {`);
-  lowerLoopBody(scope, statement);
-  scope.lines.push("}", "}");
+  lowerRounds(scope, node);
+  scope.lines.push("}");
 }
 
 /* ---- Statements ---- */
@@ -242,14 +238,9 @@ const STATEMENTS: NodeHandlers<FunctionScope, void> = {
   [SyntaxKind.ForStatement]: handle(isForStatement, lowerFor),
   [SyntaxKind.ForOfStatement]: handle(isForOfStatement, lowerForOf),
   [SyntaxKind.SwitchStatement]: handle(isSwitchStatement, lowerSwitch),
-  [SyntaxKind.ReturnStatement]: handle(
-    isReturnStatement,
-    (scope, { expression }: ReturnStatement) => lowerReturnValue(scope, expression),
-  ),
+  [SyntaxKind.ReturnStatement]: handle(isReturnStatement, lowerReturn),
   [SyntaxKind.BreakStatement]: handle(isBreakStatement, lowerBreak),
-  [SyntaxKind.ContinueStatement]: ({ lines }) => {
-    lines.push("continue;");
-  },
+  [SyntaxKind.ContinueStatement]: lowerContinue,
   [SyntaxKind.Block]: handle(isBlock, lowerBlock),
   [SyntaxKind.EmptyStatement]: skip,
   [SyntaxKind.FunctionDeclaration]: skip,

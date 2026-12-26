@@ -142,6 +142,118 @@ describe("Program", () => {
     program.stop();
   });
 
+  test("watch reports changes of an array once per cycle, also through other names", async () => {
+    const { board } = boot();
+    const program = new Program(board, { state: { xs: [3, 1, 2], empty: [] as number[], n: 0 } });
+    const seen: string[] = [];
+    program.watch("xs", (...args) => {
+      seen.push(...args.map((xs) => xs.join()));
+    });
+    program.watch("empty", (empty) => {
+      seen.push(`empty ${empty.length}`);
+    });
+    const after = async (change: () => void): Promise<string[]> => {
+      change();
+      await program.waitIdle();
+      return seen.splice(0);
+    };
+    const { xs, empty } = program.state;
+    expect(program.state.xs).toBe(xs);
+
+    expect(
+      await after(() => {
+        xs[0] = 7;
+        program.state.xs[1] = 8;
+      }),
+    ).toEqual(["7,8,2"]);
+    expect(await after(() => (xs[0] = 7))).toEqual(["7,8,2"]);
+    expect(await after(() => xs.push(4))).toEqual(["7,8,2,4"]);
+    expect(await after(() => xs.sort())).toEqual(["2,4,7,8"]);
+    expect(await after(() => xs.reverse())).toEqual(["8,7,4,2"]);
+    expect(await after(() => xs.pop())).toEqual(["8,7,4"]);
+    expect(await after(() => (program.state.n = 1))).toEqual([]);
+
+    const unchanged = () => {
+      xs.push();
+      xs.length = 3;
+      empty.pop();
+      empty.reverse();
+    };
+    expect(await after(unchanged)).toEqual([]);
+    expect(await after(() => empty.push(1))).toEqual(["empty 1"]);
+    program.stop();
+  });
+
+  test("a caller that goes on after a helper is still in the same cycle", async () => {
+    const { mock, board } = boot();
+    const program = new Program(board, { state: { n: 0, xs: [0] } });
+    const seen: string[] = [];
+    const write = async (value: number): Promise<number> => {
+      await sleep(ms(5));
+      program.state.n = value;
+      program.state.xs[0] = value;
+      return value;
+    };
+    const twice = async (value: number): Promise<number> => (await write(value)) * 2;
+    program.watch("n", (n, prev) => {
+      seen.push(`n ${prev} ${n}`);
+    });
+    program.watch("xs", (xs) => {
+      seen.push(`xs ${xs.join()}`);
+    });
+    program.spawn(async () => {
+      const doubled = await twice(4);
+      program.state.n = doubled;
+      program.state.xs[0] = doubled;
+    });
+    await mock.advance(10);
+    expect(seen).toEqual(["n 0 8", "xs 8"]);
+    program.stop();
+  });
+
+  test("watch follows an array that replaces another", async () => {
+    const { board } = boot();
+    const program = new Program(board, { state: { xs: [1, 2] } });
+    const seen: string[] = [];
+    program.watch("xs", (xs) => {
+      seen.push(xs.join());
+    });
+    const old = program.state.xs;
+    program.state.xs = [3];
+    await program.waitIdle();
+    old[0] = 9;
+    await program.waitIdle();
+    program.state.xs[0] = 4;
+    await program.waitIdle();
+    expect(seen).toEqual(["3", "4"]);
+    program.stop();
+  });
+
+  test("a watcher that changes its array runs again in the next cycle", async () => {
+    const { board } = boot();
+    const program = new Program(board, { state: { xs: [0] } });
+    const seen: number[] = [];
+    program.watch("xs", (xs) => {
+      const [first = 0] = xs;
+      seen.push(first);
+      if (first < 3) xs[0] = first + 1;
+    });
+    program.state.xs[0] = 1;
+    await program.waitIdle();
+    expect(seen).toEqual([1, 2, 3]);
+    program.stop();
+  });
+
+  test("handlers of arrays get no previous value", () => {
+    const { board } = boot();
+    const program = new Program(board, { state: { xs: [1], on: false, readings: [1] as const } });
+    program.watch("on", (on: boolean, prev: boolean) => void [on, prev]);
+    program.watch("readings", (readings: readonly [1]) => void readings);
+    // @ts-expect-error an array is the same before and after a change
+    program.watch("xs", (xs: number[], prev: number[]) => void [xs, prev]);
+    program.stop();
+  });
+
   test("every keeps its period when the handler takes time, until cancelled", async () => {
     const { mock, board } = boot();
     const program = new Program(board);

@@ -8,10 +8,11 @@ import {
 
 import { unwrap } from "../ast.ts";
 import { F32, I32, U32, intOf, isNumeric, isScalar } from "../ctypes.ts";
-import type { Codegen, Expr, FunctionScope } from "../types.ts";
-import { lowerExpression } from "./expressions.ts";
-import { commonNumber, isWide, mayBeNegative } from "./numbers.ts";
-import { cast, fail, use } from "./values.ts";
+import type { Codegen, Expr, FunctionScope, OperandPair } from "../types.ts";
+import { combineNumbers, lowerExpression, lowerOperands } from "./expressions.ts";
+import { commonNumber, isWide } from "./numbers.ts";
+import { checkOperandOrder } from "./order.ts";
+import { INVALID, cast, fail, use } from "./values.ts";
 
 type ExprPair = readonly [Expr, Expr];
 type MathLowering = (
@@ -20,48 +21,45 @@ type MathLowering = (
   args: readonly Expr[],
 ) => Expr | undefined;
 
-function divisionAt(node: Node | undefined): BinaryExpression | undefined {
-  const target = node && unwrap(node);
-  const isDivision =
-    target !== undefined &&
-    isBinaryExpression(target) &&
-    target.operatorToken.kind === SyntaxKind.SlashToken;
-  return isDivision ? target : undefined;
+function isDivision(node: Node): node is BinaryExpression {
+  return isBinaryExpression(node) && node.operatorToken.kind === SyntaxKind.SlashToken;
 }
 
-/** `Math.floor(a / b)`, `Math.trunc(a / b)` and `a / b | 0` divide integers without `f32`. */
-export function integerDivision(
-  scope: FunctionScope,
-  node: Node | undefined,
-  isFloor: boolean,
-): Expr | undefined {
-  const division = divisionAt(node);
-  if (division === undefined) {
-    return undefined;
-  }
-  const left = lowerExpression(scope, division.left);
-  const right = lowerExpression(scope, division.right);
-  if (intOf(left.type) === undefined || intOf(right.type) === undefined) {
-    return undefined;
-  }
+function divideIntegers({ codegen }: FunctionScope, operands: OperandPair, isFloor: boolean): Expr {
+  const { left, right } = operands;
   const type = commonNumber([left, right]);
   const isSigned = type.name !== "u32";
   const helper = `panio_${isFloor && isSigned ? "floor_div" : "div"}_${type.name}`;
-  const code = `${use(scope.codegen, helper)}(${cast(left, type)}, ${cast(right, type)})`;
+  const code = `${use(codegen, helper)}(${cast(left, type)}, ${cast(right, type)})`;
   return { code, type };
 }
 
+/** `Math.floor(a / b)`, `Math.trunc(a / b)` and `a / b | 0` divide integers without `f32`. */
+export function lowerQuotient(
+  scope: FunctionScope,
+  node: Node,
+  helper: "panio_floor_i32" | "panio_trunc_i32",
+): Expr | undefined {
+  const division = unwrap(node);
+  if (!isDivision(division)) {
+    return undefined;
+  }
+  const operands = lowerOperands(scope, division);
+  const { left, right } = operands;
+  if (intOf(left.type) !== undefined && intOf(right.type) !== undefined) {
+    return divideIntegers(scope, operands, helper === "panio_floor_i32");
+  }
+  const quotient = combineNumbers(scope, division, SyntaxKind.SlashToken, operands);
+  return quotient === INVALID ? INVALID : round(scope, helper, quotient);
+}
+
+function round({ codegen }: FunctionScope, helper: string, value: Expr): Expr {
+  return { code: `${use(codegen, helper)}(${cast(value, F32)})`, type: I32 };
+}
+
 function rounding(helper: string): MathLowering {
-  return (scope, node, [value]) => {
-    if (value === undefined || intOf(value.type) !== undefined) {
-      return value;
-    }
-    const isDivisible = helper !== "panio_ceil_i32" && helper !== "panio_round_i32";
-    const exact = isDivisible
-      ? integerDivision(scope, node.arguments[0], helper === "panio_floor_i32")
-      : undefined;
-    return exact ?? { code: `${use(scope.codegen, helper)}(${cast(value, F32)})`, type: I32 };
-  };
+  return (scope, _, [value]) =>
+    value === undefined || intOf(value.type) !== undefined ? value : round(scope, helper, value);
 }
 
 /** Of a `u32` and an `i32`, the smaller one is always an `i32` and the larger one a `u32`. */
@@ -79,8 +77,7 @@ function chooseOf(codegen: Codegen, name: "min" | "max", pair: ExprPair): Expr {
   }
   const helper = use(codegen, `panio_${name}_${type.name === "i33" ? "i64" : type.name}`);
   const code = `${helper}(${pair.map((side) => cast(side, type)).join(", ")})`;
-  const isPositive = name === "max" && type.name === "i33" && !pair.every(mayBeNegative);
-  return isPositive ? { code: `(uint32_t)${code}`, type: U32 } : { code, type };
+  return { code, type };
 }
 
 function extremum(name: "min" | "max"): MathLowering {
@@ -103,7 +100,8 @@ function lowerAbs(
   }
   const type = commonNumber([value]);
   const helper = use(scope.codegen, `panio_abs_${type.name}`);
-  return { code: `${helper}(${cast(value, type)})`, type: type.name === "i33" ? U32 : type };
+  const code = `${helper}(${cast(value, type)})`;
+  return { code: type.name === "i33" ? `(int64_t)${code}` : code, type };
 }
 
 /** Functions from `<math.h>`; linking them needs `-lm`. */
@@ -133,6 +131,16 @@ const MATH: Readonly<Record<string, MathLowering>> = {
 export const LIBM_FUNCTIONS = ["sqrtf", "sinf", "cosf", "tanf", "atan2f", "powf", "fmodf"];
 
 export function lowerMath(scope: FunctionScope, node: CallExpression, name: string): Expr {
+  const [first] = node.arguments;
+  const quotient =
+    first && (name === "floor" || name === "trunc")
+      ? lowerQuotient(scope, first, `panio_${name}_i32`)
+      : undefined;
+  return quotient ?? lowerFunction(scope, node, name);
+}
+
+function lowerFunction(scope: FunctionScope, node: CallExpression, name: string): Expr {
+  checkOperandOrder(scope, node, [...node.arguments]);
   const args = node.arguments.map((argument) => lowerExpression(scope, argument));
   const lowering = Object.hasOwn(MATH, name) ? MATH[name] : undefined;
   const isValid = args.every(({ type }) => isNumeric(type));

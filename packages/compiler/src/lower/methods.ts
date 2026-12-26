@@ -1,0 +1,332 @@
+import type { CallExpression, Expression, Node } from "typescript/ast";
+
+import { type ArrayCall, arrayCallAt } from "../analysis/callbacks.ts";
+import { MAX_ELEMENTS, evaluate } from "../analysis/constants.ts";
+import { BOOL, I32, U16, VOID, isNumeric, isScalar, valueType } from "../ctypes.ts";
+import type {
+  ArrayView,
+  CallbackResult,
+  Expr,
+  FunctionNode,
+  FunctionScope,
+  OptionalExpr,
+  ScalarType,
+} from "../types.ts";
+import { type CallbackRun, callbackOf, runCallback } from "./callbacks.ts";
+import { saturate } from "./calls.ts";
+import { arrayView, integerIndex, lengthOf, readElement } from "./elements.ts";
+import { compareValues, lowerAs, lowerExpression } from "./expressions.ts";
+import { placeType } from "./sizes.ts";
+import { INVALID, coerce, fail, localName, temporary, ungroup, use, zeroOf } from "./values.ts";
+
+/** An array method with the array it works on. */
+interface MethodCall extends ArrayCall {
+  readonly array: ArrayView;
+}
+
+/** One round of the loop over an array. */
+interface Round {
+  readonly index: string;
+  readonly element: Expr;
+}
+
+type Method = (scope: FunctionScope, call: MethodCall) => Expr;
+
+const NOT_FOUND = -1;
+
+/* ---- Loops ---- */
+
+/** Runs `body` for every element, from `start` on. */
+function eachElement(
+  scope: FunctionScope,
+  array: ArrayView,
+  body: (round: Round) => void,
+  start = "0",
+): void {
+  const index = localName(scope, "index");
+  const end = lengthOf(array);
+  scope.lines.push(`for (uint16_t ${index} = ${start}; ${index} != ${end}; ${index}++) {`);
+  body({ index, element: readElement(scope, array, index) });
+  scope.lines.push("}");
+}
+
+function callbackArguments({ index, element }: Round): readonly Expr[] {
+  return [element, { code: index, type: U16 }];
+}
+
+/** Calls the callback for each element until `end` holds, and then runs `found`. */
+interface Search {
+  readonly callback: FunctionNode;
+  /** The value of the callback that ends the search. */
+  readonly end: boolean;
+  readonly found: (round: Round) => readonly string[];
+  /** Keeps the element while the callback runs. */
+  readonly element?: string;
+}
+
+function search(scope: FunctionScope, { call, array }: MethodCall, options: Search): void {
+  const { callback, end, found, element: copy } = options;
+  const isMatch = temporary(scope, "match", BOOL);
+  eachElement(scope, array, (round) => {
+    if (copy !== undefined) {
+      scope.lines.push(`${copy} = ${round.element.code};`);
+    }
+    const element = copy === undefined ? round.element : { ...round.element, code: copy };
+    const args = callbackArguments({ ...round, element });
+    const result: CallbackResult = { kind: "test", code: isMatch };
+    runCallback(scope, { callback, node: call, args, result });
+    scope.lines.push(`if (${end ? "" : "!"}${isMatch}) {`, ...found(round), "break;", "}");
+  });
+}
+
+/* ---- Methods with a callback ---- */
+
+function forEach(scope: FunctionScope, method: MethodCall): Expr {
+  const callback = callbackOf(scope, method, 2);
+  if (callback === undefined) {
+    return INVALID;
+  }
+  eachElement(scope, method.array, (round) => {
+    const run: Omit<CallbackRun, "args"> = {
+      callback,
+      node: method.call,
+      result: { kind: "none" },
+    };
+    runCallback(scope, { ...run, args: callbackArguments(round) });
+  });
+  return { code: "", type: VOID };
+}
+
+/** `some` ends with the first true, `every` with the first false. */
+function testElements(end: boolean): Method {
+  return (scope, method) => {
+    const callback = callbackOf(scope, method, 2);
+    if (callback === undefined) {
+      return INVALID;
+    }
+    const result = temporary(scope, method.method, BOOL);
+    scope.lines.push(`${result} = ${!end};`);
+    search(scope, method, { callback, end, found: () => [`${result} = ${end};`] });
+    return { code: result, type: BOOL };
+  };
+}
+
+function findIndex(scope: FunctionScope, method: MethodCall): Expr {
+  const callback = callbackOf(scope, method, 2);
+  if (callback === undefined) {
+    return INVALID;
+  }
+  const result = temporary(scope, "found", I32);
+  scope.lines.push(`${result} = ${NOT_FOUND};`);
+  search(scope, method, { callback, end: true, found: ({ index }) => [`${result} = ${index};`] });
+  return { code: result, type: I32 };
+}
+
+/** The value that `reduce` starts with, in the variable that collects the result. */
+function initialResult(scope: FunctionScope, call: CallExpression): Expr {
+  const [, initial] = call.arguments;
+  if (initial === undefined) {
+    return fail(scope, call, "`reduce` needs an initial value; without one, an empty array throws");
+  }
+  const { codegen, unit } = scope;
+  const fact = codegen.analysis.project.facts.ofNode.get(call) ?? VOID;
+  const type = placeType(codegen, { node: call, key: unit?.key ?? "", fact, isAnnotated: false });
+  if (type === undefined || type.kind === "void") {
+    return fail(
+      scope,
+      call,
+      "`reduce` can only result in a number, a boolean, a string or a struct",
+    );
+  }
+  const code = temporary(scope, "result", type);
+  scope.lines.push(`${code} = ${lowerAs(scope, initial, type)};`);
+  return { code, type };
+}
+
+function reduce(scope: FunctionScope, method: MethodCall): Expr {
+  const { call, array } = method;
+  const callback = callbackOf(scope, method, 3);
+  const result = callback === undefined ? INVALID : initialResult(scope, call);
+  if (callback === undefined || result === INVALID) {
+    return INVALID;
+  }
+  const { code, type } = result;
+  const value = { code, type: valueType(type) };
+  eachElement(scope, array, (round) => {
+    const args = [value, ...callbackArguments(round)];
+    runCallback(scope, { callback, node: call, args, result: { kind: "value", code, type } });
+  });
+  return value;
+}
+
+/* ---- Methods that compare ---- */
+
+/** The value to look for, evaluated once. */
+function soughtValue(scope: FunctionScope, node: Expression): Expr {
+  const value = lowerExpression(scope, node);
+  if (value === INVALID || value.constant !== undefined) {
+    return value;
+  }
+  const code = temporary(scope, "sought", value.type);
+  scope.lines.push(`${code} = ${value.code};`);
+  return { code, type: value.type };
+}
+
+/** Where a search starts; a negative position counts from the end. */
+function startIndex(scope: FunctionScope, array: ArrayView, node: Node | undefined): string {
+  if (node === undefined) {
+    return "0";
+  }
+  const position = integerIndex(scope, node);
+  if (position === INVALID) {
+    return "0";
+  }
+  const start = temporary(scope, "start", U16);
+  const from = saturate(scope, position, "i32");
+  const helper = use(scope.codegen, "panio_start_index");
+  scope.lines.push(`${start} = ${helper}(${from}, ${lengthOf(array)});`);
+  return start;
+}
+
+/** `includes` finds `NaN`, unlike `===`. */
+function sameValue(scope: FunctionScope, node: Node, element: Expr, sought: Expr): string {
+  return isScalar(element.type, "f32") && isNumeric(sought.type)
+    ? `${use(scope.codegen, "panio_same_f32")}(${element.code}, ${coerce(scope, node, sought, element.type)})`
+    : compareValues(scope, node, "==", { left: element, right: sought }).code;
+}
+
+interface Match {
+  readonly type: ScalarType;
+  readonly missing: string;
+  readonly found: (index: string) => string;
+  readonly isEqual: (scope: FunctionScope, node: Node, element: Expr, sought: Expr) => string;
+}
+
+function lookUp({ type, missing, found, isEqual }: Match): Method {
+  return (scope, { array, call, method }) => {
+    const [value, from] = call.arguments;
+    if (value === undefined || array.element.kind === "struct") {
+      const message = `\`${method}\` compares objects by identity, which the device does not have; use \`some\` or \`findIndex\``;
+      return fail(scope, call, message);
+    }
+    const sought = soughtValue(scope, value);
+    const start = startIndex(scope, array, from);
+    const result = temporary(scope, "found", type);
+    scope.lines.push(`${result} = ${missing};`);
+    eachElement(
+      scope,
+      array,
+      ({ index, element }) => {
+        const test = isEqual(scope, value, element, sought);
+        scope.lines.push(`if (${ungroup(test)}) {`, `${result} = ${found(index)};`, "break;", "}");
+      },
+      start,
+    );
+    return { code: result, type };
+  };
+}
+
+const METHODS: Readonly<Record<string, Method>> = {
+  forEach,
+  some: testElements(true),
+  every: testElements(false),
+  findIndex,
+  reduce,
+  includes: lookUp({ type: BOOL, missing: "false", found: () => "true", isEqual: sameValue }),
+  indexOf: lookUp({
+    type: I32,
+    missing: String(NOT_FOUND),
+    found: (index) => index,
+    isEqual: (scope, node, left, right) => compareValues(scope, node, "==", { left, right }).code,
+  }),
+};
+
+/* ---- Methods that may return nothing ---- */
+
+function find(scope: FunctionScope, method: MethodCall): OptionalExpr {
+  const callback = callbackOf(scope, method, 2);
+  if (callback === undefined) {
+    return { value: INVALID };
+  }
+  const type = valueType(method.array.element);
+  const element = temporary(scope, "element", type);
+  const isFound = temporary(scope, "found", BOOL);
+  scope.lines.push(`${element} = ${zeroOf(type)};`, `${isFound} = false;`);
+  search(scope, method, { callback, end: true, element, found: () => [`${isFound} = true;`] });
+  return { isPresent: isFound, value: { code: element, type } };
+}
+
+function paramAt(scope: FunctionScope, array: ArrayView, position: number): OptionalExpr {
+  const length = lengthOf(array);
+  return position < 0
+    ? {
+        isPresent: `(${length} >= ${-position})`,
+        value: readElement(scope, array, `${length} - ${-position}`),
+      }
+    : {
+        isPresent: `(${length} > ${position})`,
+        value: readElement(scope, array, String(position)),
+      };
+}
+
+function constantAt(scope: FunctionScope, array: ArrayView, position: number): OptionalExpr {
+  const length = array.storage === "param" ? MAX_ELEMENTS : array.length;
+  if (position < -length || position >= length) {
+    const type = valueType(array.element);
+    return { isPresent: "false", value: { code: zeroOf(type), type } };
+  }
+  return array.storage === "param"
+    ? paramAt(scope, array, position)
+    : { value: readElement(scope, array, String(position < 0 ? length + position : position)) };
+}
+
+/** `xs.at(i)`, where a negative index counts from the end. */
+function at(scope: FunctionScope, { array, call }: MethodCall): OptionalExpr {
+  const [argument = call] = call.arguments;
+  const constant = evaluate(scope.codegen.analysis, argument);
+  if (typeof constant === "number") {
+    return constantAt(scope, array, Math.trunc(constant) || 0);
+  }
+  const index = integerIndex(scope, argument);
+  if (index === INVALID) {
+    return { value: INVALID };
+  }
+  const place = temporary(scope, "at", U16);
+  const position = saturate(scope, index, "i32");
+  const code = `${use(scope.codegen, "panio_at")}(${position}, ${lengthOf(array)})`;
+  return {
+    isPresent: `((${place} = ${code}) != UINT16_MAX)`,
+    value: readElement(scope, array, place),
+  };
+}
+
+const SEARCHES: Readonly<Record<string, (scope: FunctionScope, call: MethodCall) => OptionalExpr>> =
+  { at, find };
+
+/** Whether `node` calls an array method whose result can be `undefined`. */
+export function isSearch({ codegen }: FunctionScope, node: Node): node is CallExpression {
+  const method = arrayCallAt(codegen.analysis.project, node)?.method;
+  return method !== undefined && Object.hasOwn(SEARCHES, method);
+}
+
+/* ---- Calls ---- */
+
+function methodCall(scope: FunctionScope, node: CallExpression): MethodCall | undefined {
+  const call = arrayCallAt(scope.codegen.analysis.project, node);
+  const array = call && arrayView(scope, call.receiver);
+  return call && array && { ...call, array };
+}
+
+export function lowerSearch(scope: FunctionScope, node: CallExpression): OptionalExpr {
+  const call = methodCall(scope, node);
+  return (call && SEARCHES[call.method]?.(scope, call)) ?? { value: INVALID };
+}
+
+export function lowerArrayCall(scope: FunctionScope, node: CallExpression, name: string): Expr {
+  const method = Object.hasOwn(METHODS, name) ? METHODS[name] : undefined;
+  if (method === undefined) {
+    return fail(scope, node, `\`${name}\` is not supported on arrays yet`);
+  }
+  const call = methodCall(scope, node);
+  return call === undefined ? INVALID : method(scope, call);
+}

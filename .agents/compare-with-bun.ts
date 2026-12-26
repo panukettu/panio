@@ -17,17 +17,20 @@ export async function compare(id: string, body: string, boardId: BoardId = "ardu
   await Bun.write(`${dir}/app.c`, output.source); await Bun.write(`${dir}/panio_gen.h`, output.header);
   if (boardId === "arduino-nano") {
     const gcc = `${process.env.HOME}/Library/Arduino15/packages/arduino/tools/avr-gcc/7.3.0-atmel3.6.1-arduino7/bin/avr-gcc`;
-    const avr = Bun.spawnSync([gcc, "-std=c11", "-Os", "-Wall", "-Wextra", "-Werror", "-Wno-type-limits", "-mmcu=atmega328p", "-DF_CPU=16000000UL", "-DPANIO_MAX_TASKS=8", "-DPANIO_MAX_WATCHERS=8", "-DPANIO_MAX_EVENTS=8", "-DPANIO_MAX_TIMERS=4", "-DPANIO_ISR_RING_CAP=16", "-Iruntime/include", "-Iruntime/rt", `-I${dir}`, "-c", `${dir}/app.c`, "-o", `${dir}/avr.o`], { cwd: ROOT });
-    if (avr.exitCode !== 0) return `AVR ERROR ${avr.stderr.toString().slice(0, 500)}`;
+    const avr = Bun.spawnSync([gcc, "-std=c11", "-Os", "-Wall", "-Wextra", "-Werror", "-Wno-type-limits", "-Wno-tautological-compare", "-Wno-error=sign-compare", "-mmcu=atmega328p", "-DF_CPU=16000000UL", "-DPANIO_MAX_TASKS=8", "-DPANIO_MAX_WATCHERS=8", "-DPANIO_MAX_EVENTS=8", "-DPANIO_MAX_TIMERS=4", "-DPANIO_ISR_RING_CAP=16", "-Iruntime/include", "-Iruntime/rt", `-I${dir}`, "-c", `${dir}/app.c`, "-o", `${dir}/avr.o`], { cwd: ROOT });
+    /** GCC 7 says this of any `4294967295 - x`, also after the casts that make the comparison right. */
+    const warnings = avr.stderr.toString().split("\n").filter((line) => line.includes("warning:") && !line.includes("comparison of promoted ~unsigned"));
+    if (avr.exitCode !== 0 || warnings.length) return `AVR ERROR ${avr.stderr.toString().slice(0, 500)}`;
   }
-  const cc = Bun.spawnSync(["cc", "-std=c11", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror", "-DPANIO_HOST_TEST", ...(output.source.includes("g_rt1") ? ["-DPANIO_CORES=2"] : []), "-Iruntime/include", "-Iruntime/rt", "-Itest/runtime", "-Itest/compiler", `-I${dir}`, "runtime/rt/panio_rt.c", "test/runtime/mock_hal.c", "test/compiler/arrays.c", `${dir}/app.c`, "-o", `${dir}/app`, "-lm"], { cwd: ROOT });
+  const cc = Bun.spawnSync(["cc", "-std=c11", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror", "-Wno-tautological-compare", "-DPANIO_HOST_TEST", ...(output.source.includes("g_rt1") ? ["-DPANIO_CORES=2"] : []), "-Iruntime/include", "-Iruntime/rt", "-Itest/runtime", "-Itest/compiler", `-I${dir}`, "runtime/rt/panio_rt.c", "test/runtime/mock_hal.c", "test/compiler/arrays.c", `${dir}/app.c`, "-o", `${dir}/app`, "-lm"], { cwd: ROOT });
   if (cc.exitCode) return `C ERROR ${cc.stderr.toString().slice(0, 600)}`;
-  const run = Bun.spawnSync([`${dir}/app`]); const c = run.stdout.toString();
+  const run = Bun.spawnSync([`${dir}/app`], { timeout: 10_000 }); const c = run.stdout.toString();
   if (run.exitCode !== 0) return `C CRASH ${run.stderr.toString().slice(0, 500)}`;
   const sim = new MockHal(); const board = createBoard(sim.hal, 2);
   await mock.module("@0xp/panio/board", () => ({ board })); await import(`${dir}/main.ts`); await sim.advance(2000);
   const js = sim.logs.join("");
   if (js === c) return `same ${JSON.stringify(js.slice(0, 70))}`;
-  const [a, b] = [js.split("\n"), c.split("\n")]; const line = a.findIndex((text, i) => text !== b[i]);
-  return `DIFFERENT\n   js: ${JSON.stringify(a[line]?.slice(0, 300))}\n   c:  ${JSON.stringify(b[line]?.slice(0, 300))}`;
+  let at = 0; while (js[at] === c[at]) at++;
+  const around = (text: string) => JSON.stringify(text.slice(Math.max(0, at - 60), at + 60));
+  return `DIFFERENT at ${at}\n   js: ${around(js)}\n   c:  ${around(c)}`;
 }

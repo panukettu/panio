@@ -94,8 +94,8 @@ export interface MemoryBreakdownItem {
   readonly bytes: number;
 }
 
-/** `flash` takes no SRAM on AVR; `frame` is part of the frame of its task. */
-export type ArrayStorage = "flash" | "static" | "frame";
+/** `flash` takes no SRAM on AVR; `frame` and `state` are part of a task frame and of `program.state`. */
+export type ArrayStorage = "flash" | "static" | "frame" | "state";
 
 export interface ArrayReport {
   readonly name: string;
@@ -174,15 +174,26 @@ export interface VoidType {
   readonly kind: "void";
 }
 
+/** Everything that one pass of code generation stores in a place. */
+export interface ValueLog {
+  readonly values: Expr[];
+}
+
 export interface ScalarType {
   readonly kind: "scalar";
   readonly name: ScalarName;
+  /** Set for places that record what is stored in them. */
+  readonly log?: ValueLog;
+  /** Set for a signed type whose place never holds a negative number. */
+  readonly isPositive?: boolean;
 }
 
 export interface PointerType {
   readonly kind: "pointer";
   /** C declaration of a member with this type; `$` stands for the member name. */
   readonly declaration: string;
+  /** What it points to, if `app.c` has to declare that. */
+  readonly target?: CType;
 }
 
 export interface ArrayType {
@@ -227,9 +238,16 @@ export interface Layout {
 
 /* ---- Type facts (TypeScript checker results as plain data) ---- */
 
-/** A plain `number`: sized by its initializer. */
+/** A plain `number`: sized by the values it gets. */
 export interface NumberFact {
   readonly kind: "number";
+}
+
+/** A plain `number` that can be `undefined`. */
+export interface MaybeNumberFact {
+  readonly kind: "maybeNumber";
+  /** With an `i32`, for places that are not sized by their values. */
+  readonly type: StructType;
 }
 
 export interface ChannelFact {
@@ -249,7 +267,13 @@ export interface UnsupportedFact {
   readonly text: string;
 }
 
-export type TypeFact = CType | NumberFact | ChannelFact | SequenceFact | UnsupportedFact;
+export type TypeFact =
+  | CType
+  | NumberFact
+  | MaybeNumberFact
+  | ChannelFact
+  | SequenceFact
+  | UnsupportedFact;
 
 export interface FunctionFact {
   readonly returns: TypeFact;
@@ -259,7 +283,7 @@ export interface FunctionFact {
 export interface TypeFacts {
   readonly ofNode: ReadonlyMap<Node, TypeFact>;
   readonly ofFunction: ReadonlyMap<Node, FunctionFact>;
-  /** Expressions whose type is a JavaScript array. */
+  /** Expressions with a method call on them whose type is a JavaScript array. */
   readonly arrays: ReadonlySet<Node>;
 }
 
@@ -377,6 +401,12 @@ export interface ArrayRef {
   readonly node: ArrayNode;
 }
 
+/** An array parameter, which stands for a different array in every call. */
+export interface ArrayParamRef {
+  readonly kind: "arrayParam";
+  readonly node: ParameterDeclaration;
+}
+
 export interface FunctionRef {
   readonly kind: "function";
   readonly node: FunctionNode;
@@ -396,6 +426,7 @@ export type Ref =
   | MemberRef
   | RecordRef
   | ArrayRef
+  | ArrayParamRef
   | FunctionRef;
 
 export interface DurationValue {
@@ -424,13 +455,24 @@ export interface Analysis {
 
 /* ---- Program model ---- */
 
-export interface StateField {
+export interface StateFieldBase {
   readonly name: string;
   readonly cName: string;
-  readonly type: ScalarType;
-  readonly initial: Constant;
   readonly node: Node;
 }
+
+export interface StateScalar extends StateFieldBase {
+  readonly kind: "scalar";
+  readonly type: ScalarType;
+  readonly initial: Constant;
+}
+
+export interface StateArray extends StateFieldBase {
+  readonly kind: "array";
+  readonly array: ArrayNode;
+}
+
+export type StateField = StateScalar | StateArray;
 
 export type PinRole =
   | "output"
@@ -636,9 +678,14 @@ export interface ArrayUse {
   readonly isWritten: boolean;
 }
 
+/** An array that has a name of its own, or the parameter that stands for one. */
+export type ArraySource = ArrayNode | ParameterDeclaration;
+
 export interface CallEdge {
   readonly callee: FunctionNode;
   readonly node: Node;
+  /** The array arguments, by the parameter that gets them. */
+  readonly arrays: ReadonlyMap<ParameterDeclaration, ArraySource>;
 }
 
 /** Everything one function touches directly, without following its calls. */
@@ -647,13 +694,15 @@ export interface FunctionUsage {
   readonly state: ReadonlyMap<string, Node>;
   readonly devices: ReadonlyMap<Device, Node>;
   readonly channels: readonly ChannelUse[];
-  readonly arrays: ReadonlyMap<ArrayNode, ArrayUse>;
+  readonly arrays: ReadonlyMap<ArraySource, ArrayUse>;
 }
 
 export interface OwnershipModel {
   /** State fields touched by core 1. */
   readonly sharedState: ReadonlySet<string>;
   readonly core1Devices: ReadonlySet<Device>;
+  /** Arrays that a function or a watcher gets as an argument. */
+  readonly passedArrays: ReadonlySet<ArrayNode>;
 }
 
 /* ---- Lowering ---- */
@@ -681,15 +730,53 @@ export interface ArrayInstance {
   readonly storage: ArrayStorage;
   /** Set for arrays that are complete before the program starts. */
   readonly initializer?: string;
+  /** C name of the header, for arrays that are passed to functions. */
+  readonly header?: string;
+  /** Dirty bit of a watched state field. */
+  readonly watchBit?: number;
 }
+
+/** An array that a parameter points to. */
+export interface ArrayParam {
+  readonly storage: "param";
+  /** In the source, for messages. */
+  readonly name: string;
+  /** Pointer to the header. */
+  readonly code: string;
+  readonly element: CType;
+  readonly isReadonly: boolean;
+}
+
+/** An array as one function reaches it. */
+export type ArrayView = ArrayInstance | ArrayParam;
+
+/** The size of a place without one in the source; it follows from the values. */
+export interface Inference {
+  /** What TypeScript infers, which is kept as long as it holds every value. */
+  readonly declared?: ScalarType;
+  /** What the current pass assumes. */
+  type: ScalarType;
+  readonly log: ValueLog;
+}
+
+/** What is stored through a parameter ends up in the argument. */
+export interface ValueFlow {
+  readonly from: ValueLog;
+  readonly to: ValueLog;
+}
+
+/** Results by the node they are for, and the specialization of its function. */
+export type PerUnit<T> = Map<Node, Map<string, T>>;
 
 export interface FunctionUnit {
   readonly node: FunctionNode;
+  /** Types that tell apart the copies of one function; empty if there is only one. */
+  readonly key: string;
   readonly cName: string;
   /** Compiled to a poll function with a static frame instead of a plain C function. */
   readonly suspends: boolean;
   readonly params: readonly Field[];
-  /** For a plain `number`, `i32` until the body is lowered. */
+  readonly arrayParams: ReadonlyMap<Node, ArrayParam>;
   readonly returns: CType;
 }
 
@@ -711,14 +798,19 @@ export interface Codegen {
   readonly ownership: OwnershipModel;
   /** Fields that need compare-and-set writes, with their dirty bit. */
   readonly watched: ReadonlyMap<string, number>;
-  readonly units: Map<FunctionNode, FunctionUnit>;
-  readonly functions: Map<FunctionNode, LoweredFunction>;
+  readonly units: PerUnit<FunctionUnit>;
+  readonly functions: Map<FunctionUnit, LoweredFunction>;
   readonly channels: Map<NewExpression, ChannelInstance>;
-  readonly arrays: Map<ArrayNode, ArrayInstance>;
+  readonly arrays: PerUnit<ArrayInstance>;
+  /** Shared by all passes. */
+  readonly inferences: PerUnit<Inference>;
+  readonly flows: ValueFlow[];
   /** C names of the texts that static arrays point to, by literal text. */
   readonly texts: Map<string, string>;
   /** Element types that are read from flash, by the name of the function that does it. */
   readonly flashReads: Map<string, CType>;
+  /** Element types that are read through a header, by the name of the function that does it. */
+  readonly headerReads: Map<string, CType>;
   /** String literals used as values, by literal text. */
   readonly symbols: Map<string, string>;
   /** Driver functions referenced by generated code. */
@@ -726,15 +818,40 @@ export interface Codegen {
   readonly cNames: Set<string>;
 }
 
-/** How a function that is not declared by name is called: its C name and argument types. */
-export interface HandlerRole {
-  readonly name: string;
-  readonly args: readonly CType[];
+/** How a function is called. */
+export interface FunctionRole {
+  /** C name for a function without one. */
+  readonly name?: string;
+  /** Types of the arguments, where they decide those of the parameters. */
+  readonly args: readonly (CType | undefined)[];
 }
 
 export interface Local {
   readonly code: string;
   readonly type: CType;
+}
+
+/** What an inlined callback does with the value it returns. */
+export type CallbackResult =
+  | { readonly kind: "none" }
+  /** Whether the value is true. */
+  | { readonly kind: "test"; readonly code: string }
+  | { readonly kind: "value"; readonly code: string; readonly type: CType };
+
+/** Where `return` goes inside an inlined callback. */
+export interface CallbackTarget {
+  readonly result: CallbackResult;
+  readonly label: string;
+}
+
+export interface LoopTarget {
+  readonly kind: "loop";
+  /** Where `continue` goes when the loop has code to run before its next test. */
+  readonly next?: string;
+}
+
+export interface SwitchTarget {
+  readonly kind: "switch";
 }
 
 export interface FunctionScope {
@@ -751,10 +868,10 @@ export interface FunctionScope {
   readonly awaited: Map<string, CType>;
   /** One entry per suspension point, so its size is the last `switch` state. */
   readonly suspensions: Node[];
-  /** Returned plain numbers. */
-  readonly returned: PendingValue[];
   /** What `break` leaves, innermost last. */
-  readonly breakTargets: ("loop" | "switch")[];
+  readonly breakTargets: (LoopTarget | SwitchTarget)[];
+  /** Inlined callbacks around the current statement, innermost last. */
+  readonly callbacks: CallbackTarget[];
 }
 
 export interface OperandPair {
@@ -762,18 +879,19 @@ export interface OperandPair {
   readonly right: Expr;
 }
 
-/** A line that waits for the type of its value, which depends on values that follow. */
-export interface PendingValue {
-  readonly node: Node;
-  readonly value: Expr;
-  /** Index in the lines of the function. */
-  readonly line: number;
+/** A result with the lines that must run before it is used. */
+export interface Captured<T> {
+  readonly setup: readonly string[];
+  readonly value: T;
 }
 
 /** One formatted piece of a string: a `panio_text_*` helper and what it appends. */
 export interface TextPart {
   readonly helper: string;
   readonly args: string;
+  /** Lines that have to run before `args`. */
+  readonly setup?: readonly string[];
+  readonly isConstant?: true;
 }
 
 /** Static memory that keeps a text while an operation runs. */

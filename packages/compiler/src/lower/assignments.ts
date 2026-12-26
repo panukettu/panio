@@ -11,20 +11,22 @@ import {
   isPropertyAccessExpression,
 } from "typescript/ast";
 
+import { arraySource } from "../analysis/arrays.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { containsAwait, containsCall, unwrap } from "../ast.ts";
-import { declare } from "../ctypes.ts";
+import { valueType } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, Expr, FunctionScope } from "../types.ts";
-import { elementTarget } from "./arrays.ts";
+import { elementTarget } from "./elements.ts";
 import { combineNumbers, lowerAs, lowerExpression } from "./expressions.ts";
 import { checkOperandOrder } from "./order.ts";
 import { isUnshared } from "./sharing.ts";
-import { INVALID, coerce, constantExpr, fail, group, localName } from "./values.ts";
+import { INVALID, coerce, constantExpr, fail, group, temporary } from "./values.ts";
 
 /** Something that can be assigned. */
 interface Place {
   readonly type: CType;
+  /** The statement that stores a value. */
   readonly store: (value: string) => string;
   /** The current value; read like any expression when absent. */
   readonly current?: Expr;
@@ -56,15 +58,13 @@ const STEPS: Partial<Record<SyntaxKind, SyntaxKind>> = {
 function statePlace(scope: FunctionScope, name: string): Place | undefined {
   const { model, watched } = scope.codegen;
   const field = model.state.get(name);
-  return (
-    field && {
-      type: field.type,
-      store: (value) =>
-        watched.has(name)
-          ? `state_set_${field.cName}(${value})`
-          : `g_state.${field.cName} = ${value}`,
-    }
-  );
+  if (field?.kind !== "scalar") {
+    return undefined;
+  }
+  const { cName, type } = field;
+  const store = (value: string): string =>
+    watched.has(name) ? `state_set_${cName}(${value});` : `g_state.${cName} = ${value};`;
+  return { type, store };
 }
 
 function memberPlace(scope: FunctionScope, target: Node): Place | undefined {
@@ -79,31 +79,29 @@ function memberPlace(scope: FunctionScope, target: Node): Place | undefined {
     return undefined;
   }
   const { code, type } = lowerExpression(scope, target);
-  return { type, store: (value) => `${code} = ${value}` };
+  return { type, store: (value) => `${code} = ${value};` };
 }
 
 function localPlace(scope: FunctionScope, target: Node): Place | undefined {
   const { project } = scope.codegen.analysis;
   const binding = isIdentifier(target) ? resolveBinding(project, target) : undefined;
   const local = binding?.kind === "declaration" ? scope.locals.get(binding.node) : undefined;
-  return local && { type: local.type, store: (value) => `${local.code} = ${value}` };
+  return local && { type: local.type, store: (value) => `${local.code} = ${value};` };
 }
 
 /** Outside the array, JavaScript would grow it; the device leaves it alone. */
 function elementPlace(scope: FunctionScope, node: ElementAccessExpression): Place | undefined {
-  const slot = elementTarget(scope, node);
-  if (slot === undefined) {
+  const target = elementTarget(scope, node);
+  if (target === undefined) {
     return undefined;
   }
-  const { array, index, isInside } = slot;
-  const current = { code: `${array.code}[${index}]`, type: array.element };
-  return {
-    type: array.element,
-    current,
-    isConditional: isInside !== undefined,
-    store: (value) =>
-      `${isInside === undefined ? "" : `if (${isInside}) `}${current.code} = ${value}`,
+  const { type, code, isInside, mark } = target;
+  const store = (value: string): string => {
+    const change = `${code} = ${value};${mark && ` ${mark}`}`;
+    return isInside === undefined ? change : `if (${isInside}) { ${change} }`;
   };
+  const current = { code, type: valueType(type) };
+  return { type, current, isConditional: isInside !== undefined, store };
 }
 
 /** The right side of an assignment runs even if there is nowhere to store its value. */
@@ -112,17 +110,20 @@ function evaluateFirst(scope: FunctionScope, place: Place, value: Expr, source: 
   if (!isSkipped || value === INVALID || !containsCall(source)) {
     return value;
   }
-  const code = localName(scope, "value");
-  scope.lines.push(`${declare(value.type, code)} = ${value.code};`);
+  const code = temporary(scope, "value", valueType(value.type));
+  scope.lines.push(`${code} = ${value.code};`);
   return { code, type: value.type };
 }
 
-function isArrayLength({ codegen }: FunctionScope, node: Node): boolean {
-  return (
-    isPropertyAccessExpression(node) &&
-    node.name.text === "length" &&
-    resolveRef(codegen.analysis, node.expression)?.kind === "array"
-  );
+/** Why an assignment to an array, or to its length, cannot be compiled. */
+function arrayProblem({ codegen }: FunctionScope, node: Node): string | undefined {
+  if (arraySource(resolveRef(codegen.analysis, node)) !== undefined) {
+    return "a whole array cannot be replaced yet; assign its elements";
+  }
+  const isLength = isPropertyAccessExpression(node) && node.name.text === "length";
+  return isLength && arraySource(resolveRef(codegen.analysis, node.expression)) !== undefined
+    ? "the length of an array cannot change yet"
+    : undefined;
 }
 
 function namedPlace(scope: FunctionScope, target: Node): Place | undefined {
@@ -139,12 +140,12 @@ function placeOf(scope: FunctionScope, node: Node): Place | undefined {
   if (isElementAccessExpression(target)) {
     return elementPlace(scope, target);
   }
-  const place = isArrayLength(scope, target) ? undefined : namedPlace(scope, target);
+  const problem = arrayProblem(scope, target);
+  const place = problem === undefined ? namedPlace(scope, target) : undefined;
   if (place === undefined) {
-    const message = isArrayLength(scope, target)
-      ? "the length of an array cannot change yet"
-      : "only `let` variables, `program.state` fields, array elements and fields of unshared local structs can be assigned";
-    fail(scope, node, message);
+    const message =
+      "only `let` variables, `program.state` fields, array elements and fields of unshared local structs can be assigned";
+    fail(scope, node, problem ?? message);
   }
   return place;
 }
@@ -160,7 +161,7 @@ function update(scope: FunctionScope, target: Node, operator: SyntaxKind, source
     : constantExpr(scope, 1);
   const result = combineNumbers(scope, target, operator, { left, right });
   if (result !== INVALID) {
-    scope.lines.push(`${place.store(coerce(scope, target, result, place.type))};`);
+    scope.lines.push(place.store(coerce(scope, target, result, place.type)));
   }
 }
 
@@ -176,7 +177,7 @@ function assign(scope: FunctionScope, { left, right }: BinaryExpression): void {
     return;
   }
   const value = { code: lowerAs(scope, right, place.type), type: place.type };
-  scope.lines.push(`${place.store(evaluateFirst(scope, place, value, right).code)};`);
+  scope.lines.push(place.store(evaluateFirst(scope, place, value, right).code));
 }
 
 function lowerAssignment(scope: FunctionScope, node: BinaryExpression): boolean {

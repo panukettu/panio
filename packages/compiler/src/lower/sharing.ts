@@ -10,8 +10,9 @@ import {
   isVariableDeclaration,
 } from "typescript/ast";
 
+import { bodyDescendants } from "../analysis/callbacks.ts";
 import { entryOf, propertyKey } from "../analysis/refs.ts";
-import { isMemberName, ownDescendants, unwrap } from "../ast.ts";
+import { isMemberName, unwrap } from "../ast.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, FunctionScope, TypeFact } from "../types.ts";
 import { memberType } from "./expressions.ts";
@@ -95,7 +96,7 @@ export function isUnshared(scope: FunctionScope, declaration: Node): boolean {
     return false;
   }
   const type = scope.locals.get(declaration)?.type;
-  return ownDescendants(declaration.parent.parent.parent)
+  return bodyDescendants(project, declaration.parent.parent.parent)
     .filter(isIdentifier)
     .filter((name) => {
       const binding = isMemberName(name) ? undefined : resolveBinding(project, name);

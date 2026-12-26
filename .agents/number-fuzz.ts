@@ -62,7 +62,7 @@ for (let n = 0; n < programs; n++) {
       console.log("REJECTED", result.slice(0, 260), "|", lines[[...bad][0]!]?.slice(0, 160)); lines = lines.filter((_, i) => !bad.has(i)); if (before === lines.length) break; continue;
     }
     if (result.startsWith("same")) same++; else {
-      const number = Number(/^ {3}js: "(\d+):/m.exec(result)?.[1] ?? -1); const text = lines[number] ?? "";
+      const before = /^ {3}js: (.*)$/m.exec(result)?.[1] ?? ""; const number = Number([...before.matchAll(/\\n(\d+):/g)].at(-1)?.[1] ?? -1); const text = lines[number] ?? "";
       const called = functions.find((f) => text.includes(/function (\w+)/.exec(f)![1]!)) ?? "";
       console.log(`seed ${process.argv[2]} program ${n}.${attempt}: ${result.slice(0, 500)}\n   at: ${text}\n   ${called}`);
     }

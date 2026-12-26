@@ -1,5 +1,6 @@
 import type { CallExpression, Node } from "typescript/ast";
 
+import { arrayCallAt } from "../analysis/callbacks.ts";
 import { registrationMethod } from "../analysis/program.ts";
 import { boundChar } from "../analysis/radios.ts";
 import { resolveRef } from "../analysis/refs.ts";
@@ -16,6 +17,7 @@ import {
   isNumeric,
   isScalar,
   spell,
+  valueType,
 } from "../ctypes.ts";
 import type {
   CType,
@@ -32,9 +34,12 @@ import type {
 } from "../types.ts";
 import { channelOf, receivedType } from "./channels.ts";
 import { lowerCanvasCall, lowerDeviceCall } from "./devices.ts";
+import { arrayArguments, passArray } from "./elements.ts";
 import { lowerAs, lowerExpression } from "./expressions.ts";
 import { unitOf } from "./functions.ts";
 import { lowerMath } from "./math.ts";
+import { isSearch, lowerArrayCall } from "./methods.ts";
+import { lowerPresent } from "./optionals.ts";
 import { checkOperandOrder } from "./order.ts";
 import { isPromiseCall } from "./promises.ts";
 import { lowerCharCall } from "./radios.ts";
@@ -102,7 +107,7 @@ const SATURATIONS: Partial<Record<IntName, Saturation>> = {
 };
 
 /** The nearest value that `target` holds. */
-function saturate(scope: FunctionScope, value: Expr, target: SizedIntName): string {
+export function saturate(scope: FunctionScope, value: Expr, target: SizedIntName): string {
   const name = intOf(value.type);
   if (name === target) {
     return value.code;
@@ -197,15 +202,27 @@ export function lowerResultCall(
 export function lowerArguments(
   scope: FunctionScope,
   call: CallExpression,
-  { node, params }: FunctionUnit,
+  { node, params, arrayParams }: FunctionUnit,
 ): readonly string[] {
   checkOperandOrder(scope, call, [...call.arguments]);
   return params.map(({ type }, index) => {
-    const argument = call.arguments[index] ?? node.parameters[index]?.initializer;
-    return argument === undefined
-      ? `(${spell(type)}){.some = false}`
-      : lowerAs(scope, argument, type);
+    const parameter = node.parameters[index];
+    const argument = call.arguments[index] ?? parameter?.initializer;
+    if (parameter === undefined || argument === undefined) {
+      return `(${spell(type)}){.some = false}`;
+    }
+    const array = arrayParams.get(parameter);
+    return array ? passArray(scope, argument, array) : lowerAs(scope, argument, type);
   });
+}
+
+/** The copy of a function that takes the arrays of this call. */
+export function calledUnit(
+  scope: FunctionScope,
+  call: CallExpression,
+  node: FunctionNode,
+): FunctionUnit {
+  return unitOf(scope.codegen, node, { args: arrayArguments(scope, call, node) });
 }
 
 export function lowerUserCall(
@@ -213,9 +230,9 @@ export function lowerUserCall(
   call: CallExpression,
   node: FunctionNode,
 ): Expr {
-  const unit = unitOf(scope.codegen, node);
+  const unit = calledUnit(scope, call, node);
   const args = lowerArguments(scope, call, unit);
-  return { code: `${unit.cName}(${args.join(", ")})`, type: unit.returns };
+  return { code: `${unit.cName}(${args.join(", ")})`, type: valueType(unit.returns) };
 }
 
 /* ---- Channels ---- */
@@ -314,6 +331,12 @@ export function lowerCall(scope: FunctionScope, node: CallExpression): Expr {
   const rejected = rejectedCall(scope, node);
   if (rejected !== undefined) {
     return rejected;
+  }
+  const array = arrayCallAt(scope.codegen.analysis.project, node);
+  if (array !== undefined) {
+    return isSearch(scope, node)
+      ? lowerPresent(scope, node)
+      : lowerArrayCall(scope, node, array.method);
   }
   const callee = resolveRef(scope.codegen.analysis, node.expression);
   const lowered = callee && lowerCallee(scope, node, callee);

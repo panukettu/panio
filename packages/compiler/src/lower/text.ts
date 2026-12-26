@@ -11,12 +11,21 @@ import {
 
 import { evaluate } from "../analysis/constants.ts";
 import { unwrap } from "../ast.ts";
-import { F32, STRING, VOID, intOf, isNumeric, isScalar } from "../ctypes.ts";
+import { F32, STRING, VOID, intOf, isMaybe, isNumeric, isScalar } from "../ctypes.ts";
 import type { Expr, FunctionScope, TextPart, TextSink, TextTarget } from "../types.ts";
 import { lowerExpression } from "./expressions.ts";
 import { commonNumber } from "./numbers.ts";
-import { failMissing, isOptional } from "./optionals.ts";
-import { INVALID, cast, coerce, fail, stringLiteral, use } from "./values.ts";
+import { failMissing } from "./optionals.ts";
+import {
+  INVALID,
+  capture,
+  cast,
+  coerce,
+  constantExpr,
+  fail,
+  stringLiteral,
+  use,
+} from "./values.ts";
 
 const MAX_DECIMALS = 6;
 
@@ -25,7 +34,7 @@ const STACK_TEXT_BYTES = 64;
 
 function flashPart(text: string): readonly TextPart[] {
   const args = `PANIO_STR(${stringLiteral(text)})`;
-  return text === "" ? [] : [{ helper: "panio_text_flash", args }];
+  return text === "" ? [] : [{ helper: "panio_text_flash", args, isConstant: true }];
 }
 
 function valuePart(scope: FunctionScope, node: Node, expr: Expr): TextPart {
@@ -82,7 +91,7 @@ function isTextual(scope: FunctionScope, node: Node): boolean {
 /** JavaScript would print `undefined` where the device has no text for it. */
 function isUnchecked(scope: FunctionScope, node: Node): boolean {
   const { ofNode } = scope.codegen.analysis.project.facts;
-  return isOptional(ofNode.get(node));
+  return isMaybe(ofNode.get(node));
 }
 
 function templateParts(scope: FunctionScope, node: TemplateExpression): readonly TextPart[] {
@@ -93,11 +102,27 @@ function templateParts(scope: FunctionScope, node: TemplateExpression): readonly
   return [...flashPart(node.head.text), ...spans];
 }
 
+function missingPart(scope: FunctionScope, node: Node): TextPart {
+  return valuePart(scope, node, failMissing(scope, node));
+}
+
+/** A value that the device computes, and the lines it needs. */
+function devicePart(scope: FunctionScope, node: Node): TextPart {
+  const { setup, value } = capture(
+    scope,
+    () => toFixedPart(scope, node) ?? valuePart(scope, node, lowerExpression(scope, node)),
+  );
+  return setup.length === 0 ? value : { ...value, setup };
+}
+
 function textParts(scope: FunctionScope, node: Node): readonly TextPart[] {
   const target = unwrap(node);
   const constant = evaluate(scope.codegen.analysis, target);
   if (typeof constant === "string") {
     return flashPart(constant);
+  }
+  if (constant !== undefined) {
+    return [{ ...valuePart(scope, target, constantExpr(scope, constant)), isConstant: true }];
   }
   if (isTemplateExpression(target)) {
     return templateParts(scope, target);
@@ -105,10 +130,18 @@ function textParts(scope: FunctionScope, node: Node): readonly TextPart[] {
   if (isBinaryExpression(target) && isTextual(scope, target)) {
     return [target.left, target.right].flatMap((side) => textParts(scope, side));
   }
-  if (isUnchecked(scope, node)) {
-    return [valuePart(scope, target, failMissing(scope, target))];
-  }
-  return [toFixedPart(scope, target) ?? valuePart(scope, target, lowerExpression(scope, target))];
+  return [isUnchecked(scope, node) ? missingPart(scope, target) : devicePart(scope, target)];
+}
+
+/**
+ * The parts of a text. Lines that the first value needs run before the text begins, where they can
+ * `await`; the others run between the values, in the order of JavaScript.
+ */
+function lowerParts(scope: FunctionScope, node: Node): readonly TextPart[] {
+  const parts = textParts(scope, node);
+  const first = parts.find(({ isConstant }) => isConstant !== true);
+  scope.lines.push(...(first?.setup ?? []));
+  return parts.map((part) => (part === first ? { helper: part.helper, args: part.args } : part));
 }
 
 function format(
@@ -116,14 +149,17 @@ function format(
   parts: readonly TextPart[],
   { chars, capacity }: Omit<TextTarget, "overflow">,
 ): readonly string[] {
-  const appends = parts.map(({ helper, args }) => `${use(codegen, helper)}(&text, ${args});`);
+  const appends = parts.flatMap(({ helper, args, setup = [] }) => [
+    ...setup,
+    `${use(codegen, helper)}(&text, ${args});`,
+  ]);
   const begin = `${use(codegen, "panio_text_begin")}(&text, ${chars}, ${capacity});`;
   return ["panio_text_t text;", begin, ...appends];
 }
 
 /** Copies a text into static memory, where it survives an `await`. */
 export function lowerTextInto(scope: FunctionScope, node: Node, target: TextTarget): void {
-  const lines = format(scope, textParts(scope, node), target);
+  const lines = format(scope, lowerParts(scope, node), target);
   scope.lines.push("{", ...lines, `if (text.cut) ${target.overflow} = true;`, "}");
 }
 
@@ -134,7 +170,7 @@ export function lowerText(
   sink: TextSink,
   capacity = STACK_TEXT_BYTES,
 ): Expr {
-  const parts = textParts(scope, node);
+  const parts = lowerParts(scope, node);
   const [first] = parts;
   if (parts.length === 1 && first?.helper === "panio_text_flash") {
     return { code: sink.flash(first.args), type: VOID };

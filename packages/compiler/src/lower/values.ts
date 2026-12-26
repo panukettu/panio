@@ -11,20 +11,27 @@ import {
   U32,
   VOID,
   cIdentifier,
+  declare,
   intOf,
   intRange,
   isNumeric,
+  isOptional,
   isScalar,
+  optionalPlace,
   spell,
+  typeName,
+  valueType,
 } from "../ctypes.ts";
 import type {
   CType,
+  Captured,
   Codegen,
   Constant,
   Expr,
   FunctionScope,
   IntName,
   ScalarType,
+  StructType,
 } from "../types.ts";
 
 /** Stands in for code that could not be generated; an error has been reported. */
@@ -70,7 +77,7 @@ export function stringLiteral(text: string): string {
   return `"${[...new TextEncoder().encode(text)].map(escapeByte).join("")}"`;
 }
 
-function intLiteral(value: number, name: IntName): string {
+export function intLiteral(value: number, name: IntName): string {
   if (name === "u32") {
     return `UINT32_C(${value >>> 0})`;
   }
@@ -83,10 +90,18 @@ function intLiteral(value: number, name: IntName): string {
   return value < 0 ? `(${value})` : String(value);
 }
 
+/** C has no literals for values that `float` cannot hold, and warns about those too close to 0. */
 export function floatLiteral(value: number): string {
-  const text = String(value);
+  const single = Math.fround(value);
+  if (Number.isNaN(single)) {
+    return "NAN";
+  }
+  if (!Number.isFinite(single)) {
+    return single < 0 ? "(-INFINITY)" : "INFINITY";
+  }
+  const text = String(single === 0 ? 0 : value);
   const code = /[.e]/u.test(text) ? `${text}f` : `${text}.0f`;
-  return value < 0 ? `(${code})` : code;
+  return value < 0 || Object.is(value, -0) ? `(${code.replace(/^-?/u, "-")})` : code;
 }
 
 function constantNumberType(value: number): ScalarType {
@@ -183,6 +198,7 @@ function reportLossy({ codegen }: FunctionScope, node: Node, target: ScalarType)
 }
 
 function coerceNumber(scope: FunctionScope, node: Node, expr: Expr, target: ScalarType): string {
+  target.log?.values.push(expr);
   if (typeof expr.constant === "number") {
     return coerceConstant(scope, node, expr.constant, target);
   }
@@ -200,10 +216,34 @@ function coerceText(scope: FunctionScope, expr: Expr, target: ScalarType): strin
   return isNamed ? `${use(scope.codegen, "panio_symbol_name")}(${expr.code})` : undefined;
 }
 
+/** Converts a value for a place that can also be empty. */
+function coerceOptional(scope: FunctionScope, node: Node, expr: Expr, target: StructType): string {
+  const { code, type } = expr;
+  if (!isOptional(type)) {
+    const value = coerce(scope, node, expr, optionalPlace(target));
+    return `(${target.name}){.some = true, .value = ${value}}`;
+  }
+  const held = valueType(optionalPlace(type));
+  if (type.name === target.name) {
+    coerce(scope, node, { code, type: held }, optionalPlace(target));
+    return code;
+  }
+  const source = temporary(scope, "maybe", type);
+  const present = coerceOptional(scope, node, { code: `${source}.value`, type: held }, target);
+  return `((${source} = ${code}).some ? ${present} : ${emptyOptional(target)})`;
+}
+
+export function emptyOptional({ name }: StructType): string {
+  return `(${name}){.some = false}`;
+}
+
 /** Converts a value to the type of the place it is stored in. */
 export function coerce(scope: FunctionScope, node: Node, expr: Expr, target: CType): string {
   if (expr === INVALID) {
     return expr.code;
+  }
+  if (isOptional(target)) {
+    return coerceOptional(scope, node, expr, target);
   }
   if (target.kind === "scalar") {
     if (isNumeric(target) && isNumeric(expr.type)) {
@@ -214,15 +254,9 @@ export function coerce(scope: FunctionScope, node: Node, expr: Expr, target: CTy
       return text;
     }
   }
-  const isSame = spell(target) === spell(expr.type) && !isMixedScalar(target, expr.type);
-  return isSame
+  return typeName(target) === typeName(expr.type)
     ? expr.code
     : fail(scope, node, `${describe(expr.type)} cannot be used as ${describe(target)}`).code;
-}
-
-/** Distinct scalars can share a C spelling, e.g. `u8` and `symbol`. */
-function isMixedScalar(a: CType, b: CType): boolean {
-  return a.kind === "scalar" && b.kind === "scalar" && a.name !== b.name;
 }
 
 /** The value of a variable declared without one. */
@@ -252,6 +286,49 @@ export function localName(scope: FunctionScope, name: string): string {
   }
   scope.localNames.add(candidate);
   return candidate;
+}
+
+/** A variable for a part of an expression; its value is lost at the next `await`. */
+export function temporary(scope: FunctionScope, name: string, type: CType): string {
+  const code = localName(scope, name);
+  scope.temporaries.push(`${declare(type, code)};`);
+  return code;
+}
+
+/** Runs `lower` and returns the lines it added instead of keeping them. */
+export function capture<T>({ lines }: FunctionScope, lower: () => T): Captured<T> {
+  const start = lines.length;
+  const value = lower();
+  return { setup: lines.splice(start), value };
+}
+
+/** `test ? whenTrue : whenFalse` in C, or a statement if a side needs lines of its own. */
+export function chooseCode(
+  scope: FunctionScope,
+  type: CType,
+  test: string,
+  whenTrue: Captured<string>,
+  whenFalse: Captured<string>,
+): string {
+  if (whenTrue.setup.length === 0 && whenFalse.setup.length === 0) {
+    return `(${test} ? ${whenTrue.value} : ${whenFalse.value})`;
+  }
+  const chosen = temporary(scope, "chosen", valueType(type));
+  scope.lines.push(
+    `if (${ungroup(test)}) {`,
+    ...whenTrue.setup,
+    `${chosen} = ${whenTrue.value};`,
+    "} else {",
+    ...whenFalse.setup,
+    `${chosen} = ${whenFalse.value};`,
+    "}",
+  );
+  return chosen;
+}
+
+/** A value that needs no lines. */
+export function plain(value: string): Captured<string> {
+  return { setup: [], value };
 }
 
 /** A C name for a function or static object; names from different modules can collide. */

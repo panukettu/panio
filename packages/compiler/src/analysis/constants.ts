@@ -76,7 +76,7 @@ function saturate(helper: string, value: number): Constant | undefined {
     return undefined;
   }
   const [min, max] = intRange(name);
-  return Math.trunc(Math.min(max, Math.max(min, value)));
+  return Math.trunc(Math.min(max, Math.max(min, value))) || 0;
 }
 
 function evaluateCall(analysis: Analysis, node: CallExpression): Constant | undefined {
@@ -136,10 +136,15 @@ function evaluateElement(analysis: Analysis, node: BindingElement): Constant | u
     : evaluateMember(analysis, owner, key);
 }
 
+const GLOBAL_NUMBERS = new Map([
+  ["Infinity", Number.POSITIVE_INFINITY],
+  ["NaN", Number.NaN],
+]);
+
 function evaluateIdentifier(analysis: Analysis, node: Identifier): Constant | undefined {
   const binding = resolveBinding(analysis.project, node);
   if (binding?.kind !== "declaration") {
-    return undefined;
+    return binding === undefined ? GLOBAL_NUMBERS.get(node.text) : undefined;
   }
   if (isBindingElement(binding.node)) {
     return evaluateElement(analysis, binding.node);
@@ -208,7 +213,7 @@ function evaluateAccess(
   }
   const elements = arrayElements(table.node);
   const element = isArrayLiteralExpression(table.node) ? elements[index] : undefined;
-  const isKnown = isImmutable(analysis.project, table.node) && !elements.some(isSpreadElement);
+  const isKnown = isImmutable(analysis, table.node) && !elements.some(isSpreadElement);
   return isKnown && element !== undefined ? evaluate(analysis, element) : undefined;
 }
 

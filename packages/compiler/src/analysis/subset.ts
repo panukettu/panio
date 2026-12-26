@@ -26,6 +26,7 @@ import {
 } from "../ast.ts";
 import { resolveBinding } from "../scope.ts";
 import type { Analysis, DiagnosticCode, ValueDeclaration } from "../types.ts";
+import { ownerFunction } from "./callbacks.ts";
 import { resolveRef } from "./refs.ts";
 
 const DYNAMIC_CLASSES = new Set(["Array", "Map", "Set", "WeakMap", "WeakSet"]);
@@ -90,14 +91,14 @@ function isMutable(declaration: ValueDeclaration): boolean {
   return isVariableDeclaration(current) && !isConst(current);
 }
 
-/** Tasks and callbacks outlive the scope they were created in, so they cannot share its `let`s. */
+/** Tasks and handlers outlive the scope they were created in, so they cannot share its `let`s. */
 function checkCapture(analysis: Analysis, node: Identifier): void {
-  const user = enclosingFunction(node);
+  const user = ownerFunction(analysis.project, node);
   const binding = user && resolveBinding(analysis.project, node);
   if (binding?.kind !== "declaration" || !isMutable(binding.node)) {
     return;
   }
-  if (enclosingFunction(binding.node) !== user) {
+  if (ownerFunction(analysis.project, binding.node) !== user) {
     const message = `\`${node.text}\` is a mutable variable captured from an outer scope; keep it in \`program.state\``;
     analysis.reporter.error(node, "MUTABLE_CAPTURE", message);
   }

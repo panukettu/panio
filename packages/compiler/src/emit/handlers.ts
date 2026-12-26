@@ -1,5 +1,7 @@
 import { BOOL, CHAR, U8, cIdentifier, declare } from "../ctypes.ts";
+import { headerPointer } from "../lower/elements.ts";
 import { createScope } from "../lower/functions.ts";
+import { watchedArray } from "../lower/handlers.ts";
 import { readChar } from "../lower/radios.ts";
 import { coerce, constantExpr } from "../lower/values.ts";
 import type {
@@ -18,7 +20,9 @@ import type {
   Handler,
   LinkEvent,
   RadioDevice,
+  StateArray,
   StateField,
+  StateScalar,
   StaticObject,
   StructType,
 } from "../types.ts";
@@ -32,7 +36,7 @@ const MAX_QUEUED_EVENTS = 255;
 const MAX_QUEUED_VALUES = 2;
 
 function frameOf(codegen: Codegen, { unit }: Handler): StructType | undefined {
-  return codegen.functions.get(unit.node)?.frame;
+  return codegen.functions.get(unit)?.frame;
 }
 
 function argumentsFor(
@@ -55,8 +59,14 @@ function call(codegen: Codegen, handler: Handler, values: readonly Expr[]): stri
 
 /* ---- Async handlers ---- */
 
-function stateValue({ cName, type }: StateField): Expr {
+function stateValue({ cName, type }: StateScalar): Expr {
   return { code: `g_state.${cName}`, type };
+}
+
+/** A watched array itself, if some handler takes it. */
+function arrayValue(codegen: Codegen, field: StateArray): readonly Expr[] {
+  const array = watchedArray(codegen, field);
+  return array === undefined ? [] : [headerPointer(array)];
 }
 
 /** A handler keeps its own copy of a text, which later writes and `get()` leave alone. */
@@ -83,7 +93,9 @@ function latestValues(codegen: Codegen, handler: Handler): readonly Expr[] {
   const { registration, name } = handler;
   if (registration.kind === "watch") {
     const { field } = registration;
-    return [stateValue(field), { code: `seen_${name}`, type: field.type }];
+    return field.kind === "array"
+      ? arrayValue(codegen, field)
+      : [stateValue(field), { code: `seen_${name}`, type: field.type }];
   }
   return registration.kind === "on" ? latestPayload(codegen, handler, registration.origin) : [];
 }
@@ -93,10 +105,11 @@ function seenValue(
   codegen: Codegen,
   { registration, unit, name }: Handler,
 ): readonly StaticObject[] {
-  if (registration.kind !== "watch" || unit.params.length < 2) {
+  const field = registration.kind === "watch" ? registration.field : undefined;
+  if (field?.kind !== "scalar" || unit.params.length < 2) {
     return [];
   }
-  const { type, initial, node, name: key } = registration.field;
+  const { type, initial, node, name: key } = field;
   const scope = createScope(codegen);
   const value = coerce(scope, node, constantExpr(scope, initial), type);
   const label = `previous ${key} of ${name}`;
@@ -113,9 +126,10 @@ function loadFrame(
   const stores = unit.params.map(
     (param, index) => `frame_${name}.${param.name} = ${args[index] ?? "0"};`,
   );
+  const field = registration.kind === "watch" ? registration.field : undefined;
   const update =
-    registration.kind === "watch"
-      ? seen.map((object) => `${object.name} = ${stateValue(registration.field).code};`)
+    field?.kind === "scalar"
+      ? seen.map((object) => `${object.name} = ${stateValue(field).code};`)
       : [];
   return [...stores, ...update, `frame_${name}.state = 0;`];
 }
@@ -193,16 +207,29 @@ function timer(codegen: Codegen, handler: Handler, { periodMs }: EveryRegistrati
   };
 }
 
-function watcher(codegen: Codegen, field: StateField, handlers: readonly Handler[]): CodeUnit {
-  const { name, cName, type } = field;
-  const bit = codegen.watched.get(name) ?? 0;
-  const values = ["value", "prev"].map((code): Expr => ({ code, type }));
-  const body = [
-    "(void)user_ctx;",
+/** Leaves out writes that brought the old value back. */
+function compareField({ cName, type }: StateScalar): readonly string[] {
+  return [
     `${declare(type, "value")} = g_state.${cName};`,
     `${declare(type, "prev")} = g_prev.${cName};`,
     "if (value == prev) return;",
     `g_prev.${cName} = value;`,
+  ];
+}
+
+function watchedValues(codegen: Codegen, field: StateField): readonly Expr[] {
+  return field.kind === "array"
+    ? arrayValue(codegen, field)
+    : ["value", "prev"].map((code) => ({ code, type: field.type }));
+}
+
+function watcher(codegen: Codegen, field: StateField, handlers: readonly Handler[]): CodeUnit {
+  const { name, cName } = field;
+  const bit = codegen.watched.get(name) ?? 0;
+  const values = watchedValues(codegen, field);
+  const body = [
+    "(void)user_ctx;",
+    ...(field.kind === "scalar" ? compareField(field) : []),
     ...handlers.map((handler) => call(codegen, handler, values)),
   ];
   return {

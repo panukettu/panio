@@ -41,7 +41,19 @@ const counters: u32[] = [5, 4_294_967_295];
 const limits = [4_000_000_000, -1];
 const readings = [largest(), -7];
 
-const program = new Program(board, { state: { turn: 0, seen: 0 as u8 } });
+const bytes: u8[] = [200, 100, 0];
+const temperatures: f32[] = [20.5, -3.25, 0];
+const pair: [number, number] = [4, -5];
+
+const program = new Program(board, {
+  state: {
+    turn: 0,
+    seen: 0 as u8,
+    history: [1, 2, 3],
+    levels: new Array<u8>(4).fill(0),
+    spots: [{ x: 1, y: 2 }, ORIGIN] as Point[],
+  },
+});
 const queue = new Channel<i32, 2>(2);
 
 function half(n: i32): f32 {
@@ -290,6 +302,174 @@ async function paused(name: string): Promise<i32> {
   return total;
 }
 
+/* ---- Parameters ---- */
+
+function total(xs: number[]): number {
+  let sum = 0;
+  for (const x of xs) {
+    sum += x;
+  }
+  return sum;
+}
+
+function first(xs: readonly number[]): number {
+  return xs[0] ?? -1;
+}
+
+function largestOf(xs: readonly number[]): number {
+  let largest = -Infinity;
+  for (let i = 0; i < xs.length; i++) {
+    largest = Math.max(largest, xs[i]!);
+  }
+  return largest;
+}
+
+function rotate(xs: number[], value: number): void {
+  for (let i = xs.length - 1; i > 0; i--) {
+    xs[i] = xs[i - 1] ?? 0;
+  }
+  xs[0] = value;
+}
+
+function record(xs: number[], value: number): number {
+  rotate(xs, value);
+  const { length } = xs;
+  return length;
+}
+
+function countDown(xs: number[], at: i32): i32 {
+  if (at < 0) {
+    return 0;
+  }
+  xs[at] = at * 100;
+  return 1 + countDown(xs, at - 1);
+}
+
+function describe(list: readonly Track[], name: string): string {
+  return list.find((track) => track.name === name)?.start.y === 0 ? "level" : "other";
+}
+
+function parameters(): void {
+  log(`${total([1, 2, 3])} ${total(limits)} ${total([0.5, 0.25])} ${total(bytes)}\n`);
+  log(`${total([4_100_000_000, 7])} ${total(pair)} ${total([])} ${first([])} ${first(curve)}\n`);
+  log(`${first(gamma)} ${first(bytes)} ${first(wide)} ${first(readings)} ${first([7, 8])}\n`);
+  log(`${largestOf(gamma)} ${largestOf(temperatures)} ${largestOf([-9, -8])}\n`);
+}
+
+/* ---- Methods and callbacks ---- */
+
+function add(sum: number, value: number): number {
+  return sum + value;
+}
+
+function isEven(value: number): boolean {
+  return value % 2 === 0;
+}
+
+function show(value: number, at: number): void {
+  log(`${at}=${value} `);
+}
+
+function searches(at: i32): void {
+  log(
+    `${gamma.at(-1) ?? 0} ${gamma.at(at) ?? 0} ${gamma.at(at - 9) ?? 77} ${names.at(-9) ?? "-"}\n`,
+  );
+  log(
+    `${wide.find((step) => step > 1500) ?? 0} ${wide.find((step) => step > at + 50_000) ?? -1}\n`,
+  );
+  log(`${names.indexOf("two")} ${names.indexOf("two", -1)} ${names.includes("zero", at)}\n`);
+  log(
+    `${gamma.includes(64)} ${gamma.indexOf(5)} ${limits.includes(-1)} ${modes.includes("fast")}\n`,
+  );
+  temperatures[2] = 0 / (at - 1);
+  log(`${temperatures.includes(temperatures[2]!)} ${temperatures.indexOf(temperatures[2]!)}\n`);
+  log(`${wide.findIndex(isEven)} ${gamma.findIndex((step, i) => step > 3 && i > 1)}\n`);
+  log(`${tracks.at(at)?.name ?? "none"} ${describe(tracks, "outro")} ${describe(tracks, "?")}\n`);
+}
+
+function callbacks(): void {
+  log(`${gamma.reduce(add, 0)} ${limits.reduce(add, 7)} ${curve.reduce(add, 0)}\n`);
+  log(
+    `${limits.reduce((low, value) => Math.min(low, value), Infinity)} ${pair.reduce(add, 0.5)}\n`,
+  );
+  bytes.forEach(show);
+  limits.forEach(show);
+  let odd = 0;
+  let last = "";
+  names.forEach((name, i) => {
+    if (i === 1) {
+      return;
+    }
+    for (const step of gamma) {
+      if (step > 4) {
+        break;
+      }
+      odd += step + i;
+    }
+    last = name;
+  });
+  log(`${odd} ${last}\n`);
+  const corner = points.reduce(
+    (far, { x, y }) => ({ x: Math.max(far.x, x), y: far.y + y }),
+    ORIGIN,
+  );
+  log(`${corner.x},${corner.y} ${gamma.some(isEven)} ${gamma.every((step) => step > 0)}\n`);
+  let limit = 3;
+  while (counts.some((count) => count < limit) && limit > 0) {
+    limit -= 1;
+  }
+  const known = names.includes("four") || [1, 5].some((step) => noisy(step) > 3) ? limit : -limit;
+  log(`${known} ${[3, 1, 2].findIndex((value) => value === limit)}\n`);
+}
+
+/* ---- State ---- */
+
+program.watch("history", (history) => {
+  log(`history ${history.reduce(add, 0)} of ${history.length}, ${history[0]!}\n`);
+});
+
+program.watch("levels", async (levels) => {
+  await sleep(ms(2));
+  log(`levels ${levels.reduce(add, 0)} ${total(levels)}\n`);
+});
+
+program.watch("spots", () => {
+  log(`spots ${program.state.spots.reduce((sum, { x }) => sum + x, 0)}\n`);
+});
+
+async function fade(xs: number[], steps: number): Promise<number> {
+  let written = 0;
+  for (let i = 0; i < steps; i++) {
+    await sleep(ms(3));
+    xs[i % xs.length]! += 10;
+    written += 1;
+  }
+  return written + total(xs);
+}
+
+async function state(): Promise<void> {
+  const { history: alias } = program.state;
+  const { levels } = program.state;
+  log(`${record(alias, next() + 70_000)} ${record(program.state.history, 70_000)}\n`);
+  rotate(alias, noisy(alias.length));
+  await sleep(ms(5));
+  alias[0] = alias[0]!;
+  await sleep(ms(5));
+  log(`quiet ${alias.at(-1) ?? 0} ${countDown(alias, 1)}\n`);
+  await sleep(ms(5));
+  rotate(levels, 200);
+  levels.forEach((level, i) => {
+    levels[i] = level + 1;
+  });
+  await sleep(ms(10));
+  program.state.spots[1] = { ...program.state.spots[0]!, x: 40 };
+  await sleep(ms(5));
+  const own = [0, 0, 0.5];
+  log(`${await fade(own, 4)} ${own[0]!}\n`);
+  log(`${await fade([70_000], 2)}\n`);
+  log(`${await fade(levels, 3)}\n`);
+}
+
 program.spawn(async () => {
   tables();
   outside(1);
@@ -301,8 +481,12 @@ program.spawn(async () => {
   optionals(1);
   signs(0);
   loops();
+  parameters();
+  searches(1);
+  callbacks();
   counts[0] = await paused("first");
   log(`${counts[0]!}\n`);
+  await state();
 });
 
 program.spawn(async () => {

@@ -1,12 +1,35 @@
-import { byAlignment, declare } from "../ctypes.ts";
+import { VOID, byAlignment, declare } from "../ctypes.ts";
+import { arrayOf, arrayType } from "../lower/arrays.ts";
 import { createScope } from "../lower/functions.ts";
 import { coerce, constantExpr } from "../lower/values.ts";
-import type { CodeUnit, Codegen, Field, StateField, StaticObject, StructType } from "../types.ts";
+import type {
+  CType,
+  CodeUnit,
+  Codegen,
+  Field,
+  StateField,
+  StateScalar,
+  StaticObject,
+  StructType,
+} from "../types.ts";
 import { defineFunction, initializer } from "./format.ts";
 
-function initialValue(codegen: Codegen, { initial, type, node }: StateField): string {
+/** A field as C declares it. */
+interface FieldValue {
+  readonly type: CType;
+  readonly initial: string;
+}
+
+function fieldValue(codegen: Codegen, field: StateField): FieldValue {
   const scope = createScope(codegen);
-  return coerce(scope, node, constantExpr(scope, initial), type);
+  if (field.kind === "scalar") {
+    const { initial, type, node } = field;
+    return { type, initial: coerce(scope, node, constantExpr(scope, initial), type) };
+  }
+  const array = arrayOf(scope, field.array);
+  return array === undefined
+    ? { type: VOID, initial: "{0}" }
+    : { type: arrayType(array), initial: array.initializer ?? "{0}" };
 }
 
 function stateObject(
@@ -15,25 +38,26 @@ function stateObject(
   label: string,
   fields: readonly StateField[],
 ): StaticObject {
-  const values = fields.map((field) => [field.cName, initialValue(codegen, field)] as const);
+  const values = fields.map((field) => ({ field, ...fieldValue(codegen, field) }));
   const type: StructType = {
     kind: "struct",
     role: "record",
     name: `panio_${name}_t`,
     fields: byAlignment(
       codegen.analysis.project.board.hal,
-      fields.map((field): Field => ({
+      values.map(({ field, type: fieldType }): Field => ({
         name: field.cName,
-        type: field.type,
+        type: fieldType,
         shared: name === "state" && codegen.ownership.sharedState.has(field.name),
       })),
     ),
   };
-  const initial = initializer(Object.fromEntries(values));
+  const entries = values.map(({ field, initial: value }) => [field.cName, value] as const);
+  const initial = initializer(Object.fromEntries(entries));
   return { name: `g_${name}`, category: "state", type, initializer: initial, label };
 }
 
-function setter({ cName, type }: StateField, bit: number): readonly string[] {
+function setter({ cName, type }: StateScalar, bit: number): readonly string[] {
   return defineFunction(`static void state_set_${cName}(${declare(type, "value")})`, [
     `if (g_state.${cName} == value) return;`,
     `g_state.${cName} = value;`,
@@ -44,7 +68,9 @@ function setter({ cName, type }: StateField, bit: number): readonly string[] {
 /** Watchers live on core 0, so writes from either core mark its executor dirty. */
 export function emitState(codegen: Codegen, isWritten: (setter: string) => boolean): CodeUnit {
   const fields = [...codegen.model.state.values()];
-  const watched = fields.filter(({ name }) => codegen.watched.has(name));
+  const watched = fields
+    .filter((field) => field.kind === "scalar")
+    .filter(({ name }) => codegen.watched.has(name));
   const written = watched.filter(({ cName }) => isWritten(`state_set_${cName}`));
   return {
     statics: [

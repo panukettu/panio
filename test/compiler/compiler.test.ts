@@ -414,6 +414,145 @@ describe("Static Panio TS", () => {
       });`,
     },
     {
+      name: "readonly array passed where it could change",
+      code: "UNSUPPORTED",
+      source: `const xs: readonly u8[] = [1, 2];
+      function clear(all: number[]): void { all[0] = 0; }
+      program.every(ms(5), () => {
+        clear(xs as unknown as number[]); //!
+      });`,
+    },
+    {
+      name: "array chosen at run time as argument",
+      code: "UNSUPPORTED",
+      source: `const xs = [1, 2];
+      const ys = [3];
+      function first(all: number[]): number { return all[0] ?? 0; }
+      program.every(ms(5), () => {
+        for (let i = 0; i < 2; i++) log(\`\${first(i > 0 ? xs : ys)}\`); //!
+      });`,
+    },
+    {
+      name: "state array that is a variable",
+      code: "STATE_TYPE",
+      source: `const xs = [1, 2];
+      const p = new Program(board, { state: { xs } }); //!`,
+    },
+    {
+      name: "replaced state array",
+      code: "UNSUPPORTED",
+      source: `const p = new Program(board, { state: { xs: [1, 2] } });
+      p.every(ms(5), () => {
+        p.state.xs = [3]; //!
+      });`,
+    },
+    {
+      name: "state array in a let",
+      code: "UNSUPPORTED",
+      source: `const p = new Program(board, { state: { xs: [1, 2] } });
+      p.every(ms(5), () => {
+        let { xs } = p.state; //!
+        log(\`\${xs[0]!}\`);
+      });`,
+    },
+    {
+      name: "async callback",
+      code: "UNSUPPORTED",
+      source: `const xs = [1, 2];
+      program.every(ms(5), () => {
+        xs.forEach(async () => sleep(ms(1))); //!
+      });`,
+    },
+    {
+      name: "callback that takes the array",
+      code: "UNSUPPORTED",
+      source: `const xs = [1, 2];
+      program.every(ms(5), () => {
+        xs.forEach((x, i, all) => log(\`\${x + i + all.length}\`)); //!
+      });`,
+    },
+    {
+      name: "callback with a `this`",
+      code: "UNSUPPORTED",
+      source: `const xs = [1, 2];
+      program.every(ms(5), () => {
+        if (xs.some((x) => x > 1, xs)) log("x"); //!
+      });`,
+    },
+    {
+      name: "reduce without an initial value",
+      code: "UNSUPPORTED",
+      source: `const xs = [1, 2];
+      program.every(ms(5), () => {
+        log(\`\${xs.reduce((a, b) => a + b)}\`); //!
+      });`,
+    },
+    {
+      name: "reduce to an array",
+      code: "UNSUPPORTED",
+      source: `const xs = [1, 2];
+      program.every(ms(5), () => {
+        xs.reduce((all: number[], x) => [x], []); //!
+      });`,
+    },
+    {
+      name: "search for an object",
+      code: "UNSUPPORTED",
+      source: `const xs = [{ x: 1 }];
+      program.every(ms(5), () => {
+        if (xs.includes({ x: 1 })) log("x"); //!
+      });`,
+    },
+    {
+      name: "fractional position",
+      code: "LOSSY_NUMBER",
+      source: `const xs: u8[] = [1, 2];
+      program.every(ms(5), () => {
+        for (let i = 0; i < 4; i++) log(\`\${xs.at(i / 2) ?? 0}\`); //!
+      });`,
+    },
+    {
+      name: "found element that may be undefined in a template",
+      code: "UNSUPPORTED",
+      source: `const xs = [1, 2];
+      program.every(ms(5), () => {
+        log(\`\${xs.find((x) => x > 1)}\`); //!
+      });`,
+    },
+    {
+      name: "array changed on both cores through a helper",
+      code: "CROSS_CORE_ARRAY",
+      source: `const xs = [1, 2];
+      function clear(all: number[]): void { all[0] = 0; }
+      program.every(ms(5), () => clear(xs));
+      program.spawn1(async () => clear(xs)); //!`,
+    },
+    {
+      name: "array read on another core by a named callback",
+      code: "CROSS_CORE_ARRAY",
+      source: `const xs = [1, 2];
+      const limits = [1];
+      const isOver = (x: number): boolean => x > limits[0]!; //!
+      program.every(ms(5), () => { limits[0]!++; });
+      program.spawn1(async () => { if (xs.some(isOver)) log("x"); });`,
+    },
+    {
+      name: "watched array changed on core 1",
+      code: "CROSS_CORE_ARRAY",
+      source: `const p = new Program(board, { state: { xs: [1, 2] } });
+      p.watch("xs", () => log("x"));
+      p.spawn1(async () => { p.state.xs[0] = 2; }); //!`,
+    },
+    {
+      name: "callback that changes what the same expression reads",
+      code: "EVALUATION_ORDER",
+      source: `const xs = [1, 2];
+      program.every(ms(5), () => {
+        let sum = 0;
+        log(\`\${sum + xs.reduce((a, x) => { sum += x; return a + sum; }, 0)}\`); //!
+      });`,
+    },
+    {
       name: "async recursion through another function",
       code: "ASYNC_RECURSION",
       source: `async function a(): Promise<void> {
@@ -740,9 +879,13 @@ test("keeps tables in flash and reports where each array lives", async () => {
         await sleep(ms(5));
         history[0] = sum(trail[0]!) + table[trail[1]!]!;
       });`),
+    passed: app(`const table: readonly u8[] = [${table}];
+      const levels: u8[] = [1, 2];
+      const sum = (xs: readonly number[]): number => xs.reduce((total, x) => total + x, 0);
+      program.every(ms(5), () => log(\`\${sum(table)} \${sum(levels)}\`));`),
   };
-  const [without, withTable, all] = await Promise.all(
-    [sources.without, sources.with, sources.all].map(async (source) =>
+  const [without, withTable, all, passed] = await Promise.all(
+    [sources.without, sources.with, sources.all, sources.passed].map(async (source) =>
       compile("arduino-nano", { "main.ts": source }),
     ),
   );
@@ -756,6 +899,9 @@ test("keeps tables in flash and reports where each array lives", async () => {
     { name: "parts", element: "i32", length: 2, storage: "static", bytes: 8 },
     { name: "table", element: "u16", length: 3, storage: "flash", bytes: 6 },
   ]);
+  const headerBytes = 8;
+  expect(passed?.diagnostics).toEqual([]);
+  expect(passed?.memory?.arraysBytes).toBe(2 + 2 * headerBytes);
 });
 
 describe("generated C11", () => {

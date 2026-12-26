@@ -1,4 +1,5 @@
 import {
+  type Identifier,
   type Node,
   SyntaxKind,
   isAwaitExpression,
@@ -6,60 +7,162 @@ import {
   isCallExpression,
   isConditionalExpression,
   isElementAccessExpression,
+  isIdentifier,
+  isParameterDeclaration,
+  isPropertyAccessExpression,
   isTemplateExpression,
 } from "typescript/ast";
 
+import { arrayHome, arraySource } from "../analysis/arrays.ts";
+import { arrayCallAt, bodyDescendants, isInlineCallback } from "../analysis/callbacks.ts";
 import { evaluate } from "../analysis/constants.ts";
 import { isImmutable, resolveRef } from "../analysis/refs.ts";
-import { enclosingFunction, ownDescendants } from "../ast.ts";
-import type { Analysis, FunctionScope } from "../types.ts";
+import { isMemberName, outermost, ownDescendants, unwrap, writtenTarget } from "../ast.ts";
+import { resolveBinding } from "../scope.ts";
+import type { Analysis, ArraySource, Codegen, FunctionScope, Ref } from "../types.ts";
 
-/** User code and channels can change what other operands read; awaited calls run beforehand. */
-function hasSideEffects(analysis: Analysis, node: Node): boolean {
-  const isDirect = isCallExpression(node) && !isAwaitExpression(node.parent);
-  const callee = isDirect ? resolveRef(analysis, node.expression) : undefined;
-  const isChannel =
-    callee?.kind === "member" &&
-    callee.owner.kind === "instance" &&
-    callee.owner.className === "Channel";
-  return callee?.kind === "function" || isChannel;
+/** What an expression does besides computing its value. */
+interface Effects {
+  /** Whether it runs code that can change what is not local, or that the outside sees. */
+  readonly isImpure: boolean;
+  /** Whether it reads something that such code can change. */
+  readonly readsShared: boolean;
+  /** Variables and arrays of the function around it that its callbacks change. */
+  readonly written: ReadonlySet<Node | undefined>;
+  readonly named: ReadonlySet<Node | undefined>;
 }
 
-/** Whether a function that is called can change the element that `node` reads. */
-function readsSharedElement(analysis: Analysis, node: Node): boolean {
-  const ref = isElementAccessExpression(node) ? resolveRef(analysis, node.expression) : undefined;
+function contains(outer: Node, inner: Node): boolean {
+  return outer.pos <= inner.pos && inner.end <= outer.end;
+}
+
+function isImpureMethod(owner: Ref, isInCallback: boolean): boolean {
+  const isChannel = owner.kind === "instance" && owner.className === "Channel";
+  return isChannel || (isInCallback && owner.kind !== "global");
+}
+
+/** User code and channels can change what other operands read; awaited calls run beforehand. */
+function isImpureCall(analysis: Analysis, node: Node, isInCallback: boolean): boolean {
+  if (!isCallExpression(node) || isAwaitExpression(node.parent)) {
+    return false;
+  }
+  const callee = resolveRef(analysis, node.expression);
+  switch (callee?.kind) {
+    case "function": {
+      return true;
+    }
+    case "builtin": {
+      return isInCallback && callee.name === "log";
+    }
+    case "member": {
+      return isImpureMethod(callee.owner, isInCallback);
+    }
+    default: {
+      return false;
+    }
+  }
+}
+
+/** Whether an array method calls a function by its name. */
+function callsNamed(analysis: Analysis, node: Node): boolean {
+  const { project } = analysis;
+  return [...(arrayCallAt(project, node)?.call.arguments ?? [])].some((argument) => {
+    const ref = resolveRef(analysis, argument);
+    return ref?.kind === "function" && !isInlineCallback(project, ref.node);
+  });
+}
+
+/** An array that only the code of this function can reach. */
+function isPrivate({ analysis, ownership }: Codegen, source: ArraySource): boolean {
   return (
-    ref?.kind === "array" &&
-    enclosingFunction(ref.node) === undefined &&
-    !isImmutable(analysis.project, ref.node)
+    !isParameterDeclaration(source) &&
+    arrayHome(analysis, source) !== undefined &&
+    !ownership.passedArrays.has(source)
   );
 }
 
-/** Locals are private to their function, so only shared state and devices can change. */
-function readsShared(analysis: Analysis, node: Node): boolean {
-  const ref = resolveRef(analysis, isCallExpression(node) ? node.expression : node);
-  const isMember = ref?.kind === "member" && ref.owner.kind !== "global";
-  return isMember || ref?.kind === "stateField" || readsSharedElement(analysis, node);
+/** Passing an array on or asking for its length does not look at its elements. */
+function isElementRead(node: Node): boolean {
+  const { parent } = outermost(node);
+  const isLength = isPropertyAccessExpression(parent) && parent.name.text === "length";
+  return !isLength && !isCallExpression(parent);
 }
 
-function someNode(node: Node, test: (node: Node) => boolean): boolean {
-  return [node, ...ownDescendants(node)].some(test);
+function isSharedArray(codegen: Codegen, source: ArraySource): boolean {
+  const isFixed = !isParameterDeclaration(source) && isImmutable(codegen.analysis, source);
+  return !isFixed && !isPrivate(codegen, source);
+}
+
+function readsShared(codegen: Codegen, node: Node): boolean {
+  const ref = resolveRef(codegen.analysis, isCallExpression(node) ? node.expression : node);
+  const source = arraySource(ref);
+  if (source !== undefined) {
+    return isElementRead(node) && isSharedArray(codegen, source);
+  }
+  return ref?.kind === "stateField" || (ref?.kind === "member" && ref.owner.kind !== "global");
+}
+
+function namedBy(analysis: Analysis, node: Identifier): Node | undefined {
+  const binding = resolveBinding(analysis.project, node);
+  const declaration = binding?.kind === "declaration" ? binding.node : undefined;
+  return arraySource(resolveRef(analysis, node)) ?? declaration;
+}
+
+/** The variable or array of this function that an assignment changes; `undefined` if it is shared. */
+function changedLocal(codegen: Codegen, target: Node): Node | undefined {
+  const { analysis } = codegen;
+  const node = isElementAccessExpression(target) ? unwrap(target.expression) : target;
+  const array = arraySource(resolveRef(analysis, node));
+  if (array !== undefined) {
+    return isPrivate(codegen, array) ? array : undefined;
+  }
+  if (isIdentifier(node)) {
+    return namedBy(analysis, node);
+  }
+  const isField = isPropertyAccessExpression(node) && resolveRef(analysis, node) === undefined;
+  return isField ? changedLocal(codegen, unwrap(node.expression)) : undefined;
+}
+
+function effectsOf(codegen: Codegen, operand: Node): Effects {
+  const { analysis } = codegen;
+  const nodes = [operand, ...bodyDescendants(analysis.project, operand)].filter(
+    (node) => !isIdentifier(node) || !isMemberName(node),
+  );
+  const own = new Set([operand, ...ownDescendants(operand)]);
+  const targets = nodes.map(writtenTarget).filter((target) => target !== undefined);
+  const changed = targets.map((target) => changedLocal(codegen, target));
+  return {
+    isImpure:
+      changed.includes(undefined) ||
+      nodes.some(
+        (node) => isImpureCall(analysis, node, !own.has(node)) || callsNamed(analysis, node),
+      ),
+    readsShared: nodes.some((node) => readsShared(codegen, node)),
+    written: new Set(changed.filter((source) => source && !contains(operand, source))),
+    named: new Set(nodes.filter(isIdentifier).map((name) => namedBy(analysis, name))),
+  };
+}
+
+/** Whether `b` can get another value, or do something else, depending on when `a` runs. */
+function dependsOn(b: Effects, a: Effects): boolean {
+  const isShared = a.isImpure && (b.isImpure || b.readsShared);
+  return isShared || [...a.written].some((source) => b.named.has(source));
 }
 
 /** C may evaluate operands in any order, JavaScript goes left to right. */
 export function checkOperandOrder(
-  { codegen: { analysis } }: FunctionScope,
+  { codegen }: FunctionScope,
   node: Node,
   operands: readonly Node[],
 ): void {
-  const isImpure = (child: Node): boolean => hasSideEffects(analysis, child);
-  const isUnstable = (child: Node): boolean => isImpure(child) || readsShared(analysis, child);
-  const first = operands.find((operand) => someNode(operand, isImpure));
-  const others = operands.filter((operand) => operand !== first);
-  if (first !== undefined && others.some((operand) => someNode(operand, isUnstable))) {
+  const effects = operands.map((operand) => effectsOf(codegen, operand));
+  const isAmbiguous = effects.some((first) =>
+    effects.some((other) => other !== first && dependsOn(other, first)),
+  );
+  if (isAmbiguous) {
     const message =
       "the order of these calls is not defined in C; store each result in a `const` first";
-    analysis.reporter.error(node, "EVALUATION_ORDER", message);
+    codegen.analysis.reporter.error(node, "EVALUATION_ORDER", message);
   }
 }
 

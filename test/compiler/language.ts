@@ -133,6 +133,70 @@ async function signs(small: u32, big: u32, n: i32): Promise<void> {
   }
 }
 
+const counters: u32[] = [5, 4_294_967_295];
+const nothing: i32[] = [];
+
+function told(value: i32): i32 {
+  log(`told ${value} `);
+  return value;
+}
+
+async function later(value: i32): Promise<i32> {
+  await sleep(ms(1));
+  return told(value);
+}
+
+/** Results without a type in the source, which each need one that holds all of them. */
+function halfIf(isHalf: boolean, n: i32) {
+  return isHalf ? n / 2 : n;
+}
+
+function below(n: i32, big: u32): number {
+  if (n === 0) {
+    return -1;
+  }
+  return n === 1 ? big : below(n - 1, big);
+}
+
+function rising(n: i32): number {
+  return n === 0 ? 0.5 : rising(n - 1) + 1;
+}
+
+function larger(a: number, b: number): number {
+  return a > b ? a : b;
+}
+
+function scaled(value: number, by = 0.5): number {
+  return value * by;
+}
+
+/** Integer division, shifts of constants, and numbers that are not finite. */
+async function edges(n: i32, at: i32): Promise<void> {
+  log(
+    `${halfIf(false, n)} ${halfIf(true, n)} ${below(2, 4_000_000_000)} ${below(0, 1)} ${rising(3)}\n`,
+  );
+  log(`${Math.floor((await later(9)) / 2)} `);
+  log(`${((await later(-9)) / 2) | 0} ${Math.floor((counters[told(1)] ?? 0) / 3)}\n`);
+  log(
+    `${5_000_000_000 >>> n} ${-5 >>> n} ${3_000_000_000 >> n} ${1000 >> (n + 17)} ${1000 << n}\n`,
+  );
+  log(`${larger(counters[at]!, -1)} ${larger(-3, n)} ${scaled(n)} ${scaled(-n, 2)}\n`);
+  const ratio: f32 = n / 2;
+  const unknown: f32 = 0 / 0;
+  log(
+    `${ratio < 1 / 0} ${ratio > -1 / 0} ${ratio === unknown} ${ratio < Infinity} ${asU32(0 / 0)}\n`,
+  );
+  const big = counters[at]!;
+  log(`${Math.max(n, 9) + big} ${(n % 2) + big} ${Math.abs(n - big) + big} ${-n * big}\n`);
+  const isSet = n > 1;
+  const same = isSet ? big + 0 : undefined;
+  const less = isSet ? n - big : undefined;
+  const plain: number | undefined = counters[at];
+  log(`${same ?? 1} ${less ?? 1} ${plain ?? 1} ${nothing[told(4)] ?? 8}\n`);
+  nothing[told(5)] = told(6);
+  log("\n");
+}
+
 function branches(): void {
   const none = clamped(low);
   const some = clamped(high + 1);
@@ -209,6 +273,7 @@ program.spawn(async () => {
   log(`${factorial(10)} ${nameOf(program.state.mode)} ${nameOf("fast")}\n`);
   numbers(-7, 2, 4_000_000_000, 2.5);
   await signs(5, 4_294_967_295, -1);
+  await edges(3, 1);
   branches();
   await results();
   await loops();

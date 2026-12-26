@@ -165,6 +165,23 @@ static uint16_t panio_index_i64(int64_t index) {
   return index < 0 || index > UINT16_MAX ? UINT16_MAX : (uint16_t)index;
 }
 
+/* @snippet panio_at */
+/* Negative indices count from the end; no array has UINT16_MAX elements. */
+static uint16_t panio_at(int32_t index, uint16_t length) {
+  if (index < 0) index += length;
+  return index < 0 || index >= length ? UINT16_MAX : (uint16_t)index;
+}
+
+/* @snippet panio_start_index */
+static uint16_t panio_start_index(int32_t from, uint16_t length) {
+  if (from < 0) from += length;
+  if (from < 0) return 0;
+  return from > length ? length : (uint16_t)from;
+}
+
+/* @snippet panio_same_f32 */
+static bool panio_same_f32(float a, float b) { return a == b || (a != a && b != b); }
+
 /* @snippet panio_rgb565 */
 static uint16_t panio_rgb565(uint8_t r, uint8_t g, uint8_t b) {
   return (uint16_t)((uint16_t)(r & 0xF8) << 8 | (uint16_t)(g & 0xFC) << 3 | b >> 3);

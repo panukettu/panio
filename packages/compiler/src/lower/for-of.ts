@@ -7,24 +7,13 @@ import {
   isVariableDeclarationList,
 } from "typescript/ast";
 
-import { resolveRef } from "../analysis/refs.ts";
-import { containsAwait, unwrap } from "../ast.ts";
+import { containsAwait } from "../ast.ts";
 import { U16, declare } from "../ctypes.ts";
-import type { ArrayInstance, Expr, FunctionScope } from "../types.ts";
-import { arrayOf, createElements, readElement } from "./arrays.ts";
+import type { Expr, FunctionScope } from "../types.ts";
+import { arrayView, lengthOf, readElement } from "./elements.ts";
 import { lowerLoopBody } from "./statements.ts";
 import { fail, localName } from "./values.ts";
-import { defineLocal, lowerPattern } from "./variables.ts";
-
-function sourceOf(scope: FunctionScope, node: Node): ArrayInstance | undefined {
-  const ref = resolveRef(scope.codegen.analysis, node);
-  if (ref?.kind !== "array") {
-    fail(scope, node, "only arrays can be iterated");
-    return undefined;
-  }
-  const isCreatedHere = ref.node === unwrap(node);
-  return isCreatedHere ? createElements(scope, ref.node) : arrayOf(scope, ref.node, node);
-}
+import { defineFromValue, lowerPattern } from "./variables.ts";
 
 /** The loop position; it lives in the frame when the task can pause inside the loop. */
 function indexOf(scope: FunctionScope, body: Node): readonly [code: string, start: string] {
@@ -37,7 +26,7 @@ function indexOf(scope: FunctionScope, body: Node): readonly [code: string, star
 }
 
 /** Structs in flash are copied by a function, once for all destructured fields. */
-function readOnce(scope: FunctionScope, value: Expr): Expr {
+export function readOnce(scope: FunctionScope, value: Expr): Expr {
   if (!value.code.includes("(")) {
     return value;
   }
@@ -51,7 +40,7 @@ function defineElement(scope: FunctionScope, { name }: VariableDeclaration, valu
     const source = readOnce(scope, value);
     lowerPattern(scope, name, () => source);
   } else if (isIdentifier(name)) {
-    defineLocal(scope, name, value.type, value.code);
+    defineFromValue(scope, name, name, value);
   } else {
     fail(scope, name, "array destructuring is not supported");
   }
@@ -62,12 +51,12 @@ function lowerElements(
   { expression, statement }: ForOfStatement,
   variable: VariableDeclaration,
 ): void {
-  const array = sourceOf(scope, expression);
+  const array = arrayView(scope, expression);
   if (array === undefined) {
     return;
   }
   const [index, start] = indexOf(scope, statement);
-  scope.lines.push(`for (${start}; ${index} != ${array.length}; ${index}++) {`);
+  scope.lines.push(`for (${start}; ${index} != ${lengthOf(array)}; ${index}++) {`);
   defineElement(scope, variable, readElement(scope, array, index));
   lowerLoopBody(scope, statement);
   scope.lines.push("}");

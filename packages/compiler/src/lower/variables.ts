@@ -5,25 +5,30 @@ import {
   type ObjectBindingPattern,
   SyntaxKind,
   type VariableDeclaration,
+  isAsExpression,
   isAwaitExpression,
   isIdentifier,
   isObjectBindingPattern,
+  isParameterDeclaration,
   isVariableDeclaration,
 } from "typescript/ast";
 
+import { bodyDescendants } from "../analysis/callbacks.ts";
 import { evaluate, isStaticVariable } from "../analysis/constants.ts";
-import { bindingElementRef, isAlias, propertyKey } from "../analysis/refs.ts";
-import { isArrayNode, isConst, ownDescendants, unwrap } from "../ast.ts";
-import { cIdentifier, declare, isNumeric, optionalOf, sizedType } from "../ctypes.ts";
+import { bindingElementRef, declarationRef, isAlias, propertyKey } from "../analysis/refs.ts";
+import { isArrayNode, unwrap } from "../ast.ts";
+import { cIdentifier, declare } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
-import type { CType, Expr, FunctionScope } from "../types.ts";
+import type { CType, Expr, FunctionScope, TypeFact } from "../types.ts";
 import { declareArray } from "./arrays.ts";
+import { paramLength } from "./elements.ts";
 import { lowerAs, lowerExpression, memberType, stateExpr } from "./expressions.ts";
-import { commonNumber, variableNumber } from "./numbers.ts";
-import { isOptional, presentType } from "./optionals.ts";
+import { placeType } from "./sizes.ts";
 import { INVALID, coerce, fail, localName, zeroOf } from "./values.ts";
 
 const LEXICAL_SCOPES = new Set([
+  SyntaxKind.ArrowFunction,
+  SyntaxKind.FunctionExpression,
   SyntaxKind.Block,
   SyntaxKind.ForStatement,
   SyntaxKind.ForOfStatement,
@@ -51,15 +56,16 @@ function canFollow(use: Node, pause: Node, loops: readonly Node[]): boolean {
 
 /** C locals are lost when a task pauses, so variables read after an `await` live in the frame. */
 function outlivesAwait({ codegen }: FunctionScope, declaration: Node): boolean {
+  const { project } = codegen.analysis;
   let owner = declaration.parent;
   while (!LEXICAL_SCOPES.has(owner.kind)) {
     owner = owner.parent;
   }
-  const nodes = [owner, ...ownDescendants(owner)];
+  const nodes = [owner, ...bodyDescendants(project, owner)];
   const loops = nodes.filter(({ kind }) => LOOPS.has(kind));
   const pauses = nodes.filter((node) => isAwaitExpression(node) && node.pos >= declaration.end);
   const uses = nodes.filter(isIdentifier).filter((name) => {
-    const binding = resolveBinding(codegen.analysis.project, name);
+    const binding = resolveBinding(project, name);
     return binding?.kind === "declaration" && binding.node === declaration;
   });
   return uses
@@ -67,12 +73,7 @@ function outlivesAwait({ codegen }: FunctionScope, declaration: Node): boolean {
     .some((use) => pauses.some((pause) => canFollow(use, pause, loops)));
 }
 
-export function defineLocal(
-  scope: FunctionScope,
-  name: Identifier,
-  type: CType,
-  value: string,
-): void {
+function defineLocal(scope: FunctionScope, name: Identifier, type: CType, value: string): void {
   const declaration = name.parent;
   const cName = localName(scope, name.text);
   if (scope.unit?.suspends === true && outlivesAwait(scope, declaration)) {
@@ -85,51 +86,50 @@ export function defineLocal(
   scope.lines.push(`${declare(type, cName)} = ${value};`, `(void)${cName};`);
 }
 
-function declaredType(scope: FunctionScope, name: Identifier): CType | undefined {
-  const fact = scope.codegen.analysis.project.facts.ofNode.get(name);
-  const type = fact && sizedType(fact);
+/** Whether the source names the type: `const x: u8 = ...` or `const x = ... as u8`. */
+function isAnnotated({ parent }: Identifier): boolean {
+  if (!isVariableDeclaration(parent) && !isParameterDeclaration(parent)) {
+    return false;
+  }
+  const { type, initializer } = parent;
+  return type !== undefined || (initializer !== undefined && isAsExpression(initializer));
+}
+
+function describeFact(fact: TypeFact | undefined): string {
+  if (fact?.kind === "sequence") {
+    return "must always name the same array; use `const`, and an array that is written there or has a name";
+  }
+  const text = fact?.kind === "unsupported" ? fact.text : "void";
+  return `has type \`${text}\`, which has no fixed-size C layout`;
+}
+
+function variableType(scope: FunctionScope, name: Identifier): CType | undefined {
+  const { codegen, unit } = scope;
+  const fact = codegen.analysis.project.facts.ofNode.get(name);
+  const source = { node: name.parent, key: unit?.key ?? "", isAnnotated: isAnnotated(name) };
+  const type = fact && placeType(codegen, { ...source, fact });
   if (type === undefined || type.kind === "void") {
-    const text = fact?.kind === "unsupported" ? fact.text : "void";
-    fail(scope, name, `\`${name.text}\` has type \`${text}\`, which has no fixed-size C layout`);
+    fail(scope, name, `\`${name.text}\` ${describeFact(fact)}`);
     return undefined;
   }
   return type;
 }
 
-function isUnsized(scope: FunctionScope, name: Identifier): boolean {
-  return scope.codegen.analysis.project.facts.ofNode.get(name)?.kind === "number";
-}
-
-/** A plain `number` takes the size of its first value. */
-function defineFromValue(scope: FunctionScope, name: Identifier, node: Node, value: Expr): void {
-  const { parent } = name;
-  const canChange = isVariableDeclaration(parent) && !isConst(parent);
-  const sizeOf = canChange ? variableNumber : commonNumber;
-  const type =
-    isUnsized(scope, name) && isNumeric(value.type) ? sizeOf([value]) : declaredType(scope, name);
+/** Declares a variable that starts with a value which is already lowered. */
+export function defineFromValue(
+  scope: FunctionScope,
+  name: Identifier,
+  node: Node,
+  value: Expr,
+): void {
+  const type = variableType(scope, name);
   if (type !== undefined && value !== INVALID) {
     defineLocal(scope, name, type, coerce(scope, node, value, type));
   }
 }
 
-/**
- * `const x = xs[i]` takes the element type of `xs`, and a copy of `x` that of `x`: for plain numbers,
- * TypeScript does not know whether that is an `i32`, `u32` or `f32`.
- */
-function optionalType(scope: FunctionScope, name: Identifier, value: Node): CType | undefined {
-  const { parent } = name;
-  const isInferred = isVariableDeclaration(parent) && parent.type === undefined;
-  const declared = declaredType(scope, name);
-  const inferred = isInferred && isOptional(declared) ? presentType(scope, value) : undefined;
-  return inferred ? optionalOf(scope.codegen.analysis.project.structs, inferred) : declared;
-}
-
 function lowerNamed(scope: FunctionScope, name: Identifier, value: Node | undefined): void {
-  if (value !== undefined && isUnsized(scope, name)) {
-    defineFromValue(scope, name, value, lowerExpression(scope, value));
-    return;
-  }
-  const type = value === undefined ? declaredType(scope, name) : optionalType(scope, name, value);
+  const type = variableType(scope, name);
   if (type !== undefined) {
     const code = value === undefined ? zeroOf(type) : lowerAs(scope, value, type);
     defineLocal(scope, name, type, code);
@@ -144,21 +144,28 @@ function elementKey({ propertyName, name, initializer }: BindingElement): string
   return key && initializer === undefined ? propertyKey(key) : undefined;
 }
 
+function fieldValue(owner: Expr, key: string | undefined): Expr | undefined {
+  const type = key === undefined ? undefined : memberType(owner.type, key);
+  return key === undefined || type === undefined
+    ? undefined
+    : { code: `${owner.code}.${cIdentifier(key)}`, type };
+}
+
 function elementValue(
   scope: FunctionScope,
   element: BindingElement,
   source: () => Expr,
 ): Expr | undefined {
-  const ref = bindingElementRef(scope.codegen.analysis, element);
+  const { analysis } = scope.codegen;
+  const ref = bindingElementRef(analysis, element);
   if (ref?.kind === "stateField") {
     return stateExpr(scope, ref.name);
   }
   const key = elementKey(element);
-  const owner = source();
-  const type = key === undefined ? undefined : memberType(owner.type, key);
-  return key === undefined || type === undefined
-    ? undefined
-    : { code: `${owner.code}.${cIdentifier(key)}`, type };
+  const array = declarationRef(analysis, element.parent.parent);
+  return array?.kind === "arrayParam" && key === "length"
+    ? paramLength(scope, array.node)
+    : fieldValue(source(), key);
 }
 
 /** Evaluates the destructured value once, when the first element needs it. */

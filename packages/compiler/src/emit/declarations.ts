@@ -67,6 +67,9 @@ function collect(type: CType, found: Map<string, StructType>): void {
   if (type.kind === "array") {
     collect(type.element, found);
   }
+  if (type.kind === "pointer" && type.target !== undefined) {
+    collect(type.target, found);
+  }
   if (type.kind !== "struct" && type.kind !== "union") {
     return;
   }

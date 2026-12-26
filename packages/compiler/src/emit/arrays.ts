@@ -1,24 +1,41 @@
-import { spell } from "../ctypes.ts";
-import { arrayType } from "../lower/arrays.ts";
+import { headerOf, spell } from "../ctypes.ts";
+import { arrayType, headerInitializer } from "../lower/arrays.ts";
+import { allUnits } from "../lower/per-unit.ts";
 import { stringLiteral } from "../lower/values.ts";
 import type { ArrayInstance, CType, Codegen, StaticObject } from "../types.ts";
 import { defineFunction } from "./format.ts";
 
-/** Arrays with storage of their own; those in a task frame belong to the frame. */
+/** Arrays with storage of their own; the others belong to a task frame or to `g_state`. */
+function arrayObject(array: ArrayInstance): readonly StaticObject[] {
+  const { code, name, length, storage, initializer } = array;
+  if (storage === "frame" || storage === "state") {
+    return [];
+  }
+  const object: StaticObject = {
+    name: code,
+    category: "arrays",
+    type: arrayType(array),
+    label: `${name} (array of ${length})`,
+    ...(initializer !== undefined && { initializer }),
+    ...(storage === "flash" && { isInFlash: true }),
+  };
+  return [object];
+}
+
+function headerObject(array: ArrayInstance): readonly StaticObject[] {
+  const { header, name, element, storage } = array;
+  if (header === undefined || storage === "frame") {
+    return [];
+  }
+  const type = headerOf(element);
+  const label = `${name} (array header)`;
+  return [{ name: header, category: "arrays", type, label, initializer: headerInitializer(array) }];
+}
+
+/** Headers come last because they point to the arrays. */
 export function arrayObjects({ arrays }: Codegen): readonly StaticObject[] {
-  return [...arrays.values()]
-    .filter(({ storage }) => storage !== "frame")
-    .map((array): StaticObject => {
-      const { code, name, length, storage, initializer } = array;
-      return {
-        name: code,
-        category: "arrays",
-        type: arrayType(array),
-        label: `${name} (array of ${length})`,
-        ...(initializer !== undefined && { initializer }),
-        ...(storage === "flash" && { isInFlash: true }),
-      };
-    });
+  const instances = allUnits(arrays);
+  return [...instances.flatMap(arrayObject), ...instances.flatMap(headerObject)];
 }
 
 /** The arrays that generated code still refers to. */
@@ -26,7 +43,9 @@ export function usedArrays(
   { arrays }: Codegen,
   used: ReadonlySet<string>,
 ): readonly ArrayInstance[] {
-  return [...arrays.values()].filter(({ storage, code }) => storage === "frame" || used.has(code));
+  return allUnits(arrays).filter(
+    ({ storage, code }) => storage === "frame" || storage === "state" || used.has(code),
+  );
 }
 
 export function defineTexts({ texts }: Codegen): readonly string[] {
@@ -49,6 +68,30 @@ function pointerToConst(spelled: string): string {
   return spelled.endsWith("*") ? `${spelled}const *` : `const ${spelled} *`;
 }
 
-export function defineFlashReads({ flashReads }: Codegen): readonly string[] {
-  return [...flashReads].flatMap(([name, type]) => defineRead(name, type));
+/** Callbacks do not always look at the element that they get, so some readers are not used. */
+export function defineFlashReads(
+  { flashReads }: Codegen,
+  used: ReadonlySet<string>,
+): readonly string[] {
+  const readers = [...flashReads].filter(([name]) => used.has(name));
+  return readers.flatMap(([name, type]) => defineRead(name, type));
+}
+
+/** Reads through a header, which tells whether the data is in flash. */
+export function defineHeaderReads(
+  { headerReads }: Codegen,
+  used: ReadonlySet<string>,
+): readonly string[] {
+  const readers = [...headerReads].filter(([name]) => used.has(name));
+  return readers.flatMap(([name, element]) => {
+    const spelled = spell(element);
+    const returns = spelled.endsWith("*") ? spelled : `${spelled} `;
+    const header = `const ${headerOf(element).name} *array`;
+    return defineFunction(`static inline ${returns}${name}(${header}, uint16_t index)`, [
+      "if ((array->flags & PANIO_ARR_FLASH) == 0) return array->data[index];",
+      `${returns}value;`,
+      "PANIO_READ_FLASH(&value, &array->data[index], sizeof value);",
+      "return value;",
+    ]);
+  });
 }

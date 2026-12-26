@@ -9,22 +9,23 @@ import { evaluate } from "../analysis/constants.ts";
 import { wholeMs } from "../analysis/program.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { unwrap } from "../ast.ts";
-import { DURATION, VOID } from "../ctypes.ts";
+import { DURATION, VOID, valueType } from "../ctypes.ts";
 import type {
   CType,
   ChannelInstance,
   Expr,
   FunctionNode,
   FunctionScope,
+  FunctionUnit,
   InstanceRef,
   MemberRef,
   MethodSpec,
+  StructType,
 } from "../types.ts";
-import { lowerArguments, lowerUserCall } from "./calls.ts";
+import { calledUnit, lowerArguments, lowerUserCall } from "./calls.ts";
 import { channelOf } from "./channels.ts";
 import { deviceArgument, deviceSpec, lowerDeviceCall, methodArguments } from "./devices.ts";
 import { lowerAs } from "./expressions.ts";
-import { unitOf } from "./functions.ts";
 import { isAwaitFirst } from "./order.ts";
 import { isPromiseCall } from "./promises.ts";
 import { INVALID, fail, use } from "./values.ts";
@@ -66,21 +67,29 @@ function awaitSleep(scope: FunctionScope, call: CallExpression): Expr {
   return DONE;
 }
 
+/** Runs a function that can pause in a frame of its own, inside the frame of the caller. */
+function awaitFrame(
+  scope: FunctionScope,
+  call: CallExpression,
+  unit: FunctionUnit,
+  frame: StructType,
+): Expr {
+  const { cName, params, returns } = unit;
+  const args = lowerArguments(scope, call, unit);
+  const child = childFrame(scope, cName, frame);
+  const copies = params.map(({ name }, index) => `${child}.${name} = ${args[index] ?? "0"};`);
+  scope.lines.push(...copies, `${child}.state = 0;`);
+  awaitWhile(scope, call, `poll_${cName}(&${child}, ctx) == PANIO_POLL_PENDING`);
+  return { code: returns.kind === "void" ? "" : `${child}.ret`, type: valueType(returns) };
+}
+
 function awaitFunction(scope: FunctionScope, call: CallExpression, node: FunctionNode): Expr {
-  const unit = unitOf(scope.codegen, node);
+  const unit = calledUnit(scope, call, node);
   if (!unit.suspends) {
     return lowerUserCall(scope, call, node);
   }
-  const { frame } = scope.codegen.functions.get(node) ?? {};
-  if (frame === undefined) {
-    return INVALID;
-  }
-  const args = lowerArguments(scope, call, unit);
-  const child = childFrame(scope, unit.cName, frame);
-  const copies = unit.params.map(({ name }, index) => `${child}.${name} = ${args[index] ?? "0"};`);
-  scope.lines.push(...copies, `${child}.state = 0;`);
-  awaitWhile(scope, call, `poll_${unit.cName}(&${child}, ctx) == PANIO_POLL_PENDING`);
-  return { code: unit.returns.kind === "void" ? "" : `${child}.ret`, type: unit.returns };
+  const { frame } = scope.codegen.functions.get(unit) ?? {};
+  return frame === undefined ? INVALID : awaitFrame(scope, call, unit, frame);
 }
 
 function awaitOperation(

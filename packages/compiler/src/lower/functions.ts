@@ -7,66 +7,110 @@ import {
   isVariableDeclaration,
 } from "typescript/ast";
 
-import { evaluate } from "../analysis/constants.ts";
-import { F32, U8, VOID, byAlignment, cIdentifier, sizedType } from "../ctypes.ts";
+import {
+  I32,
+  U8,
+  VOID,
+  byAlignment,
+  cIdentifier,
+  headerElement,
+  headerOf,
+  pointerTo,
+  sizedType,
+  typeName,
+} from "../ctypes.ts";
 import type {
+  ArrayParam,
   CType,
   Codegen,
   Field,
   FunctionNode,
+  FunctionRole,
   FunctionScope,
   FunctionUnit,
-  HandlerRole,
   LoweredFunction,
   StructType,
 } from "../types.ts";
 import { lowerEffect } from "./assignments.ts";
+import { findUnit, saveUnit } from "./per-unit.ts";
 import { canSuspend } from "./promises.ts";
-import { lowerReturnValue, lowerStatement, settleReturns } from "./statements.ts";
+import { placeType } from "./sizes.ts";
+import { lowerReturnValue, lowerStatement } from "./statements.ts";
 import { uniqueName, zeroOf } from "./values.ts";
 
 const MAX_STATES = 255;
 
 /* ---- Signatures ---- */
 
-function paramType(
-  { analysis }: Codegen,
-  node: ParameterDeclaration,
-  argument: CType | undefined,
-): CType | undefined {
-  const fact = analysis.project.facts.ofNode.get(node.name);
-  if (fact?.kind !== "number") {
-    return fact && sizedType(fact);
-  }
-  const initial = node.initializer && evaluate(analysis, node.initializer);
-  const isFraction = typeof initial === "number" && !Number.isInteger(initial);
-  return argument ?? (isFraction ? F32 : sizedType(fact));
+/** Tells apart the copies of a function for different types of arguments. */
+function unitKey({ analysis }: Codegen, { parameters }: FunctionNode, { args }: FunctionRole) {
+  const names = [...parameters].map(({ name }, index) => {
+    const kind = analysis.project.facts.ofNode.get(name)?.kind;
+    const type = kind === "sequence" || kind === "number" ? args[index] : undefined;
+    return type === undefined ? "" : typeName(type);
+  });
+  return names.join(",");
 }
 
-function lowerParameter(
-  codegen: Codegen,
-  node: ParameterDeclaration,
-  argument: CType | undefined,
-): Field {
-  const { reporter } = codegen.analysis;
-  const type = paramType(codegen, node, argument);
-  const isPlain = isIdentifier(node.name) && node.dotDotDotToken === undefined;
-  if (!isPlain) {
-    reporter.error(node, "UNSUPPORTED", "parameters must be plain names");
-  } else if (type === undefined) {
-    const message = `\`${node.getText()}\` has no fixed-size C layout; refer to devices, channels and arrays by name`;
-    reporter.error(node, "UNSUPPORTED", message);
-  }
-  return { name: `v_${cIdentifier(node.name.getText())}`, type: type ?? U8 };
+function isPlainName({ name, dotDotDotToken }: ParameterDeclaration): boolean {
+  return isIdentifier(name) && dotDotDotToken === undefined;
 }
 
-function returnType({ analysis }: Codegen, node: FunctionNode): CType {
-  const fact = analysis.project.facts.ofFunction.get(node)?.returns ?? VOID;
-  const type = sizedType(fact);
+function unsupportedParameter(
+  { analysis: { reporter } }: Codegen,
+  node: ParameterDeclaration,
+): undefined {
+  const message = `\`${node.getText()}\` has no fixed-size C layout; refer to devices and channels by name`;
+  reporter.error(
+    node,
+    "UNSUPPORTED",
+    isPlainName(node) ? message : "parameters must be plain names",
+  );
+}
+
+/** A parameter, the copy of the function that it belongs to, and the type that this copy is for. */
+interface ParamSource {
+  readonly node: ParameterDeclaration;
+  readonly key: string;
+  readonly argument: CType | undefined;
+}
+
+/** The values of handlers are only lowered after all sizes have settled, unlike those of calls. */
+function recordArgument(param: CType | undefined, argument: CType | undefined): void {
+  if (param?.kind === "scalar" && argument !== undefined) {
+    param.log?.values.push({ code: "", type: argument });
+  }
+}
+
+/** One C function has one element type, so arrays of another one get a copy of the function. */
+function paramType(codegen: Codegen, { node, key, argument }: ParamSource): CType | undefined {
+  const fact = codegen.analysis.project.facts.ofNode.get(node.name);
+  if (!isPlainName(node) || fact === undefined) {
+    return undefined;
+  }
+  if (fact.kind === "sequence") {
+    return argument ?? pointerTo(headerOf(sizedType(fact.element) ?? I32));
+  }
+  const type = placeType(codegen, { node, key, fact, isAnnotated: true });
+  recordArgument(type, argument);
+  return type;
+}
+
+function lowerParameter(codegen: Codegen, source: ParamSource): Field {
+  const { node } = source;
+  const type = paramType(codegen, source) ?? unsupportedParameter(codegen, node) ?? U8;
+  return { name: `v_${cIdentifier(node.name.getText())}`, type };
+}
+
+function returnType(codegen: Codegen, node: FunctionNode, key: string): CType {
+  const { project, reporter } = codegen.analysis;
+  const fact = project.facts.ofFunction.get(node)?.returns ?? VOID;
+  const isAnnotated = node.type !== undefined;
+  const type = placeType(codegen, { node, key, fact, isAnnotated });
   if (type === undefined) {
     const text = fact.kind === "unsupported" ? fact.text : fact.kind;
     const message = `the return type \`${text}\` has no fixed-size C layout`;
-    analysis.reporter.error(node, "UNSUPPORTED", message);
+    reporter.error(node, "UNSUPPORTED", message);
   }
   return type ?? VOID;
 }
@@ -79,17 +123,49 @@ function declaredName(node: FunctionNode): string | undefined {
   return isVariableDeclaration(parent) && isIdentifier(parent.name) ? parent.name.text : undefined;
 }
 
-function createUnit(codegen: Codegen, node: FunctionNode, role?: HandlerRole): FunctionUnit {
+/** What the array parameters point to. Writes through them count for the array of the caller. */
+function arrayParams(
+  codegen: Codegen,
+  { parameters }: FunctionNode,
+  params: readonly Field[],
+  owner: string,
+): ReadonlyMap<Node, ArrayParam> {
+  const entries = [...parameters].flatMap((node, index) => {
+    const { name = "", type } = params[index] ?? {};
+    const element = type && headerElement(type);
+    if (element === undefined) {
+      return [];
+    }
+    const fact = codegen.analysis.project.facts.ofNode.get(node.name);
+    const isReadonly = fact?.kind === "sequence" && fact.isReadonly;
+    const place = element.kind === "scalar" ? { ...element, log: { values: [] } } : element;
+    const code = `${owner}${name}`;
+    const text = node.name.getText();
+    return [[node, { storage: "param", name: text, code, element: place, isReadonly }] as const];
+  });
+  return new Map(entries);
+}
+
+function createUnit(
+  codegen: Codegen,
+  node: FunctionNode,
+  key: string,
+  role: FunctionRole,
+): FunctionUnit {
+  const params = [...node.parameters].map((parameter, index) =>
+    lowerParameter(codegen, { node: parameter, key, argument: role.args[index] }),
+  );
   const name = declaredName(node);
-  const isInline = name === undefined && role !== undefined;
+  const suspends = canSuspend(codegen.analysis, node);
+  const isHandler = name === undefined && role.name !== undefined;
   return {
     node,
-    cName: isInline ? role.name : uniqueName(codegen, "fn", name ?? "anonymous"),
-    suspends: canSuspend(codegen.analysis, node),
-    params: [...node.parameters].map((parameter, index) =>
-      lowerParameter(codegen, parameter, role?.args[index]),
-    ),
-    returns: isInline ? VOID : returnType(codegen, node),
+    key,
+    cName: isHandler ? role.name : uniqueName(codegen, "fn", name ?? "anonymous"),
+    suspends,
+    params,
+    arrayParams: arrayParams(codegen, node, params, suspends ? "f->" : ""),
+    returns: isHandler ? VOID : returnType(codegen, node, key),
   };
 }
 
@@ -100,7 +176,9 @@ export function createScope(codegen: Codegen, unit?: FunctionUnit): FunctionScop
   const owner = unit?.suspends === true ? "f->" : "";
   const locals = params.flatMap(({ name, type }, index) => {
     const declaration: Node | undefined = unit?.node.parameters[index];
-    return declaration ? [[declaration, { code: `${owner}${name}`, type }] as const] : [];
+    return declaration && type.kind !== "pointer"
+      ? [[declaration, { code: `${owner}${name}`, type }] as const]
+      : [];
   });
   return {
     codegen,
@@ -112,8 +190,8 @@ export function createScope(codegen: Codegen, unit?: FunctionUnit): FunctionScop
     frameFields: [],
     awaited: new Map(),
     suspensions: [],
-    returned: [],
     breakTargets: [],
+    callbacks: [],
   };
 }
 
@@ -179,19 +257,25 @@ function lowerPlain({ lines, temporaries }: FunctionScope, unit: FunctionUnit): 
   return { unit, body: [...unused, ...temporaries, ...lines, ...end] };
 }
 
-/** The C function for a TypeScript function; lowered when it is first referenced. */
-export function unitOf(codegen: Codegen, node: FunctionNode, role?: HandlerRole): FunctionUnit {
-  const known = codegen.units.get(node);
+/**
+ * The C function for a TypeScript function and the given types of arguments; lowered when it is first
+ * referenced.
+ */
+export function unitOf(
+  codegen: Codegen,
+  node: FunctionNode,
+  role: FunctionRole = { args: [] },
+): FunctionUnit {
+  const key = unitKey(codegen, node, role);
+  const known = findUnit(codegen.units, node, key);
   if (known !== undefined) {
     return known;
   }
-  const draft = createUnit(codegen, node, role);
-  codegen.units.set(node, draft);
-  const scope = createScope(codegen, draft);
-  lowerFunctionBody(scope, draft);
-  const unit = settleReturns(scope, draft);
-  codegen.units.set(node, unit);
+  const unit = createUnit(codegen, node, key, role);
+  saveUnit(codegen.units, node, key, unit);
+  const scope = createScope(codegen, unit);
+  lowerFunctionBody(scope, unit);
   const lower = unit.suspends ? lowerSuspending : lowerPlain;
-  codegen.functions.set(node, lower(scope, unit));
+  codegen.functions.set(unit, lower(scope, unit));
   return unit;
 }

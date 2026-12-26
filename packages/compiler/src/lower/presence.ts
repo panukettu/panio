@@ -2,12 +2,12 @@ import type { BinaryExpression, Node } from "typescript/ast";
 
 import { resolveRef } from "../analysis/refs.ts";
 import { containsCall } from "../ast.ts";
-import { BOOL, declare, isNumeric } from "../ctypes.ts";
+import { BOOL, isNumeric } from "../ctypes.ts";
 import type { Expr, FunctionScope, OptionalExpr } from "../types.ts";
 import { compareValues } from "./expressions.ts";
 import { mayBeMissing, optionalValue } from "./optionals.ts";
 import { checkOperandOrder } from "./order.ts";
-import { INVALID, coerce, fail, localName } from "./values.ts";
+import { INVALID, coerce, fail, temporary } from "./values.ts";
 
 interface OptionalPair {
   readonly left: OptionalExpr;
@@ -65,8 +65,7 @@ function comparedValue(scope: FunctionScope, node: Node, setup: string[]): Optio
   if (isAlwaysRun || optional.value === INVALID || !containsCall(node)) {
     return optional;
   }
-  const name = localName(scope, "other");
-  scope.temporaries.push(`${declare(type, name)};`);
+  const name = temporary(scope, "other", type);
   setup.push(`${name} = ${code}`);
   return { value: { code: name, type } };
 }

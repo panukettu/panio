@@ -9,6 +9,9 @@ import {
 } from "@0xp/panio/hal";
 
 import type {
+  ArrayWatchCall,
+  ChangeListener,
+  DirtyListener,
   HalDevice,
   HandlerQueue,
   ProgramConfig,
@@ -17,7 +20,9 @@ import type {
   TaskFn,
   TickHandler,
   TimerHandle,
+  WatchCall,
   WatchHandler,
+  WrappedArray,
 } from "./types.ts";
 
 export { Channel, err, hz, isErr, isOk, ms, ok, sec, us } from "@0xp/panio/hal";
@@ -28,19 +33,62 @@ export type { HalDevice, ProgramConfig, TaskFn, TickHandler, WatchHandler } from
 const MAX_QUEUED_EVENTS = 255;
 const MAX_QUEUED_VALUES = 2;
 
+const JOBS_PER_CYCLE = 32;
+
 let activeSession: ProgramSession | undefined;
 
 function isHalDevice(value: unknown): value is HalDevice {
   return typeof value === "object" && value !== null && "attachHal" in value;
 }
 
-function reactive<S extends object>(initialState: S, onChange: () => void): S {
+function isArray(value: unknown): value is unknown[] {
+  return Array.isArray(value);
+}
+
+function isArrayWatch<T>(watch: WatchCall<T>): watch is ArrayWatchCall<T> {
+  return isArray(watch.value);
+}
+
+/** Reports every write to an element. Methods that change nothing only set `length` to itself. */
+function reactiveArray(array: unknown[], onChange: () => void): unknown[] {
+  return new Proxy(array, {
+    set: (target, key, value) => {
+      const { length } = target;
+      const written = Reflect.set(target, key, value);
+      if (key !== "length" || value !== length) {
+        onChange();
+      }
+      return written;
+    },
+  });
+}
+
+/** Reports changes of fields, and of the arrays in them, by the name of the field. */
+function reactive<S extends object>(initialState: S, onChange: ChangeListener): S {
+  const arrays = new Map<PropertyKey, WrappedArray>();
+  const wrap = (target: S, key: PropertyKey, array: unknown[]): unknown[] => {
+    const wrapped = reactiveArray(array, () => {
+      if (Reflect.get(target, key) === array) {
+        onChange(key);
+      }
+    });
+    arrays.set(key, { array, wrapped });
+    return wrapped;
+  };
   return new Proxy(initialState, {
+    get: (target, key) => {
+      const value: unknown = Reflect.get(target, key);
+      const known = arrays.get(key);
+      if (!isArray(value)) {
+        return value;
+      }
+      return known?.array === value ? known.wrapped : wrap(target, key, value);
+    },
     set: (target, key, value) => {
       const changed = !Object.is(Reflect.get(target, key), value);
       const written = Reflect.set(target, key, value);
       if (changed) {
-        onChange();
+        onChange(key);
       }
       return written;
     },
@@ -86,13 +134,14 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
   readonly devices: D;
   readonly #session: ProgramSession;
   readonly #work = new Set<Promise<void>>();
-  readonly #watchers = new Set<() => void>();
+  readonly #watchers = new Set<DirtyListener>();
+  /** State fields that changed in this cycle. */
+  readonly #dirtyKeys = new Set<PropertyKey>();
   readonly #subscriptions = new Set<() => void>();
-  #dirty = false;
 
   constructor(board: B, config?: ProgramConfig<S, D>) {
     this.board = board;
-    this.state = reactive(config?.state ?? Object.create(null), () => this.#markDirty());
+    this.state = reactive(config?.state ?? Object.create(null), (key) => this.#markDirty(key));
     this.devices = config?.devices ?? Object.create(null);
     this.#session = { hal: board.hal, running: true };
     activeSession = this.#session;
@@ -133,12 +182,13 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
     const run = (): void | Promise<void> => {
       const prev = seen;
       seen = this.state[key];
-      return handler(seen, prev);
+      const call: WatchCall<S[K]> = { handler, value: seen };
+      return isArrayWatch(call) ? call.handler(seen) : handler(seen, prev);
     };
     const queue: HandlerQueue = { run, limit: MAX_QUEUED_VALUES, outstanding: 0 };
-    const notify = (): void => {
+    const notify = (dirtyKeys: ReadonlySet<PropertyKey>): void => {
       const value = this.state[key];
-      if (!Object.is(value, notified)) {
+      if (dirtyKeys.has(key) && (isArray(value) || !Object.is(value, notified))) {
         notified = value;
         void this.#run(async () => this.#trigger(queue));
       }
@@ -184,17 +234,18 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
     return Object.values(this.devices).filter(isHalDevice);
   }
 
-  #markDirty(): void {
-    if (!this.#dirty) {
-      this.#dirty = true;
+  #markDirty(key: PropertyKey): void {
+    if (this.#dirtyKeys.size === 0) {
       void this.#runNextCycle(async () => this.#dispatchWatchers());
     }
+    this.#dirtyKeys.add(key);
   }
 
   #dispatchWatchers(): void {
-    this.#dirty = false;
+    const dirtyKeys = new Set(this.#dirtyKeys);
+    this.#dirtyKeys.clear();
     for (const notify of this.#watchers) {
-      notify();
+      notify(dirtyKeys);
     }
   }
 
@@ -232,10 +283,15 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
     }
   }
 
-  /** The device executor also polls new tasks and dirty watchers only after the current handler. */
+  /**
+   * The device starts new tasks and watchers only when no task can continue. Tasks whose `await` has
+   * finished continue here after a few promise jobs, so those get to run first.
+   */
   async #runNextCycle(work: TaskFn): Promise<void> {
     await this.#run(async () => {
-      await Promise.resolve();
+      for (let job = 0; job < JOBS_PER_CYCLE; job += 1) {
+        await Promise.resolve();
+      }
       await this.#run(work);
     });
   }

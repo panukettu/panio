@@ -1,0 +1,371 @@
+import {
+  type CallExpression,
+  type ElementAccessExpression,
+  type Node,
+  type ParameterDeclaration,
+  SyntaxKind,
+  isBinaryExpression,
+} from "typescript/ast";
+
+import { arrayStorage } from "../analysis/arrays.ts";
+import { MAX_ELEMENTS, evaluate } from "../analysis/constants.ts";
+import { isImmutable, resolveRef } from "../analysis/refs.ts";
+import { descendants, isFunctionNode, outermost, unwrap } from "../ast.ts";
+import {
+  I64,
+  U16,
+  U32,
+  abiOf,
+  bare,
+  describeType,
+  headerOf,
+  intOf,
+  layoutOf,
+  pointerTo,
+  spell,
+  valueType,
+} from "../ctypes.ts";
+import type {
+  ArrayInstance,
+  ArrayParam,
+  ArrayView,
+  CType,
+  Expr,
+  FunctionNode,
+  FunctionScope,
+  OptionalExpr,
+  Ref,
+  ScalarType,
+} from "../types.ts";
+import { arrayOf, createElements, elementType } from "./arrays.ts";
+import { combineNumbers, lowerExpression } from "./expressions.ts";
+import { commonNumber, isWide } from "./numbers.ts";
+import { checkOperandOrder } from "./order.ts";
+import { INVALID, cast, fail, group, temporary, use } from "./values.ts";
+
+/** A checked position in an array. */
+interface Slot {
+  readonly array: ArrayView;
+  readonly index: string;
+  /** C condition for an index inside the array; absent for constant indices. */
+  readonly isInside?: string;
+}
+
+/** Runs the C expression that evaluates an index, and returns what the condition has to include. */
+type RunIndex = (code: string) => string;
+
+const STABLE_INDEX = /^(?:f->)?v_\w+$/u;
+
+/* ---- Views ---- */
+
+/** The array that a parameter stands for; inline callbacks share those of the function around them. */
+function paramView(
+  scope: FunctionScope,
+  node: Node,
+  parameter: ParameterDeclaration,
+): ArrayParam | undefined {
+  const view = scope.unit?.arrayParams.get(parameter);
+  if (view === undefined) {
+    fail(scope, node, "this array belongs to another function");
+  }
+  return view;
+}
+
+function viewOf(scope: FunctionScope, node: Node, ref: Ref | undefined): ArrayView | undefined {
+  if (ref?.kind === "arrayParam") {
+    return paramView(scope, node, ref.node);
+  }
+  if (ref?.kind === "array") {
+    return ref.node === unwrap(node)
+      ? createElements(scope, ref.node)
+      : arrayOf(scope, ref.node, node);
+  }
+  fail(scope, node, "only arrays that are named or created here can be used like this");
+  return undefined;
+}
+
+/** The array that `node` names or creates. */
+export function arrayView(scope: FunctionScope, node: Node): ArrayView | undefined {
+  return viewOf(scope, node, resolveRef(scope.codegen.analysis, node));
+}
+
+export function lengthOf(view: ArrayView): string {
+  return view.storage === "param" ? `${view.code}->length` : String(view.length);
+}
+
+export function paramLength(
+  scope: FunctionScope,
+  parameter: ParameterDeclaration,
+): Expr | undefined {
+  const view = paramView(scope, parameter, parameter);
+  return view && { code: lengthOf(view), type: U16 };
+}
+
+function placeAt(view: ArrayView, index: string): string {
+  return `${view.code}${view.storage === "param" ? "->data" : ""}[${index}]`;
+}
+
+/* ---- Reading ---- */
+
+/** On AVR, flash has its own address space and needs its own instructions. */
+function readFlash(scope: FunctionScope, place: string, element: CType): string {
+  const spelled = spell(element);
+  if (element.kind === "scalar" && layoutOf(element, abiOf("avr")).size === 1) {
+    return `(${spelled})PANIO_READ_U8(&${place})`;
+  }
+  const reader = `panio_read_${spelled.replaceAll(/\W+/gu, "_")}`;
+  scope.codegen.flashReads.set(reader, element);
+  return `${reader}(&${place})`;
+}
+
+/** An array that a function cannot change may be in flash, which only its header tells. */
+function readHeader({ codegen }: FunctionScope, view: ArrayParam, index: string): string {
+  const reader = `panio_arr_read_${describeType(view.element)}`;
+  codegen.headerReads.set(reader, bare(view.element));
+  return `${reader}(${view.code}, ${index})`;
+}
+
+export function readElement(scope: FunctionScope, view: ArrayView, index: string): Expr {
+  const type = valueType(view.element);
+  const place = placeAt(view, index);
+  if (scope.codegen.analysis.project.board.hal !== "avr") {
+    return { code: place, type };
+  }
+  if (view.storage === "param" && view.isReadonly) {
+    return { code: readHeader(scope, view, index), type };
+  }
+  return { code: view.storage === "flash" ? readFlash(scope, place, view.element) : place, type };
+}
+
+/* ---- Indices ---- */
+
+function constantSlot(scope: FunctionScope, node: Node, array: ArrayView, index: number): Slot {
+  const isParam = array.storage === "param";
+  const isIndex = Number.isInteger(index) && index >= 0 && index < MAX_ELEMENTS;
+  if (!isIndex || (!isParam && index >= array.length)) {
+    const size = isParam ? "no element" : `${array.length} elements, so there is none`;
+    const message = `\`${array.name}\` has ${size} at ${index}`;
+    scope.codegen.analysis.reporter.error(node, "ARRAY_INDEX", message);
+    return { array, index: "0" };
+  }
+  const slot = { array, index: String(index) };
+  return isParam ? { ...slot, isInside: `${lengthOf(array)} > ${index}` } : slot;
+}
+
+/** Negative indices become large ones, so that one comparison finds both. */
+function unsignedType(type: CType): ScalarType {
+  const name = intOf(type);
+  return name === "u32" || name === "i32" ? U32 : U16;
+}
+
+const EXACT = new Set([SyntaxKind.PlusToken, SyntaxKind.MinusToken, SyntaxKind.AsteriskToken]);
+
+/** Calculates with a `u32` in 64 bits: a sum that wrapped could name an existing element. */
+function lowerIndex(scope: FunctionScope, node: Node): Expr {
+  const target = unwrap(node);
+  const isExact = isBinaryExpression(target) && EXACT.has(target.operatorToken.kind);
+  if (!isExact || evaluate(scope.codegen.analysis, target) !== undefined) {
+    return lowerExpression(scope, target);
+  }
+  checkOperandOrder(scope, target, [target.left, target.right]);
+  const left = lowerIndex(scope, target.left);
+  const right = lowerIndex(scope, target.right);
+  const isUnsigned = commonNumber([left, right]).name === "u32";
+  const operands = { left: isUnsigned ? { code: cast(left, I64), type: I64 } : left, right };
+  return combineNumbers(scope, target, target.operatorToken.kind, operands);
+}
+
+/** An index as an integer, which can still be outside any array. */
+export function integerIndex(scope: FunctionScope, node: Node): Expr {
+  const index = lowerIndex(scope, node);
+  if (index === INVALID || intOf(index.type) !== undefined) {
+    return index;
+  }
+  const message = "an index must be an integer; use `Math.floor` or `| 0`";
+  scope.codegen.analysis.reporter.error(node, "LOSSY_NUMBER", message);
+  return INVALID;
+}
+
+function narrowIndex(scope: FunctionScope, index: Expr): Expr {
+  return isWide(index)
+    ? { code: `${use(scope.codegen, "panio_index_i64")}(${index.code})`, type: U16 }
+    : index;
+}
+
+/** Whether a callback in the value that will be stored at `index` can change the index. */
+function canStillChange(index: Node): boolean {
+  const target = outermost(index.parent);
+  const { parent } = target;
+  const isTarget = isBinaryExpression(parent) && parent.left === target;
+  return isTarget && descendants(parent.right).some(isFunctionNode);
+}
+
+/** An index that is only known at run time; `run` makes sure that it is evaluated once. */
+function dynamicSlot(scope: FunctionScope, node: Node, array: ArrayView, run: RunIndex): Slot {
+  const { code, type } = narrowIndex(scope, integerIndex(scope, node));
+  if (array.storage !== "param" && array.length === 0) {
+    const evaluated = run(`(void)${group(code)}`);
+    return { array, index: "0", isInside: evaluated === "" ? "false" : `(${evaluated}, false)` };
+  }
+  const unsigned = unsignedType(type);
+  if (STABLE_INDEX.test(code) && !canStillChange(node)) {
+    return { array, index: code, isInside: `(${spell(unsigned)})${code} < ${lengthOf(array)}` };
+  }
+  const index = temporary(scope, "at", unsigned);
+  const evaluated = run(`${index} = (${spell(unsigned)})${group(code)}`);
+  const value = evaluated === "" ? index : evaluated;
+  return { array, index, isInside: `${value} < ${lengthOf(array)}` };
+}
+
+function slotAt(
+  scope: FunctionScope,
+  { argumentExpression }: ElementAccessExpression,
+  array: ArrayView,
+  run: RunIndex,
+): Slot {
+  const constant = evaluate(scope.codegen.analysis, argumentExpression);
+  return typeof constant === "number"
+    ? constantSlot(scope, argumentExpression, array, constant)
+    : dynamicSlot(scope, argumentExpression, array, run);
+}
+
+/** `xs[i]` as a value that is missing outside the array. */
+export function elementAt(
+  scope: FunctionScope,
+  node: ElementAccessExpression,
+): OptionalExpr | undefined {
+  const { analysis } = scope.codegen;
+  const ref = resolveRef(analysis, node.expression);
+  const isNew = ref?.kind === "array" && ref.node === unwrap(node.expression);
+  if (isNew && arrayStorage(analysis, ref.node) !== "flash") {
+    fail(scope, node, "store this array in a `const` before reading its elements");
+    return undefined;
+  }
+  const view = viewOf(scope, node, ref);
+  const slot = view && slotAt(scope, node, view, (code) => `(${code})`);
+  return (
+    slot && {
+      value: readElement(scope, slot.array, slot.index),
+      ...(slot.isInside !== undefined && { isPresent: `(${slot.isInside})` }),
+    }
+  );
+}
+
+/* ---- Writing ---- */
+
+/** An element that can be assigned. */
+export interface ElementTarget {
+  readonly type: CType;
+  readonly code: string;
+  readonly isInside?: string;
+  /** Tells the watchers of the array that it changed; empty if there are none. */
+  readonly mark: string;
+}
+
+function markChange({ codegen }: FunctionScope, view: ArrayView): string {
+  if (view.storage !== "param") {
+    return view.watchBit === undefined ? "" : `panio_rt_mark_dirty(&g_rt0, ${view.watchBit});`;
+  }
+  const isWatching = codegen.model.registrations.some(
+    (entry) => entry.kind === "watch" && entry.field.kind === "array",
+  );
+  const watch = `${view.code}->watch`;
+  return isWatching
+    ? `if (${watch} != PANIO_ARR_UNWATCHED) panio_rt_mark_dirty(&g_rt0, ${watch});`
+    : "";
+}
+
+function isWritable({ codegen }: FunctionScope, ref: Ref | undefined, view: ArrayView): boolean {
+  if (view.storage === "param") {
+    return !view.isReadonly;
+  }
+  return ref?.kind !== "array" || !isImmutable(codegen.analysis, ref.node);
+}
+
+/** `xs[i]` as the target of an assignment, whose index is evaluated first. */
+export function elementTarget(
+  scope: FunctionScope,
+  node: ElementAccessExpression,
+): ElementTarget | undefined {
+  const ref = resolveRef(scope.codegen.analysis, node.expression);
+  const view = viewOf(scope, node, ref);
+  if (view === undefined) {
+    return undefined;
+  }
+  if (!isWritable(scope, ref, view)) {
+    fail(scope, node, "this array is `readonly` or has no name, so its elements cannot change");
+    return undefined;
+  }
+  const { index, isInside } = slotAt(scope, node, view, (code) => {
+    scope.lines.push(`${code};`);
+    return "";
+  });
+  return {
+    type: view.element,
+    code: placeAt(view, index),
+    mark: markChange(scope, view),
+    ...(isInside !== undefined && { isInside }),
+  };
+}
+
+/* ---- Arguments ---- */
+
+function elementOf(scope: FunctionScope, ref: Ref | undefined): CType | undefined {
+  if (ref?.kind === "arrayParam") {
+    return scope.unit?.arrayParams.get(ref.node)?.element;
+  }
+  return ref?.kind === "array" ? elementType(scope, ref.node) : undefined;
+}
+
+/** The types of the array arguments, which decide what copy of the function is called. */
+export function arrayArguments(
+  scope: FunctionScope,
+  { arguments: values }: CallExpression,
+  { parameters }: FunctionNode,
+): readonly (CType | undefined)[] {
+  const { analysis } = scope.codegen;
+  return [...parameters].map((parameter, index) => {
+    const value = isArrayParameter(scope, parameter)
+      ? (values[index] ?? parameter.initializer)
+      : undefined;
+    const element = value && elementOf(scope, resolveRef(analysis, value));
+    return element && pointerTo(headerOf(element));
+  });
+}
+
+function isArrayParameter({ codegen }: FunctionScope, { name }: ParameterDeclaration): boolean {
+  return codegen.analysis.project.facts.ofNode.get(name)?.kind === "sequence";
+}
+
+/** A pointer to the header of an array whose storage has one. */
+export function headerPointer({ element, header = "" }: ArrayInstance): Expr {
+  return { code: `&${header}`, type: pointerTo(headerOf(element)) };
+}
+
+/** What a function stores in `parameter` belongs to the array that was passed. */
+export function connectArrays(
+  { codegen }: FunctionScope,
+  view: ArrayView,
+  { element }: ArrayParam,
+): void {
+  const from = element.kind === "scalar" ? element.log : undefined;
+  const to = view.element.kind === "scalar" ? view.element.log : undefined;
+  if (from !== undefined && to !== undefined) {
+    codegen.flows.push({ from, to });
+  }
+}
+
+/** Passes an array to a function, which gets a pointer to the header. */
+export function passArray(scope: FunctionScope, node: Node, parameter: ArrayParam): string {
+  const ref = resolveRef(scope.codegen.analysis, node);
+  const view = viewOf(scope, node, ref);
+  if (view === undefined) {
+    return INVALID.code;
+  }
+  if (!parameter.isReadonly && !isWritable(scope, ref, view)) {
+    const message = `\`${view.name}\` is \`readonly\`, but the function could change it; declare the parameter as \`readonly\``;
+    return fail(scope, node, message).code;
+  }
+  connectArrays(scope, view, parameter);
+  return view.storage === "param" ? view.code : headerPointer(view).code;
+}

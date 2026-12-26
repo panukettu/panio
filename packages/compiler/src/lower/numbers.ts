@@ -2,7 +2,7 @@ import { SyntaxKind } from "typescript/ast";
 
 import { BOOL, F32, I32, I33, I64, U32, intOf, intRange, isScalar, spell } from "../ctypes.ts";
 import type { Codegen, Expr, OperandPair, ScalarType } from "../types.ts";
-import { cast, group, use } from "./values.ts";
+import { cast, group, intLiteral, use } from "./values.ts";
 
 type Lowering = (codegen: Codegen, operands: OperandPair) => Expr;
 type ArithmeticOperator = "+" | "-" | "*";
@@ -26,8 +26,12 @@ export function isWide({ type }: Expr): boolean {
 }
 
 export function mayBeNegative({ type, constant }: Expr): boolean {
+  if (typeof constant === "number") {
+    return constant < 0;
+  }
   const name = intOf(type);
-  return typeof constant === "number" ? constant < 0 : name !== undefined && intRange(name)[0] < 0;
+  const isPositive = type.kind === "scalar" && type.isPositive === true;
+  return name !== undefined && !isPositive && intRange(name)[0] < 0;
 }
 
 /** The smallest type for any of `values`; no 32-bit type holds both a `u32` and `-1`. */
@@ -43,12 +47,6 @@ export function commonNumber(values: readonly Expr[]): ScalarType {
     return I33;
   }
   return hasUnsigned ? U32 : I32;
-}
-
-/** The type of a place that starts with one of `values` and can be assigned larger ones later. */
-export function variableNumber(values: readonly Expr[]): ScalarType {
-  const type = commonNumber(values);
-  return type.name === "i33" ? I64 : type;
 }
 
 /** A difference with a `u32` can be negative even if neither side is. */
@@ -105,7 +103,7 @@ function lowerRemainder(codegen: Codegen, operands: OperandPair): Expr {
 export function toInt32(codegen: Codegen, expr: Expr): Expr {
   if (typeof expr.constant === "number") {
     const constant = expr.constant | 0;
-    return { ...expr, type: I32, constant };
+    return { code: intLiteral(constant, "i32"), type: I32, constant };
   }
   const code = isFloat(expr) ? `${use(codegen, "panio_trunc_i32")}(${expr.code})` : cast(expr, I32);
   return { code, type: I32 };
@@ -126,17 +124,18 @@ function shiftCount(codegen: Codegen, count: Expr): string {
 }
 
 function lowerShiftLeft(codegen: Codegen, { left, right }: OperandPair): Expr {
-  const value = cast({ ...toInt32(codegen, left) }, U32);
+  const value = cast(toInt32(codegen, left), U32);
   return { code: `(int32_t)(${value} << ${shiftCount(codegen, right)})`, type: I32 };
 }
 
+/** The literals of an `i32` can be 16-bit integers in C, which no shift may exceed. */
 function lowerShiftRight(codegen: Codegen, { left, right }: OperandPair): Expr {
-  const value = cast(toInt32(codegen, left), I32);
+  const value = `(int32_t)${group(toInt32(codegen, left).code)}`;
   return { code: `(${value} >> ${shiftCount(codegen, right)})`, type: I32 };
 }
 
 function lowerUnsignedShift(codegen: Codegen, { left, right }: OperandPair): Expr {
-  const value = isUnsigned(left) ? left.code : `(uint32_t)${group(toInt32(codegen, left).code)}`;
+  const value = isUnsigned(left) ? cast(left, U32) : cast(toInt32(codegen, left), U32);
   return { code: `(${value} >> ${shiftCount(codegen, right)})`, type: U32 };
 }
 

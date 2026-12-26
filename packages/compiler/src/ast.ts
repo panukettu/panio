@@ -1,4 +1,5 @@
 import {
+  type BinaryExpression,
   type Expression,
   type NewExpression,
   type Node,
@@ -9,6 +10,7 @@ import {
   isArrowFunction,
   isAsExpression,
   isAwaitExpression,
+  isBinaryExpression,
   isBindingElement,
   isCallExpression,
   isFunctionDeclaration,
@@ -17,6 +19,8 @@ import {
   isNewExpression,
   isNonNullExpression,
   isParenthesizedExpression,
+  isPostfixUnaryExpression,
+  isPrefixUnaryExpression,
   isPropertyAccessExpression,
   isPropertyAssignment,
   isSatisfiesExpression,
@@ -38,7 +42,10 @@ export function handle<Context, Target extends Node, Result>(
   return (context, node) => (guard(node) ? run(context, node) : undefined);
 }
 
-function innerExpression(node: Node): Expression | undefined {
+function innerExpression(node: Node | undefined): Expression | undefined {
+  if (node === undefined) {
+    return undefined;
+  }
   const isTransparent =
     isParenthesizedExpression(node) ||
     isAsExpression(node) ||
@@ -54,6 +61,15 @@ export function unwrap(node: Node): Node {
   while (inner !== undefined) {
     current = inner;
     inner = innerExpression(current);
+  }
+  return current;
+}
+
+/** `node` with the syntax around it that `unwrap` strips. */
+export function outermost(node: Node): Node {
+  let current = node;
+  while (innerExpression(current.parent) === current) {
+    current = current.parent;
   }
   return current;
 }
@@ -114,6 +130,21 @@ export function ownDescendants(root: Node): readonly Node[] {
 
 export function containsAwait(root: Node): boolean {
   return isAwaitExpression(root) || ownDescendants(root).some(isAwaitExpression);
+}
+
+const STEPS = new Set([SyntaxKind.PlusPlusToken, SyntaxKind.MinusMinusToken]);
+
+function isAssignment(node: Node): node is BinaryExpression {
+  const kind = isBinaryExpression(node) ? node.operatorToken.kind : SyntaxKind.Unknown;
+  return kind >= SyntaxKind.FirstAssignment && kind <= SyntaxKind.LastAssignment;
+}
+
+/** What `node` assigns to or steps. */
+export function writtenTarget(node: Node): Node | undefined {
+  if (isPrefixUnaryExpression(node) || isPostfixUnaryExpression(node)) {
+    return STEPS.has(node.operator) ? unwrap(node.operand) : undefined;
+  }
+  return isAssignment(node) ? unwrap(node.left) : undefined;
 }
 
 export function containsCall(node: Node): boolean {

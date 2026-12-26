@@ -1,20 +1,25 @@
 import {
-  type BinaryExpression,
-  type ElementAccessExpression,
   type Node,
   SyntaxKind,
-  isBinaryExpression,
   isElementAccessExpression,
   isObjectLiteralExpression,
-  isPostfixUnaryExpression,
-  isPrefixUnaryExpression,
+  isParameterDeclaration,
 } from "typescript/ast";
 
-import { arrayElements, enclosingFunction, unwrap } from "../ast.ts";
+import { arrayElements, unwrap, writtenTarget } from "../ast.ts";
 import { canSuspend } from "../lower/promises.ts";
-import type { Analysis, ArrayNode, ArrayStorage, ArrayUse } from "../types.ts";
+import type {
+  Analysis,
+  ArrayNode,
+  ArraySource,
+  ArrayStorage,
+  ArrayUse,
+  FunctionNode,
+  Ref,
+} from "../types.ts";
+import { ownerFunction } from "./callbacks.ts";
 import { evaluate } from "./constants.ts";
-import { entryOf, isImmutable, resolveRef } from "./refs.ts";
+import { arrayOwner, entryOf, isImmutable, resolveRef } from "./refs.ts";
 
 const REPEATED_SCOPES = new Set([
   SyntaxKind.ArrowFunction,
@@ -27,7 +32,6 @@ const REPEATED_SCOPES = new Set([
   SyntaxKind.DoStatement,
   SyntaxKind.SwitchStatement,
 ]);
-const STEPS = new Set([SyntaxKind.PlusPlusToken, SyntaxKind.MinusMinusToken]);
 
 /** Whether C can store the value before the program starts. */
 function isConstantValue(analysis: Analysis, node: Node): boolean {
@@ -59,44 +63,48 @@ export function runsOnce(node: Node): boolean {
   return parent.kind === SyntaxKind.SourceFile;
 }
 
+/** Whether the array is the default value of a parameter, which every caller creates for itself. */
+export function isDefaultValue(node: ArrayNode): boolean {
+  const owner = arrayOwner(node);
+  return owner !== undefined && isParameterDeclaration(owner);
+}
+
+/** The function that an array is local to. */
+export function arrayHome({ project }: Analysis, node: ArrayNode): FunctionNode | undefined {
+  return isDefaultValue(node) ? undefined : ownerFunction(project, node);
+}
+
 /** Arrays that nothing can change need no SRAM; a local array lives as long as its function runs. */
 export function arrayStorage(analysis: Analysis, node: ArrayNode): ArrayStorage {
-  if (isImmutable(analysis.project, node) && isConstantArray(analysis, node)) {
+  if (isImmutable(analysis, node) && isConstantArray(analysis, node)) {
     return "flash";
   }
-  const home = enclosingFunction(node);
+  const home = arrayHome(analysis, node);
   return home !== undefined && canSuspend(analysis, home) ? "frame" : "static";
 }
 
 /** Whether all runs of a function share the storage of this array. */
 export function isSharedSlot(analysis: Analysis, node: ArrayNode): boolean {
-  return enclosingFunction(node) !== undefined && arrayStorage(analysis, node) === "static";
-}
-
-function isAssignment(node: Node): node is BinaryExpression {
-  const kind = isBinaryExpression(node) ? node.operatorToken.kind : SyntaxKind.Unknown;
-  return kind >= SyntaxKind.FirstAssignment && kind <= SyntaxKind.LastAssignment;
-}
-
-function writtenTarget(node: Node): Node | undefined {
-  if (isPrefixUnaryExpression(node) || isPostfixUnaryExpression(node)) {
-    return STEPS.has(node.operator) ? unwrap(node.operand) : undefined;
-  }
-  return isAssignment(node) ? unwrap(node.left) : undefined;
-}
-
-/** The element that `node` assigns to or steps. */
-function writtenElement(node: Node): ElementAccessExpression | undefined {
-  const target = writtenTarget(node);
-  return target && isElementAccessExpression(target) ? target : undefined;
+  const isLocal = arrayHome(analysis, node) !== undefined || isDefaultValue(node);
+  return isLocal && arrayStorage(analysis, node) === "static";
 }
 
 /** Records the array that an expression names or changes. */
-export function recordArray(analysis: Analysis, uses: Map<ArrayNode, ArrayUse>, node: Node): void {
-  const written = writtenElement(node);
-  const ref = resolveRef(analysis, written?.expression ?? node);
-  if (ref?.kind === "array") {
-    const isWritten = written !== undefined || uses.get(ref.node)?.isWritten === true;
-    uses.set(ref.node, { node, isWritten });
+export function recordArray(
+  analysis: Analysis,
+  uses: Map<ArraySource, ArrayUse>,
+  node: Node,
+): void {
+  const target = writtenTarget(node);
+  const written = target && isElementAccessExpression(target) ? target : undefined;
+  const source = arraySource(resolveRef(analysis, written?.expression ?? node));
+  if (source !== undefined) {
+    const isWritten = written !== undefined || uses.get(source)?.isWritten === true;
+    uses.set(source, { node, isWritten });
   }
+}
+
+/** The array or the parameter that an expression stands for. */
+export function arraySource(ref: Ref | undefined): ArraySource | undefined {
+  return ref?.kind === "array" || ref?.kind === "arrayParam" ? ref.node : undefined;
 }

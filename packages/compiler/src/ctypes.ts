@@ -6,6 +6,7 @@ import type {
   Field,
   IntName,
   Layout,
+  PointerType,
   ScalarName,
   ScalarType,
   SizedIntName,
@@ -27,6 +28,7 @@ export const U16 = scalar("u16");
 export const U32 = scalar("u32");
 export const I16 = scalar("i16");
 export const I32 = scalar("i32");
+export const POSITIVE_I32: ScalarType = { ...I32, isPositive: true };
 export const I33 = scalar("i33");
 export const I64 = scalar("i64");
 export const F32 = scalar("f32");
@@ -96,6 +98,20 @@ export function isIntName(name: string): name is SizedIntName {
   return isInt(name) && name !== "i33" && name !== "i64";
 }
 
+/** The type without anything that belongs to one place. */
+export function bare(type: CType): CType {
+  return type.kind === "scalar" ? scalar(type.name) : type;
+}
+
+/** The type of what is read from a place of the given type. */
+export function valueType(type: CType): CType {
+  if (type.kind !== "scalar" || type.log === undefined) {
+    return type;
+  }
+  const { log: _, ...value } = type;
+  return value;
+}
+
 export function intRange(name: IntName): readonly [min: number, max: number] {
   return INT_RANGES[name];
 }
@@ -106,6 +122,20 @@ export function intOf(type: CType): IntName | undefined {
 
 export function isScalar(type: TypeFact, name: ScalarName): boolean {
   return type.kind === "scalar" && type.name === name;
+}
+
+export function isOptional(type: TypeFact | undefined): type is StructType {
+  return type?.kind === "struct" && type.role === "optional";
+}
+
+/** Whether TypeScript says that a value can be `undefined`. */
+export function isMaybe(fact: TypeFact | undefined): boolean {
+  return fact?.kind === "maybeNumber" || isOptional(fact);
+}
+
+/** The place inside an optional that holds the value. */
+export function optionalPlace({ fields }: StructType): CType {
+  return fields.find(({ name }) => name === "value")?.type ?? VOID;
 }
 
 export function isNumeric(type: CType): boolean {
@@ -247,6 +277,11 @@ function shapeOf(type: CType): string {
   return type.kind === "struct" ? type.name : spell(type);
 }
 
+/** Distinct types can share a C spelling, e.g. `u8` and `symbol`. */
+export function typeName(type: CType): string {
+  return type.kind === "scalar" ? type.name : shapeOf(type);
+}
+
 function uniqueName(registry: StructRegistry, name: string): string {
   const taken = new Set([...registry.values()].map((struct) => struct.name));
   let candidate = `panio_${name}_t`;
@@ -262,8 +297,10 @@ export function internStruct(
   name: string,
   fields: readonly Field[],
 ): StructType {
-  const sorted = fields.toSorted((a, b) => a.name.localeCompare(b.name));
-  const key = `${role}:${sorted.map((field) => `${field.name}=${shapeOf(field.type)}`).join(";")}`;
+  const sorted = fields
+    .map((field): Field => ({ ...field, type: bare(field.type) }))
+    .toSorted((a, b) => a.name.localeCompare(b.name));
+  const key = `${role}:${sorted.map((field) => `${field.name}=${typeName(field.type)}`).join(";")}`;
   const known = registry.get(key);
   if (known !== undefined) {
     return known;
@@ -302,9 +339,47 @@ export function optionalOf(registry: StructRegistry, value: CType): StructType {
   ]);
 }
 
+/** The same optional type for a value of another type, which can belong to one place. */
+export function optionalWith(registry: StructRegistry, value: CType): StructType {
+  const type = optionalOf(registry, value);
+  const fields = type.fields.map((field) =>
+    field.name === "value" ? { ...field, type: value } : field,
+  );
+  return { ...type, fields };
+}
+
 /** The name of a type in the source, as far as it is known. */
 export function describeType(type: CType): string {
   return type.kind === "scalar" ? type.name : suffixOf(type);
+}
+
+/* ---- Array headers ---- */
+
+export function pointerTo(target: CType): PointerType {
+  return { kind: "pointer", declaration: declare(target, "*$"), target };
+}
+
+/** What functions get instead of an array, always as a pointer. */
+export function headerOf(element: CType): StructType {
+  return {
+    kind: "struct",
+    role: "record",
+    name: `panio_array_${describeType(element)}_t`,
+    fields: [
+      { name: "data", type: pointerTo(bare(element)) },
+      { name: "length", type: U16 },
+      { name: "capacity", type: U16 },
+      { name: "flags", type: U8 },
+      { name: "watch", type: U8 },
+    ],
+  };
+}
+
+/** The element type of a pointer to an array header. */
+export function headerElement(type: CType): CType | undefined {
+  const header = type.kind === "pointer" ? type.target : undefined;
+  const data = header?.kind === "struct" ? header.fields[0]?.type : undefined;
+  return data?.kind === "pointer" ? data.target : undefined;
 }
 
 /** The C type of a fact; a plain `number` defaults to `i32`. */
@@ -312,6 +387,9 @@ export function sizedType(fact: TypeFact): CType | undefined {
   switch (fact.kind) {
     case "number": {
       return I32;
+    }
+    case "maybeNumber": {
+      return fact.type;
     }
     case "unsupported":
     case "channel":
