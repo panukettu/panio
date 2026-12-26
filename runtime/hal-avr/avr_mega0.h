@@ -358,9 +358,10 @@ static void uart_tx_irq(bool on) {
 
 static void uart_send(uint8_t byte) { USART1.TXDATAL = byte; }
 static void log_tx_irq(bool on) { USART3.CTRLA = on ? USART_DREIE_bm : 0; }
+/* Cleared first, TXCIF could be set again by the previous byte ending before this one is written. */
 static void log_send(uint8_t byte) {
-  USART3.STATUS = USART_TXCIF_bm;
   USART3.TXDATAL = byte;
+  USART3.STATUS = USART_TXCIF_bm;
   log_active = true;
 }
 static bool log_can_send(void) { return USART3.STATUS & USART_DREIF_bm; }

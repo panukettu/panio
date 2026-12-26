@@ -239,7 +239,8 @@ static panio_err_t pwm_timer0(uint32_t freq_hz) {
   return near_octave(F_CPU / 64 / 256, freq_hz) ? PANIO_OK : PANIO_ERR_INVALID;
 }
 
-/* The counter restarts from 0: one above the new top would run on to 65535 first. */
+/* ICRn accepts writes only in a mode that uses it as top, so the mode is set with the clock stopped.
+ * The counter restarts from 0: one above the new top would run on to 65535 first. */
 static panio_err_t pwm_timer16(volatile uint8_t *control, volatile uint16_t *top,
                                volatile uint16_t *counter, bool shared, uint32_t freq_hz) {
   static const uint8_t shifts[] PROGMEM = {0, 3, 6, 8, 10};
@@ -247,9 +248,10 @@ static panio_err_t pwm_timer16(volatile uint8_t *control, volatile uint16_t *top
     uint32_t steps = (F_CPU >> pgm_read_byte(&shifts[i])) / freq_hz;
     if (steps > 65535) continue;
     if (steps < 2) return PANIO_ERR_INVALID;
-    uint8_t mode = _BV(WGM13) | _BV(WGM12) | (uint8_t)(i + 1);
+    uint8_t stopped = _BV(WGM13) | _BV(WGM12);
+    uint8_t mode = stopped | (uint8_t)(i + 1);
     if (shared) return *top == steps - 1 && control[1] == mode ? PANIO_OK : PANIO_ERR_BUSY;
-    control[1] = 0;
+    control[1] = stopped;
     control[0] = _BV(WGM11);
     *top = (uint16_t)(steps - 1);
     *counter = 0;
@@ -505,9 +507,10 @@ static void log_enable(void) {
 static void uart_tx_irq(bool on) { set_bits(&UART_CONTROL, _BV(BIT_UDRIE), on); }
 static void uart_send(uint8_t byte) { UART_DATA = byte; }
 static void log_tx_irq(bool on) { uart_tx_irq(on); }
+/* Cleared first, TXC could be set again by the previous byte ending before this one is written. */
 static void log_send(uint8_t byte) {
-  UART_STATUS = _BV(BIT_U2X) | _BV(BIT_TXC);
   uart_send(byte);
+  UART_STATUS = _BV(BIT_U2X) | _BV(BIT_TXC);
   log_active = true;
 }
 static bool log_can_send(void) { return UART_STATUS & _BV(BIT_UDRE); }

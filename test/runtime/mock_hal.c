@@ -4,6 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if PANIO_CORES > 1
+#include <pthread.h>
+#endif
+
 typedef struct {
   bool pending;
   uint32_t at_ms;
@@ -25,6 +29,9 @@ static uint32_t alarm_ms;
 static uint32_t stop_ms;
 static jmp_buf stopped;
 static uint32_t irq_depth;
+#if PANIO_CORES > 1
+static pthread_t reset_thread; /* the thread whose stack mock.reset_jmp points into */
+#endif
 
 static void require(bool ok, const char *what) {
   if (ok) return;
@@ -130,6 +137,9 @@ void mock_reset(uint32_t now_ms) {
   alarm_armed = false;
   irq_depth = 0;
   mock.now_ms = now_ms;
+#if PANIO_CORES > 1
+  reset_thread = pthread_self();
+#endif
 #if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
   reset_wifi();
 #endif
@@ -171,10 +181,18 @@ void mock_gpio_edge_before_sleep(uint8_t pin, bool level) {
 
 void panio_hal_init(void) {}
 
+static bool can_jump_to_reset(void) {
+#if PANIO_CORES > 1
+  if (!pthread_equal(pthread_self(), reset_thread)) return false;
+#endif
+  return mock.reset_jmp != NULL;
+}
+
 _Noreturn void panio_hal_reset(void) {
   mock.reset = true;
-  if (mock.reset_jmp != NULL) longjmp(*mock.reset_jmp, 1);
+  if (can_jump_to_reset()) longjmp(*mock.reset_jmp, 1);
   fwrite(mock.log.bytes, 1, mock.log.len, stderr);
+  fflush(stderr);
   _Exit(2);
 }
 
@@ -443,8 +461,6 @@ uint16_t panio_hal_ble_char_read(uint8_t char_id, uint8_t *out, uint16_t cap) {
 /* ---- Dual-core: core 1 is a real host thread ---- */
 
 #if PANIO_CORES > 1
-#include <pthread.h>
-
 _Thread_local uint8_t mock_core;
 _Atomic uint32_t mock_notified[PANIO_CORES];
 static pthread_t core1;

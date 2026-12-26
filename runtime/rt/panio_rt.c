@@ -331,15 +331,8 @@ void panio_channel_release(panio_channel_t *ch, uint16_t cap) {
   unpark(&ch->sender);
 }
 
+/* Exact for the sender and the receiver: each owns one position, so only the other one can move. */
 uint16_t panio_channel_len(panio_channel_t *ch, uint16_t cap) {
-#if PANIO_CORES > 1
-  uint16_t head, tail;
-  do {
-    head = atomic_load(&ch->head);
-    tail = atomic_load(&ch->tail);
-  } while (head != atomic_load(&ch->head));
-  return used_slots(head, tail, cap);
-#else
-  return used_slots(ch->head, ch->tail, cap);
-#endif
+  uint16_t head = ch->head;
+  return used_slots(head, ch->tail, cap);
 }

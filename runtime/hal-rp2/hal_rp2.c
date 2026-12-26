@@ -43,10 +43,7 @@
 #define LOG_FLUSH_US 50000
 #define LOG_LAST_PACKET_US 10000
 
-/* ---- C11 atomics for Cortex-M0+, which has no exclusive access instructions ----
- * Read-modify-write sequences and stores share one hardware spinlock across both cores. */
-
-#if defined(__ARM_ARCH_6M__)
+/* ---- One spinlock across both cores; not recursive, so no C11 atomics while holding it ---- */
 
 static uint32_t atomic_lock(void) {
   return spin_lock_blocking(spin_lock_instance(PICO_SPINLOCK_ID_ATOMIC));
@@ -55,6 +52,10 @@ static uint32_t atomic_lock(void) {
 static void atomic_unlock(uint32_t irq) {
   spin_unlock(spin_lock_instance(PICO_SPINLOCK_ID_ATOMIC), irq);
 }
+
+/* ---- C11 atomics for Cortex-M0+, which has no exclusive access instructions ---- */
+
+#if defined(__ARM_ARCH_6M__)
 
 #define ATOMIC_FETCH(size, type, name, expression)                                 \
   type __atomic_fetch_##name##_##size(volatile void *ptr, type value, int order) { \
@@ -204,6 +205,7 @@ void panio_hal_sleep_until_irq(void) { __wfi(); }
 
 /* ---- GPIO ---- */
 
+/* One bit per pin, changed under atomic_lock. */
 static uint32_t open_drain;
 static uint32_t pwm_pins;
 
@@ -237,6 +239,15 @@ static void wireless_write(bool level) { (void)level; }
 
 #endif
 
+/* Runs once the pin has left its PWM slice, which another pin may claim from here on. */
+static void set_gpio_role(uint8_t pin, bool is_open_drain) {
+  uint32_t bit = 1u << pin;
+  uint32_t irq = atomic_lock();
+  pwm_pins &= ~bit;
+  open_drain = is_open_drain ? open_drain | bit : open_drain & ~bit;
+  atomic_unlock(irq);
+}
+
 /* Outputs start low, open-drain pins start released. */
 void panio_hal_gpio_configure(uint8_t pin, panio_gpio_mode_t mode, panio_gpio_pull_t pull) {
   if (wireless_pin(pin)) {
@@ -244,12 +255,10 @@ void panio_hal_gpio_configure(uint8_t pin, panio_gpio_mode_t mode, panio_gpio_pu
     return;
   }
   if (!is_gpio(pin)) return;
-  hw_clear_bits(&open_drain, 1u << pin);
-  pwm_pins &= ~(1u << pin);
   gpio_init(pin);
   gpio_set_pulls(pin, pull == PANIO_GPIO_PULL_UP, pull == PANIO_GPIO_PULL_DOWN);
   if (mode == PANIO_GPIO_OUTPUT) gpio_set_dir(pin, GPIO_OUT);
-  if (mode == PANIO_GPIO_OPEN_DRAIN) open_drain |= 1u << pin;
+  set_gpio_role(pin, mode == PANIO_GPIO_OPEN_DRAIN);
 }
 
 bool panio_hal_gpio_read(uint8_t pin) {
@@ -328,9 +337,8 @@ static bool pwm_slice_shared(uint8_t pin) {
   return false;
 }
 
-panio_err_t panio_hal_pwm_configure(uint8_t pin, uint32_t freq_hz) {
-  pwm_timing_t timing;
-  if (!is_gpio(pin) || freq_hz == 0 || !pwm_timing(freq_hz, &timing)) return PANIO_ERR_INVALID;
+/* Needs atomic_lock: both cores can claim pins of one slice. */
+static panio_err_t pwm_claim(uint8_t pin, pwm_timing_t timing) {
   if (pwm_channel_taken(pin)) return PANIO_ERR_BUSY;
   uint slice = pwm_gpio_to_slice_num(pin);
   if (!pwm_slice_shared(pin)) {
@@ -347,6 +355,15 @@ panio_err_t panio_hal_pwm_configure(uint8_t pin, uint32_t freq_hz) {
   pwm_set_gpio_level(pin, 0);
   gpio_set_function(pin, GPIO_FUNC_PWM);
   return PANIO_OK;
+}
+
+panio_err_t panio_hal_pwm_configure(uint8_t pin, uint32_t freq_hz) {
+  pwm_timing_t timing;
+  if (!is_gpio(pin) || freq_hz == 0 || !pwm_timing(freq_hz, &timing)) return PANIO_ERR_INVALID;
+  uint32_t irq = atomic_lock();
+  panio_err_t err = pwm_claim(pin, timing);
+  atomic_unlock(irq);
+  return err;
 }
 
 /* A level of `steps` never matches the counter, which is 100% high. */
