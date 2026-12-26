@@ -1,7 +1,8 @@
 import { type Node, isArrayLiteralExpression, isCallExpression } from "typescript/ast";
 
 import { arrayHome, isDefaultValue, isSharedSlot } from "../analysis/arrays.ts";
-import { functionsWithin } from "../analysis/usage.ts";
+import { addAll } from "../analysis/length-steps.ts";
+import { calledFunctions } from "../analysis/usage.ts";
 import { abiOf, isManaged, layoutOf, typeName } from "../ctypes.ts";
 import type { ArrayInstance, Codegen, FunctionNode } from "../types.ts";
 import { arrayType } from "./arrays.ts";
@@ -15,12 +16,24 @@ interface LocalArray {
 /** What each function can run, by the function. */
 type Reach = ReadonlyMap<FunctionNode, ReadonlySet<FunctionNode>>;
 
-/** The functions that core 1 runs. */
-function core1Functions({ analysis, model }: Codegen): ReadonlySet<FunctionNode> {
-  const handlers = model.registrations.flatMap(({ kind, handler }) =>
-    kind === "spawn1" ? [handler] : [],
-  );
-  return new Set(handlers.flatMap((handler) => [handler, ...functionsWithin(analysis, handler)]));
+/** A helper used at boot and on core 1 cannot join either core's pools. */
+function arraysByCore(
+  { analysis, model }: Codegen,
+  locals: readonly LocalArray[],
+): readonly (readonly LocalArray[])[] {
+  if (!model.registrations.some(({ kind }) => kind === "spawn1")) {
+    return [locals];
+  }
+  const core0 = new Set<FunctionNode>();
+  const core1 = new Set<FunctionNode>();
+  for (const { kind, handler } of model.registrations) {
+    addAll(kind === "spawn1" ? core1 : core0, calledFunctions(analysis, handler));
+  }
+  for (const node of model.boot) {
+    addAll(core0, calledFunctions(analysis, node));
+  }
+  const exclusive = locals.filter(({ home }) => core0.has(home) !== core1.has(home));
+  return [...Map.groupBy(exclusive, ({ home }) => core1.has(home)).values()];
 }
 
 /** The function that an array is local to, if nothing outside its runs can use the array. */
@@ -49,9 +62,7 @@ function haveSafeTypes(a: ArrayInstance, b: ArrayInstance): boolean {
 
 function canShare(reach: Reach, a: LocalArray, b: LocalArray): boolean {
   const canOverlap =
-    a.home === b.home ||
-    reach.get(a.home)?.has(b.home) === true ||
-    reach.get(b.home)?.has(a.home) === true;
+    reach.get(a.home)?.has(b.home) === true || reach.get(b.home)?.has(a.home) === true;
   return !canOverlap && haveSafeTypes(a.array, b.array);
 }
 
@@ -78,10 +89,9 @@ export function poolArrays(codegen: Codegen): ReadonlyMap<string, string> {
   const abi = abiOf(analysis.project.board.hal);
   const sizeOf = ({ array }: LocalArray): number => layoutOf(arrayType(array), abi).size;
   const locals = localArrays(codegen).toSorted((a, b) => sizeOf(b) - sizeOf(a));
-  const reach: Reach = new Map(locals.map(({ home }) => [home, functionsWithin(analysis, home)]));
-  const onCore1 = core1Functions(codegen);
-  const cores = Map.groupBy(locals, ({ home }) => onCore1.has(home));
-  const pools = [...cores.values()].flatMap((arrays) => fillPools(reach, arrays));
+  const homes = new Set(locals.map(({ home }) => home));
+  const reach: Reach = new Map([...homes].map((home) => [home, calledFunctions(analysis, home)]));
+  const pools = arraysByCore(codegen, locals).flatMap((arrays) => fillPools(reach, arrays));
   return new Map(
     pools.flatMap((pool, index) => pool.map(({ array }) => [array.code, `g_pool_${index}`])),
   );

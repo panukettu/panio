@@ -13,7 +13,6 @@ import {
   isParenthesizedExpression,
   isPropertyAccessExpression,
   type ElementAccessExpression,
-  isExpression,
 } from "typescript/ast";
 
 import { arrayCallAt } from "../analysis/callbacks.ts";
@@ -189,7 +188,7 @@ function wholeValue(scope: FunctionScope, node: Node): OptionalExpr {
     return optionalPart(local.code, local.type);
   }
   const { analysis } = scope.codegen;
-  const isWhole = isCallExpression(node) || (isExpression(node) && isHeldRead(analysis, node));
+  const isWhole = returnsWhole(scope, node) || isHeldRead(analysis, node);
   return evaluatedOnce(scope, isWhole ? lowerRead(scope, node) : lowerExpression(scope, node));
 }
 

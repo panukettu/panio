@@ -47,7 +47,7 @@ import type {
 import { type ArrayCall, IN_PLACE_METHODS, arrayCallAt, ownerFunction } from "./callbacks.ts";
 import { evaluate } from "./constants.ts";
 import { registrationMethod } from "./program.ts";
-import { entryOf, isImmutable, replacedArray, resolveRef } from "./refs.ts";
+import { entryOf, isImmutable, isOptionalArray, replacedArray, resolveRef } from "./refs.ts";
 import { isElided } from "./results.ts";
 
 const REPEATED_SCOPES = new Set([
@@ -146,10 +146,16 @@ function isMeasured(node: Node): boolean {
 }
 
 /** Whether the function around a `const` only ever reads its length. */
-function isOnlyMeasured({ project }: Analysis, declaration: VariableDeclaration): boolean {
+function isOnlyMeasured(analysis: Analysis, declaration: VariableDeclaration): boolean {
+  const { project } = analysis;
   const { name } = declaration;
   const home = ownerFunction(project, declaration);
-  if (home === undefined || !isIdentifier(name) || !isConst(declaration)) {
+  if (
+    home === undefined ||
+    !isIdentifier(name) ||
+    !isConst(declaration) ||
+    isOptionalArray(analysis, name)
+  ) {
     return false;
   }
   return descendants(home)

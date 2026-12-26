@@ -356,14 +356,19 @@ function headPlace(
   return uniqueName(codegen, storage === "state" ? "head_state" : "head", stem);
 }
 
+function hasElementType(scope: FunctionScope, node: ArrayNode, element: CType): boolean {
+  const other = elementType(scope, node);
+  return other !== undefined && typeName(other) === typeName(element);
+}
+
 /** The most elements that the array has, also before a method makes it of another one in its room. */
-function capacityFor(codegen: Codegen, node: ArrayNode): number {
-  const { analysis, capacities } = codegen;
+function capacityFor(scope: FunctionScope, node: ArrayNode, element: CType): number {
+  const { analysis, capacities } = scope.codegen;
   const reused = reusedArray(analysis, node);
   return Math.max(
     arrayLength(analysis, node) ?? 0,
     capacities.get(node) ?? 0,
-    reused === undefined ? 0 : capacityFor(codegen, reused),
+    reused && hasElementType(scope, reused, element) ? capacityFor(scope, reused, element) : 0,
   );
 }
 
@@ -377,7 +382,7 @@ function createArray(scope: FunctionScope, node: ArrayNode, element: CType): Arr
   const { codegen } = scope;
   const storage = storageOf(scope, node);
   const length = arrayLength(codegen.analysis, node) ?? 0;
-  const capacity = capacityFor(codegen, node);
+  const capacity = capacityFor(scope, node, element);
   const isGrowable = codegen.analysis.resized.has(node);
   const draft = { storage, element, length, capacity, isGrowable };
   const header = headerPlace(scope, node, draft);
@@ -564,9 +569,11 @@ export function handlerSlot(
 /** The room for what a method makes of an array that has no name, which can then be there already. */
 function nextSlot(scope: FunctionScope, node: ArrayNode): ArrayView | undefined {
   const next = nextMethod(scope.codegen.analysis, node);
-  const element = next && elementType(scope, node);
-  const made = next && elementType(scope, next);
-  if (!element || !made || typeName(element) !== typeName(made)) {
+  if (next === undefined) {
+    return undefined;
+  }
+  const element = elementType(scope, node);
+  if (element === undefined || !hasElementType(scope, next, element)) {
     return undefined;
   }
   const slot = slotOf(scope, next);

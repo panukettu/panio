@@ -5,6 +5,7 @@ import {
   isBindingElement,
   isCallExpression,
   isIdentifier,
+  isPartOfTypeNode,
   isPropertyAccessExpression,
   isPropertyAssignment,
 } from "typescript/ast";
@@ -135,14 +136,16 @@ export function callsAt(analysis: Analysis, node: CallExpression): readonly Call
     : [];
 }
 
-/** The function and all that it calls, also through others. */
-export function calledFunctions(analysis: Analysis, node: FunctionNode): ReadonlySet<FunctionNode> {
-  const found = new Set([node]);
+function directCalls(analysis: Analysis, node: Node): readonly FunctionNode[] {
+  const calls = [node, ...bodyDescendants(analysis.project, node)].filter(isCallExpression);
+  return calls.flatMap((call) => callsAt(analysis, call)).map(({ callee }) => callee);
+}
+
+/** A function or boot statement's calls, including the function itself and indirect calls. */
+export function calledFunctions(analysis: Analysis, node: Node): ReadonlySet<FunctionNode> {
+  const found = new Set(isFunctionNode(node) ? [node] : directCalls(analysis, node));
   for (const called of found) {
-    const calls = bodyDescendants(analysis.project, called).filter(isCallExpression);
-    for (const { callee } of calls.flatMap((call) => callsAt(analysis, call))) {
-      found.add(callee);
-    }
+    addAll(found, directCalls(analysis, called));
   }
   return found;
 }
@@ -159,14 +162,17 @@ function recordChannel(analysis: Analysis, draft: UsageDraft, node: CallExpressi
   }
 }
 
+function isValueUse(node: Node): boolean {
+  return !isIdentifier(node) || (!isMemberName(node) && !isPartOfTypeNode(node));
+}
+
 /** What a name in the source stands for. */
 export function referenceAt(analysis: Analysis, node: Node): Ref | undefined {
   if (isBindingElement(node)) {
     return bindingElementRef(analysis, node);
   }
-  return isIdentifier(node) || isPropertyAccessExpression(node)
-    ? resolveRef(analysis, node)
-    : undefined;
+  const isName = isIdentifier(node) || isPropertyAccessExpression(node);
+  return isName && isValueUse(node) ? resolveRef(analysis, node) : undefined;
 }
 
 /** The functions that `node` names or contains, whatever it does with them. */
@@ -202,7 +208,7 @@ function emptyUsage(): UsageDraft {
 
 function usageOf(analysis: Analysis, model: ProgramModel, nodes: readonly Node[]): FunctionUsage {
   const draft = emptyUsage();
-  for (const node of nodes.filter((child) => !isIdentifier(child) || !isMemberName(child))) {
+  for (const node of nodes.filter(isValueUse)) {
     const ref = referenceAt(analysis, node);
     if (ref !== undefined) {
       recordRef(model, draft, ref, node);

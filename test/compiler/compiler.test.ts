@@ -1739,6 +1739,16 @@ describe("Static Panio TS", () => {
     expect((await compile("picow", { "main.ts": source })).diagnostics).toEqual([]);
   });
 
+  test("lets core 1 use a type named like an array on core 0", async () => {
+    const source = `${PRELUDE}
+      const program = new Program(board);
+      type samples = u8;
+      const samples: u8[] = [1, 2];
+      program.every(ms(5), () => { samples[0] = 2; });
+      program.spawn1(async () => { const n: samples = 1; log(\`\${n}\`); });`;
+    expect((await compile("pico", { "main.ts": source })).diagnostics).toEqual([]);
+  });
+
   test("adds the SRAM of a radio only when the program uses it", async () => {
     const tft = `tft: new ST7789(board.spi0, {
       sck: board.pins.GP18, mosi: board.pins.GP19, dc: board.pins.GP20, width: 240, height: 320,
@@ -3047,6 +3057,31 @@ describe("generated C11", () => {
     expect(memory?.arrays.map(({ name }) => name)).toEqual(["temps", "temps.map()"]);
   });
 
+  test("reads the length of a filter result declared as an optional array", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      const xs: u8[] = [1, 2, 3, 4];
+      program.spawn(async () => {
+        const hot: u8[] | undefined = xs.filter((x) => x > 1);
+        log(\`\${hot.length} \${hot!.length}\`);
+      });`;
+    const { stdout } = await executeOnHeap("array-heap", "pico", { "main.ts": app }, 1024);
+    expect(stdout).toBe("3 3");
+  });
+
+  test("runs the filter callback for an empty destructuring pattern", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      const xs: u8[] = [1, 2, 3, 4];
+      program.spawn(async () => {
+        let hits = 0;
+        const {} = xs.filter((x) => { hits += 1; return x > 1; });
+        log(\`\${hits}\`);
+      });`;
+    const { stdout } = await execute("arrays", "pico", { "main.ts": app });
+    expect(stdout).toBe("4");
+  });
+
   test("counts elements on the heap that the callback can take out of their array", async () => {
     const { memory } = await checkHeapApp(
       `
@@ -3136,13 +3171,27 @@ describe("generated C11", () => {
     ]);
   });
 
-  test("changes an array that nothing else uses instead of copying it", async () => {
+  test("fits a type-changing map after a short slice on the Nano", async () => {
     const app = `${PRELUDE}
       const program = new Program(board);
+      const xs: u8[] = new Array(300).fill(1);
+      program.spawn(async () => {
+        const pair: i32[] = xs.map((x) => x > 0).slice(0, 2).map((on) => on ? 1000 : 0);
+        log(pair.join());
+      });`;
+    const { stdout, memory } = await execute("arrays", "arduino-nano", { "main.ts": app });
+    expect(stdout).toBe("1000,1000");
+    expect(memory?.fits).toBe(true);
+    expect(memory?.arrays.find(({ name }) => name === "pair")?.length).toBe(2);
+  });
+
+  test("reuses an array when a callback reads a field of the same name", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board, { state: { xs: 1 as i32 } });
       program.spawn(async () => {
         let xs: i32[] = new Array(40).fill(1);
-        for (let i = 0; i < 40; i++) xs[i] = i;
-        xs = xs.filter((x) => x % 2 === 1).map((x) => x + 100);
+        for (let i = 0; i < 40; i += 1) xs[i] = i;
+        xs = xs.filter((x) => x % 2 === program.state.xs).map((x) => x + 100);
         xs = xs.map((x) => x - 1);
         xs = xs.slice(2, -15);
         log(xs.join());
@@ -3252,15 +3301,29 @@ describe("generated C11", () => {
     ]);
   });
 
-  test("gives functions of different cores room of their own", async () => {
+  test("keeps arrays on different cores separate when a field names a function", async () => {
     const app = `${PRELUDE}
-      const program = new Program(board);
+      const program = new Program(board, { state: { first: 2 as i32 } });
       function first(n: i32): i32 { const xs: i32[] = [n, n + 1]; xs[0]! += 1; return xs[n % 2]!; }
       function second(n: i32): i32 { const ys: i32[] = [n, n + 2]; ys[0]! += 1; return ys[n % 2]!; }
       program.every(ms(5), () => log(\`\${first(1)}\`));
-      program.spawn1(async () => { log(\`\${second(2)}\`); });`;
+      program.spawn1(async () => { log(\`\${second(program.state.first)}\`); });`;
     const { diagnostics, memory } = await compile("pico", { "main.ts": app });
     expect(diagnostics).toEqual([]);
     expect(memory?.arraysBytes).toBe(2 * 2 * 4);
+  });
+
+  test("keeps a helper called at boot and on core 1 out of shared pools", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      function first(n: i32): i32 { const zs: i32[] = [n, n + 3]; return zs[n % 2]!; }
+      function both(n: i32): i32 { const xs: i32[] = [n, n + 1]; return xs[n % 2]!; }
+      function second(n: i32): i32 { const ys: i32[] = [n, n + 2]; return ys[n % 2]!; }
+      log(\`\${both(1)}\`);
+      program.spawn(async () => { log(\`\${first(1)}\`); });
+      program.spawn1(async () => { log(\`\${both(2)} \${second(3)}\`); });`;
+    const { diagnostics, memory } = await compile("pico", { "main.ts": app });
+    expect(diagnostics).toEqual([]);
+    expect(memory?.arraysBytes).toBe(3 * 2 * 4);
   });
 });

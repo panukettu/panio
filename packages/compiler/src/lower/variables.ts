@@ -260,13 +260,18 @@ function lowerArrayPattern(
   array: Node,
 ): void {
   const length = lowerLength(scope, array);
+  let used = false;
   for (const element of elements) {
     const { name } = element;
     if (elementKey(element) !== "length" || name === undefined || !isIdentifier(name)) {
       fail(scope, element, "only the `length` of an array can be destructured");
     } else if (!isStaticElement(scope, element)) {
       defineFromValue(scope, name, element, length);
+      used = true;
     }
+  }
+  if (!used) {
+    scope.lines.push(`(void)${length.code};`);
   }
 }
 
