@@ -3,7 +3,9 @@ import * as vscode from "vscode";
 import { type BoardId, getBoard, listBoards } from "#boards";
 
 import { formatMemory } from "../shared/format.ts";
-import type { BoardSummary, DetectedPort, Services } from "./types.ts";
+import type { BoardSummary, DetectedPort, Services, Target } from "./types.ts";
+
+const CONFIGURED = "Use panio.config";
 
 interface BoardItem extends vscode.QuickPickItem {
   readonly board: BoardId;
@@ -26,27 +28,41 @@ async function availableBoards(
   }
 }
 
-export async function pickBoard(
+async function boardItems(
   services: Services,
   root: string,
-  current: BoardId | undefined,
-): Promise<BoardId | undefined> {
+  current?: BoardId,
+): Promise<readonly BoardItem[]> {
   const boards = await availableBoards(services, root);
-  const items = boards.map(({ id, name, mcu, ...memory }): BoardItem => ({
+  return boards.map(({ id, name, mcu, ...memory }): BoardItem => ({
     board: id,
     label: id,
     description: id === current ? `${name} (current)` : name,
     detail: `${mcu} · ${formatMemory(memory)}`,
   }));
+}
+
+export async function pickBoard(services: Services, root: string): Promise<BoardId | undefined> {
+  const options = { placeHolder: "Select a board", matchOnDescription: true };
+  const choice = await vscode.window.showQuickPick(await boardItems(services, root), options);
+  return choice?.board;
+}
+
+/** Undefined when nothing was picked; without a `board` when the config should decide. */
+export async function pickOverride(
+  services: Services,
+  root: string,
+): Promise<Pick<Target, "board"> | undefined> {
+  const current = services.projects.board(root);
   const placeHolder =
     current === undefined
       ? "Select a board"
       : `Select a board instead of ${getBoard(current).name}`;
-  const choice = await vscode.window.showQuickPick(items, {
-    placeHolder,
-    matchOnDescription: true,
-  });
-  return choice?.board;
+  const items = [
+    { board: undefined, label: CONFIGURED },
+    ...(await boardItems(services, root, current)),
+  ];
+  return vscode.window.showQuickPick(items, { placeHolder, matchOnDescription: true });
 }
 
 export function portItems(ports: readonly DetectedPort[]): readonly PortItem[] {
@@ -58,7 +74,7 @@ export function portItems(ports: readonly DetectedPort[]): readonly PortItem[] {
 }
 
 export async function pickPort(ports: readonly DetectedPort[]): Promise<string | undefined> {
-  const placeHolder = "Several boards are connected. Which one?";
+  const placeHolder = "Select the port of the board";
   const choice = await vscode.window.showQuickPick(portItems(ports), { placeHolder });
   return choice?.port;
 }

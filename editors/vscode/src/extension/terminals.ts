@@ -7,6 +7,7 @@ import * as vscode from "vscode";
 import { readLines } from "./runner.ts";
 import type { Launch, TerminalKind } from "./types.ts";
 
+/** Called with the lines of stdout. */
 type LineListener = (line: string) => void;
 
 interface OpenTerminal {
@@ -19,9 +20,6 @@ const NAMES: Readonly<Record<TerminalKind, string>> = {
   dev: "Panio Dev",
   simulator: "Panio Simulator",
 };
-/** These hold the serial port of the board. */
-const SERIAL_KINDS = ["monitor", "dev"] as const;
-const ALL_KINDS = [...SERIAL_KINDS, "simulator"] as const;
 const CTRL_C = "\u0003";
 
 /** A terminal around a child process, so that stopping it can wait until the port is released. */
@@ -61,6 +59,7 @@ class TerminalProcess implements vscode.Pseudoterminal {
     this.#isStopped = true;
     this.#child?.kill();
     await this.#ended;
+    this.#written.dispose();
   }
 
   async #run(): Promise<void> {
@@ -70,19 +69,21 @@ class TerminalProcess implements vscode.Pseudoterminal {
       this.#child = child;
       const [exit] = await Promise.all([
         once(child, "close"),
-        this.#print(child.stdout),
+        this.#print(child.stdout, this.#onLine),
         this.#print(child.stderr),
       ]);
       this.#write(`\n[ended with code ${String(exit[0])}]`);
     } catch (error) {
       this.#write(`error: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      this.#written.dispose();
     }
   }
 
-  async #print(stream: Readable): Promise<void> {
+  async #print(stream: Readable, onLine?: LineListener): Promise<void> {
     for await (const line of readLines(stream)) {
       this.#write(line);
-      this.#onLine(line);
+      onLine?.(line);
     }
   }
 
@@ -91,38 +92,60 @@ class TerminalProcess implements vscode.Pseudoterminal {
   }
 }
 
-/** One terminal per kind; the serial kinds replace each other. */
+/** Holds one terminal at a time. Its users take turns, also when several ask for it at once. */
+class TerminalSlot {
+  #open: OpenTerminal | undefined;
+  #turn: Promise<unknown> = Promise.resolve();
+
+  /** Ends the open terminal, then runs `action` before anything else can use the slot. */
+  async use<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.#runAfter(this.#turn, action);
+    this.#turn = Promise.allSettled([result]);
+    return result;
+  }
+
+  async open(kind: TerminalKind, launch: Launch, onLine: LineListener): Promise<void> {
+    await this.use(async () => {
+      const process = new TerminalProcess(launch, onLine);
+      const terminal = vscode.window.createTerminal({ name: NAMES[kind], pty: process });
+      this.#open = { terminal, process };
+      terminal.show();
+    });
+  }
+
+  async stop(): Promise<void> {
+    await this.use(async () => undefined);
+  }
+
+  async #runAfter<T>(turn: Promise<unknown>, action: () => Promise<T>): Promise<T> {
+    await turn;
+    await this.#open?.process.stop();
+    this.#open?.terminal.dispose();
+    this.#open = undefined;
+    return action();
+  }
+}
+
+/** The monitor, a dev session and a flash all need the serial port of the board. */
 export class Terminals {
-  readonly #open = new Map<TerminalKind, OpenTerminal>();
+  readonly #serial = new TerminalSlot();
+  readonly #simulator = new TerminalSlot();
 
   async start(
     kind: TerminalKind,
     launch: Launch,
     onLine: LineListener = () => undefined,
   ): Promise<void> {
-    await (kind === "simulator" ? this.#stop([kind]) : this.stopSerial());
-    const process = new TerminalProcess(launch, onLine);
-    const terminal = vscode.window.createTerminal({ name: NAMES[kind], pty: process });
-    this.#open.set(kind, { terminal, process });
-    terminal.show();
+    const slot = kind === "simulator" ? this.#simulator : this.#serial;
+    await slot.open(kind, launch, onLine);
   }
 
-  async stopSerial(): Promise<void> {
-    await this.#stop(SERIAL_KINDS);
+  /** Runs `action` while no terminal holds the serial port. */
+  async withSerial<T>(action: () => Promise<T>): Promise<T> {
+    return this.#serial.use(action);
   }
 
   async stopAll(): Promise<void> {
-    await this.#stop(ALL_KINDS);
-  }
-
-  async #stop(kinds: readonly TerminalKind[]): Promise<void> {
-    const open = kinds.flatMap((kind) => this.#open.get(kind) ?? []);
-    for (const kind of kinds) {
-      this.#open.delete(kind);
-    }
-    await Promise.all(open.map(async ({ process }) => process.stop()));
-    for (const { terminal } of open) {
-      terminal.dispose();
-    }
+    await Promise.all([this.#serial.stop(), this.#simulator.stop()]);
   }
 }

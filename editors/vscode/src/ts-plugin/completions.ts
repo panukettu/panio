@@ -18,8 +18,9 @@ function describeBoardId(entry: ts.CompletionEntry): ts.CompletionEntry {
 /** The `board.pins.<name>` whose name is being completed. */
 function pinAccess(place: Place): ts.PropertyAccessExpression | undefined {
   const { ts, checker, node } = place;
-  const access = node.parent;
-  if (!ts.isPropertyAccessExpression(access) || access.name !== node) {
+  /* The file itself has no parent, whatever its type says. */
+  const access: ts.Node | undefined = node.parent;
+  if (access === undefined || !ts.isPropertyAccessExpression(access) || access.name !== node) {
     return undefined;
   }
   const { declarations = [] } = checker.getTypeAtLocation(access.expression).symbol ?? {};
@@ -46,14 +47,14 @@ function requiredSignal(
 ): BusSignalPins | undefined {
   const { ts } = place;
   const option = access.parent;
-  if (!ts.isPropertyAssignment(option) || !ts.isIdentifier(option.name)) {
+  const name = ts.isPropertyAssignment(option) ? option.name : undefined;
+  if (name === undefined || !(ts.isIdentifier(name) || ts.isStringLiteral(name))) {
     return undefined;
   }
-  const { text } = option.name;
   const call = option.parent.parent;
   const isCall = ts.isNewExpression(call) || ts.isCallExpression(call);
   const buses = (isCall ? (call.arguments ?? []) : []).map((value) => busName(place, value));
-  return busSignals(board).find(({ bus, signal }) => signal === text && buses.includes(bus));
+  return busSignals(board).find(({ bus, signal }) => signal === name.text && buses.includes(bus));
 }
 
 function describePin(

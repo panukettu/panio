@@ -43,7 +43,11 @@ function onSave({ projects, checks }: Services, { uri, fileName }: vscode.TextDo
 }
 
 async function onConfigChange({ projects, checks }: Services, uri: vscode.Uri): Promise<void> {
+  const known = projects.roots;
   await projects.refresh();
+  for (const gone of known.filter((root) => !projects.roots.includes(root))) {
+    checks.forget(gone);
+  }
   const root = path.dirname(uri.fsPath);
   if (projects.roots.includes(root)) {
     checks.schedule(root);

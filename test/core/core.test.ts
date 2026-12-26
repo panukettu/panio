@@ -137,7 +137,7 @@ async function commandNames(root: string): Promise<unknown[]> {
 }
 
 function typecheck(root: string) {
-  const tsc = path.join(ROOT, "node_modules/.bin/tsc");
+  const tsc = path.join(ROOT, "node_modules/typescript/bin/tsc");
   const { exitCode, stdout } = Bun.spawnSync([tsc, "--noEmit"], { cwd: root });
   return { exitCode, stdout: stdout.toString() };
 }

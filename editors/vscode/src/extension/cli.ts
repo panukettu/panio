@@ -48,22 +48,26 @@ export class PanioCli {
     return runProcess({ ...launch, decode: decodeEvent, onRecord, signal });
   }
 
+  /** Throws when the installed `panio` does not list any. */
   async boards(root: string): Promise<readonly BoardSummary[]> {
     const boards: BoardSummary[] = [];
     const launch = this.launch("panio", root, ["boards", "--json"]);
-    await runProcess({
+    const { code, stderr } = await runProcess({
       ...launch,
       decode: decodeBoard,
       onRecord: (board) => {
         boards.push(board);
       },
     });
+    if (code !== 0 || boards.length === 0) {
+      throw new Error(stderr.trim() || `panio boards ended with code ${code}`);
+    }
     return boards;
   }
 
   /** Talks to `panio-flasher` directly. */
-  async flasher(command: string, request: object, onRecord: EventSink): Promise<void> {
-    await runProcess({
+  async flasher(command: string, request: object, onRecord: EventSink): Promise<ProcessExit> {
+    return runProcess({
       command,
       args: ["--ndjson"],
       cwd: path.dirname(command),

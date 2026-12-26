@@ -38,7 +38,7 @@ function formatDiagnostic(
 }
 
 /** Compile errors come as diagnostics, without an error event. */
-function failureOf(
+export function failureOf(
   { code, stderr }: ProcessExit,
   events: readonly PanioEvent[],
 ): ErrorEvent | undefined {
@@ -78,27 +78,24 @@ async function execute(
     },
     signal,
   );
-  return { isOk: exit.code === 0, events, failure: failureOf(exit, events) };
+  return { isOk: exit.code === 0, cancelled: false, events, failure: failureOf(exit, events) };
 }
 
-/** Runs a `panio` command with a notification that shows its progress and can cancel it. */
+/** Runs a `panio` command with a notification that shows its progress. */
 export async function runOperation(
   services: Services,
   operation: Operation,
 ): Promise<OperationResult> {
   const controller = new AbortController();
-  const options = {
-    location: vscode.ProgressLocation.Notification,
-    title: operation.title,
-    cancellable: true,
-  };
+  const { title, cancellable = true } = operation;
+  const options = { location: vscode.ProgressLocation.Notification, title, cancellable };
   return vscode.window.withProgress(options, async (progress, token) => {
     token.onCancellationRequested(() => controller.abort());
     try {
       return await execute(services, operation, progress, controller.signal);
     } catch (error) {
       if (controller.signal.aborted) {
-        return { isOk: false, events: [], failure: undefined };
+        return { isOk: false, cancelled: true, events: [], failure: undefined };
       }
       throw error;
     }

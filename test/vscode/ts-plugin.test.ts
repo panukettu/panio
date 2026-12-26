@@ -144,6 +144,17 @@ new ST7789(bus, { width: 1, height: 1, dc: pins.GP0, mosi: pins.GP11, sck: pins.
     expect(describeEntry(esp.complete(), "GPIO3")).toBe("3 · i2c0 spi0 uart0 uart1");
   });
 
+  test("know the signal of a quoted option", async () => {
+    const source = `${HEADER}new SSD1306(board.i2c0, { "sda": board.pins.${CURSOR} });`;
+    const { complete } = await open(projectOn("pico", { "src/main.ts": source }));
+    expect(describeEntry(complete(), "GP2")).toContain("not routable on i2c0");
+  });
+
+  test("survive a file without a finished statement", async () => {
+    const { complete } = await open(projectOn("pico", { "src/main.ts": `${CURSOR}import` }));
+    expect(describeEntry(complete(), "import")).toBeUndefined();
+  });
+
   test("summarize the boards in panio.config.ts", async () => {
     const config = `import { defineConfig } from "@0xp/panio";
 export default defineConfig({ board: "pico", targets: ["${CURSOR}"] });`;
@@ -192,6 +203,11 @@ describe("hover", () => {
     const ms = `import { ms } from "@0xp/panio/std/core"; const x = m${CURSOR}s(1);`;
     expect(await hoverOn("pico", ms)).toContain("uint32_t");
     expect(await hoverOn("pico", `const u8 = 1; const y = u${CURSOR}8;`)).toBe("");
+  });
+
+  test("the space before a name shows nothing", async () => {
+    expect(await hoverOn("pico", `new Led(board.pins. ${CURSOR} LED);`)).toBe("");
+    expect(await hoverOn("pico", `new Led(board.pins./* ${CURSOR} */LED);`)).toBe("");
   });
 
   test("a board id in panio.config.ts shows the board", async () => {
@@ -248,8 +264,13 @@ function f(o: { x?: number }) {
   for (const k in o) {}
   outer: for (;;) { break outer; }
   with (o) {}
+  const run = eval;
   eval("1");
   new Function("1");
+  const { Map: size } = { Map: 1 };
+  new Array(3);
+  new Array<number>(3).fill(0);
+  (new Array<number>(3)).fill(0);
   return [new Map(), new Set(), new WeakMap(), new WeakSet()];
 }
 function* g() { yield 1; }

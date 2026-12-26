@@ -2,9 +2,9 @@ import type ts from "ts5";
 
 import { PLUGIN_CODES, pluginMessage } from "../shared/plugin-codes.ts";
 import { descendants } from "./nodes.ts";
-import type { Finding, SubsetRule, SubsetRules, TypeScript } from "./types.ts";
+import type { Binding, Finding, SubsetRule, SubsetRules, TypeScript } from "./types.ts";
 
-const DYNAMIC_CLASSES = new Set(["Map", "Set", "WeakMap", "WeakSet"]);
+const DYNAMIC_CLASSES = new Set(["Array", "Map", "Set", "WeakMap", "WeakSet"]);
 const DYNAMIC_CODE = new Set(["eval", "Function"]);
 
 function reject(code: number, name: string, message: string): SubsetRule {
@@ -23,21 +23,33 @@ function onPart(rule: SubsetRule, select: (node: ts.Node) => ts.Node | undefined
   };
 }
 
-/** Without types, a name that a declaration in the file mentions counts as the file's own. */
+function isBinding(ts: TypeScript, node: ts.Node): node is Binding {
+  return (
+    ts.isImportSpecifier(node) ||
+    ts.isImportClause(node) ||
+    ts.isVariableDeclaration(node) ||
+    ts.isBindingElement(node) ||
+    ts.isParameter(node) ||
+    ts.isFunctionDeclaration(node) ||
+    ts.isClassDeclaration(node)
+  );
+}
+
+/** Without types, a name that is declared anywhere in the file counts as the file's own. */
 function isDeclared(ts: TypeScript, file: ts.SourceFile, name: string): boolean {
-  const { SyntaxKind } = ts;
-  const declarations = [
-    SyntaxKind.ImportSpecifier,
-    SyntaxKind.ImportClause,
-    SyntaxKind.VariableDeclaration,
-    SyntaxKind.BindingElement,
-    SyntaxKind.Parameter,
-    SyntaxKind.FunctionDeclaration,
-    SyntaxKind.ClassDeclaration,
-  ];
-  return descendants(ts, file).some(
-    (node) =>
-      ts.isIdentifier(node) && node.text === name && declarations.includes(node.parent.kind),
+  return descendants(ts, file).some((node) => {
+    const declared = isBinding(ts, node) ? node.name : undefined;
+    return declared !== undefined && ts.isIdentifier(declared) && declared.text === name;
+  });
+}
+
+/** Whether `node` is the `new Array<T>(length)` in `new Array<T>(length).fill(value)`. */
+function isFilledArray(ts: TypeScript, { parent }: ts.NewExpression): boolean {
+  return (
+    ts.isPropertyAccessExpression(parent) &&
+    parent.name.text === "fill" &&
+    ts.isCallExpression(parent.parent) &&
+    parent.parent.expression === parent
   );
 }
 
@@ -60,10 +72,11 @@ function checkCallee(ts: TypeScript, node: ts.Node): Finding | undefined {
     const message = `\`${name}\` cannot run on the device`;
     return reject(PLUGIN_CODES.dynamicCode, "DYNAMIC_CODE", message)(node);
   }
+  if (!ts.isNewExpression(node) || (name === "Array" && isFilledArray(ts, node))) {
+    return undefined;
+  }
   const message = `\`new ${name}\` allocates on the heap; all memory must be static`;
-  return ts.isNewExpression(node)
-    ? reject(PLUGIN_CODES.dynamicAlloc, "DYNAMIC_ALLOC", message)(node)
-    : undefined;
+  return reject(PLUGIN_CODES.dynamicAlloc, "DYNAMIC_ALLOC", message)(node);
 }
 
 function varList(ts: TypeScript, node: ts.Node): ts.Node | undefined {

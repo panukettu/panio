@@ -1,9 +1,11 @@
-import { spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { once } from "node:events";
 import type { Readable } from "node:stream";
 import { text } from "node:stream/consumers";
 
 import type { Decoder, Flight, ProcessExit, ProcessRequest } from "./types.ts";
+
+const KILL_AFTER_MS = 1000;
 
 export async function* readLines(stream: Readable): AsyncGenerator<string, void> {
   const decoder = new TextDecoder();
@@ -36,27 +38,56 @@ export async function* readRecords<T>(
 
 async function forward<T>(stream: Readable, request: ProcessRequest<T>): Promise<void> {
   for await (const record of readRecords(stream, request.decode)) {
-    request.onRecord(record);
+    if (request.signal?.aborted !== true) {
+      request.onRecord(record);
+    }
   }
 }
 
-/** Runs a program that prints one JSON object per line. Aborting the signal ends it. */
-export async function runProcess<T>(request: ProcessRequest<T>): Promise<ProcessExit> {
-  const { command, args, cwd, env, input = "", signal } = request;
-  const child = spawn(command, args, { cwd, env, signal, stdio: "pipe" });
+/** Resolves once the process has closed. One that ignores SIGTERM is killed. */
+async function end(child: ChildProcessWithoutNullStreams, closed: Promise<unknown>): Promise<void> {
+  child.kill();
+  const timer = setTimeout(() => {
+    child.kill("SIGKILL");
+    /* Its own children can hold the pipes open. */
+    child.stdout.destroy();
+    child.stderr.destroy();
+  }, KILL_AFTER_MS);
+  await Promise.allSettled([closed]);
+  clearTimeout(timer);
+}
+
+async function exchange<T>(
+  child: ChildProcessWithoutNullStreams,
+  closed: Promise<unknown[]>,
+  request: ProcessRequest<T>,
+): Promise<ProcessExit> {
+  const { input = "" } = request;
   /* A program that ends without reading its input fails by its exit code. */
   child.stdin.on("error", () => undefined);
   child.stdin.end(input);
+  const [[code], stderr] = await Promise.all([
+    closed,
+    text(child.stderr),
+    forward(child.stdout, request),
+  ]);
+  return { code: typeof code === "number" ? code : null, stderr };
+}
+
+/** Runs a program that prints one JSON object per line. Rejects after the signal has ended it. */
+export async function runProcess<T>(request: ProcessRequest<T>): Promise<ProcessExit> {
+  const { command, args, cwd, env, signal } = request;
+  const child = spawn(command, args, { cwd, env, stdio: "pipe" });
+  const closed = once(child, "close");
+  const onAbort = (): void => void end(child, closed);
+  signal?.addEventListener("abort", onAbort);
   try {
-    const [exit, stderr] = await Promise.all([
-      once(child, "close"),
-      text(child.stderr),
-      forward(child.stdout, request),
-    ]);
-    const [code]: unknown[] = exit;
-    return { code: typeof code === "number" ? code : null, stderr };
+    const exit = await exchange(child, closed, request);
+    signal?.throwIfAborted();
+    return exit;
   } finally {
-    child.kill();
+    signal?.removeEventListener("abort", onAbort);
+    await end(child, closed);
   }
 }
 
@@ -75,6 +106,10 @@ export class SingleFlight {
       signal: controller.signal,
       isCurrent: () => this.#generations.get(key) === generation && !controller.signal.aborted,
     };
+  }
+
+  abort(key: string): void {
+    this.#controllers.get(key)?.abort();
   }
 
   abortAll(): void {

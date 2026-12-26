@@ -82,6 +82,11 @@ class ProcessExecution {
   ) {}
 }
 
+interface ProgressItem {
+  readonly title: string;
+  readonly cancellable: boolean;
+}
+
 interface StatusItem {
   text: string;
   tooltip?: string;
@@ -98,6 +103,9 @@ class Ide {
   readonly progress: string[] = [];
   readonly output: string[] = [];
   readonly opened: string[] = [];
+  readonly executed: string[] = [];
+  readonly notifications: ProgressItem[] = [];
+  readonly edited = new Set<string>();
   readonly pluginConfigs: unknown[] = [];
   readonly statusItems: StatusItem[] = [];
   readonly terminals: { name: string; text: string; isOpen: boolean }[] = [];
@@ -107,7 +115,9 @@ class Ide {
   readonly state = new Map<string, unknown>();
   readonly subscriptions: { dispose: () => unknown }[] = [];
   readonly saved = new EventEmitter<{ uri: Uri; fileName: string }>();
+  readonly cancelled = new EventEmitter<void>();
   readonly configChanged = new EventEmitter<Uri>();
+  readonly configDeleted = new EventEmitter<Uri>();
   readonly diagnosticsChanged = new EventEmitter<{ uris: Uri[] }>();
   readonly taskEnded = new EventEmitter<{ execution: { task: vscode.Task } }>();
   readonly settingsChanged = new EventEmitter<{ affectsConfiguration: () => boolean }>();
@@ -202,7 +212,7 @@ mock.module("vscode", () => ({
       ide.commands.set(id, run);
       return disposable;
     },
-    executeCommand: async () => undefined,
+    executeCommand: async (id: string) => void ide.executed.push(id),
   },
   env: { openExternal: async (uri: Uri) => ide.opened.push(uri.fsPath) },
   extensions: {
@@ -228,6 +238,7 @@ mock.module("vscode", () => ({
           problems.set(uri.fsPath, diagnostics);
           diagnosticsChanged.fire({ uris: [uri] });
         },
+        delete: ({ fsPath }: Uri) => problems.delete(fsPath),
         dispose: () => problems.clear(),
       };
     },
@@ -263,15 +274,26 @@ mock.module("vscode", () => ({
     showWarningMessage: async (text: string, ...rest: unknown[]) => ide.message(text, ...rest),
     showInformationMessage: async (text: string, ...rest: unknown[]) => ide.message(text, ...rest),
     showTextDocument: async (uri: Uri) => ide.opened.push(path.relative(ide.root, uri.fsPath)),
-    withProgress: async (_: unknown, task: (progress: object, token: object) => unknown) =>
-      task(
+    withProgress: async (
+      { title, cancellable }: ProgressItem,
+      task: (progress: object, token: object) => unknown,
+    ) => {
+      ide.notifications.push({ title, cancellable });
+      return task(
         { report: ({ message }: { message: string }) => ide.progress.push(message) },
-        { onCancellationRequested: () => disposable },
-      ),
+        { onCancellationRequested: cancellable ? ide.cancelled.event : () => disposable },
+      );
+    },
   },
   workspace: {
     get workspaceFolders() {
       return [{ uri: new Uri(ide.root), name: "app", index: 0 }];
+    },
+    get textDocuments() {
+      return [...ide.edited].map((file) => ({
+        uri: new Uri(path.join(ide.root, file)),
+        isDirty: true,
+      }));
     },
     getWorkspaceFolder: () => ({ uri: new Uri(ide.root), name: "app", index: 0 }),
     getConfiguration: () => ({
@@ -284,7 +306,7 @@ mock.module("vscode", () => ({
     createFileSystemWatcher: () => ({
       onDidCreate: ide.configChanged.event,
       onDidChange: ide.configChanged.event,
-      onDidDelete: () => disposable,
+      onDidDelete: ide.configDeleted.event,
       dispose: () => undefined,
     }),
     onDidSaveTextDocument: (listener: () => void) => ide.saved.event(listener),
@@ -307,8 +329,16 @@ const valueOf = (flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : 
 const home = path.dirname(process.argv[1]);
 const lock = path.join(home, "port.lock");
 const emit = (event) => console.log(JSON.stringify(event));
-const port = (name) => ({ port: name, kind: "serial", vid: null, pid: null, manufacturer: "Acme", product: null, serialNumber: null, boardHints: [] });
-const ports = [port("/dev/one"), port("/dev/two")];
+const port = (name, kind = "serial") => ({ port: name, kind, vid: null, pid: null, manufacturer: "Acme", product: null, serialNumber: null, boardHints: [] });
+const ports = [port("/dev/one"), port("/dev/two"), port("/Volumes/RP2", "uf2_volume")];
+const has = (name) => existsSync(path.join(home, name));
+const stream = () => {
+  if (existsSync(lock)) return fail("OPEN_FAILED", "the port is busy");
+  process.on("SIGTERM", () => setTimeout(() => { rmSync(lock); process.exit(0); }, 50));
+  writeFileSync(lock, "");
+  console.log("hello from the board");
+  setInterval(() => undefined, 1000);
+};
 const fail = (code, message, candidates) => {
   emit({ type: "error", code, message, ...(candidates && { candidates }) });
   process.exitCode = 1;
@@ -321,28 +351,30 @@ const COMMANDS = {
     emit({ type: "ports", ports: board === "pico" ? ports : [] });
     emit({ type: "done", ok: true });
   },
-  ports: () => fail("INVALID_ARGS", "unknown command"),
+  ports: () => has("unplugged") ? fail("IO_ERROR", "USB is unavailable") : fail("INVALID_ARGS", "unknown command"),
   check: () => emit({ type: "diagnostics", diagnostics: [] }),
-  build: () => {
+  build: async () => {
+    emit({ type: "diagnostics", diagnostics: [] });
+    emit({ type: "memory_report", board: "pico", report: { sramPct: 12.5 } });
     emit({ type: "build_event", board: "pico", event: { type: "compile_start", file: "/x/app.c" } });
+    if (has("slow")) await Bun.sleep(60_000);
     emit({ type: "build_complete", board: "pico", result: { flashBytes: 10240, sramBytes: 2048 } });
   },
-  flash: () => {
+  flash: async () => {
     if (existsSync(lock)) return fail("OPEN_FAILED", "the port is busy");
     if (!args.includes("--port")) {
-      return existsSync(path.join(home, "native"))
+      return has("native")
         ? fail("PORT_NOT_FOUND", "several ports could be pico")
         : fail("PORT_AMBIGUOUS", "several ports", ports);
     }
+    writeFileSync(lock, "");
+    await Bun.sleep(50);
+    rmSync(lock);
     emit({ type: "flash_progress", board: "pico", event: { type: "progress", stage: "write", percent: 50, message: "" } });
     emit({ type: "flash_complete", board: "pico", event: { type: "flash_complete", bytes: 1, durationMs: 1, port: valueOf("--port") } });
   },
-  monitor: () => {
-    writeFileSync(lock, "");
-    console.log("hello from the board");
-    process.on("SIGTERM", () => setTimeout(() => { rmSync(lock); process.exit(0); }, 50));
-    setInterval(() => undefined, 1000);
-  },
+  monitor: stream,
+  dev: stream,
   doctor: () => {
     const isInstalled = args.includes("--install");
     const installed = isInstalled ? { root: "/cache/gcc", origin: "cache" } : null;
@@ -356,7 +388,12 @@ const COMMANDS = {
   },
 };
 if (command in COMMANDS) await COMMANDS[command]();
-else console.log("Simulating src/main.ts\\nWorkbench: http://127.0.0.1:7264/");
+else {
+  console.error("Workbench: http://127.0.0.1:1/");
+  await Bun.sleep(20);
+  console.log("[0.001] Workbench: http://127.0.0.1:2/\\nWorkbench: http://example.com:3/");
+  console.log("Simulating src/main.ts\\nWorkbench: http://127.0.0.1:7264/\\nWorkbench: http://127.0.0.1:4/");
+}
 `;
 
 /* ---- Helpers ---- */
@@ -415,13 +452,13 @@ async function openProject(main = MAIN): Promise<void> {
 }
 
 /** A project whose settings point to the fake CLI. Returns the commands that it ran. */
-async function openWithFakeCli() {
-  await openFolder({ "panio.config.ts": CONFIG, "bin/panio": FAKE_PANIO });
+async function openWithFakeCli(project: Files = { "panio.config.ts": CONFIG }) {
+  await openFolder({ ...project, "bin/panio": FAKE_PANIO });
   const binary = path.join(ide.root, "bin/panio");
   await chmod(binary, 0o755);
   Object.assign(ide.settings, { binaryPath: binary, simBinaryPath: binary });
   await start();
-  await until(() => !ide.statusTexts()[2]!.includes("sync"));
+  await until(() => ide.statusTexts()[2]?.includes("sync") !== true);
   const log = Bun.file(path.join(ide.root, "bin/calls.txt"));
   return async (command: string) =>
     (await log.text())
@@ -470,6 +507,31 @@ describe("checks, with the real CLI", () => {
     expect(ide.problemsIn("src/main.ts")).toEqual([expect.stringContaining("DYNAMIC_ALLOC")]);
   });
 
+  test("do not bring back a problem of the saved text while it is being edited", async () => {
+    await openProject(`${MAIN}export const n = new Map();\n`);
+    const own = new Diagnostic(new Range(4, 17, 4, 26), "[DYNAMIC_ALLOC] `new Map` ...", 0);
+    own.code = 90_019;
+    ide.showOther("src/main.ts", [own]);
+    ide.edited.add("src/main.ts");
+    ide.showOther("src/main.ts", []);
+    expect(ide.problemsIn("src/main.ts")).toEqual([]);
+    await ide.run("panio.check");
+    expect(ide.problemsIn("src/main.ts")).toEqual([]);
+
+    ide.edited.clear();
+    await ide.run("panio.check");
+    expect(ide.problemsIn("src/main.ts")).toEqual([expect.stringContaining("DYNAMIC_ALLOC")]);
+  });
+
+  test("show the type errors that VS Code does not", async () => {
+    await openProject(`${MAIN}export const n: number = "";\n`);
+    expect(ide.problemsIn("src/main.ts")).toEqual([expect.stringContaining("TS2322")]);
+    const own = new Diagnostic(new Range(4, 13, 4, 14), "Type 'string' ...", 0);
+    own.code = 2322;
+    ide.showOther("src/main.ts", [own]);
+    expect(ide.problemsIn("src/main.ts")).toEqual(["4:13-14 2322 Type 'string' ..."]);
+  });
+
   test("report a broken config on the config, also when saving does not check", async () => {
     await openProject();
     ide.settings["checkOnSave"] = false;
@@ -486,11 +548,40 @@ describe("checks, with the real CLI", () => {
     await ide.run("panio.selectBoard", "esp32-c3");
     const boardDts = path.join(ide.root, ".panio/board.d.ts");
     expect(await Bun.file(boardDts).text()).toContain(`readonly id: "esp32-c3"`);
-    expect(ide.picks[0]).toHaveLength(11);
+    expect(ide.picks[0]).toHaveLength(12);
+    expect(ide.statusTexts()[0]).toContain("esp32-c3");
+
+    await ide.run("panio.selectBoard", "panio.config");
+    expect(await Bun.file(boardDts).text()).toContain(`readonly id: "pico"`);
+  });
+
+  test("a computed board is shown as panio resolves it, and can be overridden", async () => {
+    const config = `import { defineConfig } from "@0xp/panio";
+const defaults = { board: "pico" } as const;
+const boards = ["esp32-c3"] as const;
+export default defineConfig({ ...defaults, board: boards[0] });
+`;
+    await openFolder({ "panio.config.ts": config, "src/main.ts": MAIN });
+    await start();
+    await until(() => /SRAM|error/.test(ide.statusTexts()[2] ?? ""));
     expect(ide.statusTexts()[0]).toContain("esp32-c3");
 
     await ide.run("panio.selectBoard", "pico ");
+    const boardDts = path.join(ide.root, ".panio/board.d.ts");
     expect(await Bun.file(boardDts).text()).toContain(`readonly id: "pico"`);
+    expect(ide.statusTexts()[0]).toContain("pico");
+  });
+
+  test("a deleted project takes its problems and its pending check with it", async () => {
+    await openProject(`${MAIN}export const n = new Map();\n`);
+    const config = path.join(ide.root, "panio.config.ts");
+    ide.save("src/main.ts");
+    await rm(config);
+    ide.configDeleted.fire(new Uri(config));
+    await until(() => ide.statusTexts().length === 0);
+    expect(ide.problemsIn("src/main.ts")).toEqual([]);
+    await Bun.sleep(500);
+    expect(ide.problemsIn("panio.config.ts")).toEqual([]);
   });
 });
 
@@ -502,6 +593,7 @@ test("a missing CLI is reported once per command, not per check", async () => {
   expect(ide.messages).toEqual([]);
   await ide.run("panio.check");
   expect(ide.messages).toEqual([expect.stringContaining("/nonexistent/panio")]);
+  expect(await ide.taskProvider?.provideTasks({} as vscode.CancellationToken)).toEqual([]);
 });
 
 test("a folder without a project has no status bar and can become a project", async () => {
@@ -535,6 +627,43 @@ describe("hardware", () => {
     expect(ide.messages).toEqual([expect.stringMatching(/10 KB.*2 KB/)]);
   });
 
+  test("build replaces the state of a check that could not run", async () => {
+    await openWithFakeCli();
+    const { binaryPath } = ide.settings;
+    ide.settings["binaryPath"] = "/nonexistent/panio";
+    await ide.run("panio.check");
+    expect(ide.statusTexts()[2]).toContain("warning");
+    ide.settings["binaryPath"] = binaryPath;
+    await ide.run("panio.build");
+    expect(ide.statusTexts()[2]).toBe("$(check) SRAM 12.5%");
+  });
+
+  test("a cancelled build ends quietly, and flashing cannot be cancelled", async () => {
+    await openWithFakeCli();
+    await Bun.write(path.join(ide.root, "bin/slow"), "");
+    const building = ide.run("panio.build");
+    await until(() => ide.progress.includes("compiling app.c"));
+    ide.cancelled.fire();
+    await building;
+    expect(ide.messages).toEqual([]);
+    expect(ide.executed).toEqual([]);
+
+    await ide.run("panio.flash", "/dev/one");
+    expect(ide.notifications.map(({ cancellable }) => cancellable)).toEqual([true, false, false]);
+  });
+
+  test("commands that use the serial port take turns", async () => {
+    await openWithFakeCli();
+    await ide.run("panio.selectPort", "/dev/one");
+    const commands = ["panio.monitor", "panio.dev", "panio.flash", "panio.monitor"];
+    await Promise.all(commands.map(async (command) => ide.run(command)));
+    await until(() => ide.terminals[2]!.text.includes("\n"));
+
+    expect(ide.messages).toEqual(["Flashed the board on /dev/one"]);
+    expect(ide.terminals.map(({ isOpen }) => isOpen)).toEqual([false, false, true]);
+    expect(ide.terminals[2]!.text).toContain("hello from the board");
+  });
+
   test("flash releases the port of the monitor and asks which board to use", async () => {
     const calls = await openWithFakeCli();
     await ide.run("panio.monitor");
@@ -555,10 +684,32 @@ describe("hardware", () => {
     expect(await calls("flash")).toEqual(["flash", "flash --port /dev/one"]);
   });
 
+  test("a failure to list the ports is not mistaken for an old CLI", async () => {
+    const calls = await openWithFakeCli();
+    await Bun.write(path.join(ide.root, "bin/unplugged"), "");
+    await ide.run("panio.selectPort", "Auto");
+    expect(ide.output.join("\n")).toContain("USB is unavailable");
+    expect(await calls("--ndjson")).toEqual([]);
+
+    await Bun.write(path.join(ide.root, "bin/native"), "");
+    await ide.run("panio.flash");
+    expect(ide.messages).toEqual(["several ports could be pico"]);
+  });
+
+  test("a UF2 volume is flashed but not monitored", async () => {
+    const calls = await openWithFakeCli();
+    await ide.run("panio.selectPort", "/Volumes/RP2");
+    await ide.run("panio.flash");
+    await ide.run("panio.monitor");
+    await until(() => ide.terminals[0]!.text.includes("hello from the board"));
+    expect(await calls("flash")).toEqual(["flash --port /Volumes/RP2"]);
+    expect(await calls("monitor")).toEqual(["monitor"]);
+  });
+
   test("a selected port is used until it is detected again", async () => {
     const calls = await openWithFakeCli();
     await ide.run("panio.selectPort", "/dev/one");
-    expect(ide.picks[0]).toHaveLength(4);
+    expect(ide.picks[0]).toHaveLength(5);
     expect(ide.statusTexts()[1]).toContain("one");
     await ide.run("panio.flash");
     await ide.run("panio.selectPort", "Enter", "/dev/custom");
@@ -575,6 +726,13 @@ describe("hardware", () => {
     const report = ide.output.join("\n");
     expect(report).toMatch(/arm-none-eabi-gcc.*missing/);
     expect(report).toContain("/cache/gcc");
+  });
+
+  test("doctor asks for the board to install for outside of a project", async () => {
+    const calls = await openWithFakeCli({});
+    await ide.run("panio.doctor", "Install Missing", "esp32-c3");
+    expect(await calls("doctor")).toEqual(["doctor", "doctor --board esp32-c3 --install"]);
+    expect(ide.messages).toEqual([expect.stringContaining("Missing")]);
   });
 
   test("the simulator opens its workbench", async () => {
@@ -608,6 +766,28 @@ describe("hardware", () => {
     expect(resolved?.problemMatchers).toEqual([]);
     ide.taskEnded.fire({ execution: { task: resolved! } });
     while ((await calls("check")).length < 2) await Bun.sleep(5);
+  });
+
+  test("tasks use the selected board and port unless their definition names others", async () => {
+    await openWithFakeCli();
+    await ide.run("panio.selectPort", "/Volumes/RP2");
+    await ide.run("panio.selectBoard", "esp32-c3");
+    const token = {} as vscode.CancellationToken;
+    const scope = { uri: new Uri(ide.root) };
+    const argumentsOf = async (definition: object) => {
+      const task = {
+        definition: { type: "panio", ...definition },
+        scope,
+      } as unknown as vscode.Task;
+      const resolved = await ide.taskProvider?.resolveTask(task, token);
+      return (resolved?.execution as vscode.ProcessExecution).args.slice(3).join(" ");
+    };
+    expect(await argumentsOf({ command: "check" })).toBe("--board esp32-c3");
+    expect(await argumentsOf({ command: "flash" })).toBe("--board esp32-c3 --port /Volumes/RP2");
+    expect(await argumentsOf({ command: "monitor" })).toBe("--board esp32-c3");
+    expect(await argumentsOf({ command: "monitor", board: "pico", port: "/dev/two" })).toBe(
+      "--board pico --port /dev/two",
+    );
   });
 });
 

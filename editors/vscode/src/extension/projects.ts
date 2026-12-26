@@ -4,7 +4,7 @@ import * as vscode from "vscode";
 
 import type { BoardId } from "#boards";
 
-import { configuredBoard, findConfigFile } from "../shared/config-reader.ts";
+import { activeBoard, findConfigFile } from "../shared/config-reader.ts";
 import { currentHost } from "./binary.ts";
 import type { ProjectFiles, Target } from "./types.ts";
 
@@ -73,19 +73,19 @@ export class Projects {
     return this.#memory.get<Target>(`target:${root}`, {});
   }
 
+  /** Only `panio` can tell which board a config computes; it generates the types for it. */
   board(root: string): BoardId | undefined {
-    return this.target(root).board ?? configuredBoard(root, this.#host.readText);
+    return this.target(root).board ?? activeBoard(root, this.#host.readText);
   }
 
-  /** The board of the config needs no override. */
-  async selectBoard(root: string, board: BoardId): Promise<void> {
-    const isConfigured = board === configuredBoard(root, this.#host.readText);
-    await this.#select(root, { board: isConfigured ? undefined : board });
+  /** `undefined` uses the board of the config. */
+  async selectBoard(root: string, board: BoardId | undefined): Promise<void> {
+    await this.#select(root, { board });
   }
 
   /** `undefined` lets `panio` find the port. */
-  async selectPort(root: string, port: string | undefined): Promise<void> {
-    await this.#select(root, { port });
+  async selectPort(root: string, port: string | undefined, portKind?: string): Promise<void> {
+    await this.#select(root, { port, portKind });
   }
 
   dispose(): void {

@@ -168,6 +168,8 @@ export interface ShownDiagnostic {
 export interface Target {
   readonly board?: BoardId | undefined;
   readonly port?: string | undefined;
+  /** `kind` of the detected port; undefined for one that was typed in. */
+  readonly portKind?: string | undefined;
 }
 
 export interface CheckState {
@@ -198,10 +200,13 @@ export interface Operation {
   readonly title: string;
   readonly root: string;
   readonly args: readonly string[];
+  /** Default: true. */
+  readonly cancellable?: boolean;
 }
 
 export interface OperationResult {
   readonly isOk: boolean;
+  readonly cancelled: boolean;
   readonly events: readonly PanioEvent[];
   /** Undefined when it succeeded, was cancelled, or its diagnostics explain the failure. */
   readonly failure: ErrorEvent | undefined;

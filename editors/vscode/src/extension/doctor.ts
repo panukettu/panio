@@ -2,7 +2,8 @@ import * as vscode from "vscode";
 
 import { projectArguments } from "./arguments.ts";
 import { runOperation } from "./operations.ts";
-import type { DoctorReport, Services } from "./types.ts";
+import { pickBoard } from "./pickers.ts";
+import type { DoctorReport, Operation, Services, Target } from "./types.ts";
 
 const INSTALL = "Install Missing";
 
@@ -20,15 +21,8 @@ function printReport(output: vscode.OutputChannel, report: DoctorReport): void {
 }
 
 /** Returns the ids of the packages that are missing afterwards. */
-async function inspect(
-  services: Services,
-  root: string,
-  title: string,
-  flags: readonly string[],
-): Promise<readonly string[]> {
-  const target = services.projects.target(root);
-  const args = [...projectArguments("doctor", root, target), ...flags];
-  const { events, failure } = await runOperation(services, { title, root, args });
+async function inspect(services: Services, operation: Operation): Promise<readonly string[]> {
+  const { events, failure } = await runOperation(services, operation);
   if (failure !== undefined) {
     throw new Error(failure.message);
   }
@@ -41,13 +35,35 @@ async function inspect(
   );
 }
 
+/** Outside of a project, `panio doctor --install` has to be told the board. */
+async function installTarget(
+  services: Services,
+  root: string,
+): Promise<Pick<Target, "board"> | undefined> {
+  const { projects } = services;
+  if (projects.roots.includes(root)) {
+    return projects.target(root);
+  }
+  const board = await pickBoard(services, root);
+  return board && { board };
+}
+
+async function install(services: Services, root: string): Promise<void> {
+  const target = await installTarget(services, root);
+  if (target !== undefined) {
+    const args = [...projectArguments("doctor", root, target), "--install"];
+    await inspect(services, { title: "Installing toolchains", root, args });
+  }
+}
+
 export async function runDoctor(services: Services, root: string): Promise<void> {
-  const missing = await inspect(services, root, "Checking toolchains", []);
+  const args = projectArguments("doctor", root, services.projects.target(root));
+  const missing = await inspect(services, { title: "Checking toolchains", root, args });
   if (missing.length === 0) {
     return;
   }
   const message = `Missing: ${missing.join(", ")}`;
   if ((await vscode.window.showWarningMessage(message, INSTALL)) === INSTALL) {
-    await inspect(services, root, "Installing toolchains", ["--install"]);
+    await install(services, root);
   }
 }

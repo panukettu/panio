@@ -61,7 +61,7 @@ export function enrichQuickInfo(
   info: ts.QuickInfo | undefined,
 ): ts.QuickInfo | undefined {
   const place = placeAt(context, fileName, position);
-  if (place === undefined) {
+  if (place === undefined || position < place.node.getStart()) {
     return info;
   }
   const text = isConfigFile(fileName) ? boardIdCard(place) : nameCard(context, place);

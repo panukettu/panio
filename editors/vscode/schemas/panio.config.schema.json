@@ -51,17 +51,6 @@
       "description": "Other boards the project is built for",
       "items": { "$ref": "#/definitions/board" },
       "uniqueItems": true
-    },
-    "memory": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "heap": {
-          "type": "integer",
-          "description": "Bytes of SRAM reserved for arrays that grow",
-          "minimum": 0
-        }
-      }
     }
   }
 }

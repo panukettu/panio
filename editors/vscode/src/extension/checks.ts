@@ -67,6 +67,16 @@ export class Checks {
     }
   }
 
+  /** Drops everything about a project that is gone. */
+  forget(root: string): void {
+    clearTimeout(this.#timers.get(root));
+    this.#flights.abort(root);
+    this.#timers.delete(root);
+    this.#states.delete(root);
+    this.#problems.forget(root);
+    this.#changed.fire();
+  }
+
   /** `build` and `flash` report the same analysis as `check`. */
   observe(root: string, event: PanioEvent): void {
     if (event.type === "diagnostics") {
@@ -112,8 +122,11 @@ export class Checks {
     this.#update(root, { errors: length, sramPct: undefined });
   }
 
+  /** Outside of a check, a result also replaces how the last check ended. */
   #update(root: string, change: Partial<CheckState>): void {
-    this.#states.set(root, { ...CHECKING, ...this.#states.get(root), ...change });
+    const { status: before, errors = 0, sramPct } = this.#states.get(root) ?? {};
+    const status = before === "checking" ? before : "done";
+    this.#states.set(root, { status, errors, sramPct, failure: undefined, ...change });
     this.#changed.fire();
   }
 }

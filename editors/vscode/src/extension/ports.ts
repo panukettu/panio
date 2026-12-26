@@ -1,19 +1,15 @@
 import { boardFlags, projectArguments } from "./arguments.ts";
-import type { DetectedPort, DoctorReport, PanioEvent, Services } from "./types.ts";
+import { failureOf } from "./operations.ts";
+import type { DetectedPort, DoctorReport, ErrorEvent, PanioEvent, Services } from "./types.ts";
 
-/** Undefined for versions of `panio` without the command. */
-async function portsFromCli(
-  { cli, projects }: Services,
-  root: string,
-): Promise<readonly DetectedPort[] | undefined> {
-  let ports: readonly DetectedPort[] | undefined;
-  const args = ["ports", ...boardFlags({ board: projects.board(root) })];
-  await cli.run(root, args, (event) => {
-    if (event.type === "ports") {
-      ({ ports } = event);
-    }
-  });
-  return ports;
+function toPorts(
+  events: readonly PanioEvent[],
+  failure: ErrorEvent | undefined,
+): readonly DetectedPort[] {
+  if (failure !== undefined) {
+    throw new Error(failure.message);
+  }
+  return events.flatMap((event) => (event.type === "ports" ? event.ports : []));
 }
 
 async function flasherPath({ cli, projects }: Services, root: string): Promise<string> {
@@ -29,19 +25,32 @@ async function flasherPath({ cli, projects }: Services, root: string): Promise<s
   return report.flasherPath;
 }
 
+async function portsFromFlasher(
+  services: Services,
+  root: string,
+): Promise<readonly DetectedPort[]> {
+  const events: PanioEvent[] = [];
+  const request = { cmd: "detect", board: services.projects.board(root) ?? null };
+  const command = await flasherPath(services, root);
+  const exit = await services.cli.flasher(command, request, (event) => {
+    events.push(event);
+  });
+  return toPorts(events, failureOf(exit, events));
+}
+
 /** The connected ports that the board of the project could be on. */
 export async function listPorts(
   services: Services,
   root: string,
 ): Promise<readonly DetectedPort[]> {
-  const known = await portsFromCli(services, root);
-  if (known !== undefined) {
-    return known;
-  }
   const events: PanioEvent[] = [];
-  const request = { cmd: "detect", board: services.projects.board(root) ?? null };
-  await services.cli.flasher(await flasherPath(services, root), request, (event) => {
+  const args = ["ports", ...boardFlags({ board: services.projects.board(root) })];
+  const exit = await services.cli.run(root, args, (event) => {
     events.push(event);
   });
-  return events.flatMap((event) => (event.type === "ports" ? event.ports : []));
+  const failure = failureOf(exit, events);
+  /* Older versions of `panio` do not have the command. */
+  return failure?.code === "INVALID_ARGS"
+    ? portsFromFlasher(services, root)
+    : toPorts(events, failure);
 }

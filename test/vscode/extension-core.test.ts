@@ -9,7 +9,7 @@ import schema from "../../editors/vscode/schemas/panio.config.schema.json" with 
 import { resolveBinary } from "../../editors/vscode/src/extension/binary.ts";
 import { toProblems, withoutShown } from "../../editors/vscode/src/extension/problems.ts";
 import { decodeBoard, decodeEvent } from "../../editors/vscode/src/extension/protocol.ts";
-import { readRecords } from "../../editors/vscode/src/extension/runner.ts";
+import { readRecords, runProcess } from "../../editors/vscode/src/extension/runner.ts";
 import type { BinaryName, Diagnostic } from "../../editors/vscode/src/extension/types.ts";
 import { activeBoard, configuredBoard } from "../../editors/vscode/src/shared/config-reader.ts";
 
@@ -80,6 +80,11 @@ describe.each(["darwin", "linux", "win32"] as const)("binary on %s", (platform) 
     expect(() => resolve({}, "", "panio-sim")).toThrow("panio.simBinaryPath");
   });
 
+  test("passes over a package.json that is being edited", () => {
+    const files = { [bun]: "", [script]: "{", [global]: "" };
+    expect(resolve(files)).toEqual({ command: global, args: [] });
+  });
+
   test.skipIf(platform === "win32")("looks in the folders a GUI app has no PATH for", () => {
     for (const folder of [".bun/bin", ".local/bin", ".panio/bin"]) {
       const file = join(home, folder, "panio");
@@ -127,6 +132,31 @@ describe("protocol", () => {
   });
 });
 
+test("a cancelled process is gone, and silent, once its run has ended", async () => {
+  const controller = new AbortController();
+  const script = `
+    process.on("SIGTERM", () => console.log("late"));
+    console.log(String(process.pid));
+    setInterval(() => undefined, 1000);
+  `;
+  const lines: string[] = [];
+  const run = runProcess({
+    command: process.execPath,
+    args: ["-e", script],
+    cwd: import.meta.dir,
+    env: process.env,
+    decode: (line) => line,
+    onRecord: (line) => {
+      lines.push(line);
+      controller.abort();
+    },
+    signal: controller.signal,
+  });
+  await expect(run).rejects.toThrow();
+  expect(lines).toEqual([expect.stringMatching(/^\d+$/)]);
+  expect(() => process.kill(Number(lines[0]), 0)).toThrow("ESRCH");
+});
+
 /* ---- Diagnostics ---- */
 
 describe("problems", () => {
@@ -163,14 +193,19 @@ describe("problems", () => {
     ]);
   });
 
-  test("leave out TypeScript errors and put project errors on the config", () => {
-    const diagnostics: Diagnostic[] = [
-      { ...found, code: "TS2322" },
-      { ...found, file: "", line: 1, col: 1, code: "SRAM_OVERFLOW" },
-    ];
-    expect(toProblems(project, diagnostics)).toMatchObject([
-      { file: config, line: 0, start: 0, code: "SRAM_OVERFLOW" },
+  test("of the project as a whole are put on the config", () => {
+    const missing = { ...found, file: "", line: 1, col: 1, code: "TS6053" };
+    expect(toProblems(project, [missing])).toMatchObject([
+      { file: config, line: 0, start: 0, code: "TS6053" },
     ]);
+  });
+
+  test("are left out where VS Code reports the same type error", () => {
+    const problems = toProblems(project, [{ ...found, code: "TS2322" }]);
+    const shown = { code: 2322, line: 1, start: 2, message: "Type 'string' ..." };
+    expect(withoutShown(problems, [shown])).toEqual([]);
+    expect(withoutShown(problems, [{ ...shown, line: 0 }])).toEqual(problems);
+    expect(withoutShown(problems, [{ ...shown, code: 2345 }])).toEqual(problems);
   });
 
   test("are left out where the TypeScript plugin shows them already", () => {

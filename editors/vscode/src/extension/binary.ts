@@ -74,8 +74,17 @@ function findOnPath(host: Host, name: string): string | undefined {
     .find(host.isFile);
 }
 
+/** Undefined while the file is being edited, for example. */
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
 function hasScript({ readText: read }: Host, file: string, script: string): boolean {
-  const manifest: unknown = JSON.parse(read(file) ?? "{}");
+  const manifest = parseJson(read(file) ?? "{}");
   const scripts =
     typeof manifest === "object" && manifest !== null && "scripts" in manifest
       ? manifest.scripts

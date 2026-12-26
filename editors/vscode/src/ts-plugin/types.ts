@@ -27,6 +27,16 @@ export interface BusSignalPins {
   readonly pins: readonly number[];
 }
 
+/** What binds a name, or a pattern of names, in a file. */
+export type Binding =
+  | ts.ImportSpecifier
+  | ts.ImportClause
+  | ts.VariableDeclaration
+  | ts.BindingElement
+  | ts.ParameterDeclaration
+  | ts.FunctionDeclaration
+  | ts.ClassDeclaration;
+
 export interface Finding {
   readonly node: ts.Node;
   readonly code: number;

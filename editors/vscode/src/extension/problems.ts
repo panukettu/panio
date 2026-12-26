@@ -3,7 +3,6 @@ import path from "node:path";
 import { isPluginCode, pluginMessage } from "../shared/plugin-codes.ts";
 import type { Diagnostic, Problem, ProjectFiles, ShownDiagnostic } from "./types.ts";
 
-const TYPESCRIPT_CODE = /^TS\d+$/u;
 const TOKEN = /^(?:[\w$]+|"[^"]*"|'[^']*'|`[^`]*`)/u;
 
 /** One character where there is no word or string, so that the problem stays visible. */
@@ -22,29 +21,26 @@ function toProblem(
   return { file: absolute, line: line - 1, start, end, code, severity, message };
 }
 
-/** VS Code reports TypeScript's own errors already. */
 export function toProblems(
   project: ProjectFiles,
   diagnostics: readonly Diagnostic[],
 ): readonly Problem[] {
-  return diagnostics
-    .filter(({ code }) => !TYPESCRIPT_CODE.test(code))
-    .map((diagnostic) => toProblem(project, diagnostic));
+  return diagnostics.map((diagnostic) => toProblem(project, diagnostic));
 }
 
-/** Drops what the TypeScript plugin reports at the same place. */
+function isSame({ line, start, code }: Problem, other: ShownDiagnostic): boolean {
+  if (other.line !== line) {
+    return false;
+  }
+  return isPluginCode(other.code)
+    ? other.start === start && other.message.startsWith(pluginMessage(code, ""))
+    : code === `TS${other.code}`;
+}
+
+/** Drops what TypeScript or its plugin reports at the same place. */
 export function withoutShown(
   problems: readonly Problem[],
   shown: readonly ShownDiagnostic[],
 ): readonly Problem[] {
-  const own = shown.filter(({ code }) => isPluginCode(code));
-  return problems.filter(
-    ({ line, start, code }) =>
-      !own.some(
-        (other) =>
-          other.line === line &&
-          other.start === start &&
-          other.message.startsWith(pluginMessage(code, "")),
-      ),
-  );
+  return problems.filter((problem) => !shown.some((other) => isSame(problem, other)));
 }

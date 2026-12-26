@@ -3,22 +3,24 @@ import path from "node:path";
 import * as vscode from "vscode";
 
 import { formatBytes } from "../shared/format.ts";
-import { boardFlags, portFlags, projectArguments } from "./arguments.ts";
+import { boardFlags, projectArguments } from "./arguments.ts";
 import { runDoctor } from "./doctor.ts";
 import { runOperation } from "./operations.ts";
-import { pickBoard, pickPort, portItems } from "./pickers.ts";
+import { pickBoard, pickOverride, pickPort, portItems } from "./pickers.ts";
 import { listPorts } from "./ports.ts";
 import type {
   Command,
   DetectedPort,
   ErrorEvent,
   OperationResult,
+  PanioEvent,
   Services,
   Target,
   TerminalKind,
 } from "./types.ts";
 
-const WORKBENCH_URL = /Workbench: (?<url>http:\/\/\S+)/u;
+const WORKBENCH_URL =
+  /^Workbench:\s+(?<url>http:\/\/(?:127\.0\.0\.1|localhost):\d+(?:\/\S*)?)\s*$/u;
 const AUTO_DETECT = "Auto-detect";
 const ENTER_PORT = "Enter port manually…";
 
@@ -35,11 +37,11 @@ function showProblems(): void {
 }
 
 /** Throws what the diagnostics do not explain. */
-function reportFailure({ failure, isOk }: OperationResult): void {
+function reportFailure({ failure, isOk, cancelled }: OperationResult): void {
   if (failure !== undefined) {
     throw new Error(failure.message);
   }
-  if (!isOk) {
+  if (!isOk && !cancelled) {
     showProblems();
   }
 }
@@ -70,13 +72,24 @@ async function build(services: Services): Promise<void> {
   }
 }
 
+/** An interrupted flash can leave the board without firmware. */
 async function runFlash(
   services: Services,
   root: string,
   target: Target,
 ): Promise<OperationResult> {
-  const args = [...projectArguments("flash", root, target), ...portFlags(target)];
-  return runOperation(services, { title: "Flashing", root, args });
+  const args = projectArguments("flash", root, target);
+  return runOperation(services, { title: "Flashing", root, args, cancellable: false });
+}
+
+/** Without the flasher, a port can still be entered. */
+async function detectedPorts(services: Services, root: string): Promise<readonly DetectedPort[]> {
+  try {
+    return await listPorts(services, root);
+  } catch (error) {
+    services.output.appendLine(String(error));
+    return [];
+  }
 }
 
 /** The flasher reports several matching ports as `PORT_NOT_FOUND`, without the candidates. */
@@ -88,15 +101,16 @@ async function flashCandidates(
   if (failure?.code === "PORT_AMBIGUOUS") {
     return failure.candidates;
   }
-  return failure?.code === "PORT_NOT_FOUND" ? listPorts(services, root) : [];
+  return failure?.code === "PORT_NOT_FOUND" ? detectedPorts(services, root) : [];
 }
 
-/** Undefined when the user did not choose between several ports. */
+/** Undefined when the user did not choose another port. */
 async function flashToPort(services: Services, root: string): Promise<OperationResult | undefined> {
   const target = services.projects.target(root);
   const result = await runFlash(services, root, target);
   const candidates = await flashCandidates(services, root, result.failure);
-  if (candidates.length === 0) {
+  /* The flasher has tried the only candidate already, unless it was told to use another port. */
+  if (candidates.length <= (target.port === undefined ? 1 : 0)) {
     return result;
   }
   const port = await pickPort(candidates);
@@ -105,8 +119,7 @@ async function flashToPort(services: Services, root: string): Promise<OperationR
 
 async function flash(services: Services): Promise<void> {
   const root = activeProject(services);
-  await services.terminals.stopSerial();
-  const result = await flashToPort(services, root);
+  const result = await services.terminals.withSerial(async () => flashToPort(services, root));
   if (result === undefined) {
     return;
   }
@@ -121,8 +134,7 @@ async function flash(services: Services): Promise<void> {
 function openSerial(kind: TerminalKind): Command {
   return async (services) => {
     const root = activeProject(services);
-    const target = services.projects.target(root);
-    const args = [...projectArguments(kind, root, target), ...portFlags(target)];
+    const args = projectArguments(kind, root, services.projects.target(root));
     await services.terminals.start(kind, services.cli.launch("panio", root, args));
   };
 }
@@ -139,17 +151,8 @@ async function pickFolder(): Promise<string> {
   return folder.uri.fsPath;
 }
 
-async function init(services: Services): Promise<void> {
-  const root = await pickFolder();
-  const board = await pickBoard(services, root, undefined);
-  if (board === undefined) {
-    return;
-  }
-  const args = ["init", board, "--dir", root];
-  const result = await runOperation(services, { title: "Creating project", root, args });
-  reportFailure(result);
-  await services.projects.refresh();
-  const sources = result.events.flatMap((event) =>
+async function openSources(events: readonly PanioEvent[]): Promise<void> {
+  const sources = events.flatMap((event) =>
     event.type === "init_file" && event.path.includes(`${path.sep}src${path.sep}`)
       ? event.path
       : [],
@@ -159,35 +162,50 @@ async function init(services: Services): Promise<void> {
   }
 }
 
+async function init(services: Services): Promise<void> {
+  const root = await pickFolder();
+  const board = await pickBoard(services, root);
+  if (board === undefined) {
+    return;
+  }
+  const args = ["init", board, "--dir", root];
+  const result = await runOperation(services, { title: "Creating project", root, args });
+  if (result.cancelled) {
+    return;
+  }
+  reportFailure(result);
+  await services.projects.refresh();
+  await openSources(result.events);
+}
+
 async function doctor(services: Services): Promise<void> {
   await runDoctor(services, services.projects.active ?? (await pickFolder()));
 }
 
 async function selectBoard(services: Services): Promise<void> {
   const root = activeProject(services);
-  const board = await pickBoard(services, root, services.projects.board(root));
-  if (board !== undefined) {
-    await services.projects.selectBoard(root, board);
+  const override = await pickOverride(services, root);
+  if (override !== undefined) {
+    await services.projects.selectBoard(root, override.board);
     await services.checks.run(root);
   }
 }
 
-/** Without the flasher, a port can still be entered. */
-async function detectedPorts(services: Services, root: string): Promise<readonly DetectedPort[]> {
-  try {
-    return await listPorts(services, root);
-  } catch (error) {
-    services.output.appendLine(String(error));
-    return [];
-  }
+/** Undefined when no port was chosen or entered. */
+async function chosenPort(choice: vscode.QuickPickItem | undefined): Promise<string | undefined> {
+  const port =
+    choice?.label === ENTER_PORT
+      ? await vscode.window.showInputBox({ prompt: "Device path or COM port" })
+      : choice?.label;
+  return port === "" ? undefined : port;
 }
 
 async function selectPort(services: Services): Promise<void> {
   const root = activeProject(services);
-  const ports = portItems(await detectedPorts(services, root));
+  const ports = await detectedPorts(services, root);
   const items: vscode.QuickPickItem[] = [
     { label: AUTO_DETECT, description: "Use the only connected board" },
-    ...ports,
+    ...portItems(ports),
     { label: ENTER_PORT },
   ];
   const choice = await vscode.window.showQuickPick(items, { placeHolder: "Select a port" });
@@ -195,12 +213,10 @@ async function selectPort(services: Services): Promise<void> {
     await services.projects.selectPort(root, undefined);
     return;
   }
-  const port =
-    choice?.label === ENTER_PORT
-      ? await vscode.window.showInputBox({ prompt: "Device path or COM port" })
-      : choice?.label;
-  if (port !== undefined && port !== "") {
-    await services.projects.selectPort(root, port);
+  const port = await chosenPort(choice);
+  if (port !== undefined) {
+    const kind = ports.find((detected) => detected.port === port)?.kind;
+    await services.projects.selectPort(root, port, kind);
   }
 }
 
@@ -208,9 +224,11 @@ async function openSimulator(services: Services): Promise<void> {
   const root = activeProject(services);
   const args = [root, ...boardFlags(services.projects.target(root))];
   const launch = services.cli.launch("panio-sim", root, args);
+  let isOpen = false;
   await services.terminals.start("simulator", launch, (line) => {
-    const url = WORKBENCH_URL.exec(line)?.groups?.["url"];
+    const url = isOpen ? undefined : WORKBENCH_URL.exec(line)?.groups?.["url"];
     if (url !== undefined) {
+      isOpen = true;
       void vscode.env.openExternal(vscode.Uri.parse(url));
     }
   });

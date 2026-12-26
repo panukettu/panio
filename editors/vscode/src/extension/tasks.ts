@@ -1,9 +1,10 @@
 import * as vscode from "vscode";
 
-import { portFlags, projectArguments } from "./arguments.ts";
+import { projectArguments } from "./arguments.ts";
+import { BinaryNotFoundError } from "./binary.ts";
 import type { PanioCli } from "./cli.ts";
 import type { Projects } from "./projects.ts";
-import type { Launch } from "./types.ts";
+import type { Launch, Target } from "./types.ts";
 
 export const TASK_TYPE = "panio";
 const TASK_COMMANDS = ["check", "build", "flash", "monitor", "dev", "doctor"] as const;
@@ -15,11 +16,18 @@ function option(definition: vscode.TaskDefinition, name: string): string | undef
   return typeof value === "string" ? value : undefined;
 }
 
-function taskArguments(definition: vscode.TaskDefinition, root: string): readonly string[] {
+/** The definition wins over what the user selected. */
+function taskArguments(
+  definition: vscode.TaskDefinition,
+  root: string,
+  selected: Target,
+): readonly string[] {
   const command = option(definition, "command") ?? "check";
-  const target = { board: option(definition, "board"), port: option(definition, "port") };
+  const board = option(definition, "board") ?? selected.board;
+  const port = option(definition, "port");
+  const target = port === undefined ? { ...selected, board } : { board, port };
   const force = definition["force"] === true ? ["--force"] : [];
-  return [...projectArguments(command, root, target), ...portFlags(target), ...force];
+  return [...projectArguments(command, root, target), ...force];
 }
 
 function toExecution({ command, args, env }: Launch, cwd: string): vscode.ProcessExecution {
@@ -47,17 +55,30 @@ export class TaskProvider implements vscode.TaskProvider {
     return folder && this.#create(definition, folder);
   }
 
+  /** Without `panio` there are no tasks; the commands say what is missing. */
+  #launch(definition: vscode.TaskDefinition, root: string): Launch | undefined {
+    const args = taskArguments(definition, root, this.#projects.target(root));
+    try {
+      return this.#cli.launch("panio", root, args);
+    } catch (error) {
+      if (error instanceof BinaryNotFoundError) {
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
   /** `panio` prints paths from its working directory, which `$panio` resolves in the folder. */
   #create(
     definition: vscode.TaskDefinition,
     folder: vscode.WorkspaceFolder,
   ): vscode.Task | undefined {
     const root = this.#projects.within(folder.uri.fsPath);
-    if (root === undefined) {
+    const launch = root === undefined ? undefined : this.#launch(definition, root);
+    if (launch === undefined) {
       return undefined;
     }
     const command = option(definition, "command") ?? "check";
-    const launch = this.#cli.launch("panio", root, taskArguments(definition, root));
     const execution = toExecution(launch, folder.uri.fsPath);
     const task = new vscode.Task(definition, folder, command, "panio", execution, NO_MATCHERS);
     if (command === "build") {
