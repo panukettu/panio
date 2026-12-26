@@ -36,8 +36,20 @@ function formatDiagnostic(
     : `${displayPath(cwd, path.join(projectRoot, file))}:${line}:${col}: ${text}`;
 }
 
-function formatEstimate({ totalSramBytes, sramLimitBytes, sramPct }: MemoryReport): string {
-  return `SRAM estimate: ${totalSramBytes} of ${sramLimitBytes} B (${formatPercent(sramPct)})`;
+function formatArrays({ arrays }: MemoryReport): Lines {
+  const rows = arrays.map(({ name, element, length, storage, bytes }): Lines => [
+    name,
+    `${element}[${length}]`,
+    storage,
+    `${bytes} B`,
+  ]);
+  return rows.length === 0 ? [] : formatTable([["ARRAY", "TYPE", "STORAGE", "SIZE"], ...rows]);
+}
+
+function formatMemory(report: MemoryReport): Lines {
+  const { totalSramBytes, sramLimitBytes, sramPct } = report;
+  const estimate = `${totalSramBytes} of ${sramLimitBytes} B (${formatPercent(sramPct)})`;
+  return [`SRAM estimate: ${estimate}`, ...formatArrays(report)];
 }
 
 function usageRow(name: string, used: number, limit: number): Lines {
@@ -92,7 +104,7 @@ const FORMATTERS: EventFormatters<ReportEventMap> = {
   ],
   diagnostics: ({ diagnostics }, view) =>
     diagnostics.map((diagnostic) => formatDiagnostic(view, diagnostic)),
-  memory_report: ({ report }) => [formatEstimate(report)],
+  memory_report: ({ report }) => formatMemory(report),
   build_event: ({ event }, view) => formatWith(BUILD_FORMATTERS, event, view),
   build_complete: ({ board, result }) => formatUsage(board, result),
   flash_progress: ({ event: { stage, percent } }, { progress }) => progress(stage, percent),

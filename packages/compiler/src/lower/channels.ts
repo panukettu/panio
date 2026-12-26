@@ -1,11 +1,9 @@
 import { type NewExpression, isIdentifier, isVariableDeclaration } from "typescript/ast";
 
-import { evaluate } from "../analysis/constants.ts";
+import { MAX_ELEMENTS, evaluate } from "../analysis/constants.ts";
 import { optionalOf } from "../ctypes.ts";
 import type { ChannelInstance, Codegen, StructType } from "../types.ts";
 import { uniqueName } from "./values.ts";
-
-const MAX_CAPACITY = 32_767;
 
 function channelName(node: NewExpression): string {
   const { parent } = node;
@@ -20,9 +18,9 @@ function channelCapacity({ analysis }: Codegen, node: NewExpression): number {
     typeof capacity === "number" &&
     Number.isInteger(capacity) &&
     capacity >= 1 &&
-    capacity <= MAX_CAPACITY;
+    capacity <= MAX_ELEMENTS;
   if (!isValid) {
-    const message = `the capacity must be a constant integer in 1..${MAX_CAPACITY}`;
+    const message = `the capacity must be a constant integer in 1..${MAX_ELEMENTS}`;
     analysis.reporter.error(argument, "NOT_CONSTANT", message);
   }
   return isValid ? capacity : 1;

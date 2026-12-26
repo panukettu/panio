@@ -5,6 +5,8 @@ import {
   DURATION,
   F32,
   I32,
+  I33,
+  I64,
   STRING,
   U32,
   VOID,
@@ -72,6 +74,9 @@ function intLiteral(value: number, name: IntName): string {
   if (name === "u32") {
     return `UINT32_C(${value >>> 0})`;
   }
+  if (name === "i33" || name === "i64") {
+    return `INT64_C(${value})`;
+  }
   if (value === -0x80_00_00_00) {
     return "INT32_MIN";
   }
@@ -85,10 +90,11 @@ export function floatLiteral(value: number): string {
 }
 
 function constantNumberType(value: number): ScalarType {
-  if (!Number.isInteger(value) || value < intRange("i32")[0] || value > intRange("u32")[1]) {
-    return F32;
-  }
-  return value > intRange("i32")[1] ? U32 : I32;
+  const holdsValue = (type: ScalarType): boolean => {
+    const [min, max] = intRange(intOf(type) ?? "i64");
+    return value >= min && value <= max;
+  };
+  return (Number.isInteger(value) ? [I32, U32, I33, I64].find(holdsValue) : undefined) ?? F32;
 }
 
 function numberExpr(value: number): Expr {
@@ -221,7 +227,21 @@ function isMixedScalar(a: CType, b: CType): boolean {
 
 /** The value of a variable declared without one. */
 export function zeroOf(type: CType): string {
-  return type.kind === "struct" ? `(${type.name}){0}` : "0";
+  if (type.kind !== "struct") {
+    return isScalar(type, "string") ? 'PANIO_STR("")' : "0";
+  }
+  if (type.role === "optional" || !holdsText(type)) {
+    return `(${type.name}){0}`;
+  }
+  const fields = type.fields.map((field) => `.${field.name} = ${zeroOf(field.type)}`);
+  return `(${type.name}){${fields.join(", ")}}`;
+}
+
+/** Reading a text through a null pointer would crash. */
+function holdsText(type: CType): boolean {
+  return type.kind === "struct"
+    ? type.fields.some((field) => holdsText(field.type))
+    : isScalar(type, "string");
 }
 
 export function localName(scope: FunctionScope, name: string): string {

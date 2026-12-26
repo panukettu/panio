@@ -1,20 +1,28 @@
 import {
   type Expression,
+  type NewExpression,
   type Node,
   NodeFlags,
   SyntaxKind,
   type VariableDeclaration,
+  isArrayLiteralExpression,
   isArrowFunction,
   isAsExpression,
   isAwaitExpression,
+  isBindingElement,
+  isCallExpression,
   isFunctionDeclaration,
   isFunctionExpression,
+  isIdentifier,
+  isNewExpression,
   isNonNullExpression,
   isParenthesizedExpression,
+  isPropertyAccessExpression,
+  isPropertyAssignment,
   isSatisfiesExpression,
 } from "typescript/ast";
 
-import type { FunctionNode } from "./types.ts";
+import type { ArrayNode, FunctionNode } from "./types.ts";
 
 export type NodeHandler<Context, Result> = (context: Context, node: Node) => Result | undefined;
 
@@ -54,6 +62,37 @@ export function isFunctionNode(node: Node): node is FunctionNode {
   return isFunctionDeclaration(node) || isArrowFunction(node) || isFunctionExpression(node);
 }
 
+function isArrayConstructor(node: Node): node is NewExpression {
+  return isNewExpression(node) && isIdentifier(node.expression) && node.expression.text === "Array";
+}
+
+/** `new Array<T>(length)` in `new Array<T>(length).fill(value)`. */
+export function filledArray(node: Node): NewExpression | undefined {
+  const callee = isCallExpression(node) ? node.expression : undefined;
+  if (callee === undefined || !isPropertyAccessExpression(callee) || callee.name.text !== "fill") {
+    return undefined;
+  }
+  const created = unwrap(callee.expression);
+  return isArrayConstructor(created) ? created : undefined;
+}
+
+export function isArrayNode(node: Node): node is ArrayNode {
+  return isArrayLiteralExpression(node) || filledArray(node) !== undefined;
+}
+
+/** What an array starts with: its elements, or the one value that fills it. */
+export function arrayElements(node: ArrayNode): readonly Expression[] {
+  return isArrayLiteralExpression(node) ? [...node.elements] : [...node.arguments];
+}
+
+/** Whether `a?.b` or `a?.b.c` can be `undefined` because of its `?.`. */
+export function isOptionalChain(node: Node): boolean {
+  return (
+    isPropertyAccessExpression(node) &&
+    (node.questionDotToken !== undefined || isOptionalChain(node.expression))
+  );
+}
+
 export function children(node: Node): readonly Node[] {
   const found: Node[] = [];
   node.forEachChild((child) => {
@@ -77,6 +116,10 @@ export function containsAwait(root: Node): boolean {
   return isAwaitExpression(root) || ownDescendants(root).some(isAwaitExpression);
 }
 
+export function containsCall(node: Node): boolean {
+  return [node, ...ownDescendants(node)].some(isCallExpression);
+}
+
 export function enclosingFunction(node: Node): FunctionNode | undefined {
   let current = node.parent;
   while (current.kind !== SyntaxKind.SourceFile) {
@@ -86,6 +129,14 @@ export function enclosingFunction(node: Node): FunctionNode | undefined {
     current = current.parent;
   }
   return undefined;
+}
+
+/** The name of a member is not a reference to a variable that happens to share it. */
+export function isMemberName(node: Node): boolean {
+  const { parent } = node;
+  return isPropertyAccessExpression(parent) || isPropertyAssignment(parent)
+    ? parent.name === node
+    : isBindingElement(parent) && parent.propertyName === node;
 }
 
 export function isConst(declaration: VariableDeclaration): boolean {

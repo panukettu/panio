@@ -17,6 +17,7 @@ import {
   isBreakStatement,
   isDoStatement,
   isExpressionStatement,
+  isForOfStatement,
   isForStatement,
   isIfStatement,
   isReturnStatement,
@@ -28,10 +29,13 @@ import {
 
 import { evaluate } from "../analysis/constants.ts";
 import { type NodeHandlers, handle, ownDescendants, unwrap } from "../ast.ts";
-import type { FunctionScope } from "../types.ts";
+import type { FunctionScope, FunctionUnit } from "../types.ts";
 import { lowerEffect } from "./assignments.ts";
 import { awaitCall } from "./await.ts";
-import { lowerAs, lowerCondition } from "./expressions.ts";
+import { checkCounter } from "./counters.ts";
+import { lowerAs, lowerCondition, lowerExpression } from "./expressions.ts";
+import { lowerForOf } from "./for-of.ts";
+import { commonNumber } from "./numbers.ts";
 import { isPromiseCall } from "./promises.ts";
 import { lowerSwitch } from "./switch.ts";
 import { coerce, fail, ungroup } from "./values.ts";
@@ -45,6 +49,11 @@ function capture(scope: FunctionScope, lower: () => void): readonly string[] {
 }
 
 /* ---- Return ---- */
+
+function returnsNumber({ codegen }: FunctionScope, { node, returns }: FunctionUnit): boolean {
+  const fact = codegen.analysis.project.facts.ofFunction.get(node)?.returns;
+  return fact?.kind === "number" && returns.kind !== "void";
+}
 
 function returnedValue(scope: FunctionScope, node: Node): string {
   const target = unwrap(node);
@@ -60,13 +69,41 @@ function returnedValue(scope: FunctionScope, node: Node): string {
   return lowerAs(scope, target, returns);
 }
 
-export function lowerReturnValue(scope: FunctionScope, node: Node | undefined): void {
-  const value = node === undefined ? "" : returnedValue(scope, node);
+function pushReturn(scope: FunctionScope, value: string): void {
   if (scope.unit?.suspends === true) {
     scope.lines.push(...(value === "" ? [] : [`f->ret = ${value};`]), "return PANIO_POLL_READY;");
   } else {
     scope.lines.push(value === "" ? "return;" : `return ${ungroup(value)};`);
   }
+}
+
+/** `settleReturns` fills in the value, whose cast depends on everything the function returns. */
+function returnNumber(scope: FunctionScope, node: Node): void {
+  const target = unwrap(node);
+  const isPromise = isPromiseCall(scope.codegen.analysis, target);
+  const value = isPromise ? awaitCall(scope, target) : lowerExpression(scope, target);
+  scope.returned.push({ node, value, line: scope.lines.length });
+  pushReturn(scope, "0");
+}
+
+export function lowerReturnValue(scope: FunctionScope, node: Node | undefined): void {
+  if (node !== undefined && scope.unit !== undefined && returnsNumber(scope, scope.unit)) {
+    returnNumber(scope, node);
+  } else {
+    pushReturn(scope, node === undefined ? "" : returnedValue(scope, node));
+  }
+}
+
+/** Gives a function that returns plain numbers the size that holds all of them. */
+export function settleReturns(scope: FunctionScope, unit: FunctionUnit): FunctionUnit {
+  const { returned, lines } = scope;
+  const common = commonNumber(returned.map(({ value }) => value));
+  const returns = common.name === "f32" ? unit.returns : common;
+  const start = unit.suspends ? "f->ret =" : "return";
+  for (const { node, value, line } of returned) {
+    lines[line] = `${start} ${ungroup(coerce(scope, node, value, returns))};`;
+  }
+  return returned.length === 0 ? unit : { ...unit, returns };
 }
 
 /* ---- Branches ---- */
@@ -113,7 +150,7 @@ function checkBlocking(scope: FunctionScope, loop: Node, condition: Expression |
   }
 }
 
-function lowerLoopBody(scope: FunctionScope, body: Statement): void {
+export function lowerLoopBody(scope: FunctionScope, body: Statement): void {
   scope.breakTargets.push("loop");
   lowerBody(scope, body);
   scope.breakTargets.pop();
@@ -167,6 +204,7 @@ function lowerFor(scope: FunctionScope, node: ForStatement): void {
   if (initializer !== undefined) {
     lowerForInitializer(scope, initializer);
   }
+  checkCounter(scope, node);
   const test = condition ? ungroup(lowerCondition(scope, condition)) : "";
   const step = lowerIncrement(scope, incrementor);
   scope.lines.push(`for (; ${test}; ${step}) {`);
@@ -202,6 +240,7 @@ const STATEMENTS: NodeHandlers<FunctionScope, void> = {
   [SyntaxKind.WhileStatement]: handle(isWhileStatement, lowerWhile),
   [SyntaxKind.DoStatement]: handle(isDoStatement, lowerDo),
   [SyntaxKind.ForStatement]: handle(isForStatement, lowerFor),
+  [SyntaxKind.ForOfStatement]: handle(isForOfStatement, lowerForOf),
   [SyntaxKind.SwitchStatement]: handle(isSwitchStatement, lowerSwitch),
   [SyntaxKind.ReturnStatement]: handle(
     isReturnStatement,

@@ -191,6 +191,229 @@ describe("Static Panio TS", () => {
       });`,
     },
     {
+      name: "change of a struct whose part was read",
+      code: "UNSUPPORTED",
+      source: `program.every(ms(5), () => {
+        const a = { size: { w: 1 } };
+        const size = a.size;
+        a.size.w = 2; //!
+        log(\`\${size.w}\`);
+      });`,
+    },
+    {
+      name: "change of a struct whose part was destructured",
+      code: "UNSUPPORTED",
+      source: `program.every(ms(5), () => {
+        const a = { size: { w: 1 } };
+        const { size } = a;
+        a.size.w = 2; //!
+        log(\`\${size.w}\`);
+      });`,
+    },
+    {
+      name: "change of a struct inside another",
+      code: "UNSUPPORTED",
+      source: `program.every(ms(5), () => {
+        const size = { w: 1 };
+        const a = { size };
+        a.size.w = 2; //!
+        log(\`\${size.w}\`);
+      });`,
+    },
+    {
+      name: "counter that wraps before its limit",
+      code: "NUMBER_RANGE",
+      source: `program.every(ms(5), () => {
+        for (let i: u8 = 0; i < 256; i++) log("x"); //!
+      });`,
+    },
+    {
+      name: "unsigned counter that counts down past zero",
+      code: "NUMBER_RANGE",
+      source: `program.every(ms(5), () => {
+        for (let i: u8 = 3; i >= 0; i--) log("x"); //!
+      });`,
+    },
+    {
+      name: "counter on the right that wraps",
+      code: "NUMBER_RANGE",
+      source: `program.every(ms(5), () => {
+        for (let i: u8 = 0; 256 > i; i++) log("x"); //!
+      });`,
+    },
+    {
+      name: "counter that wraps with a plain assignment",
+      code: "NUMBER_RANGE",
+      source: `program.every(ms(5), () => {
+        for (let i: u8 = 0; i < 256; i = i + 1) log("x"); //!
+      });`,
+    },
+    {
+      name: "counter that steps over its limit",
+      code: "NUMBER_RANGE",
+      source: `program.every(ms(5), () => {
+        for (let i: u8 = 0; i < 251; i += 10) log("x"); //!
+      });`,
+    },
+    {
+      name: "constant index past the end",
+      code: "ARRAY_INDEX",
+      source: `const xs: u8[] = [1, 2];
+      program.every(ms(5), () => {
+        xs[2] = 1; //!
+      });`,
+    },
+    {
+      name: "negative constant index",
+      code: "ARRAY_INDEX",
+      source: `const xs: u8[] = [1, 2];
+      program.every(ms(5), () => {
+        if (xs[-1] === 1) log("x"); //!
+      });`,
+    },
+    {
+      name: "fractional index",
+      code: "LOSSY_NUMBER",
+      source: `const xs: u8[] = [1, 2];
+      program.every(ms(5), () => {
+        for (let i = 0; i < 4; i++) xs[i / 2] = 1; //!
+      });`,
+    },
+    {
+      name: "element that may be undefined in a template",
+      code: "UNSUPPORTED",
+      source: `const xs: u8[] = [1, 2];
+      program.every(ms(5), () => {
+        for (let i = 0; i < 4; i++) log(\`\${xs[i]}\`); //!
+      });`,
+    },
+    {
+      name: "optional in a template",
+      code: "UNSUPPORTED",
+      source: `function pick(n: i32): u8 | undefined { return n > 1 ? 1 : undefined; }
+      program.every(ms(5), () => {
+        const value = pick(1);
+        log(\`\${value}\`); //!
+      });`,
+    },
+    {
+      name: "write through a cast to a readonly array",
+      code: "UNSUPPORTED",
+      source: `const xs: readonly u8[] = [1, 2];
+      program.every(ms(5), () => {
+        (xs as u8[])[0] = 1; //!
+      });`,
+    },
+    {
+      name: "change of a field inside an element",
+      code: "UNSUPPORTED",
+      source: `const xs = [{ x: 1 }];
+      program.every(ms(5), () => {
+        xs[0]!.x = 2; //!
+      });`,
+    },
+    {
+      name: "change of a struct that is in an array",
+      code: "UNSUPPORTED",
+      source: `program.every(ms(5), () => {
+        const p = { x: 1 };
+        const xs = [p];
+        p.x = 2; //!
+        log(\`\${xs[0]!.x}\`);
+      });`,
+    },
+    {
+      name: "index computed before an await",
+      code: "AWAIT_POSITION",
+      source: `const xs: i32[] = [1, 2];
+      async function one(): Promise<i32> { await sleep(ms(1)); return 1; }
+      program.spawn(async () => {
+        for (let i = 0; i < 2; i++) xs[i] = await one(); //!
+      });`,
+    },
+    {
+      name: "element read in one expression with a call that may change it",
+      code: "EVALUATION_ORDER",
+      source: `const xs: i32[] = [1, 2];
+      function bump(): i32 { xs[0] = 5; return 1; }
+      program.every(ms(5), () => {
+        log(\`\${xs[0]! + bump()}\`); //!
+      });`,
+    },
+    {
+      name: "array changed on both cores",
+      code: "CROSS_CORE_ARRAY",
+      source: `const xs: i32[] = [1, 2];
+      program.every(ms(5), () => { xs[0] = 2; });
+      program.spawn1(async () => { log(\`\${xs[0]!}\`); }); //!`,
+    },
+    {
+      name: "function with an array used by both cores",
+      code: "CROSS_CORE_ARRAY",
+      source: `function sum(n: i32): i32 {
+        const xs = [n, 1]; //!
+        return xs[0]! + xs[1]!;
+      }
+      program.every(ms(5), () => log(\`\${sum(1)}\`));
+      program.spawn1(async () => { log(\`\${sum(2)}\`); });`,
+    },
+    {
+      name: "recursive function with an array",
+      code: "ARRAY_RECURSION",
+      source: `function sum(n: i32): i32 {
+        const xs = [n, 1]; //!
+        return n === 0 ? 0 : xs[0]! + sum(n - 1);
+      }
+      program.every(ms(5), () => log(\`\${sum(3)}\`));`,
+    },
+    {
+      name: "array inside an object that starts with a value from the device",
+      code: "NOT_CONSTANT",
+      source: `function read(): i32 { return 3; }
+      const config = { steps: [1, read()] }; //!
+      program.every(ms(5), () => log(\`\${config.steps[1]!}\`));`,
+    },
+    {
+      name: "index into a new array with values from the device",
+      code: "UNSUPPORTED",
+      source: `const p = new Program(board, { state: { n: 1 } });
+      p.every(ms(5), () => {
+        log(\`\${[p.state.n, 2][0]!}\`); //!
+      });`,
+    },
+    {
+      name: "write to an array without a name",
+      code: "UNSUPPORTED",
+      source: `program.every(ms(5), () => {
+        [1, 2, 3][0] = 5; //!
+      });`,
+    },
+    {
+      name: "destructured length of a new array whose elements have effects",
+      code: "UNSUPPORTED",
+      source: `function next(): i32 { log("next"); return 1; }
+      program.every(ms(5), () => {
+        const { length } = [next(), next()]; //!
+        log("x");
+      });`,
+    },
+    {
+      name: "length of a new array whose elements have effects",
+      code: "UNSUPPORTED",
+      source: `function next(): i32 { log("next"); return 1; }
+      program.every(ms(5), () => {
+        log(\`\${[next(), next()].length}\`); //!
+      });`,
+    },
+    {
+      name: "array in a let",
+      code: "UNSUPPORTED",
+      source: `program.every(ms(5), () => {
+        let xs = [1, 2]; //!
+        log(\`\${xs[0]!}\`);
+      });`,
+    },
+    {
       name: "async recursion through another function",
       code: "ASYNC_RECURSION",
       source: `async function a(): Promise<void> {
@@ -436,6 +659,15 @@ describe("Static Panio TS", () => {
     expect((await compile("pico", { "main.ts": source })).diagnostics).toEqual([]);
   });
 
+  test("lets core 1 have an array that the module body fills", async () => {
+    const source = `const program = new Program(board, { state: { n: 5 } });
+      const xs: i32[] = [program.state.n, 2];
+      xs[1] = 3;
+      program.spawn1(async () => { xs[0] = 9; log(\`\${xs[0]!} \${xs[1]!}\`); });`;
+    const { diagnostics } = await compile("pico", { "main.ts": `${PRELUDE}${source}` });
+    expect(diagnostics).toEqual([]);
+  });
+
   test("lets core 1 use state and fields named like a characteristic", async () => {
     const source = `${PRELUDE}
       const program = new Program(board, {
@@ -488,6 +720,44 @@ const AVR_SIZING = [
   "-DPANIO_ISR_RING_CAP=16",
 ];
 
+test("keeps tables in flash and reports where each array lives", async () => {
+  const table = Array.from({ length: 256 }, (_, index) => index).join(", ");
+  const app = (body: string) => `${PRELUDE}
+    const program = new Program(board, { state: { n: 0 as u8 } });
+    ${body}`;
+  const sources = {
+    without: app("program.every(ms(5), () => log(`${program.state.n}`));"),
+    with: app(`const table: readonly u8[] = [${table}];
+      program.every(ms(5), () => log(\`\${table[program.state.n] ?? 0}\`));`),
+    all: app(`const table: readonly u16[] = [1, 2, 3];
+      const history = new Array<u32>(8).fill(0);
+      function sum(n: i32): i32 {
+        const parts = [n, 1];
+        return parts[0]! + parts[1]!;
+      }
+      program.spawn(async () => {
+        const trail: i32[] = [1, 2, 3];
+        await sleep(ms(5));
+        history[0] = sum(trail[0]!) + table[trail[1]!]!;
+      });`),
+  };
+  const [without, withTable, all] = await Promise.all(
+    [sources.without, sources.with, sources.all].map(async (source) =>
+      compile("arduino-nano", { "main.ts": source }),
+    ),
+  );
+  expect(withTable?.diagnostics).toEqual([]);
+  expect(withTable?.memory?.totalSramBytes).toBe(without?.memory?.totalSramBytes ?? 0);
+  expect(all?.diagnostics).toEqual([]);
+  expect(all?.memory?.arraysBytes).toBe(8 * 4 + 2 * 4);
+  expect(all?.memory?.arrays).toEqual([
+    { name: "trail", element: "i32", length: 3, storage: "frame", bytes: 12 },
+    { name: "history", element: "u32", length: 8, storage: "static", bytes: 32 },
+    { name: "parts", element: "i32", length: 2, storage: "static", bytes: 8 },
+    { name: "table", element: "u16", length: 3, storage: "flash", bytes: 6 },
+  ]);
+});
+
 describe("generated C11", () => {
   let outDir: string;
 
@@ -508,7 +778,7 @@ describe("generated C11", () => {
   async function execute(harness: string, board: BoardId, files: Files, defines: string[] = []) {
     const { diagnostics, output, memory } = await compile(board, files);
     expect(diagnostics).toEqual([]);
-    const dir = join(outDir, harness);
+    const dir = join(outDir, `${harness}-${board}`);
     await mkdir(dir);
     await Bun.write(join(dir, "app.c"), output?.source ?? "");
     await Bun.write(join(dir, "panio_gen.h"), output?.header ?? "");
@@ -726,7 +996,7 @@ describe("generated C11", () => {
     const unflagged = run([
       "cc",
       ...["-std=c11", "-fsyntax-only", "-Iruntime/include", "-Iruntime/rt"],
-      join(outDir, "wifi/app.c"),
+      join(outDir, "wifi-picow/app.c"),
     ]);
     expect(unflagged.exitCode).not.toBe(0);
     expect(unflagged.stderr).toContain("PANIO_USE_WIFI=1");
@@ -834,5 +1104,18 @@ describe("generated C11", () => {
     };
     const { stdout } = await execute("language", "pico", files);
     expect(stdout.split("\n")).toEqual((await runInBun(path)).split("\n"));
+  });
+
+  test("handles arrays in C as in JavaScript, in flash and in SRAM", async () => {
+    const path = join(ROOT, "test/compiler/arrays.ts");
+    const main = await Bun.file(path).text();
+    const files = { "main.ts": main.slice(main.indexOf("\n")) };
+    const expected = (await runInBun(path)).split("\n");
+    const [pico, nano] = await Promise.all([
+      execute("arrays", "pico", files),
+      execute("arrays", "arduino-nano", files),
+    ]);
+    expect(pico.stdout.split("\n")).toEqual(expected);
+    expect(nano.stdout.split("\n")).toEqual(expected);
   });
 });

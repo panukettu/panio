@@ -8,27 +8,36 @@ import {
   isAwaitExpression,
   isIdentifier,
   isObjectBindingPattern,
+  isVariableDeclaration,
 } from "typescript/ast";
 
 import { evaluate, isStaticVariable } from "../analysis/constants.ts";
 import { bindingElementRef, isAlias, propertyKey } from "../analysis/refs.ts";
-import { ownDescendants } from "../ast.ts";
-import { cIdentifier, declare, isNumeric, sizedType } from "../ctypes.ts";
+import { isArrayNode, isConst, ownDescendants, unwrap } from "../ast.ts";
+import { cIdentifier, declare, isNumeric, optionalOf, sizedType } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, Expr, FunctionScope } from "../types.ts";
+import { declareArray } from "./arrays.ts";
 import { lowerAs, lowerExpression, memberType, stateExpr } from "./expressions.ts";
-import { commonNumber } from "./numbers.ts";
+import { commonNumber, variableNumber } from "./numbers.ts";
+import { isOptional, presentType } from "./optionals.ts";
 import { INVALID, coerce, fail, localName, zeroOf } from "./values.ts";
 
 const LEXICAL_SCOPES = new Set([
   SyntaxKind.Block,
   SyntaxKind.ForStatement,
+  SyntaxKind.ForOfStatement,
   SyntaxKind.CaseClause,
   SyntaxKind.DefaultClause,
   SyntaxKind.SourceFile,
 ]);
 
-const LOOPS = new Set([SyntaxKind.ForStatement, SyntaxKind.WhileStatement, SyntaxKind.DoStatement]);
+const LOOPS = new Set([
+  SyntaxKind.ForStatement,
+  SyntaxKind.ForOfStatement,
+  SyntaxKind.WhileStatement,
+  SyntaxKind.DoStatement,
+]);
 
 function contains(outer: Node, inner: Node): boolean {
   return outer.pos <= inner.pos && inner.end <= outer.end;
@@ -58,7 +67,12 @@ function outlivesAwait({ codegen }: FunctionScope, declaration: Node): boolean {
     .some((use) => pauses.some((pause) => canFollow(use, pause, loops)));
 }
 
-function defineLocal(scope: FunctionScope, name: Identifier, type: CType, value: string): void {
+export function defineLocal(
+  scope: FunctionScope,
+  name: Identifier,
+  type: CType,
+  value: string,
+): void {
   const declaration = name.parent;
   const cName = localName(scope, name.text);
   if (scope.unit?.suspends === true && outlivesAwait(scope, declaration)) {
@@ -88,13 +102,26 @@ function isUnsized(scope: FunctionScope, name: Identifier): boolean {
 
 /** A plain `number` takes the size of its first value. */
 function defineFromValue(scope: FunctionScope, name: Identifier, node: Node, value: Expr): void {
+  const { parent } = name;
+  const canChange = isVariableDeclaration(parent) && !isConst(parent);
+  const sizeOf = canChange ? variableNumber : commonNumber;
   const type =
-    isUnsized(scope, name) && isNumeric(value.type)
-      ? commonNumber({ left: value, right: value })
-      : declaredType(scope, name);
+    isUnsized(scope, name) && isNumeric(value.type) ? sizeOf([value]) : declaredType(scope, name);
   if (type !== undefined && value !== INVALID) {
     defineLocal(scope, name, type, coerce(scope, node, value, type));
   }
+}
+
+/**
+ * `const x = xs[i]` takes the element type of `xs`, and a copy of `x` that of `x`: for plain numbers,
+ * TypeScript does not know whether that is an `i32`, `u32` or `f32`.
+ */
+function optionalType(scope: FunctionScope, name: Identifier, value: Node): CType | undefined {
+  const { parent } = name;
+  const isInferred = isVariableDeclaration(parent) && parent.type === undefined;
+  const declared = declaredType(scope, name);
+  const inferred = isInferred && isOptional(declared) ? presentType(scope, value) : undefined;
+  return inferred ? optionalOf(scope.codegen.analysis.project.structs, inferred) : declared;
 }
 
 function lowerNamed(scope: FunctionScope, name: Identifier, value: Node | undefined): void {
@@ -102,7 +129,7 @@ function lowerNamed(scope: FunctionScope, name: Identifier, value: Node | undefi
     defineFromValue(scope, name, value, lowerExpression(scope, value));
     return;
   }
-  const type = declaredType(scope, name);
+  const type = value === undefined ? declaredType(scope, name) : optionalType(scope, name, value);
   if (type !== undefined) {
     const code = value === undefined ? zeroOf(type) : lowerAs(scope, value, type);
     defineLocal(scope, name, type, code);
@@ -154,8 +181,11 @@ function isStaticElement({ codegen }: FunctionScope, element: BindingElement): b
   return isConstant || isAlias(analysis, element);
 }
 
-function lowerPattern(scope: FunctionScope, pattern: ObjectBindingPattern, value: Node): void {
-  const source = sharedSource(scope, value);
+export function lowerPattern(
+  scope: FunctionScope,
+  pattern: ObjectBindingPattern,
+  source: () => Expr,
+): void {
   for (const element of pattern.elements) {
     const isStatic = isStaticElement(scope, element);
     const expr = isStatic ? undefined : elementValue(scope, element, source);
@@ -167,12 +197,24 @@ function lowerPattern(scope: FunctionScope, pattern: ObjectBindingPattern, value
   }
 }
 
+function lowerDestructuring(
+  scope: FunctionScope,
+  { name, initializer }: VariableDeclaration,
+): void {
+  if (isObjectBindingPattern(name) && initializer !== undefined) {
+    lowerPattern(scope, name, sharedSource(scope, initializer));
+  } else {
+    fail(scope, name, "array destructuring is not supported");
+  }
+}
+
 export function lowerVariable(scope: FunctionScope, node: VariableDeclaration): void {
   const { name, initializer } = node;
-  if (isObjectBindingPattern(name) && initializer !== undefined) {
-    lowerPattern(scope, name, initializer);
-  } else if (!isIdentifier(name)) {
-    fail(scope, name, "array destructuring is not supported");
+  const created = initializer && unwrap(initializer);
+  if (!isIdentifier(name)) {
+    lowerDestructuring(scope, node);
+  } else if (created !== undefined && isArrayNode(created)) {
+    declareArray(scope, node, created);
   } else if (!isStaticVariable(scope.codegen.analysis, node)) {
     lowerNamed(scope, name, initializer);
   }

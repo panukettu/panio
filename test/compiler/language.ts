@@ -7,6 +7,7 @@ import {
   type u32,
   type u8,
   asI16,
+  asI32,
   asU32,
   asU8,
 } from "@0xp/panio/hal";
@@ -84,6 +85,54 @@ function numbers(a: i32, b: i32, big: u32, x: f32): void {
   log(`${Math.abs(a)} ${Math.sqrt(16)} ${asI16(70_000)} ${asU8(x)} ${asU32(a)} ${-x}\n`);
 }
 
+function choose(value: u32, isChosen: boolean) {
+  return isChosen ? value : -1;
+}
+
+function difference(a: u32, b: u32) {
+  if (a === b) {
+    return 0;
+  }
+  return a - b;
+}
+
+async function lowered(value: u32) {
+  await sleep(ms(1));
+  return value - 10;
+}
+
+/** Results between a `u32` and a negative number, which no 32-bit type holds. */
+async function signs(small: u32, big: u32, n: i32): Promise<void> {
+  const chosen = n > 0 ? small : n;
+  log(`${chosen} ${chosen < 0} ${chosen === n} ${choose(big, true)} ${choose(big, false)}\n`);
+  log(`${n > 0 ? big : -1} ${(n > 0 ? big : -1) < 0} ${n > 0 ? -1 : big}\n`);
+  log(`${small - 10} ${small - 10 < 0} ${-small} ${-big} ${small - big} ${big - small}\n`);
+  log(`${(small - big) >>> 0} ${(small - big) | 0} ${difference(small, big)} ${n - big}\n`);
+  log(`${small + n} ${big + n} ${small * n} ${big * n} ${small / n} ${big - 1 + small * n}\n`);
+  log(`${n % small} ${small % n} ${big % (n - 6)} ${(small - 12) % 4}\n`);
+  log(`${Math.floor(big / n)} ${Math.floor((small - 12) / 2)} ${((small - 12) / 2) | 0}\n`);
+  log(`${Math.min(big, n)} ${Math.min(n, small)} ${Math.min(small, -n)} ${Math.min(big, 7)}\n`);
+  log(`${Math.max(big, n)} ${Math.max(n, small)} ${Math.max(small, -n * 9)} ${Math.max(0, n)}\n`);
+  log(`${Math.max(0, small - 10)} ${Math.min(n, small - 10, big)} ${Math.abs(small - big)}\n`);
+  log(`${asI32(small - 10)} ${asU32(small - 10)} ${asU8(big - small)} ${asI16(small - big)}\n`);
+  log(`${asU32(4_294_967_295) + 1} ${5_000_000_000 - small} ${big > 5_000_000_000}\n`);
+  const before = small - big;
+  let left = small - 3;
+  await sleep(ms(1));
+  while (left > -3) {
+    left -= 1;
+  }
+  const after = await lowered(small);
+  log(`${before} ${left} ${after} ${big - small > small}\n`);
+  switch (small - 6) {
+    case -1:
+      log("minus one\n");
+      break;
+    default:
+      log("another\n");
+  }
+}
+
 function branches(): void {
   const none = clamped(low);
   const some = clamped(high + 1);
@@ -96,6 +145,22 @@ function branches(): void {
   moving.x += 41;
   const { x, y: height } = moving;
   log(`moved ${x},${height}\n`);
+  let box = { size: { x: 1, y: 1 }, id: 7 };
+  box.size.x += 1;
+  box.size = { x: box.size.x * 10, y: 3 };
+  box.size.y += 1;
+  log(`box ${box.size.x},${box.size.y}`);
+  box = { size: { x: 0, y: 0 }, id: 8 };
+  box.id += 1;
+  log(` ${box.id}\n`);
+  let wraps = 0;
+  for (let i: u8 = 250; i < 255; i++) {
+    wraps += 1;
+  }
+  for (let i: u8 = 9; i > 0; i -= 3) {
+    wraps += 1;
+  }
+  log(`loops ${wraps}\n`);
 }
 
 async function results(): Promise<void> {
@@ -143,6 +208,7 @@ async function loops(): Promise<void> {
 program.spawn(async () => {
   log(`${factorial(10)} ${nameOf(program.state.mode)} ${nameOf("fast")}\n`);
   numbers(-7, 2, 4_000_000_000, 2.5);
+  await signs(5, 4_294_967_295, -1);
   branches();
   await results();
   await loops();

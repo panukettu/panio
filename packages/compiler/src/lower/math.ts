@@ -7,12 +7,13 @@ import {
 } from "typescript/ast";
 
 import { unwrap } from "../ast.ts";
-import { F32, I32, intOf, isNumeric, isScalar } from "../ctypes.ts";
-import type { Expr, FunctionScope } from "../types.ts";
+import { F32, I32, U32, intOf, isNumeric, isScalar } from "../ctypes.ts";
+import type { Codegen, Expr, FunctionScope } from "../types.ts";
 import { lowerExpression } from "./expressions.ts";
-import { commonNumber } from "./numbers.ts";
+import { commonNumber, isWide, mayBeNegative } from "./numbers.ts";
 import { cast, fail, use } from "./values.ts";
 
+type ExprPair = readonly [Expr, Expr];
 type MathLowering = (
   scope: FunctionScope,
   node: CallExpression,
@@ -43,8 +44,9 @@ export function integerDivision(
   if (intOf(left.type) === undefined || intOf(right.type) === undefined) {
     return undefined;
   }
-  const type = commonNumber({ left, right });
-  const helper = isFloor && type.name === "i32" ? "panio_floor_div_i32" : `panio_div_${type.name}`;
+  const type = commonNumber([left, right]);
+  const isSigned = type.name !== "u32";
+  const helper = `panio_${isFloor && isSigned ? "floor_div" : "div"}_${type.name}`;
   const code = `${use(scope.codegen, helper)}(${cast(left, type)}, ${cast(right, type)})`;
   return { code, type };
 }
@@ -62,14 +64,30 @@ function rounding(helper: string): MathLowering {
   };
 }
 
+/** Of a `u32` and an `i32`, the smaller one is always an `i32` and the larger one a `u32`. */
+function chooseMixed(codegen: Codegen, name: "min" | "max", [a, b]: ExprPair): Expr {
+  const [unsigned, signed] = isScalar(a.type, "u32") ? [a, b] : [b, a];
+  const helper = use(codegen, `panio_${name}_mixed`);
+  const code = `${helper}(${cast(unsigned, U32)}, ${cast(signed, I32)})`;
+  return { code, type: name === "min" ? I32 : U32 };
+}
+
+function chooseOf(codegen: Codegen, name: "min" | "max", pair: ExprPair): Expr {
+  const type = commonNumber(pair);
+  if (type.name === "i33" && !pair.some(isWide)) {
+    return chooseMixed(codegen, name, pair);
+  }
+  const helper = use(codegen, `panio_${name}_${type.name === "i33" ? "i64" : type.name}`);
+  const code = `${helper}(${pair.map((side) => cast(side, type)).join(", ")})`;
+  const isPositive = name === "max" && type.name === "i33" && !pair.every(mayBeNegative);
+  return isPositive ? { code: `(uint32_t)${code}`, type: U32 } : { code, type };
+}
+
 function extremum(name: "min" | "max"): MathLowering {
-  return (scope, _, [first, ...rest]) => {
+  return ({ codegen }, _, [first, ...rest]) => {
     let result = first;
     for (const next of rest) {
-      const left: Expr = result ?? next;
-      const type = commonNumber({ left, right: next });
-      const helper = use(scope.codegen, `panio_${name}_${type.name}`);
-      result = { code: `${helper}(${cast(left, type)}, ${cast(next, type)})`, type };
+      result &&= chooseOf(codegen, name, [result, next]);
     }
     return result;
   };
@@ -83,9 +101,9 @@ function lowerAbs(
   if (value === undefined || isScalar(value.type, "u32")) {
     return value;
   }
-  const type = isScalar(value.type, "f32") ? F32 : I32;
+  const type = commonNumber([value]);
   const helper = use(scope.codegen, `panio_abs_${type.name}`);
-  return { code: `${helper}(${cast(value, type)})`, type };
+  return { code: `${helper}(${cast(value, type)})`, type: type.name === "i33" ? U32 : type };
 }
 
 /** Functions from `<math.h>`; linking them needs `-lm`. */

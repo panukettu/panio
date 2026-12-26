@@ -27,6 +27,7 @@ import type {
   IntName,
   MemberRef,
   Ref,
+  SizedIntName,
   StructType,
 } from "../types.ts";
 import { channelOf, receivedType } from "./channels.ts";
@@ -54,29 +55,33 @@ function toMs(count: string, unitUs: number): string {
 
 function lowerDuration(unitUs: number): BuiltinCall {
   return (scope, node, [argument = node]) => {
-    const { codegen } = scope;
     const count = lowerExpression(scope, argument);
     if (!isNumeric(count.type)) {
       return fail(scope, argument, "a duration needs a number");
     }
-    const positive = (whole: string): string =>
-      `(uint32_t)${use(codegen, "panio_max_i32")}(${whole}, 0)`;
     if (isScalar(count.type, "f32")) {
-      const ms = `${use(codegen, "panio_ceil_i32")}(${count.code} * ${floatLiteral(unitUs / 1000)})`;
-      return { code: positive(ms), type: DURATION };
+      const ceil = use(scope.codegen, "panio_ceil_i32");
+      const ms = { code: `${ceil}(${count.code} * ${floatLiteral(unitUs / 1000)})`, type: I32 };
+      return { code: saturate(scope, ms, "u32"), type: DURATION };
     }
-    return { code: toMs(positive(cast(count, I32)), unitUs), type: DURATION };
+    return { code: toMs(saturate(scope, count, "u32"), unitUs), type: DURATION };
   };
 }
 
-function saturateUnsigned({ codegen }: FunctionScope, value: Expr, target: IntName): string {
-  const [, max] = intRange(target);
-  return target === "u32"
-    ? value.code
-    : `(${spellInt(target)})${use(codegen, "panio_min_u32")}(${value.code}, UINT32_C(${max}))`;
-}
+type Saturation = (scope: FunctionScope, value: Expr, target: SizedIntName) => string;
 
-function saturateSigned({ codegen }: FunctionScope, value: Expr, target: IntName): string {
+const saturateUnsigned: Saturation = ({ codegen }, value, target) => {
+  const [, max] = intRange(target);
+  return `(${spellInt(target)})${use(codegen, "panio_min_u32")}(${value.code}, UINT32_C(${max}))`;
+};
+
+const saturateWide: Saturation = ({ codegen }, value, target) => {
+  const [min, max] = intRange(target);
+  const clamp = use(codegen, "panio_clamp_i64");
+  return `(${spellInt(target)})${clamp}(${value.code}, INT64_C(${min}), INT64_C(${max}))`;
+};
+
+const saturateSigned: Saturation = ({ codegen }, value, target) => {
   const whole = isScalar(value.type, "f32")
     ? `${use(codegen, "panio_trunc_i32")}(${value.code})`
     : cast(value, I32);
@@ -88,13 +93,29 @@ function saturateSigned({ codegen }: FunctionScope, value: Expr, target: IntName
   }
   const [min, max] = intRange(target);
   return `(${spellInt(target)})${use(codegen, "panio_clamp_i32")}(${whole}, ${min}, ${max})`;
+};
+
+const SATURATIONS: Partial<Record<IntName, Saturation>> = {
+  u32: saturateUnsigned,
+  i33: saturateWide,
+  i64: saturateWide,
+};
+
+/** The nearest value that `target` holds. */
+function saturate(scope: FunctionScope, value: Expr, target: SizedIntName): string {
+  const name = intOf(value.type);
+  if (name === target) {
+    return value.code;
+  }
+  const lower = (name && SATURATIONS[name]) ?? saturateSigned;
+  return lower(scope, value, target);
 }
 
-function spellInt(name: IntName): string {
+function spellInt(name: SizedIntName): string {
   return spell({ kind: "scalar", name });
 }
 
-function lowerSaturation(target: IntName): BuiltinCall {
+function lowerSaturation(target: SizedIntName): BuiltinCall {
   return (scope, node, [argument = node]) => {
     const value = lowerExpression(scope, argument);
     const type: CType = { kind: "scalar", name: target };
@@ -104,11 +125,7 @@ function lowerSaturation(target: IntName): BuiltinCall {
     if (target === "u32" && isScalar(value.type, "f32")) {
       return { code: `${use(scope.codegen, "panio_trunc_u32")}(${value.code})`, type };
     }
-    const saturate = isScalar(value.type, "u32") ? saturateUnsigned : saturateSigned;
-    return {
-      code: intOf(value.type) === target ? value.code : saturate(scope, value, target),
-      type,
-    };
+    return { code: saturate(scope, value, target), type };
   };
 }
 

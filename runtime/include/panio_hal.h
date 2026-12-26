@@ -130,10 +130,12 @@ void panio_hal_uart_log_p(PGM_P msg);
 #define PANIO_LOG_LIT(s) panio_hal_uart_log_p(PSTR(s))
 #define PANIO_PROGMEM PROGMEM
 #define PANIO_READ_U8(p) pgm_read_byte(p)
+#define PANIO_READ_FLASH(to, from, size) memcpy_P(to, from, size)
 #else
 #define PANIO_LOG_LIT(s) panio_hal_uart_log(s)
 #define PANIO_PROGMEM
 #define PANIO_READ_U8(p) (*(const uint8_t *)(p))
+#define PANIO_READ_FLASH(to, from, size) memcpy(to, from, size)
 #endif
 
 panio_err_t panio_hal_neopixel_write_async(uint8_t pin, const uint8_t *buf, uint16_t len,

@@ -44,6 +44,14 @@ export interface TimerHandle {
   active: bool;
 }
 
+/** The runs of one registered handler. */
+export interface HandlerQueue {
+  run: () => void | Promise<void>;
+  /** Most runs that can be outstanding, including the current one. */
+  readonly limit: number;
+  outstanding: number;
+}
+
 export interface ProgramTimer {
   readonly handle: TimerHandle;
   readonly interval: Duration;

@@ -2,6 +2,7 @@ import {
   type CallExpression,
   type Node,
   SyntaxKind,
+  type TemplateExpression,
   isBinaryExpression,
   isCallExpression,
   isPropertyAccessExpression,
@@ -10,9 +11,11 @@ import {
 
 import { evaluate } from "../analysis/constants.ts";
 import { unwrap } from "../ast.ts";
-import { F32, I32, STRING, U32, VOID, intOf, isNumeric, isScalar } from "../ctypes.ts";
+import { F32, STRING, VOID, intOf, isNumeric, isScalar } from "../ctypes.ts";
 import type { Expr, FunctionScope, TextPart, TextSink, TextTarget } from "../types.ts";
 import { lowerExpression } from "./expressions.ts";
+import { commonNumber } from "./numbers.ts";
+import { failMissing, isOptional } from "./optionals.ts";
 import { INVALID, cast, coerce, fail, stringLiteral, use } from "./values.ts";
 
 const MAX_DECIMALS = 6;
@@ -39,9 +42,8 @@ function valuePart(scope: FunctionScope, node: Node, expr: Expr): TextPart {
   if (intOf(type) === undefined && expr !== INVALID) {
     fail(scope, node, "only strings, numbers and booleans can be formatted");
   }
-  return isScalar(type, "u32")
-    ? { helper: "panio_text_u32", args: cast(expr, U32) }
-    : { helper: "panio_text_i32", args: cast(expr, I32) };
+  const size = commonNumber([expr]);
+  return { helper: `panio_text_${size.name}`, args: cast(expr, size) };
 }
 
 /** The constant `digits` of `toFixed(digits)`, if the text helper supports it. */
@@ -77,6 +79,20 @@ function isTextual(scope: FunctionScope, node: Node): boolean {
   return isConstant || isTemplateExpression(target);
 }
 
+/** JavaScript would print `undefined` where the device has no text for it. */
+function isUnchecked(scope: FunctionScope, node: Node): boolean {
+  const { ofNode } = scope.codegen.analysis.project.facts;
+  return isOptional(ofNode.get(node));
+}
+
+function templateParts(scope: FunctionScope, node: TemplateExpression): readonly TextPart[] {
+  const spans = node.templateSpans.flatMap(({ expression, literal }) => [
+    ...textParts(scope, expression),
+    ...flashPart(literal.text),
+  ]);
+  return [...flashPart(node.head.text), ...spans];
+}
+
 function textParts(scope: FunctionScope, node: Node): readonly TextPart[] {
   const target = unwrap(node);
   const constant = evaluate(scope.codegen.analysis, target);
@@ -84,17 +100,15 @@ function textParts(scope: FunctionScope, node: Node): readonly TextPart[] {
     return flashPart(constant);
   }
   if (isTemplateExpression(target)) {
-    const spans = target.templateSpans.flatMap(({ expression, literal }) => [
-      ...textParts(scope, expression),
-      ...flashPart(literal.text),
-    ]);
-    return [...flashPart(target.head.text), ...spans];
+    return templateParts(scope, target);
   }
   if (isBinaryExpression(target) && isTextual(scope, target)) {
     return [target.left, target.right].flatMap((side) => textParts(scope, side));
   }
-  const fixed = toFixedPart(scope, target);
-  return [fixed ?? valuePart(scope, target, lowerExpression(scope, target))];
+  if (isUnchecked(scope, node)) {
+    return [valuePart(scope, target, failMissing(scope, target))];
+  }
+  return [toFixedPart(scope, target) ?? valuePart(scope, target, lowerExpression(scope, target))];
 }
 
 function format(

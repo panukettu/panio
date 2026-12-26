@@ -17,6 +17,7 @@ import type {
   ProgramModel,
   StaticObject,
 } from "../types.ts";
+import { arrayObjects, defineFlashReads, defineTexts, usedArrays } from "./arrays.ts";
 import {
   channelObject,
   declareChannels,
@@ -56,7 +57,7 @@ function signatureOf({ unit }: LoweredFunction): string {
 function emitFunctions(codegen: Codegen): CodeUnit {
   const functions = [...codegen.functions.values()];
   return {
-    statics: [...codegen.channels.values()].map(channelObject),
+    statics: [...[...codegen.channels.values()].map(channelObject), ...arrayObjects(codegen)],
     prototypes: functions.map((lowered) => `${signatureOf(lowered)};`),
     functions: functions.flatMap((lowered) => defineFunction(signatureOf(lowered), lowered.body)),
     init: { 0: [], 1: [] },
@@ -285,7 +286,9 @@ function emitSource(codegen: Codegen, { prototypes, statics, code }: SourceParts
     ...prototypes,
     "",
     ...rts.map((name) => `static panio_rt_t ${name};`),
+    ...defineTexts(codegen),
     ...statics.map(defineObject),
+    ...defineFlashReads(codegen),
     ...symbolFunction(codegen),
     ...code,
   ];
@@ -302,9 +305,13 @@ export function emitProgram(codegen: Codegen, parts: ProgramParts): GeneratedPro
   const used = wordsOf(code);
   const statics = [state, ...units].flatMap((unit) => unit.statics).filter(isReferenced(used));
   const prototypes = units.flatMap((unit) => unit.prototypes);
-  const source = emitSource(codegen, { prototypes, statics, code });
-  const header = emitHeader(codegen, statics, used, parts);
-  return { source, header, features: featuresOf(codegen.model), statics };
+  return {
+    source: emitSource(codegen, { prototypes, statics, code }),
+    header: emitHeader(codegen, statics, used, parts),
+    features: featuresOf(codegen.model),
+    statics,
+    arrays: usedArrays(codegen, used),
+  };
 }
 
 /** Buffers are only named by the device that owns them. */

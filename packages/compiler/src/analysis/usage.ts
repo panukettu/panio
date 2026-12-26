@@ -5,12 +5,20 @@ import {
   isCallExpression,
   isIdentifier,
   isPropertyAccessExpression,
-  isPropertyAssignment,
 } from "typescript/ast";
 
-import { descendants, isAsync, isFunctionNode, ownDescendants } from "../ast.ts";
+import {
+  descendants,
+  enclosingFunction,
+  isAsync,
+  isFunctionNode,
+  isMemberName,
+  ownDescendants,
+} from "../ast.ts";
 import type {
   Analysis,
+  ArrayNode,
+  ArrayUse,
   BusRef,
   CallEdge,
   ChannelUse,
@@ -22,13 +30,15 @@ import type {
   ProgramModel,
   Ref,
 } from "../types.ts";
+import { isSharedSlot, recordArray } from "./arrays.ts";
 import { isRadioDevice } from "./radios.ts";
-import { bindingElementRef, resolveRef, rootOf } from "./refs.ts";
+import { arrayOwner, bindingElementRef, resolveRef, rootOf } from "./refs.ts";
 
 /** One independently scheduled piece of code: a registration, or the boot statements. */
 interface Root {
   readonly core: CoreId;
   readonly usages: readonly FunctionUsage[];
+  readonly isBoot?: true;
 }
 
 interface UsageDraft {
@@ -36,6 +46,7 @@ interface UsageDraft {
   readonly state: Map<string, Node>;
   readonly devices: Map<Device, Node>;
   readonly channels: ChannelUse[];
+  readonly arrays: Map<ArrayNode, ArrayUse>;
 }
 
 const CHANNEL_METHODS: Readonly<Record<string, Pick<ChannelUse, "side" | "waits">>> = {
@@ -75,28 +86,32 @@ function recordCall(analysis: Analysis, draft: UsageDraft, node: CallExpression)
   }
 }
 
-/** The name of a member is not a reference to a variable that happens to share it. */
-function isMemberName(node: Node): boolean {
-  const { parent } = node;
-  return isPropertyAccessExpression(parent) || isPropertyAssignment(parent)
-    ? parent.name === node
-    : isBindingElement(parent) && parent.propertyName === node;
+function referenceAt(analysis: Analysis, node: Node): Ref | undefined {
+  if (isBindingElement(node)) {
+    return bindingElementRef(analysis, node);
+  }
+  return isIdentifier(node) || isPropertyAccessExpression(node)
+    ? resolveRef(analysis, node)
+    : undefined;
 }
 
 function usageOf(analysis: Analysis, model: ProgramModel, nodes: readonly Node[]): FunctionUsage {
-  const draft: UsageDraft = { calls: [], state: new Map(), devices: new Map(), channels: [] };
-  for (const node of nodes) {
-    const isReference =
-      (isIdentifier(node) && !isMemberName(node)) || isPropertyAccessExpression(node);
-    const ref = isBindingElement(node)
-      ? bindingElementRef(analysis, node)
-      : isReference && resolveRef(analysis, node);
-    if (ref) {
+  const draft: UsageDraft = {
+    calls: [],
+    state: new Map(),
+    devices: new Map(),
+    channels: [],
+    arrays: new Map(),
+  };
+  for (const node of nodes.filter((child) => !isIdentifier(child) || !isMemberName(child))) {
+    const ref = referenceAt(analysis, node);
+    if (ref !== undefined) {
       recordRef(model, draft, ref, node);
     }
     if (isCallExpression(node)) {
       recordCall(analysis, draft, node);
     }
+    recordArray(analysis, draft.arrays, node);
   }
   return draft;
 }
@@ -158,13 +173,14 @@ function buildRoots(
               state,
               devices: new Map([[registration.origin.device, registration.node]]),
               channels,
+              arrays: new Map(),
             },
           ]
         : [];
     return { core: registration.kind === "spawn1" ? 1 : 0, usages: [...own, ...source] };
   });
   const booted = [boot, ...follow(boot.calls.map(({ callee }) => callee))];
-  return [...registered, { core: 0, usages: booted }];
+  return [...registered, { core: 0, usages: booted, isBoot: true }];
 }
 
 /* ---- Cross-core ownership ---- */
@@ -248,12 +264,60 @@ function checkChannels(analysis: Analysis, roots: readonly Root[]): void {
   }
 }
 
+/* ---- Arrays ---- */
+
+function arrayName(node: ArrayNode): string {
+  return arrayOwner(node)?.name.getText() ?? "array";
+}
+
+/** An array of a function has one static slot, so two runs cannot use it at the same time. */
+function checkArrayRecursion(
+  analysis: Analysis,
+  usages: ReadonlyMap<FunctionNode, FunctionUsage>,
+): void {
+  for (const [node, { calls, arrays }] of usages) {
+    const isRecursive = reachable(
+      usages,
+      calls.map(({ callee }) => callee),
+    ).has(node);
+    const slot = [...arrays.keys()].find(
+      (array) => enclosingFunction(array) === node && isSharedSlot(analysis, array),
+    );
+    if (isRecursive && slot !== undefined) {
+      const message = `this function calls itself, and all its runs would share \`${arrayName(slot)}\`; keep the values in variables, or the array at module level`;
+      analysis.reporter.error(slot, "ARRAY_RECURSION", message);
+    }
+  }
+}
+
+/**
+ * Two cores can read an array at the same time, but not while one of them changes it. The module body
+ * is done before core 1 starts.
+ */
+function checkSharedArrays(analysis: Analysis, roots: readonly Root[]): void {
+  const running = roots.filter(({ isBoot }) => isBoot !== true);
+  const uses = running.flatMap(({ core, usages }) =>
+    usages.flatMap(({ arrays }) => [...arrays].map(([array, use]) => ({ ...use, array, core }))),
+  );
+  for (const [array, group] of Map.groupBy(uses, (use) => use.array)) {
+    const isChanged = group.some(({ isWritten }) => isWritten) || isSharedSlot(analysis, array);
+    const other = group.find(({ core }) => core === 1);
+    if (isChanged && other !== undefined && group.some(({ core }) => core === 0)) {
+      const message = `both cores use \`${arrayName(array)}\`, which changes; send its values through a \`Channel\``;
+      const node = isSharedSlot(analysis, array) ? array : other.node;
+      analysis.reporter.error(node, "CROSS_CORE_ARRAY", message);
+    }
+  }
+}
+
 export function analyzeUsage(analysis: Analysis, model: ProgramModel): OwnershipModel {
   const usages = functionUsages(analysis, model);
   checkRecursion(analysis, usages);
+  checkArrayRecursion(analysis, usages);
   const bootNodes = model.boot.flatMap((node) => [node, ...ownDescendants(node)]);
   const roots = buildRoots(model, usages, usageOf(analysis, model, bootNodes));
   checkChannels(analysis, roots);
+  checkSharedArrays(analysis, roots);
   const core1 = roots.filter(({ core }) => core === 1).flatMap((root) => root.usages);
   return {
     sharedState: new Set(core1.flatMap(({ state }) => [...state.keys()])),

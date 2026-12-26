@@ -1,12 +1,17 @@
 import {
   type Node,
+  SyntaxKind,
+  isBinaryExpression,
   isBindingElement,
   isCallExpression,
+  isElementAccessExpression,
   isNewExpression,
   isParameterDeclaration,
   isPropertyAccessExpression,
   isPropertyAssignment,
   isShorthandPropertyAssignment,
+  isSpreadAssignment,
+  isTemplateSpan,
   isVariableDeclaration,
 } from "typescript/ast";
 import {
@@ -17,16 +22,19 @@ import {
   TypeFlags,
 } from "typescript/async";
 
-import { descendants, isFunctionNode } from "./ast.ts";
+import { descendants, isArrayNode, isFunctionNode, isOptionalChain } from "./ast.ts";
 import {
   BOOL,
   DURATION,
+  F32,
   STRING,
   SYMBOL,
   VOID,
   cIdentifier,
   internStruct,
   isIntName,
+  isNumeric,
+  isScalar,
   optionalOf,
   resultOf,
   sizedType,
@@ -37,6 +45,7 @@ import type {
   FunctionFact,
   FunctionNode,
   Module,
+  NumberFact,
   ScalarName,
   StructRegistry,
   TypeFact,
@@ -66,11 +75,13 @@ const COMPILE_TIME_TYPES = new Set([
   "WifiRef",
 ]);
 
+const NUMBER: NumberFact = { kind: "number" };
+
 const PRIMITIVE_FACTS: readonly (readonly [TypeFlags, TypeFact])[] = [
   [TypeFlags.BooleanLike, BOOL],
   [TypeFlags.StringLiteral, SYMBOL],
   [TypeFlags.String, STRING],
-  [TypeFlags.NumberLike, { kind: "number" }],
+  [TypeFlags.NumberLike, NUMBER],
   [TypeFlags.VoidLike | TypeFlags.Never, VOID],
 ];
 
@@ -86,10 +97,20 @@ function sizedAlias(name: string | undefined): CType | undefined {
   return scalar && { kind: "scalar", name: scalar };
 }
 
+function isNumberFact(fact: TypeFact): boolean {
+  return fact.kind === "number" || (fact.kind === "scalar" && isNumeric(fact));
+}
+
 /** Primitive facts are shared constants, so equal primitives are the same object. */
 function commonFact(facts: readonly TypeFact[]): TypeFact | undefined {
   const [first] = facts;
-  return facts.every((fact) => fact === first) ? first : undefined;
+  if (facts.every((fact) => fact === first)) {
+    return first;
+  }
+  if (!facts.every(isNumberFact)) {
+    return undefined;
+  }
+  return facts.some((fact) => isScalar(fact, "f32")) ? F32 : NUMBER;
 }
 
 async function resultValueFact(
@@ -161,6 +182,33 @@ async function convertChannel(conversion: Conversion, type: Type): Promise<TypeF
   return fact === undefined ? unsupported(conversion, type) : { kind: "channel", element: fact };
 }
 
+async function isReadonlySequence(type: Type): Promise<boolean> {
+  if (type.isTupleType()) {
+    const target = await type.getTarget();
+    return target.readonly;
+  }
+  const symbol = await type.getSymbol();
+  return symbol?.name === "ReadonlyArray";
+}
+
+function isElement(fact: TypeFact | undefined): fact is CType | NumberFact {
+  const type = fact && sizedType(fact);
+  return (
+    type !== undefined &&
+    type.kind !== "void" &&
+    !(type.kind === "struct" && type.role === "optional")
+  );
+}
+
+async function convertSequence(conversion: Conversion, type: Type): Promise<TypeFact> {
+  const members = type.isTypeReference() ? await conversion.checker.getTypeArguments(type) : [];
+  const facts = await Promise.all(members.map(async (member) => convert(conversion, member)));
+  const element = commonFact(facts);
+  return isElement(element)
+    ? { kind: "sequence", element, isReadonly: await isReadonlySequence(type) }
+    : unsupported(conversion, type);
+}
+
 const DATA_SYMBOLS = SymbolFlags.Interface | SymbolFlags.TypeLiteral | SymbolFlags.ObjectLiteral;
 
 function isData({ name, flags }: TsSymbol, alias = name): boolean {
@@ -182,6 +230,9 @@ async function convertData(
 }
 
 async function convertObject(conversion: Conversion, type: Type): Promise<TypeFact> {
+  if (type.isTupleType() || (await conversion.checker.isArrayType(type))) {
+    return convertSequence(conversion, type);
+  }
   const symbol = await type.getSymbol();
   if (symbol?.name === "Channel") {
     return convertChannel(conversion, type);
@@ -234,6 +285,18 @@ async function functionFact(conversion: Conversion, node: FunctionNode): Promise
   };
 }
 
+/** Values whose type tells whether they were checked for `undefined`, or how they are laid out. */
+function typedValues(node: Node): readonly Node[] {
+  if (isTemplateSpan(node) || isSpreadAssignment(node)) {
+    return [node.expression];
+  }
+  if (isBinaryExpression(node)) {
+    return node.operatorToken.kind === SyntaxKind.PlusToken ? [node.left, node.right] : [];
+  }
+  const isValue = isElementAccessExpression(node) || isArrayNode(node) || isOptionalChain(node);
+  return isValue ? [node] : [];
+}
+
 function typedName(node: Node): Node | undefined {
   const isDeclaration =
     isVariableDeclaration(node) ||
@@ -251,7 +314,7 @@ async function nodeFacts(
   conversion: Conversion,
   nodes: readonly Node[],
 ): Promise<ReadonlyMap<Node, TypeFact>> {
-  const names = nodes.map(typedName).filter((name) => name !== undefined);
+  const names = nodes.flatMap((node) => [typedName(node) ?? [], typedValues(node)].flat());
   const types = await conversion.checker.getTypeAtLocation(names);
   const facts = await Promise.all(types.map(async (type) => convert(conversion, type)));
   return new Map(names.map((name, index) => [name, facts[index] ?? VOID]));

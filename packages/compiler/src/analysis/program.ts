@@ -5,13 +5,14 @@ import {
   type ObjectLiteralExpression,
   type Statement,
   SyntaxKind,
+  type VariableDeclaration,
   isCallExpression,
   isExpressionStatement,
   isNewExpression,
   isVariableStatement,
 } from "typescript/ast";
 
-import { descendants, unwrap } from "../ast.ts";
+import { descendants, isArrayNode, unwrap } from "../ast.ts";
 import { F32, I32, cIdentifier, isIntName } from "../ctypes.ts";
 import type {
   Analysis,
@@ -28,6 +29,7 @@ import type {
   StateField,
   TypeFact,
 } from "../types.ts";
+import { isConstantArray } from "./arrays.ts";
 import { evaluate, isStaticVariable } from "./constants.ts";
 import { buildDevice } from "./devices.ts";
 import { boundChar, checkSingleRadios, isRadioDevice } from "./radios.ts";
@@ -273,6 +275,12 @@ function buildRegistration(
 
 /* ---- Module-level statements ---- */
 
+/** Whether the declaration creates an array from values that only exist on the device. */
+function hasRuntimeElements(analysis: Analysis, { initializer }: VariableDeclaration): boolean {
+  const created = initializer && unwrap(initializer);
+  return created !== undefined && isArrayNode(created) && !isConstantArray(analysis, created);
+}
+
 function needsBootCode(analysis: Analysis, statement: Statement): boolean {
   const isObject =
     isExpressionStatement(statement) &&
@@ -283,7 +291,8 @@ function needsBootCode(analysis: Analysis, statement: Statement): boolean {
   return (
     !isVariableStatement(statement) ||
     statement.declarationList.declarations.some(
-      (declaration) => !isStaticVariable(analysis, declaration),
+      (declaration) =>
+        !isStaticVariable(analysis, declaration) || hasRuntimeElements(analysis, declaration),
     )
   );
 }

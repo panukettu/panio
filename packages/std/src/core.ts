@@ -10,6 +10,7 @@ import {
 
 import type {
   HalDevice,
+  HandlerQueue,
   ProgramConfig,
   ProgramSession,
   ProgramTimer,
@@ -22,6 +23,10 @@ import type {
 export { Channel, err, hz, isErr, isOk, ms, ok, sec, us } from "@0xp/panio/hal";
 export type { Duration, Frequency, Result } from "@0xp/panio/hal";
 export type { HalDevice, ProgramConfig, TaskFn, TickHandler, WatchHandler } from "./types.ts";
+
+/** The device counts events without a value; for a value, it runs once more with the latest. */
+const MAX_QUEUED_EVENTS = 255;
+const MAX_QUEUED_VALUES = 2;
 
 let activeSession: ProgramSession | undefined;
 
@@ -97,9 +102,15 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
   }
 
   on<T>(source: EventSource<T>, handler: EventHandler<T>): () => void {
-    const unsubscribe = source.subscribe(async (payload) =>
-      this.#run(async () => handler(payload)),
-    );
+    const queue: HandlerQueue = {
+      run: () => undefined,
+      limit: handler.length === 0 ? MAX_QUEUED_EVENTS : MAX_QUEUED_VALUES,
+      outstanding: 0,
+    };
+    const unsubscribe = source.subscribe(async (payload) => {
+      queue.run = (): void | Promise<void> => handler(payload);
+      await this.#run(async () => this.#trigger(queue));
+    });
     this.#subscriptions.add(unsubscribe);
     return () => {
       unsubscribe();
@@ -117,13 +128,19 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
 
   /** Writes made in the same cycle are coalesced into one call. */
   watch<K extends keyof S>(key: K, handler: WatchHandler<S[K]>): () => void {
-    let seen = this.state[key];
+    let notified = this.state[key];
+    let seen = notified;
+    const run = (): void | Promise<void> => {
+      const prev = seen;
+      seen = this.state[key];
+      return handler(seen, prev);
+    };
+    const queue: HandlerQueue = { run, limit: MAX_QUEUED_VALUES, outstanding: 0 };
     const notify = (): void => {
       const value = this.state[key];
-      const prev = seen;
-      seen = value;
-      if (!Object.is(value, prev)) {
-        void this.#run(async () => handler(value, prev));
+      if (!Object.is(value, notified)) {
+        notified = value;
+        void this.#run(async () => this.#trigger(queue));
       }
     };
     this.#watchers.add(notify);
@@ -189,6 +206,30 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
     this.#work.add(running);
     await running;
     this.#work.delete(running);
+  }
+
+  /** An async handler has one frame on the device, so its runs follow each other. */
+  async #trigger(queue: HandlerQueue): Promise<void> {
+    queue.outstanding = Math.min(queue.outstanding + 1, queue.limit);
+    if (queue.outstanding > 1) {
+      return;
+    }
+    try {
+      await this.#drain(queue);
+    } finally {
+      queue.outstanding = 0;
+    }
+  }
+
+  /** Handlers that return nothing finish at once, so the next trigger finds the queue empty. */
+  async #drain(queue: HandlerQueue): Promise<void> {
+    while (queue.outstanding > 0 && this.#session.running) {
+      const running = queue.run();
+      if (running !== undefined) {
+        await running;
+      }
+      queue.outstanding -= 1;
+    }
   }
 
   /** The device executor also polls new tasks and dirty watchers only after the current handler. */

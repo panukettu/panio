@@ -7,6 +7,8 @@ export type {
   Diagnostic,
   DiagnosticCode,
   MemoryBreakdownItem,
+  ArrayReport,
+  ArrayStorage,
   MemoryCategory,
   MemoryReport,
   ProjectOptions,

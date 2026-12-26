@@ -93,6 +93,15 @@ export function defineStructs(structs: Iterable<StructType>): readonly string[] 
     .flatMap((type) => [...indent(defineStruct(type))]);
 }
 
-export function defineObject({ type, name, initializer }: StaticObject): string {
-  return `static ${declare(type, name)}${initializer === undefined ? "" : ` = ${initializer}`};`;
+/** `const` comes last for pointers, which are what the table itself holds. */
+function declareTable(type: CType, name: string): string {
+  const declared = declare(type, name);
+  return declared.includes("*")
+    ? `static ${declared.replace("*", "*const ")} PANIO_PROGMEM`
+    : `static const ${declared} PANIO_PROGMEM`;
+}
+
+export function defineObject({ type, name, initializer, isInFlash }: StaticObject): string {
+  const declared = isInFlash === true ? declareTable(type, name) : `static ${declare(type, name)}`;
+  return `${declared}${initializer === undefined ? "" : ` = ${initializer}`};`;
 }

@@ -8,7 +8,7 @@ Event-driven, zero-`loop()`, zero-GC TypeScript toolchain and runtime for 8-bit 
 
 - **No `loop()` paradigm**: `async`/`await`, concurrent static tasks, timers, and hardware-IRQ events across every board.
 - **Unified across MCU tiers**: Same language, stdlib, and async model from ATmega328P (2 KB SRAM) to ESP32-S3 / Pico 2 W (512 KB SRAM).
-- **Zero GC, deterministic memory**: Stackless AOT state machines; static SRAM usage known at compile time.
+- **Zero GC, deterministic memory**: Stackless AOT state machines; static SRAM usage known at compile time. No heap unless a project reserves one (_planned_, §3 Arrays).
 - **Zero Python**: Bun (TypeScript) host + Rust native flasher/serial + C11 device runtime.
 - **Native VS Code DX**: Standard TypeScript LSP provides typed pin autocomplete and compile-time pin capability checks without a custom IDE.
 - **Tiny HAL, TS-native stdlib**: Drivers (GFX, displays, sensors, inputs) are written once in Panio TS against `@0xp/panio/hal`; firmware uses the C11 equivalents that `#compiler` emits for them.
@@ -69,18 +69,42 @@ Panio compiles a strict, statically analyzable TypeScript subset so standard TS 
 
 - **Program model**: Single declarative `new Program(board, { state, devices })` encapsulating all static reactive `state`, hardware `devices`, tasks (`spawn`, dual-core `spawn1`), timers (`every(ms(n), cb)`), hardware event handlers (`on(event, cb)`), and reactive state watchers (`watch("key", cb)`).
 - **Sized primitives**: `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `f32`, `bool` (branded TS number types mapping 1:1 to C11 `uint8_t`..`float`; plain `number` literals coerce via contextual typing).
+- **Mixed signs**: no 32-bit type holds both a `u32` and `-1`, so `#compiler` calculates in 64 bits where a `u32` meets a number that can be negative, and for every `-` with a `u32`. `cond ? value : -1`, `value - 10` and `Math.min(value, n)` log the same as in Bun. `(now - since) >>> 0` stays 32-bit and is the way to subtract times of a clock that wraps. Variables, arrays and results of plain numbers take the size of their values; parameters, struct fields and `program.state` fields of type `number` are `i32`. Two differences to Bun remain: `+` and `*` wrap past the size of their type (array indices with a `u32` do not), and so does a value stored in a sized place that cannot hold it, e.g. `const x: u32 = value - 10`.
 - **Duration helpers**: Zero-cost compile-time helpers `us(n)`, `ms(n)`, `sec(n)`, `hz(n)` lowered to constant integer ticks.
 - **Value types**: `interface` / `type` plain structs, discriminated unions (compiled to C11 tagged `struct { enum; union; }`), `Result<T, E>`.
-- **Fixed-capacity containers**: `Bytes<N>`, `FixedArray<T, N>`, `FixedString<N>`, `Channel<T, N>` (lock-free SPSC ring buffer), string literals (stored in flash/PROGMEM on AVR).
+- **Arrays**: ordinary `T[]` of a fixed length, with `for...of`, and storage chosen at compile time (see Arrays below).
+- **Optional values**: `T | undefined` for variables, parameters and results, with `??`, `?.`, `!` and comparison to `undefined`.
+- **Fixed-capacity containers**: `Bytes<N>`, `FixedString<N>`, `Channel<T, N>` (lock-free SPSC ring buffer), string literals (stored in flash/PROGMEM on AVR).
 - **Concurrency**: `async function`, `await`, `program.spawn(...)`, `program.spawn1(...)` (dual-core boards only), `program.on(event, handler)`, `program.watch(stateKey, handler)`, `program.every(duration, handler)`, `sleep(duration)`.
 - **Modules**: Static ES `import`/`export` across project files, `@0xp/panio/std`, and `@0xp/panio/hal`. Project modules are bundled; `@0xp/panio/*` imports are compiler intrinsics and must be named imports.
 
-**Not lowered yet** (typechecks, but `#compiler` rejects it): discriminated unions, arrays and `for...of`, `Bytes` / `FixedArray` / `FixedString`, `Channel.length` / `isFull` / `isEmpty`, `timeout`, direct `board.hal.*` calls, a `Canvas` that does not belong to a display, and `break` anywhere but last in a `case`.
+**Not lowered yet** (typechecks, but `#compiler` rejects it): discriminated unions, arrays that grow, are passed to functions or live in `program.state`, array methods, `Bytes` / `FixedString`, `Channel.length` / `isFull` / `isEmpty`, `timeout`, direct `board.hal.*` calls, a `Canvas` that does not belong to a display, and `break` anywhere but last in a `case`.
+
+### Arrays
+
+Users write plain `T[]`; `#compiler` picks the storage. Done: arrays of a fixed length, written as a literal or as `new Array<T>(length).fill(value)`, with `length`, reads, writes, `for...of` and `const` aliases. Planned: array parameters, methods, `program.state`, growth with an inferred limit, and a heap. `T[]` then replaces `FixedArray<T, N>`, which `@0xp/panio/hal` still exports. Phases and details: `.agents/handoff-arrays.md`.
+
+| Array                                                       | Storage                                                          |
+| ----------------------------------------------------------- | ---------------------------------------------------------------- |
+| Module-level `readonly T[]` / `as const`, constant elements | Flash                                                            |
+| Length limit proven, also in `program.state`                | Static SRAM; the task frame for locals of functions that `await` |
+| No limit proven, or stored inside another object            | Heap if `memory.heap` is configured, otherwise `ARRAY_UNBOUNDED` |
+
+- **Length analysis** (_planned_) keeps one upper limit per array and follows it through branches, loops, helpers, callbacks and `await`. `push` followed by `if (xs.length > 32) xs.shift()` reserves 33 slots. A handler keeps the limit of an array that only it changes across `await`; if several repeating handlers grow one array, each needs a length check right before its `push`. Capacities are also checked at run time.
+- **References and values**: arrays are shared by reference, and a name stands for one array at compile time. Elements are values, so an element is replaced (`xs[i] = { ...r, temp: 1 }`), not changed in place.
+- **Bounds**: every index is checked. `xs[i]` is `T | undefined`; using it unchecked, also in a template, is a compile error. `xs[i]!` out of range gives the zero value. A constant index outside the capacity is a compile error; any other write out of range is dropped.
+- **State** (_planned_): `program.state` can hold arrays. `program.watch("xs", (xs) => ...)` fires after any change, at most once per cycle, and gets no previous value. Assigning a new array replaces the contents; nothing may hold the old array across the assignment.
+- **Local arrays** have one static slot per function, or live in the frame of a task that can pause. A function with such a slot cannot call itself.
+- **Elements**: sized primitives, `bool`, strings, fixed-shape objects, later nested arrays and discriminated unions. Never `any` or index signatures.
+- **Heap** (_planned_): `memory: { heap: <bytes> }` reserves a static region that counts as SRAM. Arrays in it are reference-counted, without a GC, and belong to core 0. When it is full, the firmware logs the source position and resets.
+- **Dual-core**: an array that anything changes belongs to one core, also through `readonly` names; the others can be read from both.
 
 ### Disallowed (Hard Compile Errors with Source Spans)
 
 - `any`, dynamic property access/mutation, prototypes, `eval`, runtime reflection.
-- Unbounded heap allocation (`Array.push` growth, arbitrary closures escaping stack/task frame).
+- Structs that change while another variable or an array holds a part of them.
+- `for` counters that wrap before they reach their limit, e.g. a `u8` below 256.
+- Heap allocation: arrays that grow and closures that escape their stack or task frame. Planned: growth that the compiler can limit, or a heap that the project reserves (see Arrays).
 - Exceptions (`try`/`catch`/`throw`) — use explicit `Result<T, E>`.
 - Recursion in `async` functions (prohibits static frame sizing).
 - Registrations (`spawn`, `on`, `every`, `watch`) and `new` outside module level.
@@ -91,13 +115,13 @@ Panio compiles a strict, statically analyzable TypeScript subset so standard TS 
 
 ## 4. Async Lowering & C11 Executor (`panio-rt`)
 
-Panio lowers `async` TypeScript into **explicit C11 `switch (state)` stackless state machines** (not C++20 `co_await`), ensuring identical, zero-heap compilation across `avr-gcc`, `arm-none-eabi-gcc`, `xtensa-esp32s3-elf-gcc`, and `riscv32-esp-elf-gcc`.
+Panio lowers `async` TypeScript into **explicit C11 `switch (state)` stackless state machines** (not C++20 `co_await`), ensuring identical compilation without a heap across `avr-gcc`, `arm-none-eabi-gcc`, `xtensa-esp32s3-elf-gcc`, and `riscv32-esp-elf-gcc`.
 
 ### Lowering Shape
 
 Each `Program` and `async function` compiles to:
 
-1. A flat `panio_state_t` struct for `program.state` plus a **1-bit dirty bitmask per watched field** — assignments `program.state.x = v` lower to compare-and-set + dirty-bit emission (zero `Proxy`, zero heap, no polling loop).
+1. A flat `panio_state_t` struct for `program.state` plus a **1-bit dirty bitmask per watched field** — assignments `program.state.x = v` lower to compare-and-set + dirty-bit emission (zero `Proxy`, zero heap, no polling loop). Array fields (_planned_, §3 Arrays) set the bit on every change instead of comparing.
 2. Static peripheral instances for `program.devices` with compile-time pin collision and cross-core peripheral ownership checks, plus only the C11 driver functions the app uses.
 3. For each `async function`, a flat frame `struct` containing `uint8_t state`, locals live across `await` points, and a `union` of awaited child frames, paired with `panio_poll_t fn_poll(void *frame, const panio_ctx_t *ctx)`.
 4. Every `program.spawn(...)`, `program.spawn1(...)`, `program.on(...)`, `program.watch(...)`, and `program.every(...)` registration emits statically allocated frames in BSS.
@@ -113,7 +137,7 @@ On dual-core boards (`pico`, `picow`, `pico2`, `pico2w`, `esp32-s3`), `.panio/bo
 
 ### Static Memory Budget
 
-Because all task frames and `Bytes<N>` / `FixedArray<T, N>` buffers are statically sized, `#compiler` computes and reports exact static SRAM usage (tasks + stdlib buffers + HAL overhead) against the board's SRAM limit **before** invoking GCC.
+Because all task frames and buffers are statically sized, `#compiler` computes and reports static SRAM usage (exact for tasks and buffers, estimated for the HAL) against the board's SRAM limit **before** invoking GCC.
 
 ### Cooperative Executor Loop
 

@@ -170,6 +170,35 @@ describe("Program", () => {
     program.stop();
   });
 
+  test("queues triggers while an async handler is still running, like the device", async () => {
+    const { mock, board, pins } = boot();
+    const program = new Program(board, {
+      state: { count: 0 },
+      devices: { btn: new Button(pins.GP15) },
+    });
+    const trace: string[] = [];
+    program.on(program.devices.btn.press, async () => {
+      program.state.count += 1;
+      trace.push("start");
+      await sleep(ms(500));
+      trace.push("end");
+    });
+    program.watch("count", async (count, prev) => {
+      await sleep(ms(1200));
+      trace.push(`count ${prev}-${count}`);
+    });
+    for (let press = 0; press < 3; press += 1) {
+      void mock.drive(pins.GP15, true);
+      await mock.advance(50);
+      void mock.drive(pins.GP15, false);
+      await mock.advance(50);
+    }
+    expect(trace).toEqual(["start"]);
+    await mock.advance(3000);
+    expect(trace.join(" ")).toBe("start end start end start count 0-1 end count 1-3");
+    program.stop();
+  });
+
   test("stop halts tasks, timers, handlers, and devices", async () => {
     const { mock, board, pins } = boot();
     const program = new Program(board, {

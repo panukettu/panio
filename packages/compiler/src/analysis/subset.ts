@@ -16,7 +16,14 @@ import {
   isVariableDeclarationList,
 } from "typescript/ast";
 
-import { type NodeHandlers, descendants, enclosingFunction, handle, isConst } from "../ast.ts";
+import {
+  type NodeHandlers,
+  descendants,
+  enclosingFunction,
+  handle,
+  isArrayNode,
+  isConst,
+} from "../ast.ts";
 import { resolveBinding } from "../scope.ts";
 import type { Analysis, DiagnosticCode, ValueDeclaration } from "../types.ts";
 import { resolveRef } from "./refs.ts";
@@ -55,7 +62,7 @@ function checkCall(analysis: Analysis, node: CallExpression): void {
   const { arrays } = analysis.project.facts;
   if (GROWING_METHODS.has(expression.name.text) && arrays.has(expression.expression)) {
     const method = `Array.${expression.name.text}`;
-    const message = `\`${method}\` grows the heap; use a fixed-capacity \`Channel<T, N>\` or state`;
+    const message = `\`${method}\` changes the length of an array, which is not supported yet; use a \`Channel<T, N>\` or a fixed length`;
     analysis.reporter.error(node, "DYNAMIC_ALLOC", message);
   }
 }
@@ -63,6 +70,9 @@ function checkCall(analysis: Analysis, node: CallExpression): void {
 function checkNew(analysis: Analysis, node: NewExpression): void {
   checkDynamicCode(analysis, node);
   const name = globalName(analysis, node.expression);
+  if (name === "Array" && isArrayNode(node.parent.parent)) {
+    return;
+  }
   if (name !== undefined && DYNAMIC_CLASSES.has(name)) {
     const message = `\`new ${name}\` allocates on the heap; all memory must be static`;
     analysis.reporter.error(node, "DYNAMIC_ALLOC", message);
@@ -118,7 +128,6 @@ const RULES: NodeHandlers<Analysis, void> = {
   [SyntaxKind.ClassExpression]: unsupported("`class`"),
   [SyntaxKind.EnumDeclaration]: unsupported("`enum`"),
   [SyntaxKind.ForInStatement]: unsupported("`for...in`"),
-  [SyntaxKind.ForOfStatement]: unsupported("`for...of`"),
   [SyntaxKind.LabeledStatement]: unsupported("a labeled statement"),
   [SyntaxKind.WithStatement]: unsupported("`with`"),
   [SyntaxKind.YieldExpression]: unsupported("`yield`"),

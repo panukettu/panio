@@ -56,6 +56,8 @@ export default defineConfig({
 });
 ```
 
+Planned with growing arrays: `memory: { heap: <bytes> }` reserves a heap for arrays whose length `#compiler` cannot limit (see `specs/architecture.md` §3 Arrays). There is no heap by default.
+
 ### Example User App (`src/main.ts` — Declarative `Program`, No `loop()`)
 
 ```ts
@@ -123,7 +125,7 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `panio init [board]`                                     | Scaffolds project (`panio.config.ts`, `tsconfig.json`, `src/main.ts`, `.panio/board.d.ts`). Default board: `pico`; existing files are kept.                                                                                               |
 | `panio boards [id]`                                      | Lists supported boards or prints detailed pinout/capabilities for one board.                                                                                                                                                              |
-| `panio check [--board <id>]`                             | Validates Panio TS subset, generates `.panio/board.d.ts`, reports static SRAM estimate (no GCC required).                                                                                                                                 |
+| `panio check [--board <id>]`                             | Validates Panio TS subset, generates `.panio/board.d.ts`, reports static SRAM estimate and where each array lives (no GCC required).                                                                                                      |
 | `panio build [--board <id>]`                             | Transpiles TS → C11, compiles `app.c`, links cached HAL `.a`, outputs firmware + exact SRAM/Flash usage table.                                                                                                                            |
 | `panio flash [--board <id>] [--port <p>] [--force]`      | Builds if stale (always with `--force`), auto-detects connected board, flashes via Rust flasher.                                                                                                                                          |
 | `panio monitor [--board <id>] [--port <p>] [--baud <n>]` | Streams serial logs with UTC timestamps and clean auto-reconnect across resets.                                                                                                                                                           |
@@ -144,7 +146,8 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 - Typechecking & subset enforcement with source-mapped error diagnostics.
 - Declarative `new Program(board, { state, devices })` lowering: flat `panio_state_t` + 1-bit dirty flags for `program.watch(...)`, static device table, compile-time pin collision & cross-core peripheral ownership checks.
 - Sized primitives (`u8`..`i32`, `f32`, `bool`), zero-cost duration helpers (`us`, `ms`, `sec`, `hz`), structs, `Result<T, E>`, `Channel<T, N>`, flash-resident string literals.
-- Discriminated unions, `Bytes<N>`, `FixedArray<T, N>`, `FixedString<N>` — _not lowered yet: `UNSUPPORTED` / `DYNAMIC_ALLOC` diagnostics (see `specs/architecture.md` §3)_.
+- Arrays (`T[]`) of a fixed length, `for...of`, `??`, `?.` and object spread. Constant `readonly` arrays stay in flash.
+- Growing arrays, discriminated unions, `Bytes<N>`, `FixedString<N>` — _not lowered yet: `UNSUPPORTED` / `DYNAMIC_ALLOC` diagnostics (see `specs/architecture.md` §3)_.
 - Static module bundling across `src/`; `@0xp/panio/std` and `@0xp/panio/hal` APIs lower as intrinsics.
 - `async function` / `await` lowering to flat C11 `switch (state)` frames.
 - `program.spawn(...)`, `program.spawn1(...)` (dual-core boards with automatic `_Atomic` state promotion), `program.on(event, ...)`, `program.watch(key, ...)`, `program.every(duration, ...)`, `sleep(duration)`.

@@ -55,9 +55,10 @@ function byPosition(a: Diagnostic, b: Diagnostic): number {
 function measure(
   { project, reporter }: Analysis,
   model: ProgramModel,
-  { source, header, features, statics }: GeneratedProgram,
+  generated: GeneratedProgram,
 ): Build {
-  const memory = reportMemory(project.board, statics, features);
+  const { source, header, features } = generated;
+  const memory = reportMemory(project.board, generated);
   if (!memory.fits) {
     const used = kilobytes(memory.totalSramBytes);
     const message = `needs ${used} of SRAM, but ${project.board.name} has ${kilobytes(memory.sramLimitBytes)}`;

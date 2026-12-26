@@ -6,6 +6,7 @@ import {
   type NewExpression,
   type Node,
   type ObjectLiteralExpression,
+  type PropertyAssignment,
   type PropertyName,
   type VariableDeclaration,
   isBindingElement,
@@ -21,15 +22,18 @@ import {
 
 import { getPinByName } from "#boards";
 
-import { enclosingFunction, isConst, isFunctionNode, unwrap } from "../ast.ts";
+import { enclosingFunction, isArrayNode, isConst, isFunctionNode, unwrap } from "../ast.ts";
 import { resolveBinding } from "../scope.ts";
 import type {
   Analysis,
+  ArrayNode,
   BuiltinRef,
   InstanceRef,
   PanioExport,
+  Project,
   RadioKind,
   Ref,
+  SequenceFact,
   ValueDeclaration,
 } from "../types.ts";
 
@@ -215,6 +219,17 @@ function identifierRef(analysis: Analysis, node: Identifier): Ref | undefined {
   return binding.kind === "panio" ? externalRef(binding) : declarationRef(analysis, binding.node);
 }
 
+/** What a literal creates. */
+function literalRef(node: Node): Ref | undefined {
+  if (isObjectLiteralExpression(node)) {
+    return { kind: "record", node };
+  }
+  if (isArrayNode(node)) {
+    return { kind: "array", node };
+  }
+  return isFunctionNode(node) ? { kind: "function", node } : undefined;
+}
+
 export function resolveRef(analysis: Analysis, node: Node): Ref | undefined {
   const target = unwrap(node);
   if (isIdentifier(target)) {
@@ -224,13 +239,27 @@ export function resolveRef(analysis: Analysis, node: Node): Ref | undefined {
     const owner = resolveRef(analysis, target.expression);
     return owner && memberOf(analysis, owner, target.name.text);
   }
-  if (isNewExpression(target)) {
-    return instanceRef(analysis, target);
+  return isNewExpression(target) ? instanceRef(analysis, target) : literalRef(target);
+}
+
+/** The variable or property that an array was created for; other arrays have no name. */
+export function arrayOwner(node: ArrayNode): VariableDeclaration | PropertyAssignment | undefined {
+  let child: Node = node;
+  while (unwrap(child.parent) === node) {
+    child = child.parent;
   }
-  if (isObjectLiteralExpression(target)) {
-    return { kind: "record", node: target };
-  }
-  return isFunctionNode(target) ? { kind: "function", node: target } : undefined;
+  const { parent } = child;
+  return isVariableDeclaration(parent) || isPropertyAssignment(parent) ? parent : undefined;
+}
+
+export function sequenceOf({ facts }: Project, node: ArrayNode): SequenceFact | undefined {
+  const fact = facts.ofNode.get(arrayOwner(node)?.name ?? node);
+  return fact?.kind === "sequence" ? fact : undefined;
+}
+
+/** Whether no expression may change the array: it is declared readonly, or has no name. */
+export function isImmutable(project: Project, node: ArrayNode): boolean {
+  return arrayOwner(node) === undefined || sequenceOf(project, node)?.isReadonly === true;
 }
 
 /** The object a member belongs to, however deep it is nested. */

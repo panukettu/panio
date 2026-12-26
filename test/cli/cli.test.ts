@@ -227,6 +227,13 @@ describe("init and check", () => {
     const checked = await run(["check"], { cwd });
     expect(checked).toMatchObject({ code: 0, stderr: "" });
     expect(checked.stdout).toMatch(/^SRAM estimate: \d+ of 270336 B \(\d\.\d%\)$/mu);
+    const main = path.join(cwd, "src/main.ts");
+    const source = await Bun.file(main).text();
+    const table = "const steps = [2, 3, 5] as const;\nfor (const step of steps) log(`${step}`);\n";
+    await Bun.write(main, source + table);
+    const listed = await run(["check"], { cwd });
+    expect(listed.stdout).toMatch(/^ARRAY +TYPE +STORAGE +SIZE\nsteps +i32\[3\] +flash +12 B$/mu);
+
     const json = await run(["check", "--board", "arduino-nano", "--json"], { cwd });
     expect(json).toMatchObject({ code: 0, stderr: "" });
     expect(records(json.stdout)).toMatchObject([

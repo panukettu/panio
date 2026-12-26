@@ -1,7 +1,9 @@
 import type { BleCharSpec, BusKind, NeoPixelOrder, PinDefinition } from "@0xp/panio/hal";
 import type {
+  ArrayLiteralExpression,
   ArrowFunction,
   BindingElement,
+  CallExpression,
   FunctionDeclaration,
   FunctionExpression,
   ImportSpecifier,
@@ -38,11 +40,14 @@ export type Severity = "error" | "warning";
 export type DiagnosticCode =
   | `TS${number}`
   | "ANY_TYPE"
+  | "ARRAY_INDEX"
+  | "ARRAY_RECURSION"
   | "ASYNC_RECURSION"
   | "AWAIT_POSITION"
   | "BLOCKING_LOOP"
   | "BUS_PIN"
   | "CHANNEL_SPSC"
+  | "CROSS_CORE_ARRAY"
   | "CROSS_CORE_CHANNEL"
   | "CROSS_CORE_DEVICE"
   | "DEVICE_OPTION"
@@ -81,11 +86,22 @@ export interface Diagnostic {
   readonly message: string;
 }
 
-export type MemoryCategory = "hal" | "rt" | "state" | "devices" | "tasks" | "channels";
+export type MemoryCategory = "hal" | "rt" | "state" | "devices" | "tasks" | "channels" | "arrays";
 
 export interface MemoryBreakdownItem {
   readonly name: string;
   readonly category: MemoryCategory;
+  readonly bytes: number;
+}
+
+/** `flash` takes no SRAM on AVR; `frame` is part of the frame of its task. */
+export type ArrayStorage = "flash" | "static" | "frame";
+
+export interface ArrayReport {
+  readonly name: string;
+  readonly element: string;
+  readonly length: number;
+  readonly storage: ArrayStorage;
   readonly bytes: number;
 }
 
@@ -96,11 +112,14 @@ export interface MemoryReport {
   readonly devicesBytes: number;
   readonly tasksBytes: number;
   readonly channelsBytes: number;
+  /** Only arrays with static storage of their own. */
+  readonly arraysBytes: number;
   readonly totalSramBytes: number;
   readonly sramLimitBytes: number;
   readonly sramPct: number;
   readonly fits: boolean;
   readonly items: readonly MemoryBreakdownItem[];
+  readonly arrays: readonly ArrayReport[];
 }
 
 export interface CheckResult {
@@ -129,7 +148,13 @@ export interface CompileResult extends CheckResult {
 
 /* ---- C types ---- */
 
-export type IntName = "u8" | "i8" | "u16" | "i16" | "u32" | "i32";
+export type SizedIntName = "u8" | "i8" | "u16" | "i16" | "u32" | "i32";
+
+/**
+ * The source cannot name `i33` and `i64`, which hold results of a `u32` with a negative number. Both
+ * are `int64_t`; an `i33` is a sign and 32 bits, so printing and dividing it stays cheap.
+ */
+export type IntName = SizedIntName | "i33" | "i64";
 
 /** `symbol` is an interned string-literal union member, `string` points to static text. */
 export type ScalarName =
@@ -212,12 +237,19 @@ export interface ChannelFact {
   readonly element: CType;
 }
 
+/** An array or a tuple whose members share one type. */
+export interface SequenceFact {
+  readonly kind: "sequence";
+  readonly element: CType | NumberFact;
+  readonly isReadonly: boolean;
+}
+
 export interface UnsupportedFact {
   readonly kind: "unsupported";
   readonly text: string;
 }
 
-export type TypeFact = CType | NumberFact | ChannelFact | UnsupportedFact;
+export type TypeFact = CType | NumberFact | ChannelFact | SequenceFact | UnsupportedFact;
 
 export interface FunctionFact {
   readonly returns: TypeFact;
@@ -337,6 +369,14 @@ export interface RecordRef {
   readonly node: ObjectLiteralExpression;
 }
 
+/** `[a, b]` or `new Array<T>(length).fill(value)`. */
+export type ArrayNode = ArrayLiteralExpression | CallExpression;
+
+export interface ArrayRef {
+  readonly kind: "array";
+  readonly node: ArrayNode;
+}
+
 export interface FunctionRef {
   readonly kind: "function";
   readonly node: FunctionNode;
@@ -355,6 +395,7 @@ export type Ref =
   | StateFieldRef
   | MemberRef
   | RecordRef
+  | ArrayRef
   | FunctionRef;
 
 export interface DurationValue {
@@ -590,6 +631,11 @@ export interface ChannelUse {
   readonly node: Node;
 }
 
+export interface ArrayUse {
+  readonly node: Node;
+  readonly isWritten: boolean;
+}
+
 export interface CallEdge {
   readonly callee: FunctionNode;
   readonly node: Node;
@@ -601,6 +647,7 @@ export interface FunctionUsage {
   readonly state: ReadonlyMap<string, Node>;
   readonly devices: ReadonlyMap<Device, Node>;
   readonly channels: readonly ChannelUse[];
+  readonly arrays: ReadonlyMap<ArrayNode, ArrayUse>;
 }
 
 export interface OwnershipModel {
@@ -618,12 +665,31 @@ export interface Expr {
   readonly constant?: Constant;
 }
 
+/** A value that may be `undefined`. */
+export interface OptionalExpr {
+  /** C condition to evaluate before the value; absent when the value always exists. */
+  readonly isPresent?: string;
+  readonly value: Expr;
+}
+
+export interface ArrayInstance {
+  /** In the source; for messages and reports. */
+  readonly name: string;
+  readonly code: string;
+  readonly element: CType;
+  readonly length: number;
+  readonly storage: ArrayStorage;
+  /** Set for arrays that are complete before the program starts. */
+  readonly initializer?: string;
+}
+
 export interface FunctionUnit {
   readonly node: FunctionNode;
   readonly cName: string;
   /** Compiled to a poll function with a static frame instead of a plain C function. */
   readonly suspends: boolean;
   readonly params: readonly Field[];
+  /** For a plain `number`, `i32` until the body is lowered. */
   readonly returns: CType;
 }
 
@@ -648,6 +714,11 @@ export interface Codegen {
   readonly units: Map<FunctionNode, FunctionUnit>;
   readonly functions: Map<FunctionNode, LoweredFunction>;
   readonly channels: Map<NewExpression, ChannelInstance>;
+  readonly arrays: Map<ArrayNode, ArrayInstance>;
+  /** C names of the texts that static arrays point to, by literal text. */
+  readonly texts: Map<string, string>;
+  /** Element types that are read from flash, by the name of the function that does it. */
+  readonly flashReads: Map<string, CType>;
   /** String literals used as values, by literal text. */
   readonly symbols: Map<string, string>;
   /** Driver functions referenced by generated code. */
@@ -673,11 +744,15 @@ export interface FunctionScope {
   readonly locals: Map<Node, Local>;
   readonly localNames: Set<string>;
   readonly lines: string[];
+  /** Declarations of variables that expressions need, for the top of the function. */
+  readonly temporaries: string[];
   readonly frameFields: Field[];
   /** Child frames of awaited calls, by union member name. */
   readonly awaited: Map<string, CType>;
   /** One entry per suspension point, so its size is the last `switch` state. */
   readonly suspensions: Node[];
+  /** Returned plain numbers. */
+  readonly returned: PendingValue[];
   /** What `break` leaves, innermost last. */
   readonly breakTargets: ("loop" | "switch")[];
 }
@@ -685,6 +760,14 @@ export interface FunctionScope {
 export interface OperandPair {
   readonly left: Expr;
   readonly right: Expr;
+}
+
+/** A line that waits for the type of its value, which depends on values that follow. */
+export interface PendingValue {
+  readonly node: Node;
+  readonly value: Expr;
+  /** Index in the lines of the function. */
+  readonly line: number;
 }
 
 /** One formatted piece of a string: a `panio_text_*` helper and what it appends. */
@@ -749,6 +832,7 @@ export interface StaticObject {
   readonly type: CType;
   /** Designated initializer; zero-initialized when absent. */
   readonly initializer?: string;
+  readonly isInFlash?: true;
   readonly label: string;
 }
 
@@ -772,6 +856,7 @@ export interface CodeUnit {
 export interface GeneratedProgram extends CompileOutput {
   /** Every static object that ends up in the firmware. */
   readonly statics: readonly StaticObject[];
+  readonly arrays: readonly ArrayInstance[];
 }
 
 /** Capacities of the fixed tables in `panio_rt_t`, for one core. */

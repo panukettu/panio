@@ -8,6 +8,7 @@ import type {
   Layout,
   ScalarName,
   ScalarType,
+  SizedIntName,
   StructRegistry,
   StructType,
   TypeFact,
@@ -26,6 +27,8 @@ export const U16 = scalar("u16");
 export const U32 = scalar("u32");
 export const I16 = scalar("i16");
 export const I32 = scalar("i32");
+export const I33 = scalar("i33");
+export const I64 = scalar("i64");
 export const F32 = scalar("f32");
 export const DURATION = scalar("duration");
 export const SYMBOL = scalar("symbol");
@@ -44,6 +47,8 @@ const SCALAR_NAMES: Readonly<Record<ScalarName, string>> = {
   i16: "int16_t",
   u32: "uint32_t",
   i32: "int32_t",
+  i33: "int64_t",
+  i64: "int64_t",
   f32: "float",
   duration: "uint32_t",
   symbol: "uint8_t",
@@ -62,13 +67,15 @@ const INT_RANGES: Readonly<Record<IntName, readonly [min: number, max: number]>>
   i16: [-0x80_00, 0x7f_ff],
   u32: [0, 0xff_ff_ff_ff],
   i32: [-0x80_00_00_00, 0x7f_ff_ff_ff],
+  i33: [-0xff_ff_ff_ff, 0xff_ff_ff_ff],
+  i64: [Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
 };
 
 /** GCC defaults per target. AVR has no alignment; bare-metal ARM uses the shortest enum. */
 const ABIS: Readonly<Record<HalFamily, Abi>> = {
   avr: { pointerBytes: 2, sizeBytes: 2, errorBytes: 2, maxAlign: 1 },
-  rp2: { pointerBytes: 4, sizeBytes: 4, errorBytes: 1, maxAlign: 4 },
-  esp32: { pointerBytes: 4, sizeBytes: 4, errorBytes: 4, maxAlign: 4 },
+  rp2: { pointerBytes: 4, sizeBytes: 4, errorBytes: 1, maxAlign: 8 },
+  esp32: { pointerBytes: 4, sizeBytes: 4, errorBytes: 4, maxAlign: 8 },
 };
 
 const C_KEYWORDS = new Set(
@@ -80,8 +87,13 @@ const C_KEYWORDS = new Set(
 /** Headers define macros such as `NULL` and, on AVR, one for every register. */
 const MACRO_NAME = /^[A-Z][A-Z\d_]*$/u;
 
-export function isIntName(name: string): name is IntName {
+function isInt(name: string): name is IntName {
   return Object.hasOwn(INT_RANGES, name);
+}
+
+/** Whether the source can name this integer type. */
+export function isIntName(name: string): name is SizedIntName {
+  return isInt(name) && name !== "i33" && name !== "i64";
 }
 
 export function intRange(name: IntName): readonly [min: number, max: number] {
@@ -89,7 +101,7 @@ export function intRange(name: IntName): readonly [min: number, max: number] {
 }
 
 export function intOf(type: CType): IntName | undefined {
-  return type.kind === "scalar" && isIntName(type.name) ? type.name : undefined;
+  return type.kind === "scalar" && isInt(type.name) ? type.name : undefined;
 }
 
 export function isScalar(type: TypeFact, name: ScalarName): boolean {
@@ -165,6 +177,8 @@ function scalarBytes(name: ScalarName, abi: Abi): number {
     i16: 2,
     u32: 4,
     i32: 4,
+    i33: 8,
+    i64: 8,
     f32: 4,
     duration: 4,
     string: abi.pointerBytes,
@@ -288,10 +302,24 @@ export function optionalOf(registry: StructRegistry, value: CType): StructType {
   ]);
 }
 
+/** The name of a type in the source, as far as it is known. */
+export function describeType(type: CType): string {
+  return type.kind === "scalar" ? type.name : suffixOf(type);
+}
+
 /** The C type of a fact; a plain `number` defaults to `i32`. */
 export function sizedType(fact: TypeFact): CType | undefined {
-  if (fact.kind === "number") {
-    return I32;
+  switch (fact.kind) {
+    case "number": {
+      return I32;
+    }
+    case "unsupported":
+    case "channel":
+    case "sequence": {
+      return undefined;
+    }
+    default: {
+      return fact;
+    }
   }
-  return fact.kind === "unsupported" || fact.kind === "channel" ? undefined : fact;
 }

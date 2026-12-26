@@ -1,12 +1,16 @@
 import type { BoardManifest } from "#boards";
 
-import { abiOf, layoutOf } from "./ctypes.ts";
+import { abiOf, describeType, layoutOf } from "./ctypes.ts";
+import { arrayType } from "./lower/arrays.ts";
 import type {
+  Abi,
+  ArrayInstance,
+  ArrayReport,
   Features,
+  GeneratedProgram,
   MemoryBreakdownItem,
   MemoryCategory,
   MemoryReport,
-  StaticObject,
 } from "./types.ts";
 
 /** `sizeof(panio_rt_t)` with the table sizes from `emit/limits.ts`. */
@@ -39,21 +43,28 @@ function sumOf(items: readonly MemoryBreakdownItem[], category?: MemoryCategory)
   return total;
 }
 
+function reportArray(array: ArrayInstance, abi: Abi): ArrayReport {
+  const { name, element, length, storage } = array;
+  const bytes = layoutOf(arrayType(array), abi).size;
+  return { name, element: describeType(element), length, storage, bytes };
+}
+
 /** Static SRAM of the firmware. The stack uses what is left. */
 export function reportMemory(
   board: BoardManifest,
-  statics: readonly StaticObject[],
-  features: Features,
+  { statics, arrays, features }: Pick<GeneratedProgram, "statics" | "arrays" | "features">,
 ): MemoryReport {
   const abi = abiOf(board.hal);
   const items: readonly MemoryBreakdownItem[] = [
     ...halItems(board, features),
     ...rtItems(board),
-    ...statics.map(({ label, category, type }) => ({
-      name: label,
-      category,
-      bytes: layoutOf(type, abi).size,
-    })),
+    ...statics
+      .filter(({ isInFlash }) => isInFlash !== true)
+      .map(({ label, category, type }) => ({
+        name: label,
+        category,
+        bytes: layoutOf(type, abi).size,
+      })),
   ];
   const totalSramBytes = sumOf(items);
   return {
@@ -63,10 +74,12 @@ export function reportMemory(
     devicesBytes: sumOf(items, "devices"),
     tasksBytes: sumOf(items, "tasks"),
     channelsBytes: sumOf(items, "channels"),
+    arraysBytes: sumOf(items, "arrays"),
     totalSramBytes,
     sramLimitBytes: board.sramBytes,
     sramPct: (totalSramBytes / board.sramBytes) * 100,
     fits: totalSramBytes <= board.sramBytes,
     items,
+    arrays: arrays.map((array) => reportArray(array, abi)),
   };
 }

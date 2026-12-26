@@ -1,10 +1,11 @@
 import { SyntaxKind } from "typescript/ast";
 
-import { BOOL, F32, I32, U32, intOf, isScalar } from "../ctypes.ts";
+import { BOOL, F32, I32, I33, I64, U32, intOf, intRange, isScalar, spell } from "../ctypes.ts";
 import type { Codegen, Expr, OperandPair, ScalarType } from "../types.ts";
 import { cast, group, use } from "./values.ts";
 
 type Lowering = (codegen: Codegen, operands: OperandPair) => Expr;
+type ArithmeticOperator = "+" | "-" | "*";
 
 function isFloat(expr: Expr): boolean {
   return isScalar(expr.type, "f32");
@@ -16,26 +17,69 @@ function isUnsigned(expr: Expr): boolean {
 
 function isNarrow({ type }: Expr): boolean {
   const name = intOf(type);
-  return name !== undefined && name !== "u32" && name !== "i32";
+  return name === "u8" || name === "i8" || name === "u16" || name === "i16";
 }
 
-export function commonNumber({ left, right }: OperandPair): ScalarType {
-  if (isFloat(left) || isFloat(right)) {
+/** Whether only an `int64_t` holds the value. */
+export function isWide({ type }: Expr): boolean {
+  return isScalar(type, "i33") || isScalar(type, "i64");
+}
+
+export function mayBeNegative({ type, constant }: Expr): boolean {
+  const name = intOf(type);
+  return typeof constant === "number" ? constant < 0 : name !== undefined && intRange(name)[0] < 0;
+}
+
+/** The smallest type for any of `values`; no 32-bit type holds both a `u32` and `-1`. */
+export function commonNumber(values: readonly Expr[]): ScalarType {
+  if (values.some(isFloat)) {
     return F32;
   }
-  return isUnsigned(left) || isUnsigned(right) ? U32 : I32;
+  if (values.some(({ type }) => isScalar(type, "i64"))) {
+    return I64;
+  }
+  const hasUnsigned = values.some(isUnsigned);
+  if (values.some(isWide) || (hasUnsigned && values.some(mayBeNegative))) {
+    return I33;
+  }
+  return hasUnsigned ? U32 : I32;
 }
 
-/** Signed overflow is undefined in C, so 32-bit arithmetic wraps through `uint32_t`. */
-function arithmetic(operator: "+" | "-" | "*"): Lowering {
+/** The type of a place that starts with one of `values` and can be assigned larger ones later. */
+export function variableNumber(values: readonly Expr[]): ScalarType {
+  const type = commonNumber(values);
+  return type.name === "i33" ? I64 : type;
+}
+
+/** A difference with a `u32` can be negative even if neither side is. */
+function resultType(operator: ArithmeticOperator, { left, right }: OperandPair): ScalarType {
+  const type = commonNumber([left, right]);
+  if (type.name === "u32") {
+    return operator === "-" ? I33 : U32;
+  }
+  return type.name === "i33" ? I64 : type;
+}
+
+function canOverflow(operator: ArithmeticOperator, type: ScalarType, sides: readonly Expr[]) {
+  if (type.name === "i32") {
+    return operator === "*" || !sides.every(isNarrow);
+  }
+  const isHuge = operator === "*" ? isWide : (side: Expr) => isScalar(side.type, "i64");
+  return type.name === "i64" && sides.some(isHuge);
+}
+
+/** Signed overflow is undefined in C, so arithmetic that can overflow wraps through unsigned types. */
+function arithmetic(operator: ArithmeticOperator): Lowering {
   return (_, operands) => {
-    const type = commonNumber(operands);
     const { left, right } = operands;
-    const canOverflow =
-      type.name === "i32" && !(operator !== "*" && isNarrow(left) && isNarrow(right));
-    const operand = canOverflow ? U32 : type;
-    const code = `(${cast(left, operand)} ${operator} ${cast(right, operand)})`;
-    return { code: canOverflow ? `(int32_t)${code}` : code, type };
+    const type = resultType(operator, operands);
+    if (!canOverflow(operator, type, [left, right])) {
+      return { code: `(${cast(left, type)} ${operator} ${cast(right, type)})`, type };
+    }
+    const [a, b] = [left, right].map((side) =>
+      type.name === "i64" ? `(uint64_t)${group(cast(side, type))}` : cast(side, U32),
+    );
+    return { code: `(${spell(type)})(${a} ${operator} ${b})`, type };
   };
 }
 
@@ -44,13 +88,14 @@ function lowerDivision(_: Codegen, { left, right }: OperandPair): Expr {
 }
 
 function lowerRemainder(codegen: Codegen, operands: OperandPair): Expr {
-  const type = commonNumber(operands);
   const { left, right } = operands;
+  const type = commonNumber([left, right]);
   const args = `${cast(left, type)}, ${cast(right, type)}`;
   if (type.name === "f32") {
     return { code: `${use(codegen, "fmodf")}(${args})`, type };
   }
-  const isSafeDivisor = typeof right.constant === "number" && right.constant > 0;
+  const isSafeDivisor =
+    type.name !== "i33" && typeof right.constant === "number" && right.constant > 0;
   return isSafeDivisor
     ? { code: `(${cast(left, type)} % ${cast(right, type)})`, type }
     : { code: `${use(codegen, `panio_mod_${type.name}`)}(${args})`, type };
@@ -125,19 +170,7 @@ export const COMPARISONS: Partial<Record<SyntaxKind, string>> = {
   [SyntaxKind.GreaterThanEqualsToken]: ">=",
 };
 
-function mayBeNegative({ type, constant }: Expr): boolean {
-  const name = intOf(type);
-  const isSigned = name === "i8" || name === "i16" || name === "i32";
-  return isSigned && !(typeof constant === "number" && constant >= 0);
-}
-
-/** C would convert a negative operand to unsigned; comparing as 64-bit keeps its sign. */
-export function compareNumbers(operator: string, operands: OperandPair): Expr {
-  const type = commonNumber(operands);
-  const { left, right } = operands;
-  const isMixed = type.name === "u32" && (mayBeNegative(left) || mayBeNegative(right));
-  const [a, b] = isMixed
-    ? [`(int64_t)${group(left.code)}`, `(int64_t)${group(right.code)}`]
-    : [cast(left, type), cast(right, type)];
-  return { code: `(${a} ${operator} ${b})`, type: BOOL };
+export function compareNumbers(operator: string, { left, right }: OperandPair): Expr {
+  const type = commonNumber([left, right]);
+  return { code: `(${cast(left, type)} ${operator} ${cast(right, type)})`, type: BOOL };
 }

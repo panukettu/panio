@@ -48,6 +48,35 @@ static void panio_text_i32(panio_text_t *text, int32_t value) {
   panio_text_u32(text, value < 0 ? 0u - (uint32_t)value : (uint32_t)value);
 }
 
+/* @snippet panio_text_i33 */
+static void panio_text_i33(panio_text_t *text, int64_t value) {
+  if (value < 0) panio_text_char(text, '-');
+  panio_text_u32(text, value < 0 ? 0u - (uint32_t)value : (uint32_t)value);
+}
+
+/* @snippet panio_text_i64 */
+/* Divides byte by byte: on AVR, a 64-bit division would add 600 bytes. */
+static void panio_text_i64(panio_text_t *text, int64_t value) {
+  uint64_t magnitude = value < 0 ? 0u - (uint64_t)value : (uint64_t)value;
+  uint8_t bytes[8];
+  memcpy(bytes, &magnitude, sizeof bytes);
+  char digits[20];
+  uint8_t count = 0;
+  uint8_t size = sizeof bytes;
+  do {
+    uint16_t rest = 0;
+    for (uint8_t i = size; i-- > 0;) {
+      rest = (uint16_t)(rest << 8 | bytes[i]);
+      bytes[i] = (uint8_t)(rest / 10);
+      rest %= 10;
+    }
+    digits[count++] = (char)('0' + rest);
+    while (size > 0 && bytes[size - 1] == 0) size--;
+  } while (size > 0);
+  if (value < 0) panio_text_char(text, '-');
+  while (count > 0) panio_text_char(text, digits[--count]);
+}
+
 /* @snippet panio_text_f32 */
 static void panio_text_f32(panio_text_t *text, float value, uint8_t decimals, bool trim) {
   if (value != value) {

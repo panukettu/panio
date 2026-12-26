@@ -2,29 +2,43 @@ import {
   type BinaryExpression,
   type BindingElement,
   type CallExpression,
+  type ElementAccessExpression,
   type Identifier,
   type Node,
   type PrefixUnaryExpression,
   type PropertyAccessExpression,
   SyntaxKind,
   type VariableDeclaration,
+  isArrayLiteralExpression,
   isBinaryExpression,
   isBindingElement,
   isCallExpression,
+  isElementAccessExpression,
   isIdentifier,
   isNoSubstitutionTemplateLiteral,
   isNumericLiteral,
   isPrefixUnaryExpression,
   isPropertyAccessExpression,
+  isSpreadElement,
   isStringLiteral,
   isVariableDeclaration,
 } from "typescript/ast";
 
-import { type NodeHandlers, handle, isConst, unwrap } from "../ast.ts";
+import { type NodeHandlers, arrayElements, filledArray, handle, isConst, unwrap } from "../ast.ts";
 import { intRange, isIntName } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
-import type { Analysis, Constant } from "../types.ts";
-import { declarationRef, isAlias, propertyKey, recordProperty, resolveRef } from "./refs.ts";
+import type { Analysis, ArrayNode, Constant, Ref } from "../types.ts";
+import {
+  declarationRef,
+  isAlias,
+  isImmutable,
+  propertyKey,
+  recordProperty,
+  resolveRef,
+} from "./refs.ts";
+
+/** Array lengths are `uint16_t` and stay positive as `int16_t`, like those of channels. */
+export const MAX_ELEMENTS = 32_767;
 
 type NumberOperator = (left: number, right: number) => number;
 
@@ -95,14 +109,31 @@ function evaluatePrefix(analysis: Analysis, node: PrefixUnaryExpression): Consta
   return typeof value === "number" ? NUMBER_PREFIXES[node.operator]?.(value) : undefined;
 }
 
-/** A field destructured from a constant record. */
+/** `length` of an array that `source` names or creates; its elements may have effects. */
+function evaluateLength(
+  analysis: Analysis,
+  array: ArrayNode,
+  source: Node | undefined,
+  key: string,
+): number | undefined {
+  const isNew = source !== undefined && unwrap(source) === array;
+  const isPure =
+    !isNew || arrayElements(array).every((element) => evaluate(analysis, element) !== undefined);
+  return isPure && key === "length" ? arrayLength(analysis, array) : undefined;
+}
+
+/** A field destructured from a constant record, or the `length` of an array. */
 function evaluateElement(analysis: Analysis, node: BindingElement): Constant | undefined {
   const owner = declarationRef(analysis, node.parent.parent);
   const name = node.propertyName ?? node.name;
   const key = name && propertyKey(name);
-  const value =
-    owner?.kind === "record" && key !== undefined ? recordProperty(owner.node, key) : undefined;
-  return value && evaluate(analysis, value);
+  if (owner === undefined || key === undefined || owner.kind === "global") {
+    return undefined;
+  }
+  const source = node.parent.parent;
+  return owner.kind === "array" && isVariableDeclaration(source)
+    ? evaluateLength(analysis, owner.node, source.initializer, key)
+    : evaluateMember(analysis, owner, key);
 }
 
 function evaluateIdentifier(analysis: Analysis, node: Identifier): Constant | undefined {
@@ -132,16 +163,53 @@ function evaluateVariable(
   return value;
 }
 
+function evaluateMember(analysis: Analysis, owner: Ref, name: string): Constant | undefined {
+  if (owner.kind === "global") {
+    return owner.name === "Math" && name === "PI" ? Math.PI : undefined;
+  }
+  const value = owner.kind === "record" ? recordProperty(owner.node, name) : undefined;
+  return value && evaluate(analysis, value);
+}
+
 function evaluateProperty(
   analysis: Analysis,
-  node: PropertyAccessExpression,
+  { expression, name }: PropertyAccessExpression,
 ): Constant | undefined {
-  const owner = resolveRef(analysis, node.expression);
-  if (owner?.kind === "global") {
-    return owner.name === "Math" && node.name.text === "PI" ? Math.PI : undefined;
+  const owner = resolveRef(analysis, expression);
+  if (owner?.kind !== "array") {
+    return owner && evaluateMember(analysis, owner, name.text);
   }
-  const value = owner?.kind === "record" ? recordProperty(owner.node, node.name.text) : undefined;
-  return value && evaluate(analysis, value);
+  return evaluateLength(analysis, owner.node, expression, name.text);
+}
+
+function isLength(value: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= MAX_ELEMENTS;
+}
+
+/** The number of elements that an array is created with, if it is valid. */
+export function arrayLength(analysis: Analysis, node: ArrayNode): number | undefined {
+  if (isArrayLiteralExpression(node)) {
+    return node.elements.length;
+  }
+  const argument = filledArray(node)?.arguments?.[0];
+  const length = argument && evaluate(analysis, argument);
+  return typeof length === "number" && isLength(length) ? length : undefined;
+}
+
+/** An element of a table that nothing can change. */
+function evaluateAccess(
+  analysis: Analysis,
+  { expression, argumentExpression }: ElementAccessExpression,
+): Constant | undefined {
+  const table = resolveRef(analysis, expression);
+  const index = evaluate(analysis, argumentExpression);
+  if (table?.kind !== "array" || typeof index !== "number") {
+    return undefined;
+  }
+  const elements = arrayElements(table.node);
+  const element = isArrayLiteralExpression(table.node) ? elements[index] : undefined;
+  const isKnown = isImmutable(analysis.project, table.node) && !elements.some(isSpreadElement);
+  return isKnown && element !== undefined ? evaluate(analysis, element) : undefined;
 }
 
 const EVALUATORS: NodeHandlers<Analysis, Constant | undefined> = {
@@ -160,6 +228,7 @@ const EVALUATORS: NodeHandlers<Analysis, Constant | undefined> = {
   [SyntaxKind.PrefixUnaryExpression]: handle(isPrefixUnaryExpression, evaluatePrefix),
   [SyntaxKind.BinaryExpression]: handle(isBinaryExpression, evaluateBinary),
   [SyntaxKind.CallExpression]: handle(isCallExpression, evaluateCall),
+  [SyntaxKind.ElementAccessExpression]: handle(isElementAccessExpression, evaluateAccess),
 };
 
 /** Whether a variable only names a compile-time value, so it needs no storage. */

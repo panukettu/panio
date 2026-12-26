@@ -22,7 +22,7 @@ import type {
 } from "../types.ts";
 import { lowerEffect } from "./assignments.ts";
 import { canSuspend } from "./promises.ts";
-import { lowerReturnValue, lowerStatement } from "./statements.ts";
+import { lowerReturnValue, lowerStatement, settleReturns } from "./statements.ts";
 import { uniqueName, zeroOf } from "./values.ts";
 
 const MAX_STATES = 255;
@@ -54,7 +54,7 @@ function lowerParameter(
   if (!isPlain) {
     reporter.error(node, "UNSUPPORTED", "parameters must be plain names");
   } else if (type === undefined) {
-    const message = `\`${node.getText()}\` has no fixed-size C layout; refer to devices and channels by name`;
+    const message = `\`${node.getText()}\` has no fixed-size C layout; refer to devices, channels and arrays by name`;
     reporter.error(node, "UNSUPPORTED", message);
   }
   return { name: `v_${cIdentifier(node.name.getText())}`, type: type ?? U8 };
@@ -108,9 +108,11 @@ export function createScope(codegen: Codegen, unit?: FunctionUnit): FunctionScop
     locals: new Map(locals),
     localNames: new Set(params.map(({ name }) => name)),
     lines: [],
+    temporaries: [],
     frameFields: [],
     awaited: new Map(),
     suspensions: [],
+    returned: [],
     breakTargets: [],
   };
 }
@@ -158,6 +160,7 @@ function lowerSuspending(scope: FunctionScope, unit: FunctionUnit): LoweredFunct
   }
   const body = [
     `${frame.name} *f = raw;`,
+    ...scope.temporaries,
     ...(scope.suspensions.length === 0 ? ["(void)ctx;"] : []),
     "switch (f->state) {",
     "case 0:;",
@@ -168,11 +171,12 @@ function lowerSuspending(scope: FunctionScope, unit: FunctionUnit): LoweredFunct
   return { unit, body, frame };
 }
 
-function lowerPlain({ lines }: FunctionScope, unit: FunctionUnit): LoweredFunction {
+function lowerPlain({ lines, temporaries }: FunctionScope, unit: FunctionUnit): LoweredFunction {
   const { params, returns } = unit;
   const isOpen = returns.kind !== "void" && lines.at(-1)?.startsWith("return ") !== true;
   const unused = params.map(({ name }) => `(void)${name};`);
-  return { unit, body: [...unused, ...lines, ...(isOpen ? [`return ${zeroOf(returns)};`] : [])] };
+  const end = isOpen ? [`return ${zeroOf(returns)};`] : [];
+  return { unit, body: [...unused, ...temporaries, ...lines, ...end] };
 }
 
 /** The C function for a TypeScript function; lowered when it is first referenced. */
@@ -181,10 +185,12 @@ export function unitOf(codegen: Codegen, node: FunctionNode, role?: HandlerRole)
   if (known !== undefined) {
     return known;
   }
-  const unit = createUnit(codegen, node, role);
+  const draft = createUnit(codegen, node, role);
+  codegen.units.set(node, draft);
+  const scope = createScope(codegen, draft);
+  lowerFunctionBody(scope, draft);
+  const unit = settleReturns(scope, draft);
   codegen.units.set(node, unit);
-  const scope = createScope(codegen, unit);
-  lowerFunctionBody(scope, unit);
   const lower = unit.suspends ? lowerSuspending : lowerPlain;
   codegen.functions.set(node, lower(scope, unit));
   return unit;

@@ -5,12 +5,13 @@ import {
   isBinaryExpression,
   isCallExpression,
   isConditionalExpression,
+  isElementAccessExpression,
   isTemplateExpression,
 } from "typescript/ast";
 
 import { evaluate } from "../analysis/constants.ts";
-import { resolveRef } from "../analysis/refs.ts";
-import { ownDescendants } from "../ast.ts";
+import { isImmutable, resolveRef } from "../analysis/refs.ts";
+import { enclosingFunction, ownDescendants } from "../ast.ts";
 import type { Analysis, FunctionScope } from "../types.ts";
 
 /** User code and channels can change what other operands read; awaited calls run beforehand. */
@@ -24,12 +25,21 @@ function hasSideEffects(analysis: Analysis, node: Node): boolean {
   return callee?.kind === "function" || isChannel;
 }
 
+/** Whether a function that is called can change the element that `node` reads. */
+function readsSharedElement(analysis: Analysis, node: Node): boolean {
+  const ref = isElementAccessExpression(node) ? resolveRef(analysis, node.expression) : undefined;
+  return (
+    ref?.kind === "array" &&
+    enclosingFunction(ref.node) === undefined &&
+    !isImmutable(analysis.project, ref.node)
+  );
+}
+
 /** Locals are private to their function, so only shared state and devices can change. */
 function readsShared(analysis: Analysis, node: Node): boolean {
-  const ref = isCallExpression(node)
-    ? resolveRef(analysis, node.expression)
-    : resolveRef(analysis, node);
-  return ref?.kind === "stateField" || (ref?.kind === "member" && ref.owner.kind !== "global");
+  const ref = resolveRef(analysis, isCallExpression(node) ? node.expression : node);
+  const isMember = ref?.kind === "member" && ref.owner.kind !== "global";
+  return isMember || ref?.kind === "stateField" || readsSharedElement(analysis, node);
 }
 
 function someNode(node: Node, test: (node: Node) => boolean): boolean {
@@ -53,6 +63,12 @@ export function checkOperandOrder(
   }
 }
 
+const SHORT_CIRCUITS = new Set([
+  SyntaxKind.AmpersandAmpersandToken,
+  SyntaxKind.BarBarToken,
+  SyntaxKind.QuestionQuestionToken,
+]);
+
 type AwaitParentRule = (analysis: Analysis, parent: Node, child: Node) => boolean;
 
 function isConstantUpTo(analysis: Analysis, nodes: readonly Node[], child: Node): boolean {
@@ -66,8 +82,7 @@ function isAwaitableOperand(analysis: Analysis, parent: Node, child: Node): bool
     return true;
   }
   const { kind } = parent.operatorToken;
-  const isShortCircuit =
-    kind === SyntaxKind.AmpersandAmpersandToken || kind === SyntaxKind.BarBarToken;
+  const isShortCircuit = SHORT_CIRCUITS.has(kind);
   return (
     kind === SyntaxKind.EqualsToken ||
     (!isShortCircuit && evaluate(analysis, parent.left) !== undefined)

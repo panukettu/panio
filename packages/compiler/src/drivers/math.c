@@ -51,15 +51,64 @@ static uint32_t panio_div_u32(uint32_t a, uint32_t b) {
   return a / b;
 }
 
+/* @snippet panio_div_i64 */
+static int64_t panio_div_i64(int64_t a, int64_t b) {
+  if (b == 0) return a == 0 ? 0 : a < 0 ? INT64_MIN : INT64_MAX;
+  return a == INT64_MIN && b == -1 ? INT64_MAX : a / b;
+}
+
+/* @snippet panio_floor_div_i64 */
+static int64_t panio_floor_div_i64(int64_t a, int64_t b) {
+  int64_t quotient = panio_div_i64(a, b);
+  bool inexact = b != 0 && b != -1 && a % b != 0;
+  return inexact && (a < 0) != (b < 0) ? quotient - 1 : quotient;
+}
+
 /* @snippet panio_mod_i32 */
 static int32_t panio_mod_i32(int32_t a, int32_t b) { return b == 0 || b == -1 ? 0 : a % b; }
 
 /* @snippet panio_mod_u32 */
 static uint32_t panio_mod_u32(uint32_t a, uint32_t b) { return b == 0 ? 0 : a % b; }
 
+/* @snippet panio_mod_i64 */
+static int64_t panio_mod_i64(int64_t a, int64_t b) { return b == 0 || b == -1 ? 0 : a % b; }
+
 /* @snippet panio_abs_i32 */
 static int32_t panio_abs_i32(int32_t value) {
   if (value == INT32_MIN) return INT32_MAX;
+  return value < 0 ? -value : value;
+}
+
+/* @snippet panio_abs_i33 */
+static uint32_t panio_abs_i33(int64_t value) {
+  return value < 0 ? 0u - (uint32_t)value : (uint32_t)value;
+}
+
+/* @snippet panio_mod_i33 */
+static int64_t panio_mod_i33(int64_t a, int64_t b) {
+  uint32_t rest = panio_mod_u32(panio_abs_i33(a), panio_abs_i33(b));
+  return a < 0 ? -(int64_t)rest : rest;
+}
+
+/* @snippet panio_div_i33 */
+/* Both magnitudes fit 32 bits; on AVR, a 64-bit division would add 1 KB. */
+static int64_t panio_div_i33(int64_t a, int64_t b) {
+  uint32_t quotient = panio_div_u32(panio_abs_i33(a), panio_abs_i33(b));
+  return (a < 0) != (b < 0) ? -(int64_t)quotient : quotient;
+}
+
+/* @snippet panio_floor_div_i33 */
+static int64_t panio_floor_div_i33(int64_t a, int64_t b) {
+  uint32_t dividend = panio_abs_i33(a);
+  uint32_t divisor = panio_abs_i33(b);
+  uint32_t quotient = panio_div_u32(dividend, divisor);
+  if ((a < 0) == (b < 0)) return quotient;
+  return -(int64_t)quotient - (panio_mod_u32(dividend, divisor) != 0 ? 1 : 0);
+}
+
+/* @snippet panio_abs_i64 */
+static int64_t panio_abs_i64(int64_t value) {
+  if (value == INT64_MIN) return INT64_MAX;
   return value < 0 ? -value : value;
 }
 
@@ -78,6 +127,22 @@ static uint32_t panio_min_u32(uint32_t a, uint32_t b) { return a < b ? a : b; }
 /* @snippet panio_max_u32 */
 static uint32_t panio_max_u32(uint32_t a, uint32_t b) { return a > b ? a : b; }
 
+/* @snippet panio_min_mixed */
+static int32_t panio_min_mixed(uint32_t a, int32_t b) {
+  return b < 0 || (uint32_t)b < a ? b : (int32_t)a;
+}
+
+/* @snippet panio_max_mixed */
+static uint32_t panio_max_mixed(uint32_t a, int32_t b) {
+  return b < 0 || (uint32_t)b < a ? a : (uint32_t)b;
+}
+
+/* @snippet panio_min_i64 */
+static int64_t panio_min_i64(int64_t a, int64_t b) { return a < b ? a : b; }
+
+/* @snippet panio_max_i64 */
+static int64_t panio_max_i64(int64_t a, int64_t b) { return a > b ? a : b; }
+
 /* @snippet panio_min_f32 */
 static float panio_min_f32(float a, float b) { return a < b ? a : b; }
 
@@ -87,6 +152,17 @@ static float panio_max_f32(float a, float b) { return a > b ? a : b; }
 /* @snippet panio_clamp_i32 */
 static int32_t panio_clamp_i32(int32_t value, int32_t min, int32_t max) {
   return value < min ? min : value > max ? max : value;
+}
+
+/* @snippet panio_clamp_i64 */
+static int64_t panio_clamp_i64(int64_t value, int64_t min, int64_t max) {
+  return value < min ? min : value > max ? max : value;
+}
+
+/* @snippet panio_index_i64 */
+/* No array has UINT16_MAX elements. */
+static uint16_t panio_index_i64(int64_t index) {
+  return index < 0 || index > UINT16_MAX ? UINT16_MAX : (uint16_t)index;
 }
 
 /* @snippet panio_rgb565 */

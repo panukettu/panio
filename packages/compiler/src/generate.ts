@@ -25,6 +25,9 @@ function createCodegen(
     units: new Map(),
     functions: new Map(),
     channels: new Map(),
+    arrays: new Map(),
+    texts: new Map(),
+    flashReads: new Map(),
     symbols: new Map(),
     snippets: new Set(),
     cNames: new Set(),
@@ -36,7 +39,7 @@ function lowerBoot(codegen: Codegen): readonly string[] {
   for (const statement of codegen.model.boot) {
     lowerStatement(scope, statement);
   }
-  return scope.lines;
+  return [...scope.temporaries, ...scope.lines];
 }
 
 /** Turns an analyzed program into C. The result is only valid when nothing was reported. */
@@ -46,8 +49,8 @@ export function generate(
   ownership: OwnershipModel,
 ): GeneratedProgram {
   const codegen = createCodegen(analysis, model, ownership);
-  const handlers = lowerHandlers(codegen);
   const boot = lowerBoot(codegen);
+  const handlers = lowerHandlers(codegen);
   const usage = checkLimits(analysis, model, handlers, codegen.symbols.size);
   return emitProgram(codegen, { handlers, boot, usage });
 }
