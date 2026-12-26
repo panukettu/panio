@@ -34,7 +34,7 @@ import { findUnit, saveUnit } from "./per-unit.ts";
 import { inferredType } from "./sizes.ts";
 import { coerce, constantExpr, fail, localName, uniqueName } from "./values.ts";
 
-type ArrayDraft = Pick<ArrayInstance, "element" | "length" | "storage">;
+type ArrayDraft = Pick<ArrayInstance, "element" | "length" | "capacity" | "isGrowable" | "storage">;
 
 /* ---- Places ---- */
 
@@ -77,7 +77,7 @@ export function elementType(scope: FunctionScope, node: ArrayNode): CType | unde
 /* ---- Values that exist before the program starts ---- */
 
 /** `PSTR` only works inside functions, so static data points to texts with a name of their own. */
-function namedText({ texts }: FunctionScope["codegen"], literal: string): string {
+export function namedText({ texts }: Codegen, literal: string): string {
   const name = texts.get(literal) ?? `text_${texts.size}`;
   texts.set(literal, name);
   return name;
@@ -160,8 +160,11 @@ function problemWith(scope: FunctionScope, node: ArrayNode): Problem | undefined
 }
 
 /** C has no empty arrays, so those keep one unused slot. */
-export function arrayType({ element, length }: Omit<ArrayDraft, "storage">): CType {
-  return { kind: "array", element, length: Math.max(1, length) };
+export function arrayType({
+  element,
+  capacity,
+}: Pick<ArrayInstance, "element" | "capacity">): CType {
+  return { kind: "array", element, length: Math.max(1, capacity) };
 }
 
 /** Whether the array is complete before any code runs. */
@@ -190,20 +193,26 @@ function frameField(scope: FunctionScope, name: string, type: CType): string {
 function arrayPlace(scope: FunctionScope, node: ArrayNode, draft: ArrayDraft): string {
   const field = stateArray(scope.codegen, node);
   if (field !== undefined) {
-    return `g_state.${field.cName}`;
+    return draft.isGrowable
+      ? uniqueName(scope.codegen, "arr_state", field.name)
+      : `g_state.${field.cName}`;
   }
   return draft.storage === "frame"
     ? frameField(scope, nameOf(node), arrayType(draft))
     : uniqueName(scope.codegen, "arr", nameOf(node));
 }
 
-/** Only arrays that are passed to functions need a header. */
+/** Only arrays that grow or are passed to functions need a header. */
 function headerPlace(
   scope: FunctionScope,
   node: ArrayNode,
-  { storage, element }: ArrayDraft,
+  { storage, element, isGrowable }: ArrayDraft,
 ): string | undefined {
-  if (!scope.codegen.ownership.passedArrays.has(node)) {
+  const field = isGrowable ? stateArray(scope.codegen, node) : undefined;
+  if (field !== undefined) {
+    return `g_state.${field.cName}`;
+  }
+  if (!isGrowable && !scope.codegen.ownership.passedArrays.has(node)) {
     return undefined;
   }
   return storage === "frame"
@@ -214,7 +223,10 @@ function headerPlace(
 function createArray(scope: FunctionScope, node: ArrayNode, element: CType): ArrayInstance {
   const { codegen } = scope;
   const storage = storageOf(scope, node);
-  const draft = { storage, element, length: arrayLength(codegen.analysis, node) ?? 0 };
+  const length = arrayLength(codegen.analysis, node) ?? 0;
+  const capacity = Math.max(length, codegen.capacities.get(node) ?? 0);
+  const isGrowable = codegen.analysis.resized.has(node);
+  const draft = { storage, element, length, capacity, isGrowable };
   const header = headerPlace(scope, node, draft);
   const watchBit = codegen.watched.get(stateArray(codegen, node)?.name ?? "");
   return {
@@ -300,19 +312,26 @@ export function createElements(scope: FunctionScope, node: ArrayNode): ArrayInst
   }
   const create = isArrayLiteralExpression(node) ? listElements : repeatElement;
   create(scope, node, array);
-  if (array.storage === "frame" && array.header !== undefined) {
-    const type = headerOf(array.element).name;
-    scope.lines.push(`${array.header} = (${type})${headerInitializer(array)};`);
-  }
+  resetHeader(scope, array);
   return array;
+}
+
+/** Frames are used again without being cleared, and an array starts over at its declaration. */
+function resetHeader({ lines }: FunctionScope, array: ArrayInstance): void {
+  const { storage, header, element, length, isGrowable } = array;
+  if (header !== undefined && storage === "frame") {
+    lines.push(`${header} = (${headerOf(element).name})${headerInitializer(array)};`);
+  } else if (isGrowable) {
+    lines.push(`${header}.length = ${length};`);
+  }
 }
 
 /** Only elements that nothing writes to are in flash, but the header has one type for both. */
 export function headerInitializer(array: ArrayInstance): string {
-  const { code, element, length, storage, watchBit = "PANIO_ARR_UNWATCHED" } = array;
+  const { code, element, length, capacity, storage, watchBit = "PANIO_ARR_UNWATCHED" } = array;
   const isInFlash = storage === "flash";
   const data = isInFlash ? `(${spell(pointerTo(element))})${code}` : code;
-  return `{${data}, ${length}, ${length}, ${isInFlash ? "PANIO_ARR_FLASH" : "0"}, ${watchBit}}`;
+  return `{${data}, ${length}, ${capacity}, ${isInFlash ? "PANIO_ARR_FLASH" : "0"}, ${watchBit}}`;
 }
 
 export function declareArray(

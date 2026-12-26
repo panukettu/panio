@@ -8,18 +8,16 @@ import { lowerHandlers } from "./lower/handlers.ts";
 import { forgetValues, settle } from "./lower/sizes.ts";
 import { lowerStatement } from "./lower/statements.ts";
 import type {
-  Analysis,
   Codegen,
   DiagnosticCode,
   GeneratedProgram,
   Handler,
-  OwnershipModel,
   ProgramModel,
   Reporter,
 } from "./types.ts";
 
 /** What to compile, and the sizes that all passes share. */
-type Input = Pick<Codegen, "analysis" | "model" | "ownership" | "inferences">;
+type Input = Pick<Codegen, "analysis" | "model" | "ownership" | "capacities" | "inferences">;
 
 interface Problem {
   readonly node: Node;
@@ -112,12 +110,9 @@ function runPasses(input: Input): Pass {
 }
 
 /** Turns an analyzed program into C. The result is only valid when nothing was reported. */
-export function generate(
-  analysis: Analysis,
-  model: ProgramModel,
-  ownership: OwnershipModel,
-): GeneratedProgram {
-  const pass = runPasses({ analysis, model, ownership, inferences: new Map() });
+export function generate(analyzed: Omit<Input, "inferences">): GeneratedProgram {
+  const { analysis, model } = analyzed;
+  const pass = runPasses({ ...analyzed, inferences: new Map() });
   const { codegen, handlers, boot, problems } = pass;
   const usage = checkLimits(codegen.analysis, model, handlers, codegen.symbols.size);
   const program = emitProgram(codegen, { handlers, boot, usage });

@@ -5,26 +5,28 @@ import { stringLiteral } from "../lower/values.ts";
 import type { ArrayInstance, CType, Codegen, StaticObject } from "../types.ts";
 import { defineFunction } from "./format.ts";
 
-/** Arrays with storage of their own; the others belong to a task frame or to `g_state`. */
-function arrayObject(array: ArrayInstance): readonly StaticObject[] {
-  const { code, name, length, storage, initializer } = array;
-  if (storage === "frame" || storage === "state") {
-    return [];
-  }
-  const object: StaticObject = {
+/** The elements of an array that has storage of its own. */
+export function elementsObject(array: ArrayInstance): StaticObject {
+  const { code, name, capacity, isGrowable, storage, initializer } = array;
+  return {
     name: code,
-    category: "arrays",
+    category: storage === "state" ? "state" : "arrays",
     type: arrayType(array),
-    label: `${name} (array of ${length})`,
+    label: `${name} (array of ${isGrowable ? "up to " : ""}${capacity})`,
     ...(initializer !== undefined && { initializer }),
     ...(storage === "flash" && { isInFlash: true }),
   };
-  return [object];
+}
+
+/** Other arrays belong to a task frame or to the state. */
+function arrayObject(array: ArrayInstance): readonly StaticObject[] {
+  const { storage } = array;
+  return storage === "frame" || storage === "state" ? [] : [elementsObject(array)];
 }
 
 function headerObject(array: ArrayInstance): readonly StaticObject[] {
-  const { header, name, element, storage } = array;
-  if (header === undefined || storage === "frame") {
+  const { header, name, element, storage, isGrowable } = array;
+  if (header === undefined || storage === "frame" || (storage === "state" && isGrowable)) {
     return [];
   }
   const type = headerOf(element);

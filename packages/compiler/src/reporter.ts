@@ -7,7 +7,7 @@ import {
   flattenDiagnosticMessage,
 } from "typescript/async";
 
-import type { Diagnostic, DiagnosticCode, Reporter, Severity } from "./types.ts";
+import type { Diagnostic, Reporter } from "./types.ts";
 
 /** `TsDiagnostic` types its category as a plain number. */
 const ERROR_CATEGORY: number = DiagnosticCategory.Error;
@@ -17,23 +17,11 @@ export interface DiagnosticLog extends Reporter {
   readonly add: (diagnostic: Diagnostic) => void;
 }
 
-function fromNode(
-  root: string,
-  node: Node,
-  severity: Severity,
-  code: DiagnosticCode,
-  message: string,
-): Diagnostic {
+/** Where `node` is in the source, as people write it. */
+export function positionOf(root: string, node: Node): Pick<Diagnostic, "file" | "line" | "col"> {
   const file = node.getSourceFile();
   const { line, character } = file.getLineAndCharacterOfPosition(node.getStart(file));
-  return {
-    file: path.relative(root, file.fileName),
-    line: line + 1,
-    col: character + 1,
-    code,
-    severity,
-    message,
-  };
+  return { file: path.relative(root, file.fileName), line: line + 1, col: character + 1 };
 }
 
 function isSame(a: Diagnostic, b: Diagnostic): boolean {
@@ -52,10 +40,10 @@ export function createLog(root: string): DiagnosticLog {
     diagnostics,
     add,
     error: (node, code, message) => {
-      add(fromNode(root, node, "error", code, message));
+      add({ ...positionOf(root, node), code, severity: "error", message });
     },
     warn: (node, code, message) => {
-      add(fromNode(root, node, "warning", code, message));
+      add({ ...positionOf(root, node), code, severity: "warning", message });
     },
   };
 }

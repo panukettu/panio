@@ -10,7 +10,7 @@ import {
 import { containsAwait } from "../ast.ts";
 import { U16, declare } from "../ctypes.ts";
 import type { Expr, FunctionScope } from "../types.ts";
-import { arrayView, lengthOf, readElement } from "./elements.ts";
+import { arrayView, hasHeader, lengthOf, readElement } from "./elements.ts";
 import { lowerLoopBody } from "./statements.ts";
 import { fail, localName } from "./values.ts";
 import { defineFromValue, lowerPattern } from "./variables.ts";
@@ -56,7 +56,8 @@ function lowerElements(
     return;
   }
   const [index, start] = indexOf(scope, statement);
-  scope.lines.push(`for (${start}; ${index} != ${lengthOf(array)}; ${index}++) {`);
+  const test = `${index} ${hasHeader(array) ? "<" : "!="} ${lengthOf(array)}`;
+  scope.lines.push(`for (${start}; ${test}; ${index}++) {`);
   defineElement(scope, variable, readElement(scope, array, index));
   lowerLoopBody(scope, statement);
   scope.lines.push("}");

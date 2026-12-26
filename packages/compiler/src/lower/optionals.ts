@@ -39,7 +39,7 @@ import type {
 } from "../types.ts";
 import { elementAt } from "./elements.ts";
 import { lowerAs, lowerExpression, memberType } from "./expressions.ts";
-import { isSearch, lowerSearch } from "./methods.ts";
+import { outcomeOf, returnsOptional } from "./methods.ts";
 import { commonNumber } from "./numbers.ts";
 import { isUndefined } from "./presence.ts";
 import { fits } from "./sizes.ts";
@@ -95,7 +95,7 @@ function returnsWhole(scope: FunctionScope, node: Node): boolean {
 export function mayBeMissing(scope: FunctionScope, node: Node): boolean {
   const target = unwrap(node);
   const isAccess = isElementAccessExpression(target) || isOptionalChain(target);
-  const isCall = isSearch(scope, target) || returnsWhole(scope, target);
+  const isCall = returnsOptional(scope, target) || returnsWhole(scope, target);
   return isAccess || isCall || optionalLocal(scope, target) !== undefined;
 }
 
@@ -129,7 +129,7 @@ export function optionalValue(scope: FunctionScope, node: Node): OptionalExpr {
   if (isPropertyAccessExpression(target) && isOptionalChain(target)) {
     return chainPart(scope, target);
   }
-  return isSearch(scope, target) ? lowerSearch(scope, target) : wholeValue(scope, target);
+  return returnsOptional(scope, target) ? outcomeOf(scope, target) : wholeValue(scope, target);
 }
 
 /** A variable is already stored; anything else is evaluated once. */

@@ -1,9 +1,11 @@
 import {
+  type Expression,
   type Node,
   SyntaxKind,
   isElementAccessExpression,
   isObjectLiteralExpression,
   isParameterDeclaration,
+  isPropertyAccessExpression,
 } from "typescript/ast";
 
 import { arrayElements, unwrap, writtenTarget } from "../ast.ts";
@@ -17,7 +19,7 @@ import type {
   FunctionNode,
   Ref,
 } from "../types.ts";
-import { ownerFunction } from "./callbacks.ts";
+import { type ArrayCall, arrayCallAt, ownerFunction } from "./callbacks.ts";
 import { evaluate } from "./constants.ts";
 import { arrayOwner, entryOf, isImmutable, resolveRef } from "./refs.ts";
 
@@ -89,6 +91,47 @@ export function isSharedSlot(analysis: Analysis, node: ArrayNode): boolean {
   return isLocal && arrayStorage(analysis, node) === "static";
 }
 
+/** An expression that changes how many elements an array has. */
+export interface Resize {
+  readonly receiver: Expression;
+  /** Whether the elements before it stay, unlike for `length = 0`. */
+  readonly keeps: boolean;
+  /** Negative for elements that it removes. */
+  readonly added: number;
+}
+
+const REMOVERS = new Set(["pop", "shift"]);
+
+/** The array whose length an assignment changes. */
+export function assignedLength(analysis: Analysis, node: Node): Expression | undefined {
+  const target = writtenTarget(node);
+  const isLength =
+    target !== undefined &&
+    isPropertyAccessExpression(target) &&
+    target.name.text === "length" &&
+    arraySource(resolveRef(analysis, target.expression)) !== undefined;
+  return isLength ? target.expression : undefined;
+}
+
+function addedBy({ call, method }: ArrayCall): number {
+  if (REMOVERS.has(method)) {
+    return -1;
+  }
+  return method === "push" ? call.arguments.length : 0;
+}
+
+export function resizeAt(analysis: Analysis, node: Node): Resize | undefined {
+  const cleared = assignedLength(analysis, node);
+  if (cleared !== undefined) {
+    return { receiver: cleared, keeps: false, added: 0 };
+  }
+  const method = arrayCallAt(analysis.project, node);
+  const added = method === undefined ? 0 : addedBy(method);
+  return method === undefined || added === 0
+    ? undefined
+    : { receiver: method.receiver, keeps: true, added };
+}
+
 /** Records the array that an expression names or changes. */
 export function recordArray(
   analysis: Analysis,
@@ -96,8 +139,11 @@ export function recordArray(
   node: Node,
 ): void {
   const target = writtenTarget(node);
-  const written = target && isElementAccessExpression(target) ? target : undefined;
-  const source = arraySource(resolveRef(analysis, written?.expression ?? node));
+  const written =
+    target && isElementAccessExpression(target)
+      ? target.expression
+      : resizeAt(analysis, node)?.receiver;
+  const source = arraySource(resolveRef(analysis, written ?? node));
   if (source !== undefined) {
     const isWritten = written !== undefined || uses.get(source)?.isWritten === true;
     uses.set(source, { node, isWritten });

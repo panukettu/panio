@@ -41,7 +41,7 @@ import { arrayArgument, passArray } from "./elements.ts";
 import { lowerAs, lowerExpression } from "./expressions.ts";
 import { unitOf } from "./functions.ts";
 import { lowerMath } from "./math.ts";
-import { isSearch, lowerArrayCall } from "./methods.ts";
+import { returnsOptional, lowerArrayCall } from "./methods.ts";
 import { lowerPresent } from "./optionals.ts";
 import { checkOperandOrder } from "./order.ts";
 import { isPromiseCall } from "./promises.ts";
@@ -414,7 +414,7 @@ export function lowerCall(scope: FunctionScope, node: CallExpression): Expr {
   }
   const array = arrayCallAt(scope.codegen.analysis.project, node);
   if (array !== undefined) {
-    return isSearch(scope, node)
+    return returnsOptional(scope, node)
       ? lowerPresent(scope, node)
       : lowerArrayCall(scope, node, array.method);
   }

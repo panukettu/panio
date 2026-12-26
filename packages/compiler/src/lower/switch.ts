@@ -15,7 +15,7 @@ import { lowerStatement } from "./statements.ts";
 import { capture, chooseCode, localName, plain, ungroup } from "./values.ts";
 
 /** Cases that share a body. */
-interface CaseGroup {
+export interface CaseGroup {
   /** Empty for `default`. */
   readonly tests: readonly Expression[];
   readonly body: readonly Statement[];
@@ -33,7 +33,7 @@ function clauseBody(statements: readonly Statement[]): readonly Statement[] {
 }
 
 /** Empty cases fall through to the next one; TypeScript rejects any other fallthrough. */
-function branchesOf(clauses: readonly CaseOrDefaultClause[]): readonly CaseGroup[] {
+export function branchesOf(clauses: readonly CaseOrDefaultClause[]): readonly CaseGroup[] {
   const branches: CaseGroup[] = [];
   let tests: Expression[] = [];
   let isDefault = false;

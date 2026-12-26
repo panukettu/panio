@@ -178,8 +178,8 @@ static uint16_t panio_index_i64(int64_t index) {
 /* @snippet panio_at */
 /* Negative indices count from the end; no array has UINT16_MAX elements. */
 static uint16_t panio_at(int32_t index, uint16_t length) {
-  if (index < 0) index += length;
-  return index < 0 || index >= length ? UINT16_MAX : (uint16_t)index;
+  if (index >= 0) return index < length ? (uint16_t)index : UINT16_MAX;
+  return index >= -(int32_t)length ? (uint16_t)(index + length) : UINT16_MAX;
 }
 
 /* @snippet panio_start_index */

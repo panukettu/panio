@@ -56,6 +56,9 @@ interface UsageDraft {
 
 type ArrayBindings = Map<ParameterDeclaration, Set<ArrayNode>>;
 
+/** An array argument, and the parameter that gets it. */
+export type PassedArray = readonly [parameter: ParameterDeclaration, source: ArraySource];
+
 const CHANNEL_METHODS: Readonly<Record<string, Pick<ChannelUse, "side" | "waits">>> = {
   send: { side: "sender", waits: true },
   trySend: { side: "sender", waits: false },
@@ -102,7 +105,7 @@ function namedCallbacks(analysis: Analysis, node: CallExpression): readonly Call
   });
 }
 
-function callsAt(analysis: Analysis, node: CallExpression): readonly CallEdge[] {
+export function callsAt(analysis: Analysis, node: CallExpression): readonly CallEdge[] {
   if (arrayCallAt(analysis.project, node) !== undefined) {
     return namedCallbacks(analysis, node);
   }
@@ -327,14 +330,13 @@ function arrayName(node: ArrayNode): string {
   return arrayOwner(node)?.name.getText() ?? "array";
 }
 
-function arraysFor(bindings: ArrayBindings, source: ArraySource): readonly ArrayNode[] {
+export function arraysFor(bindings: ArrayBindings, source: ArraySource): readonly ArrayNode[] {
   return isParameterDeclaration(source) ? [...(bindings.get(source) ?? [])] : [source];
 }
 
 /** The arrays that each parameter stands for, also when it is passed on. */
-function bindArrays(usages: readonly FunctionUsage[]): ArrayBindings {
+export function bindArrays(passed: readonly PassedArray[]): ArrayBindings {
   const bindings: ArrayBindings = new Map();
-  const passed = usages.flatMap(({ calls }) => calls.flatMap(({ arrays }) => [...arrays]));
   let found = -1;
   let known = 0;
   while (found !== known) {
@@ -348,13 +350,17 @@ function bindArrays(usages: readonly FunctionUsage[]): ArrayBindings {
   return bindings;
 }
 
+function passedIn(usages: readonly FunctionUsage[]): readonly PassedArray[] {
+  return usages.flatMap(({ calls }) => calls.flatMap(({ arrays }) => [...arrays]));
+}
+
 interface RootArrayUse extends ArrayUse {
   readonly array: ArrayNode;
   readonly core: CoreId;
 }
 
 function arrayUses({ usages, core }: Root): readonly RootArrayUse[] {
-  const bindings = bindArrays(usages);
+  const bindings = bindArrays(passedIn(usages));
   return usages.flatMap(({ arrays }) =>
     [...arrays].flatMap(([source, use]) =>
       arraysFor(bindings, source).map((array) => ({ ...use, array, core })),
@@ -424,7 +430,7 @@ export function analyzeUsage(analysis: Analysis, model: ProgramModel): Ownership
     core1Devices: checkDevices(analysis, roots),
     passedArrays: new Set(
       roots.flatMap(({ usages: used }) =>
-        [...bindArrays(used).values()].flatMap((set) => [...set]),
+        [...bindArrays(passedIn(used)).values()].flatMap((set) => [...set]),
       ),
     ),
   };

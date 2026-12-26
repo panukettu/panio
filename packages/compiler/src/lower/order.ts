@@ -13,7 +13,7 @@ import {
   isTemplateExpression,
 } from "typescript/ast";
 
-import { arrayHome, arraySource } from "../analysis/arrays.ts";
+import { arrayHome, arraySource, resizeAt } from "../analysis/arrays.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback } from "../analysis/callbacks.ts";
 import { evaluate } from "../analysis/constants.ts";
 import { isImmutable, resolveRef } from "../analysis/refs.ts";
@@ -81,11 +81,11 @@ function isPrivate({ analysis, ownership }: Codegen, source: ArraySource): boole
   );
 }
 
-/** Passing an array on or asking for its length does not look at its elements. */
-function isElementRead(node: Node): boolean {
+/** Passing an array on does not look at it, and a length can be one that never changes. */
+function isArrayRead({ resized }: Analysis, node: Node, source: ArraySource): boolean {
   const { parent } = outermost(node);
   const isLength = isPropertyAccessExpression(parent) && parent.name.text === "length";
-  return !isLength && !isCallExpression(parent);
+  return isLength ? resized.has(source) : !isCallExpression(parent);
 }
 
 function isSharedArray(codegen: Codegen, source: ArraySource): boolean {
@@ -97,7 +97,7 @@ function readsShared(codegen: Codegen, node: Node): boolean {
   const ref = resolveRef(codegen.analysis, isCallExpression(node) ? node.expression : node);
   const source = arraySource(ref);
   if (source !== undefined) {
-    return isElementRead(node) && isSharedArray(codegen, source);
+    return isArrayRead(codegen.analysis, node, source) && isSharedArray(codegen, source);
   }
   return ref?.kind === "stateField" || (ref?.kind === "member" && ref.owner.kind !== "global");
 }
@@ -129,7 +129,9 @@ function effectsOf(codegen: Codegen, operand: Node): Effects {
     (node) => !isIdentifier(node) || !isMemberName(node),
   );
   const own = new Set([operand, ...ownDescendants(operand)]);
-  const targets = nodes.map(writtenTarget).filter((target) => target !== undefined);
+  const targets = nodes
+    .map((node) => writtenTarget(node) ?? resizeAt(analysis, node)?.receiver)
+    .filter((target) => target !== undefined);
   const changed = targets.map((target) => changedLocal(codegen, target));
   return {
     isImpure:

@@ -1,4 +1,5 @@
 import type { CSnippet } from "../types.ts";
+import array from "./array.c" with { type: "text" };
 import ble from "./ble.c" with { type: "text" };
 import bme280 from "./bme280.c" with { type: "text" };
 import button from "./button.c" with { type: "text" };
@@ -25,6 +26,7 @@ function splitSnippets(source: string): readonly CSnippet[] {
 const SNIPPETS: readonly CSnippet[] = [
   math,
   text,
+  array,
   canvas,
   led,
   button,

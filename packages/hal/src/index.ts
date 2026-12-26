@@ -1,4 +1,4 @@
-export { Bytes, Channel, FixedArray, FixedString } from "./containers.ts";
+export { Bytes, Channel, FixedString } from "./containers.ts";
 export {
   asF32,
   asI16,

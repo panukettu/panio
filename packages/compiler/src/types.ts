@@ -41,7 +41,9 @@ export type DiagnosticCode =
   | `TS${number}`
   | "ANY_TYPE"
   | "ARRAY_INDEX"
+  | "ARRAY_ITERATION"
   | "ARRAY_RECURSION"
+  | "ARRAY_UNBOUNDED"
   | "ASYNC_RECURSION"
   | "AWAIT_POSITION"
   | "BLOCKING_LOOP"
@@ -86,7 +88,15 @@ export interface Diagnostic {
   readonly message: string;
 }
 
-export type MemoryCategory = "hal" | "rt" | "state" | "devices" | "tasks" | "channels" | "arrays";
+export type MemoryCategory =
+  | "hal"
+  | "rt"
+  | "state"
+  | "devices"
+  | "tasks"
+  | "channels"
+  | "arrays"
+  | "stack";
 
 export interface MemoryBreakdownItem {
   readonly name: string;
@@ -100,6 +110,7 @@ export type ArrayStorage = "flash" | "static" | "frame" | "state";
 export interface ArrayReport {
   readonly name: string;
   readonly element: string;
+  /** Elements that fit: the most that the array can ever have. */
   readonly length: number;
   readonly storage: ArrayStorage;
   readonly bytes: number;
@@ -453,6 +464,8 @@ export interface Analysis {
   readonly reporter: Reporter;
   /** Variables being resolved right now; breaks cycles such as `const a = a`. */
   readonly resolving: Set<Node>;
+  /** Arrays whose length can change, and the parameters that stand for them. */
+  readonly resized: ReadonlySet<ArraySource>;
 }
 
 /* ---- Program model ---- */
@@ -707,6 +720,148 @@ export interface OwnershipModel {
   readonly passedArrays: ReadonlySet<ArrayNode>;
 }
 
+/* ---- Length analysis ---- */
+
+/** An array by its index, or the parameter of a helper that stands for one. */
+export type ArrayTerm = number | { readonly param: number };
+
+export type LengthOperator = "<" | "<=" | ">" | ">=" | "===" | "!==";
+
+/** Makes `to` as long as all of `from` together, plus `add`; at least 0 and at most `atMost`. */
+export interface ResizeStep {
+  readonly kind: "resize";
+  readonly to: ArrayTerm;
+  readonly from: readonly ArrayTerm[];
+  readonly add: number;
+  readonly atMost?: number;
+  readonly node?: Node;
+}
+
+/** An `await`, where other handlers can run. */
+export interface PauseStep {
+  readonly kind: "pause";
+}
+
+export interface ExitStep {
+  readonly kind: "return" | "break" | "continue";
+}
+
+export interface BranchStep {
+  readonly kind: "branch";
+  readonly test: LengthTest;
+  readonly yes: LengthSteps;
+  readonly no: LengthSteps;
+}
+
+/** What `break` leaves besides a loop: a `switch`. */
+export interface BlockStep {
+  readonly kind: "block";
+  readonly body: LengthSteps;
+}
+
+/** A loop that runs exactly `rounds` times unless something leaves it. */
+export interface CountStep {
+  readonly kind: "count";
+  readonly rounds: number;
+  readonly body: LengthSteps;
+}
+
+/** A loop over an array, which can stop early if it is a callback. */
+export interface EachStep {
+  readonly kind: "each";
+  readonly over: ArrayTerm | undefined;
+  readonly body: LengthSteps;
+  readonly isCallback: boolean;
+  readonly node?: Node;
+}
+
+export interface WhileStep {
+  readonly kind: "while";
+  readonly test: LengthTest;
+  readonly body: LengthSteps;
+  /** Runs after every round, also after `continue`. */
+  readonly next: LengthSteps;
+  /** `do ... while` */
+  readonly startsWithBody: boolean;
+}
+
+export interface CallStep {
+  readonly kind: "call";
+  readonly helper: number;
+  /** By parameter; `undefined` for those that are no arrays. */
+  readonly args: readonly (ArrayTerm | undefined)[];
+  readonly node?: Node;
+}
+
+/** One thing that a program does to the lengths of its arrays. */
+export type LengthStep =
+  | ResizeStep
+  | PauseStep
+  | ExitStep
+  | BranchStep
+  | BlockStep
+  | CountStep
+  | EachStep
+  | WhileStep
+  | CallStep;
+
+export type LengthSteps = readonly LengthStep[];
+
+/** What a condition says about the lengths. */
+export type LengthTest =
+  | {
+      readonly kind: "length";
+      readonly array: ArrayTerm;
+      readonly operator: LengthOperator;
+      readonly limit: number;
+    }
+  | { readonly kind: "known"; readonly value: boolean }
+  | { readonly kind: "unknown" }
+  | { readonly kind: "not"; readonly test: LengthTest }
+  | { readonly kind: "and" | "or"; readonly left: LengthTest; readonly right: LengthTest }
+  | { readonly kind: "after"; readonly steps: LengthSteps; readonly test: LengthTest };
+
+export interface LengthHandler {
+  /** Whether it can run again after it ended, unlike a task. */
+  readonly isRepeated: boolean;
+  readonly body: LengthSteps;
+}
+
+export interface LengthProgram {
+  /** How long each array is when the program starts. */
+  readonly initial: readonly number[];
+  /** Arrays that every run of a function creates for itself. */
+  readonly locals: ReadonlySet<number>;
+  readonly helpers: readonly LengthSteps[];
+  /** The module body, which runs once before all handlers. */
+  readonly boot: LengthSteps;
+  readonly handlers: readonly LengthHandler[];
+}
+
+/** Where an array gets more elements than can be proven to fit. */
+export interface LengthProblem {
+  readonly step: ResizeStep;
+  /** Whether the limit is known but too large. */
+  readonly isTooLong: boolean;
+}
+
+export interface LengthResult {
+  /** The most elements of each array at any time; `Infinity` without a proven limit. */
+  readonly limits: readonly number[];
+  /** By array, for those without a limit. */
+  readonly problems: ReadonlyMap<number, LengthProblem>;
+  /** The limits only hold for programs without any. */
+  readonly conflicts: readonly LengthConflict[];
+}
+
+/** A length that changes during a loop over the array. */
+export interface LengthConflict {
+  readonly node: Node | undefined;
+  readonly over: number;
+  /** Whether another handler changes it while the loop waits. */
+  readonly isOther: boolean;
+}
+
 /* ---- Lowering ---- */
 
 export interface Expr {
@@ -728,11 +883,16 @@ export interface ArrayInstance {
   readonly name: string;
   readonly code: string;
   readonly element: CType;
+  /** Elements that it is created with. */
   readonly length: number;
+  /** Elements that fit. */
+  readonly capacity: number;
+  /** Whether its length can change, so that only the header knows it. */
+  readonly isGrowable: boolean;
   readonly storage: ArrayStorage;
   /** Set for arrays that are complete before the program starts. */
   readonly initializer?: string;
-  /** C name of the header, for arrays that are passed to functions. */
+  /** C code of the header, for arrays that grow or are passed to functions. */
   readonly header?: string;
   /** Dirty bit of a watched state field. */
   readonly watchBit?: number;
@@ -798,6 +958,8 @@ export interface Codegen {
   readonly analysis: Analysis;
   readonly model: ProgramModel;
   readonly ownership: OwnershipModel;
+  /** Elements that fit in each array whose length can change. */
+  readonly capacities: ReadonlyMap<ArrayNode, number>;
   /** Fields that need compare-and-set writes, with their dirty bit. */
   readonly watched: ReadonlyMap<string, number>;
   readonly units: PerUnit<FunctionUnit>;

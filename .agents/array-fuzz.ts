@@ -29,10 +29,18 @@ function deep(xs: number[], at: i32): i32 { if (at <= 0) { return 0; } put(xs, a
 function swap(ps: P[], at: i32): void { const p = ps[0]!; ps[0] = { ...ps.at(at) ?? ORIGIN, y: p.x % 100 }; }
 function has(ss: readonly string[], s: string): boolean { return ss.includes(s); }
 async function slow(xs: readonly number[], n: i32): Promise<number> { let s = 0; for (const x of xs) { await sleep(ms(4)); s += x * n; } return s + xs.length; }
-async function fill(xs: number[], v: number): Promise<number> { for (let i = 0; i < xs.length; i++) { await sleep(ms(4)); xs[i] = v + i; } return total(xs); }`;
+async function fill(xs: number[], v: number): Promise<number> { for (let i = 0; i < xs.length; i++) { await sleep(ms(4)); xs[i] = v + i; } return total(xs); }
+const Q: i32[] = []; const QS: string[] = ["k"]; const QP: P[] = [];
+function keep(xs: number[], v: number, w: number): number { const alias = xs; const n = alias.push(v, w); while (xs.length > 4) alias.shift(); return n * 100 + xs.length; }
+function tail(xs: number[]): number | undefined { return xs.pop(); }
+function empty(xs: number[]): i32 { const { length } = xs; xs.length = 0; return length + xs.length; }
+function digits(n: i32): number { const xs = [n]; if (n < 0) return -1; while (xs[0]! > 2 && xs.length < 6) { xs.push(xs[0]! % 3); xs[0] = Math.floor(xs[0]! / 3); } let s = 0; while (xs.length > 0) s = s * 10 + (xs.pop() ?? 0); return s; }
+async function later(xs: number[], v: number): Promise<number> { const own: number[] = []; for (let i = 0; i < 3; i++) { own.push(v + i, xs.shift() ?? 0); await sleep(ms(4)); } own.shift(); const sum = total(own); return sum + xs.push(v); }`;
+/* Arrays that grow. The module body can leave them empty, so only their checked elements are used. */
+const GROW = ["Q", "LQ", "program.state.sq", "sq"];
 /* Arrays by what they hold: small integers that may be written, small integers, any numbers. */
 const SMALL = ["G", "L", "M", "program.state.sa", "sa"]; const INTS = [...SMALL, "T8", "TUP", "program.state.sb", "PAIR"]; const ANY = [...INTS, "TF", "GF", "B32", "N", "NEG", "LF"];
-const ints = () => (r(6) === 0 ? `[${int(0)}, ${int(0)}]` : pick(INTS)); const any = () => (r(8) === 0 ? pick(["[1, 0.5]", "[4_000_000_000, -1]", "[i, 7]"]) : pick(ANY));
+const ints = () => (r(6) === 0 ? `[${int(0)}, ${int(0)}]` : pick(r(4) === 0 ? GROW : INTS)); const any = () => (r(5) === 0 ? pick(GROW) : r(8) === 0 ? pick(["[1, 0.5]", "[4_000_000_000, -1]", "[i, 7]"]) : pick(ANY));
 const small = () => `wrap(${int()}, 50)`;
 let depth = 0;
 const nested = <T>(make: () => T, plain: T): T => { if (depth > 1) return plain; depth++; const made = make(); depth--; return made; };
@@ -53,6 +61,17 @@ const num = (d = 1): string => pick([() => `T8[${idx()}] ?? ${int(0)}`, () => `G
 const cond = (): string => (r(3) === 0 ? pick([...TESTS, () => `${pick(TESTS)()} ${pick(["&&", "||"])} ${pick(TESTS)()}`])() : oldCond());
 const oldCond = (): string => pick([() => `T8[${idx()}] === ${int(0)}`, () => `G[${idx()}] !== L[${idx()}]`, () => `GB[${idx()}]`, () => `!GB[${idx()}]`, () => `TM[${idx()}] === "${pick(["a", "b", "c"])}"`, () => `GP[${idx()}] === undefined`, () => `maybe(${int(0)}) === ${int(0)}`, () => `${int(0)} > ${r(4)}`, () => `(${num()}) > ${r(6)}`, () => `L[${idx()}] !== undefined && ${int(0)} < 4`, () => `GP[${idx()}]?.x === T8[${idx()}]`])();
 let id = 0;
+const growStmt = (d: number): string => { const q = pick(GROW); return pick([
+  () => `if (${q}.length < ${1 + r(8)}) ${q}.push(${int(0)});`, () => `log(\`\${${q}.push(${int(0)}, ${int(0)})} \`);`, () => `${q}.push(${q}.length, ${q}.length + 1);`, () => `log(\`\${keep(${q}, ${int(0)}, ${int(0)})} \`);`,
+  () => `log(\`\${${q}.pop() ?? ${int(0)}} \${${q}.length} \`);`, () => `log(\`\${${q}.shift() ?? -7} \${${q}[${idx()}] ?? -8} \`);`, () => `if (${q}.length > 0) log(\`\${${q}.${pick(["pop", "shift"])}()! + 1} \`);`, () => `${q}.${pick(["pop", "shift"])}();`,
+  () => `${q}.length = 0;`, () => `while (${q}.length > ${r(4)}) ${q}.${pick(["pop", "shift"])}();`, () => `while (${q}.push(${int(0)}) < ${r(6)}) log("+");`, () => `${cond()} ${pick(["&&", "||"])} ${q}.push(${int(0)});`, () => `${cond()} ${pick(["&&", "||"])} ${q}.pop();`,
+  () => `${pick(["T8", "L", "G"])}.forEach((x) => { if (${pick(["x > 2", `${q}.length < 6`])}) ${q}.push(x % 40); });`, () => `if (${q}.pop() === ${r(5)}) { log("P"); } else { log("p"); }`, () => `if (${q}.shift()) log("S");`, () => `if (${q}.length > 1) ${q}[wrap(${int()}, 2)] = ${int(0)};`,
+  () => `log(\`\${tail(${q}) ?? -5} \${empty(${pick(GROW)})} \`);`, () => `log(\`\${digits(${int()})} \`);`, () => `log(\`\${${q}.${pick(["reduce(add, 0)", "indexOf(3)", `at(${idx()}) ?? -6`, "findIndex(isOdd)", "at(-2) ?? 0"])}} \`);`,
+  () => `if (QP.length < ${2 + r(4)}) QP.push(${pick(["mk(k)", "{ x: i, y: k }", "GP[1]!", "{ ...ORIGIN, y: QP.length }"])});`, () => `log(\`\${QP.${pick(["pop", "shift"])}()?.${pick(["x", "y"])} ?? -9} \${QP.length} \`);`, () => `for (const { x, y } of QP) { log(\`\${x * y}:\`); }`, () => `QP.length = 0;`,
+  () => `if (QS.length < ${2 + r(4)}) QS.push(TS[${idx()}] ?? "z"${pick(["", ', "y"'])});`, () => `log(QS.${pick(["pop", "shift"])}() ?? "-");`, () => `log(\`\${QS.length} \${QS.includes("q")} \`);`, () => { const v = `v${id++}`; return `{ const ${v} = ${q}.${pick(["pop()", "shift()", `push(${int(0)})`])}; log(\`\${${v} ?? -4} \`); }`; },
+  () => `switch (${q}.length) { case 0: ${q}.push(1); break; case ${1 + r(3)}: ${q}.pop(); break; default: log("m"); }`, () => (d > 0 ? `{ const own: i32[] = []; for (const x of T8) { own.push(x + 1); ${stmt(0)} if (own.length > 3) own.shift(); } log(\`\${sum(own)} \`); }` : `log("o");`),
+  () => (d > 0 ? `log(\`\${await later(${q}, ${int(0)})} \`);` : `log("l");`), () => (d > 0 ? `for (const x of ${q}) { await sleep(ms(4)); log(\`\${x}'\`); }` : `log("'");`),
+])(); };
 const newStmt = (d: number): string => pick([
   () => `log(\`\${${pick(NUMBERS)()}} \`);`, () => `log(\`\${${pick(NUMBERS)()}} \${${pick(NUMBERS)()}} \`);`, () => `log(${pick(TESTS)()} ? "Y" : "N");`,
   () => `log(\`\${sum(${any()})} \${top(${any()})} \${low(${any()})} \`);`, () => `log(\`\${${any()}.reduce(${folder()}, ${pick(["0", "-1", "Infinity", "k"])})} \`);`,
@@ -63,10 +82,10 @@ const newStmt = (d: number): string => pick([
   () => `program.state.sp[wrap(${int()}, 2)] = { ...${pick(["ORIGIN", "GP[1]!", "program.state.sp[0]!"])}, x: ${small()} };`, () => `swap(${pick(["GP", "program.state.sp"])}, ${int(0)});`, () => `log(\`\${deep(${pick(SMALL)}, ${r(4)})} \`);`,
   () => (d > 0 ? `log(\`\${await slow(${any()}, ${r(3)})} \`);` : `log("-");`), () => (d > 0 ? `log(\`\${await fill(${pick([...SMALL, "N"])}, ${pick(["i", "k", String(r(9))])})} \`);` : `log("=");`),
   () => (d > 0 ? `{ let w = 0; while (${pick(TESTS)()} && w < 4) { w += 1; ${stmt(0)} } }` : `log("w");`), () => (d > 0 ? `{ let g = 0; do { g++; if (g === 2) continue; ${stmt(0)} } while (g < 4 && ${pick(TESTS)()}); }` : `log("d");`),
-  () => (d > 0 ? `switch (${pick(NUMBERS)()}) { case ${r(4)}: ${stmt(0)} break; case 9: log("nine"); default: ${stmt(0)} }` : `log("c");`), () => (d > 0 ? `for (let j = 0; j < 6 && ${pick(TESTS)()}; j += 2) { ${stmt(0)} }` : `log("f");`),
+  () => (d > 0 ? `switch (${pick(NUMBERS)()}) { case ${r(4)}: ${stmt(0)} break; case 9: log("nine"); break; default: ${stmt(0)} }` : `log("c");`), () => (d > 0 ? `for (let j = 0; j < 6 && ${pick(TESTS)()}; j += 2) { ${stmt(0)} }` : `log("f");`),
   () => `for (const e of ${any()}) { log(\`\${e};\`); }`, () => { const v = `v${id++}`; return `{ const ${v} = ${pick(NUMBERS)()}; log(\`\${${v}}\${${v} === k} \`); }`; }, () => { const v = `v${id++}`; return `{ let ${v} = 0; ${any()}.forEach((x) => { ${v} += x; }); ${d > 0 && r(2) === 0 ? "await sleep(ms(4)); " : ""}log(\`\${${v}} \`); }`; },
 ])();
-const stmt = (d = 1): string => (r(5) < 3 ? newStmt(d) : oldStmt(d));
+const stmt = (d = 1): string => (r(3) === 0 ? growStmt(d) : r(5) < 3 ? newStmt(d) : oldStmt(d));
 const oldStmt = (d = 1): string => pick([
   () => `log(\`\${${num()}} \`);`, () => `log(\`\${B32[${idx()}] ?? 1} \${TF[${idx()}] ?? 0} \`);`, () => `log(TS[${idx()}] ?? "-"); log(GS[${idx()}] ?? "+");`,
   () => `G[wrap(${int()}, 4)] = ${num()};`, () => `L[wrap(${int()}, 3)] = ${num()};`, () => `L[wrap(${int()}, 3)]! += ${int()};`, () => `G[${r(4)}]! -= ${int()};`, () => `L[${r(3)}]!++;`,
@@ -82,15 +101,19 @@ const oldStmt = (d = 1): string => pick([
 ])();
 let same = 0, dropped = 0, kept = 0;
 for (let n = 0; n < programs; n++) {
-  let lines = Array.from({ length: 40 }, () => stmt());
-  for (let attempt = 0; attempt < 12; attempt++) {
-    const head = `${TOP}\nconst program = new Program(board, { state: { n: 2, seen: 0, sa: [1, 2, 3], sb: new Array<u8>(4).fill(0), sp: [{ x: 1, y: 2 }, ORIGIN] as P[] } });
+  let lines = Array.from({ length: 40 }, () => stmt()); let board: "arduino-nano" | "pico" = pick(["arduino-nano", "pico"]);
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const head = `${TOP}\nconst program = new Program(board, { state: { n: 2, seen: 0, sa: [1, 2, 3], sb: new Array<u8>(4).fill(0), sp: [{ x: 1, y: 2 }, ORIGIN] as P[], sq: [4] as i32[] } });
+program.watch("sq", (sq) => { log(\`[sq \${sum(sq)} \${sq.length}]\`); });
 program.watch("sa", (sa) => { log(\`[sa \${sum(sa)} \${sa.length}]\`); });
 program.watch("sb", async (sb) => { const before = sum(sb); await sleep(ms(1)); log(\`[sb \${before} \${total(sb)}]\`); });
 program.watch("sp", () => { log(\`[sp \${program.state.sp.reduce((s, { x }) => s + x, 0)}]\`); });
-program.spawn(async () => {\nlet k = 1; let last = 0; const { sa } = program.state;\nfor (let i = 0; i < 3; i++) {\nconst L: i32[] = [i, 4, 2]; const M = [2, i]; const LF: f32[] = [i, 0.5];\n`;
+program.spawn(async () => {\nlet k = 1; let last = 0; const { sa, sq } = program.state;\nfor (let i = 0; i < 3; i++) {\nconst L: i32[] = [i, 4, 2]; const M = [2, i]; const LF: f32[] = [i, 0.5]; const LQ: i32[] = [i];\n`;
     const source = `${head}${lines.join("\n")}\n}\nlog(\`end \${k} \${last}\`);\n});`;
-    const result = await compare(`fuzz${process.argv[2]}_${n}_${attempt}`, source, pick(["arduino-nano", "pico"]));
+    const result = await compare(`fuzz${process.argv[2]}_${n}_${attempt}`, source, board);
+    /* GCC 7 warns of a constant index past the capacity, also behind the length check that skips it. The sanitizers still look. */
+    const isSkipped = result.includes("array-bounds") && result.match(/error:/g)?.length === 1;
+    if (result.includes("SRAM_OVERFLOW") || isSkipped) { board = "pico"; continue; }
     if (result.startsWith("rejected")) {
       const first = head.split("\n").length; const bad = new Set([...result.matchAll(/(?:^rejected: |\| )(\d+):/g)].map((m) => Number(m[1]) - first));
       const before = lines.length; lines = lines.filter((_, i) => !bad.has(i)); dropped += before - lines.length;

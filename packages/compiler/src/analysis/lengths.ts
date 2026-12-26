@@ -1,0 +1,518 @@
+import {
+  type BinaryExpression,
+  type CallExpression,
+  type DoStatement,
+  type Expression,
+  type ForOfStatement,
+  type ForStatement,
+  type IfStatement,
+  type Node,
+  type ReturnStatement,
+  type SwitchStatement,
+  SyntaxKind,
+  type WhileStatement,
+  isArrayLiteralExpression,
+  isBinaryExpression,
+  isCallExpression,
+  isConditionalExpression,
+  isDoStatement,
+  isForOfStatement,
+  isForStatement,
+  isIfStatement,
+  isParameterDeclaration,
+  isPrefixUnaryExpression,
+  isPropertyAccessExpression,
+  isReturnStatement,
+  isSwitchStatement,
+  isWhileStatement,
+} from "typescript/ast";
+
+import {
+  type NodeHandlers,
+  arrayElements,
+  children,
+  filledArray,
+  handle,
+  isArrayNode,
+  isFunctionNode,
+  unwrap,
+} from "../ast.ts";
+import { constantRounds } from "../lower/counters.ts";
+import { isPromiseCall } from "../lower/promises.ts";
+import { type CaseGroup, branchesOf } from "../lower/switch.ts";
+import type {
+  Analysis,
+  ArrayNode,
+  ArrayTerm,
+  BlockStep,
+  BranchStep,
+  CountStep,
+  EachStep,
+  FunctionNode,
+  LengthConflict,
+  LengthHandler,
+  LengthOperator,
+  LengthProblem,
+  LengthProgram,
+  LengthSteps,
+  LengthTest,
+  ProgramModel,
+  Registration,
+  WhileStep,
+} from "../types.ts";
+import { arrayHome, arraySource, isDefaultValue, resizeAt } from "./arrays.ts";
+import { type ArrayCall, arrayCallAt, isInlineCallback } from "./callbacks.ts";
+import { MAX_ELEMENTS, arrayLength, evaluate } from "./constants.ts";
+import { solveLengths } from "./length-solver.ts";
+import { innerSteps, testedSteps } from "./length-steps.ts";
+import { arrayOwner, resolveRef } from "./refs.ts";
+
+/** What is known so far about the lengths in a program. */
+interface Draft {
+  readonly analysis: Analysis;
+  readonly arrays: Map<ArrayNode, number>;
+  readonly helpers: Map<FunctionNode, number>;
+  /** What each helper does. */
+  readonly bodies: LengthSteps[];
+}
+
+/** An expression that gives the length of an array, after doing `steps`. */
+interface LengthTerm {
+  readonly array: ArrayTerm;
+  readonly steps: LengthSteps;
+}
+
+const UNKNOWN: LengthTest = { kind: "unknown" };
+
+const OPERATORS: Partial<Record<SyntaxKind, LengthOperator>> = {
+  [SyntaxKind.LessThanToken]: "<",
+  [SyntaxKind.LessThanEqualsToken]: "<=",
+  [SyntaxKind.GreaterThanToken]: ">",
+  [SyntaxKind.GreaterThanEqualsToken]: ">=",
+  [SyntaxKind.EqualsEqualsToken]: "===",
+  [SyntaxKind.EqualsEqualsEqualsToken]: "===",
+  [SyntaxKind.ExclamationEqualsToken]: "!==",
+  [SyntaxKind.ExclamationEqualsEqualsToken]: "!==",
+};
+
+const MIRRORED: Readonly<Record<LengthOperator, LengthOperator>> = {
+  "<": ">",
+  "<=": ">=",
+  ">": "<",
+  ">=": "<=",
+  "===": "===",
+  "!==": "!==",
+};
+
+/* ---- Arrays ---- */
+
+function indexOf({ arrays }: Draft, node: ArrayNode): number {
+  const index = arrays.get(node) ?? arrays.size;
+  arrays.set(node, index);
+  return index;
+}
+
+function termOf(draft: Draft, node: Node): ArrayTerm | undefined {
+  const source = arraySource(resolveRef(draft.analysis, node));
+  if (source === undefined || !isParameterDeclaration(source)) {
+    return source && indexOf(draft, source);
+  }
+  const { parent } = source;
+  return isFunctionNode(parent) ? { param: [...parent.parameters].indexOf(source) } : undefined;
+}
+
+function lengthTerm(draft: Draft, node: Node): LengthTerm | undefined {
+  const target = unwrap(node);
+  const call = arrayCallAt(draft.analysis.project, target);
+  if (call !== undefined) {
+    const array = call.method === "push" ? termOf(draft, call.receiver) : undefined;
+    return array === undefined ? undefined : { array, steps: stepsOf(draft, target) };
+  }
+  const isLength = isPropertyAccessExpression(target) && target.name.text === "length";
+  const array = isLength ? termOf(draft, target.expression) : undefined;
+  return array === undefined ? undefined : { array, steps: childSteps(draft, target) };
+}
+
+/* ---- Conditions ---- */
+
+function after(steps: LengthSteps, test: LengthTest): LengthTest {
+  return steps.length === 0 ? test : { kind: "after", steps, test };
+}
+
+function lengthTest(
+  term: LengthTerm | undefined,
+  operator: LengthOperator,
+  limit: number,
+): LengthTest | undefined {
+  return term && after(term.steps, { kind: "length", array: term.array, operator, limit });
+}
+
+/** Compares with integers only: C compares others as `f32`, which rounds them. */
+function comparisonTest(draft: Draft, node: BinaryExpression): LengthTest | undefined {
+  const operator = OPERATORS[node.operatorToken.kind];
+  const isMirrored = evaluate(draft.analysis, node.left) !== undefined;
+  const limit = evaluate(draft.analysis, isMirrored ? node.left : node.right);
+  if (operator === undefined || typeof limit !== "number" || !Number.isSafeInteger(limit)) {
+    return undefined;
+  }
+  return isMirrored
+    ? lengthTest(lengthTerm(draft, node.right), MIRRORED[operator], limit)
+    : lengthTest(lengthTerm(draft, node.left), operator, limit);
+}
+
+function binaryTest(draft: Draft, node: BinaryExpression): LengthTest | undefined {
+  const { kind } = node.operatorToken;
+  const isAnd = kind === SyntaxKind.AmpersandAmpersandToken;
+  if (isAnd || kind === SyntaxKind.BarBarToken) {
+    const [left, right] = [testOf(draft, node.left), testOf(draft, node.right)];
+    return { kind: isAnd ? "and" : "or", left, right };
+  }
+  return comparisonTest(draft, node);
+}
+
+/** What a condition does, and what it says about lengths. */
+function testOf(draft: Draft, node: Node): LengthTest {
+  const target = unwrap(node);
+  const value = evaluate(draft.analysis, target);
+  if (value !== undefined) {
+    return { kind: "known", value: Boolean(value) };
+  }
+  if (isPrefixUnaryExpression(target) && target.operator === SyntaxKind.ExclamationToken) {
+    return { kind: "not", test: testOf(draft, target.operand) };
+  }
+  const test = isBinaryExpression(target)
+    ? binaryTest(draft, target)
+    : lengthTest(lengthTerm(draft, target), "!==", 0);
+  return test ?? after(stepsOf(draft, target), UNKNOWN);
+}
+
+/* ---- Branches and loops ---- */
+
+/** Leaves out branches and loops in which nothing happens. */
+function nest(step: BlockStep | BranchStep | CountStep | EachStep | WhileStep): LengthSteps {
+  const parts = [...innerSteps(step), ...testedSteps(step)];
+  return parts.some(({ length }) => length > 0) ? [step] : [];
+}
+
+function branchSteps(
+  draft: Draft,
+  test: LengthTest,
+  yes: Node | undefined,
+  no: Node | undefined,
+): LengthSteps {
+  return nest({
+    kind: "branch",
+    test,
+    yes: yes ? stepsOf(draft, yes) : [],
+    no: no ? stepsOf(draft, no) : [],
+  });
+}
+
+function binarySteps(draft: Draft, node: BinaryExpression): LengthSteps {
+  const { left, operatorToken, right } = node;
+  switch (operatorToken.kind) {
+    case SyntaxKind.AmpersandAmpersandToken: {
+      return branchSteps(draft, testOf(draft, left), right, undefined);
+    }
+    case SyntaxKind.BarBarToken: {
+      return branchSteps(draft, testOf(draft, left), undefined, right);
+    }
+    case SyntaxKind.QuestionQuestionToken: {
+      return branchSteps(draft, after(stepsOf(draft, left), UNKNOWN), right, undefined);
+    }
+    default: {
+      return [...childSteps(draft, node), ...resizeSteps(draft, node)];
+    }
+  }
+}
+
+function forSteps(draft: Draft, node: ForStatement): LengthSteps {
+  const { initializer, condition, incrementor, statement } = node;
+  const before = initializer ? stepsOf(draft, initializer) : [];
+  const rounds = constantRounds(draft.analysis, node);
+  const body = stepsOf(draft, statement);
+  if (rounds !== undefined) {
+    return [...before, ...nest({ kind: "count", rounds, body })];
+  }
+  const test: LengthTest = condition ? testOf(draft, condition) : { kind: "known", value: true };
+  const next = incrementor ? stepsOf(draft, incrementor) : [];
+  return [...before, ...nest({ kind: "while", test, body, next, startsWithBody: false })];
+}
+
+/** The length of an array that never changes. */
+function fixedLength({ analysis }: Draft, node: Node): number | undefined {
+  const source = arraySource(resolveRef(analysis, node));
+  const isFixed =
+    source !== undefined && !isParameterDeclaration(source) && !analysis.resized.has(source);
+  return isFixed ? arrayLength(analysis, source) : undefined;
+}
+
+function forOfSteps(draft: Draft, node: ForOfStatement): LengthSteps {
+  const { expression, statement } = node;
+  const rounds = fixedLength(draft, expression);
+  const body = stepsOf(draft, statement);
+  const loop =
+    rounds === undefined
+      ? ({ kind: "each", over: termOf(draft, expression), body, isCallback: false, node } as const)
+      : ({ kind: "count", rounds, body } as const);
+  return [...stepsOf(draft, expression), ...nest(loop)];
+}
+
+function whileSteps(draft: Draft, node: DoStatement | WhileStatement): LengthSteps {
+  const body = stepsOf(draft, node.statement);
+  const test = testOf(draft, node.expression);
+  return nest({ kind: "while", test, body, next: [], startsWithBody: isDoStatement(node) });
+}
+
+/** Whether the value of `switch` equals one of the cases. */
+function caseTest(
+  draft: Draft,
+  subject: LengthTerm | undefined,
+  [node, ...others]: readonly Expression[],
+): LengthTest {
+  if (node === undefined) {
+    return { kind: "known", value: false };
+  }
+  const limit = evaluate(draft.analysis, node);
+  const isLength = subject !== undefined && typeof limit === "number";
+  const left: LengthTest =
+    isLength && Number.isSafeInteger(limit)
+      ? { kind: "length", array: subject.array, operator: "===", limit }
+      : after(stepsOf(draft, node), UNKNOWN);
+  return others.length === 0 ? left : { kind: "or", left, right: caseTest(draft, subject, others) };
+}
+
+function groupSteps(draft: Draft, group: CaseGroup | undefined): LengthSteps {
+  return (group?.body ?? []).flatMap((statement) => stepsOf(draft, statement));
+}
+
+function switchSteps(draft: Draft, { expression, caseBlock }: SwitchStatement): LengthSteps {
+  const groups = branchesOf([...caseBlock.clauses]);
+  const cases = groups.filter(({ tests }) => tests.length > 0);
+  const isPlain = cases
+    .flatMap(({ tests }) => tests)
+    .every((test) => stepsOf(draft, test).length === 0);
+  const subject = isPlain ? lengthTerm(draft, expression) : undefined;
+  let body = groupSteps(
+    draft,
+    groups.find(({ tests }) => tests.length === 0),
+  );
+  for (const group of cases.toReversed()) {
+    const test = caseTest(draft, subject, group.tests);
+    body = nest({ kind: "branch", test, yes: groupSteps(draft, group), no: body });
+  }
+  return [...stepsOf(draft, expression), ...nest({ kind: "block", body })];
+}
+
+/* ---- Arrays and calls ---- */
+
+function resizeSteps(draft: Draft, node: Node): LengthSteps {
+  const { receiver, keeps = false, added = 0 } = resizeAt(draft.analysis, node) ?? {};
+  const to = receiver && termOf(draft, receiver);
+  return to === undefined
+    ? []
+    : [{ kind: "resize", to, from: keeps ? [to] : [], add: added, node }];
+}
+
+function creationSteps(draft: Draft, node: ArrayNode): LengthSteps {
+  const { analysis } = draft;
+  const elements = arrayElements(node).flatMap((element) => stepsOf(draft, element));
+  const add = arrayLength(analysis, node) ?? 0;
+  return analysis.resized.has(node)
+    ? [...elements, { kind: "resize", to: indexOf(draft, node), from: [], add }]
+    : elements;
+}
+
+/** What happens when a parameter gets no argument. */
+function defaultSteps(draft: Draft, { parameters }: FunctionNode): LengthSteps {
+  return [...parameters].flatMap(({ initializer }) =>
+    initializer === undefined || isArrayNode(unwrap(initializer))
+      ? stepsOf(draft, initializer)
+      : branchSteps(draft, UNKNOWN, initializer, undefined),
+  );
+}
+
+function helperOf(draft: Draft, node: FunctionNode): number {
+  const { helpers, bodies } = draft;
+  const known = helpers.get(node);
+  if (known !== undefined) {
+    return known;
+  }
+  const index = bodies.push([]) - 1;
+  helpers.set(node, index);
+  bodies[index] = [...defaultSteps(draft, node), ...stepsOf(draft, node.body)];
+  return index;
+}
+
+function argumentTerms(
+  draft: Draft,
+  { arguments: values }: CallExpression,
+  { parameters }: FunctionNode,
+): readonly (ArrayTerm | undefined)[] {
+  return [...parameters].map(({ initializer }, index) => {
+    const value = values[index] ?? initializer;
+    return value && termOf(draft, value);
+  });
+}
+
+function callbackSteps(draft: Draft, node: Node): LengthSteps {
+  const ref = resolveRef(draft.analysis, node);
+  if (ref?.kind !== "function") {
+    return [];
+  }
+  return isInlineCallback(draft.analysis.project, ref.node)
+    ? stepsOf(draft, ref.node.body)
+    : [{ kind: "call", helper: helperOf(draft, ref.node), args: [], node }];
+}
+
+/** A method first evaluates its arguments, and then calls the function among them. */
+function methodSteps(draft: Draft, { call, receiver }: ArrayCall): LengthSteps {
+  const body = [...call.arguments].flatMap((argument) => callbackSteps(draft, argument));
+  const over = termOf(draft, receiver);
+  return [
+    ...childSteps(draft, call),
+    ...resizeSteps(draft, call),
+    ...nest({ kind: "each", over, body, isCallback: true, node: call }),
+  ];
+}
+
+function callSteps(draft: Draft, node: CallExpression): LengthSteps {
+  const { analysis } = draft;
+  if (filledArray(node) !== undefined) {
+    return creationSteps(draft, node);
+  }
+  const method = arrayCallAt(analysis.project, node);
+  if (method !== undefined) {
+    return methodSteps(draft, method);
+  }
+  const callee = resolveRef(analysis, node.expression);
+  const before = childSteps(draft, node);
+  if (callee?.kind === "function") {
+    const args = argumentTerms(draft, node, callee.node);
+    return [...before, { kind: "call", helper: helperOf(draft, callee.node), args, node }];
+  }
+  return isPromiseCall(analysis, node) ? [...before, { kind: "pause" }] : before;
+}
+
+/* ---- Walking the source ---- */
+
+const HANDLERS: NodeHandlers<Draft, LengthSteps> = {
+  [SyntaxKind.ArrayLiteralExpression]: handle(isArrayLiteralExpression, creationSteps),
+  [SyntaxKind.BinaryExpression]: handle(isBinaryExpression, binarySteps),
+  [SyntaxKind.CallExpression]: handle(isCallExpression, callSteps),
+  [SyntaxKind.ConditionalExpression]: handle(
+    isConditionalExpression,
+    (draft, { condition, whenTrue, whenFalse }) =>
+      branchSteps(draft, testOf(draft, condition), whenTrue, whenFalse),
+  ),
+  [SyntaxKind.IfStatement]: handle(
+    isIfStatement,
+    (draft, { expression, thenStatement, elseStatement }: IfStatement) =>
+      branchSteps(draft, testOf(draft, expression), thenStatement, elseStatement),
+  ),
+  [SyntaxKind.ForStatement]: handle(isForStatement, forSteps),
+  [SyntaxKind.ForOfStatement]: handle(isForOfStatement, forOfSteps),
+  [SyntaxKind.WhileStatement]: handle(isWhileStatement, whileSteps),
+  [SyntaxKind.DoStatement]: handle(isDoStatement, whileSteps),
+  [SyntaxKind.SwitchStatement]: handle(isSwitchStatement, switchSteps),
+  [SyntaxKind.ReturnStatement]: handle(isReturnStatement, (draft, node: ReturnStatement) => [
+    ...childSteps(draft, node),
+    { kind: "return" },
+  ]),
+  [SyntaxKind.BreakStatement]: () => [{ kind: "break" }],
+  [SyntaxKind.ContinueStatement]: () => [{ kind: "continue" }],
+};
+
+function childSteps(draft: Draft, node: Node): LengthSteps {
+  return children(node).flatMap((child) => stepsOf(draft, child));
+}
+
+/** What `node` does to lengths, in the order in which it runs. */
+function stepsOf(draft: Draft, node: Node | undefined): LengthSteps {
+  if (node === undefined || isFunctionNode(node)) {
+    return [];
+  }
+  return HANDLERS[node.kind]?.(draft, node) ?? childSteps(draft, node);
+}
+
+/** Tasks run once; all other handlers can run again. */
+function handlerOf(draft: Draft, registration: Registration): LengthHandler {
+  const { kind, handler } = registration;
+  const isWatcher = kind === "watch" && registration.field.kind === "array";
+  const args = isWatcher ? [indexOf(draft, registration.field.array)] : [];
+  return {
+    isRepeated: kind !== "spawn" && kind !== "spawn1",
+    body: [{ kind: "call", helper: helperOf(draft, handler), args }],
+  };
+}
+
+function isLocal(analysis: Analysis, node: ArrayNode): boolean {
+  const isCreatedOften = arrayHome(analysis, node) !== undefined || isDefaultValue(node);
+  return isCreatedOften && analysis.resized.has(node);
+}
+
+function programOf(draft: Draft, model: ProgramModel): LengthProgram {
+  const { analysis, arrays, bodies: helpers } = draft;
+  const boot = model.boot.flatMap((node) => stepsOf(draft, node));
+  const handlers = model.registrations.map((registration) => handlerOf(draft, registration));
+  const initial = [...arrays.keys()].map((node) =>
+    isLocal(analysis, node) ? 0 : (arrayLength(analysis, node) ?? 0),
+  );
+  const locals = [...arrays].filter(([node]) => isLocal(analysis, node));
+  return {
+    initial,
+    locals: new Set(locals.map(([, index]) => index)),
+    helpers,
+    boot,
+    handlers,
+  };
+}
+
+/* ---- Reports ---- */
+
+function reportProblem(analysis: Analysis, { step, isTooLong }: LengthProblem): void {
+  const { node } = step;
+  if (node === undefined) {
+    return;
+  }
+  const { receiver } = arrayCallAt(analysis.project, node) ?? {};
+  const name = receiver?.getText() ?? "array";
+  if (isTooLong) {
+    const message = `\`${name}\` can get more than ${MAX_ELEMENTS} elements here, the most that an array can have`;
+    analysis.reporter.error(node, "LIMIT_EXCEEDED", message);
+  } else {
+    const message = `cannot limit the length of \`${name}\` here: no check of \`${name}.length\` before this \`push\`. Add one, or set \`memory.heap\` in panio.config.ts`;
+    analysis.reporter.error(node, "ARRAY_UNBOUNDED", message);
+  }
+}
+
+function reportConflict(
+  { analysis, arrays }: Draft,
+  { node, over, isOther }: LengthConflict,
+): void {
+  const array = [...arrays.keys()][over];
+  if (node === undefined || array === undefined) {
+    return;
+  }
+  const name = arrayOwner(array)?.name.getText() ?? "array";
+  const message = isOther
+    ? `another handler can change the length of \`${name}\` while this loop waits; loop over its indices instead`
+    : `this changes the length of \`${name}\` while a loop runs over it; do it after the loop, or loop over its indices`;
+  analysis.reporter.error(node, "ARRAY_ITERATION", message);
+}
+
+/** Reserves room for the most elements that each array can ever have. */
+export function analyzeLengths(
+  analysis: Analysis,
+  model: ProgramModel,
+): ReadonlyMap<ArrayNode, number> {
+  const draft: Draft = { analysis, arrays: new Map(), helpers: new Map(), bodies: [] };
+  const { limits, problems, conflicts } = solveLengths(programOf(draft, model));
+  for (const conflict of conflicts) {
+    reportConflict(draft, conflict);
+  }
+  for (const problem of problems.values()) {
+    reportProblem(analysis, problem);
+  }
+  return new Map([...draft.arrays].map(([node, index]) => [node, limits[index] ?? 0]));
+}

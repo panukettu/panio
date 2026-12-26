@@ -88,19 +88,36 @@ export function arrayView(scope: FunctionScope, node: Node): ArrayView | undefin
   return viewOf(scope, node, resolveRef(scope.codegen.analysis, node));
 }
 
-export function lengthOf(view: ArrayView): string {
-  return view.storage === "param" ? `${view.code}->length` : String(view.length);
+/** Whether only the header knows how many elements there are. */
+export function hasHeader(view: ArrayView): boolean {
+  return view.storage === "param" || view.isGrowable;
 }
 
-export function paramLength(
-  scope: FunctionScope,
-  parameter: ParameterDeclaration,
-): Expr | undefined {
-  const view = paramView(scope, parameter, parameter);
+export function lengthOf(view: ArrayView): string {
+  if (view.storage === "param") {
+    return `${view.code}->length`;
+  }
+  return view.isGrowable ? `${view.header}.length` : String(view.length);
+}
+
+export function capacityOf(view: ArrayView): string {
+  return view.storage === "param" ? `${view.code}->capacity` : String(view.capacity);
+}
+
+/** The most elements that the array can have, as far as this function knows. */
+export function maxLength(view: ArrayView): number {
+  return view.storage === "param" ? MAX_ELEMENTS : view.capacity;
+}
+
+/** `xs.length` where only the header of the array behind `ref` knows it. */
+export function lowerLength(scope: FunctionScope, node: Node, ref: Ref): Expr | undefined {
+  const source = arraySource(ref);
+  const isFixed = ref.kind === "array" && !scope.codegen.analysis.resized.has(ref.node);
+  const view = source === undefined || isFixed ? undefined : viewOf(scope, node, ref);
   return view && { code: lengthOf(view), type: U16 };
 }
 
-function placeAt(view: ArrayView, index: string): string {
+export function placeAt(view: ArrayView, index: string): string {
   return `${view.code}${view.storage === "param" ? "->data" : ""}[${index}]`;
 }
 
@@ -140,15 +157,15 @@ export function readElement(scope: FunctionScope, view: ArrayView, index: string
 
 function constantSlot(scope: FunctionScope, node: Node, array: ArrayView, index: number): Slot {
   const isParam = array.storage === "param";
-  const isIndex = Number.isInteger(index) && index >= 0 && index < MAX_ELEMENTS;
-  if (!isIndex || (!isParam && index >= array.length)) {
-    const size = isParam ? "no element" : `${array.length} elements, so there is none`;
+  if (!Number.isInteger(index) || index < 0 || index >= maxLength(array)) {
+    const count = hasHeader(array) ? `at most ${maxLength(array)}` : String(maxLength(array));
+    const size = isParam ? "no element" : `${count} elements, so there is none`;
     const message = `\`${array.name}\` has ${size} at ${index}`;
     scope.codegen.analysis.reporter.error(node, "ARRAY_INDEX", message);
     return { array, index: "0" };
   }
   const slot = { array, index: String(index) };
-  return isParam ? { ...slot, isInside: `${lengthOf(array)} > ${index}` } : slot;
+  return hasHeader(array) ? { ...slot, isInside: `${lengthOf(array)} > ${index}` } : slot;
 }
 
 /** Negative indices become large ones, so that one comparison finds both. */
@@ -202,7 +219,7 @@ function canStillChange(index: Node): boolean {
 /** An index that is only known at run time; `run` makes sure that it is evaluated once. */
 function dynamicSlot(scope: FunctionScope, node: Node, array: ArrayView, run: RunIndex): Slot {
   const { code, type } = narrowIndex(scope, integerIndex(scope, node));
-  if (array.storage !== "param" && array.length === 0) {
+  if (!hasHeader(array) && maxLength(array) === 0) {
     const evaluated = run(`(void)${group(code)}`);
     return { array, index: "0", isInside: evaluated === "" ? "false" : `(${evaluated}, false)` };
   }
@@ -257,21 +274,18 @@ export interface ElementTarget {
   readonly type: CType;
   readonly code: string;
   readonly isInside?: string;
-  /** Tells the watchers of the array that it changed; empty if there are none. */
+  /** The expression that tells the watchers of the array that it changed; empty without any. */
   readonly mark: string;
 }
 
-function markChange({ codegen }: FunctionScope, view: ArrayView): string {
+export function markChange({ codegen }: FunctionScope, view: ArrayView): string {
   if (view.storage !== "param") {
-    return view.watchBit === undefined ? "" : `panio_rt_mark_dirty(&g_rt0, ${view.watchBit});`;
+    return view.watchBit === undefined ? "" : `panio_rt_mark_dirty(&g_rt0, ${view.watchBit})`;
   }
   const isWatching = codegen.model.registrations.some(
     (entry) => entry.kind === "watch" && entry.field.kind === "array",
   );
-  const watch = `${view.code}->watch`;
-  return isWatching
-    ? `if (${watch} != PANIO_ARR_UNWATCHED) panio_rt_mark_dirty(&g_rt0, ${watch});`
-    : "";
+  return isWatching ? `${use(codegen, "panio_arr_mark")}(${view.code}->watch)` : "";
 }
 
 /** Whether nothing on the way to the array is `readonly`, which a cast does not change. */
@@ -304,8 +318,8 @@ function writtenArray(scope: FunctionScope, node: ElementAccessExpression): Arra
     fail(scope, node, "this array is `readonly` or has no name, so its elements cannot change");
     return undefined;
   }
-  if (view.storage === "param" && isLengthOf(scope, argumentExpression, expression)) {
-    const message = `this adds an element to \`${view.name}\`, like \`push\`, but the length of an array cannot change yet`;
+  if (isLengthOf(scope, argumentExpression, expression)) {
+    const message = `this adds an element to \`${view.name}\`; use \`${view.name}.push(...)\``;
     scope.codegen.analysis.reporter.error(node, "ARRAY_INDEX", message);
     return undefined;
   }

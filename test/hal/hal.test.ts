@@ -3,7 +3,6 @@ import { describe, expect, test } from "bun:test";
 import {
   Bytes,
   Channel,
-  FixedArray,
   FixedString,
   type Pin,
   type Result,
@@ -92,25 +91,6 @@ describe("Bytes", () => {
     expect(() => target.copyFrom(source, 2)).toThrow(RangeError);
     expect(() => target.get(3)).toThrow(RangeError);
     expect(() => target.set(-1, 0)).toThrow(RangeError);
-  });
-});
-
-describe("FixedArray", () => {
-  test("rejects pushes beyond capacity and pops in reverse", () => {
-    const items = new FixedArray<string, 2>(2);
-    expect([items.push("a"), items.push("b"), items.push("c")]).toEqual([true, true, false]);
-    items.set(0, "z");
-    expect([items.pop(), items.pop(), items.pop()]).toEqual(["b", "z", undefined]);
-  });
-
-  test("indexes only live elements", () => {
-    const items = new FixedArray<number | undefined, 4>(4);
-    items.push(undefined);
-    expect(items.get(0)).toBeUndefined();
-    expect(() => items.get(1)).toThrow(RangeError);
-    expect(() => items.set(1, 5)).toThrow(RangeError);
-    items.clear();
-    expect(items.length).toBe(0);
   });
 });
 

@@ -1,7 +1,7 @@
 import type { CallExpression, Expression, Node } from "typescript/ast";
 
 import { type ArrayCall, arrayCallAt } from "../analysis/callbacks.ts";
-import { MAX_ELEMENTS, evaluate } from "../analysis/constants.ts";
+import { evaluate } from "../analysis/constants.ts";
 import { BOOL, I32, U16, VOID, isNumeric, isScalar, valueType } from "../ctypes.ts";
 import type {
   ArrayView,
@@ -14,8 +14,16 @@ import type {
 } from "../types.ts";
 import { type CallbackRun, callbackOf, runCallback } from "./callbacks.ts";
 import { saturate } from "./calls.ts";
-import { arrayView, integerIndex, lengthOf, readElement } from "./elements.ts";
+import {
+  arrayView,
+  hasHeader,
+  integerIndex,
+  lengthOf,
+  maxLength,
+  readElement,
+} from "./elements.ts";
 import { compareValues, lowerAs, lowerExpression } from "./expressions.ts";
+import { pop, push, shift } from "./growth.ts";
 import { placeType, widenTotal } from "./sizes.ts";
 import { INVALID, coerce, fail, localName, temporary, ungroup, use, zeroOf } from "./values.ts";
 
@@ -45,7 +53,8 @@ function eachElement(
 ): void {
   const index = localName(scope, "index");
   const end = lengthOf(array);
-  scope.lines.push(`for (uint16_t ${index} = ${start}; ${index} != ${end}; ${index}++) {`);
+  const test = `${index} ${hasHeader(array) ? "<" : "!="} ${end}`;
+  scope.lines.push(`for (uint16_t ${index} = ${start}; ${test}; ${index}++) {`);
   body({ index, element: readElement(scope, array, index) });
   scope.lines.push("}");
 }
@@ -228,6 +237,7 @@ function lookUp({ type, missing, found, isEqual }: Match): Method {
 }
 
 const METHODS: Readonly<Record<string, Method>> = {
+  push: (scope, { call, array }) => push(scope, call, array),
   forEach,
   some: testElements(true),
   every: testElements(false),
@@ -258,7 +268,7 @@ function find(scope: FunctionScope, method: MethodCall): OptionalExpr {
   return { isPresent: isFound, value: { code: element, type } };
 }
 
-function paramAt(scope: FunctionScope, array: ArrayView, position: number): OptionalExpr {
+function headerAt(scope: FunctionScope, array: ArrayView, position: number): OptionalExpr {
   const length = lengthOf(array);
   return position < 0
     ? {
@@ -272,13 +282,13 @@ function paramAt(scope: FunctionScope, array: ArrayView, position: number): Opti
 }
 
 function constantAt(scope: FunctionScope, array: ArrayView, position: number): OptionalExpr {
-  const length = array.storage === "param" ? MAX_ELEMENTS : array.length;
+  const length = maxLength(array);
   if (position < -length || position >= length) {
     const type = valueType(array.element);
     return { isPresent: "false", value: { code: zeroOf(type), type } };
   }
-  return array.storage === "param"
-    ? paramAt(scope, array, position)
+  return hasHeader(array)
+    ? headerAt(scope, array, position)
     : { value: readElement(scope, array, String(position < 0 ? length + position : position)) };
 }
 
@@ -302,13 +312,19 @@ function at(scope: FunctionScope, { array, call }: MethodCall): OptionalExpr {
   };
 }
 
-const SEARCHES: Readonly<Record<string, (scope: FunctionScope, call: MethodCall) => OptionalExpr>> =
-  { at, find };
+type OptionalMethod = (scope: FunctionScope, call: MethodCall) => OptionalExpr;
+
+const OPTIONAL_METHODS: Readonly<Record<string, OptionalMethod>> = {
+  at,
+  find,
+  pop: (scope, { array }) => pop(scope, array),
+  shift: (scope, { array }) => shift(scope, array),
+};
 
 /** Whether `node` calls an array method whose result can be `undefined`. */
-export function isSearch({ codegen }: FunctionScope, node: Node): node is CallExpression {
+export function returnsOptional({ codegen }: FunctionScope, node: Node): node is CallExpression {
   const method = arrayCallAt(codegen.analysis.project, node)?.method;
-  return method !== undefined && Object.hasOwn(SEARCHES, method);
+  return method !== undefined && Object.hasOwn(OPTIONAL_METHODS, method);
 }
 
 /* ---- Calls ---- */
@@ -319,9 +335,9 @@ function methodCall(scope: FunctionScope, node: CallExpression): MethodCall | un
   return call && array && { ...call, array };
 }
 
-export function lowerSearch(scope: FunctionScope, node: CallExpression): OptionalExpr {
+export function outcomeOf(scope: FunctionScope, node: CallExpression): OptionalExpr {
   const call = methodCall(scope, node);
-  return (call && SEARCHES[call.method]?.(scope, call)) ?? { value: INVALID };
+  return (call && OPTIONAL_METHODS[call.method]?.(scope, call)) ?? { value: INVALID };
 }
 
 export function lowerArrayCall(scope: FunctionScope, node: CallExpression, name: string): Expr {

@@ -109,17 +109,20 @@ function evaluatePrefix(analysis: Analysis, node: PrefixUnaryExpression): Consta
   return typeof value === "number" ? NUMBER_PREFIXES[node.operator]?.(value) : undefined;
 }
 
-/** `length` of an array that `source` names or creates; its elements may have effects. */
+/** The fixed `length` of an array that `source` names or creates; its elements may have effects. */
 function evaluateLength(
   analysis: Analysis,
   array: ArrayNode,
   source: Node | undefined,
   key: string,
 ): number | undefined {
+  if (key !== "length" || analysis.resized.has(array)) {
+    return undefined;
+  }
   const isNew = source !== undefined && unwrap(source) === array;
   const isPure =
     !isNew || arrayElements(array).every((element) => evaluate(analysis, element) !== undefined);
-  return isPure && key === "length" ? arrayLength(analysis, array) : undefined;
+  return isPure ? arrayLength(analysis, array) : undefined;
 }
 
 /** A field destructured from a constant record, or the `length` of an array. */

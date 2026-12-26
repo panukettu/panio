@@ -1,6 +1,7 @@
-import { VOID, byAlignment, declare } from "../ctypes.ts";
-import { arrayOf, arrayType } from "../lower/arrays.ts";
+import { VOID, byAlignment, declare, headerOf } from "../ctypes.ts";
+import { arrayOf, arrayType, headerInitializer } from "../lower/arrays.ts";
 import { createScope } from "../lower/functions.ts";
+import { allUnits } from "../lower/per-unit.ts";
 import { coerce, constantExpr } from "../lower/values.ts";
 import type {
   CType,
@@ -12,6 +13,7 @@ import type {
   StaticObject,
   StructType,
 } from "../types.ts";
+import { elementsObject } from "./arrays.ts";
 import { defineFunction, initializer } from "./format.ts";
 
 /** A field as C declares it. */
@@ -27,9 +29,19 @@ function fieldValue(codegen: Codegen, field: StateField): FieldValue {
     return { type, initial: coerce(scope, node, constantExpr(scope, initial), type) };
   }
   const array = arrayOf(scope, field.array);
-  return array === undefined
-    ? { type: VOID, initial: "{0}" }
+  if (array === undefined) {
+    return { type: VOID, initial: "{0}" };
+  }
+  return array.isGrowable
+    ? { type: headerOf(array.element), initial: headerInitializer(array) }
     : { type: arrayType(array), initial: array.initializer ?? "{0}" };
+}
+
+/** An array that grows has its header in `g_state` and its elements outside. */
+function growingElements({ arrays }: Codegen): readonly StaticObject[] {
+  return allUnits(arrays)
+    .filter(({ storage, isGrowable }) => storage === "state" && isGrowable)
+    .map(elementsObject);
 }
 
 function stateObject(
@@ -74,6 +86,7 @@ export function emitState(codegen: Codegen, isWritten: (setter: string) => boole
   const written = watched.filter(({ cName }) => isWritten(`state_set_${cName}`));
   return {
     statics: [
+      ...growingElements(codegen),
       ...(fields.length === 0 ? [] : [stateObject(codegen, "state", "program.state", fields)]),
       ...(watched.length === 0
         ? []

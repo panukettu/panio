@@ -56,7 +56,7 @@ export default defineConfig({
 });
 ```
 
-Planned with growing arrays: `memory: { heap: <bytes> }` reserves a heap for arrays whose length `#compiler` cannot limit (see `specs/architecture.md` §3 Arrays). There is no heap by default.
+Planned: `memory: { heap: <bytes> }` reserves a heap for arrays whose length `#compiler` cannot limit (see `specs/architecture.md` §3 Arrays). There is no heap by default.
 
 ### Example User App (`src/main.ts` — Declarative `Program`, No `loop()`)
 
@@ -146,13 +146,14 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 - Typechecking & subset enforcement with source-mapped error diagnostics.
 - Declarative `new Program(board, { state, devices })` lowering: flat `panio_state_t` + 1-bit dirty flags for `program.watch(...)`, static device table, compile-time pin collision & cross-core peripheral ownership checks.
 - Sized primitives (`u8`..`i32`, `f32`, `bool`), zero-cost duration helpers (`us`, `ms`, `sec`, `hz`), structs, `Result<T, E>`, `Channel<T, N>`, flash-resident string literals.
-- Arrays (`T[]`) of a fixed length, `for...of`, `??`, `?.` and object spread. Constant `readonly` arrays stay in flash.
+- Arrays (`T[]`), `for...of`, `??`, `?.` and object spread. Constant `readonly` arrays stay in flash.
+- Growing arrays with `push`, `pop`, `shift` and `xs.length = 0`. The compiler infers the capacity from length checks and constant loops, and reports `ARRAY_UNBOUNDED` where it cannot.
 - Arrays as parameters (`xs: number[]` takes arrays of any number type) and in `program.state` with `program.watch(...)`; `at`, `forEach`, `find`, `findIndex`, `some`, `every`, `includes`, `indexOf` and `reduce`, with inline or named callbacks.
-- Growing arrays, discriminated unions, `Bytes<N>`, `FixedString<N>` — _not lowered yet: `UNSUPPORTED` / `DYNAMIC_ALLOC` diagnostics (see `specs/architecture.md` §3)_.
+- Discriminated unions, `Bytes<N>`, `FixedString<N>` — _not lowered yet: `UNSUPPORTED` / `DYNAMIC_ALLOC` diagnostics (see `specs/architecture.md` §3)_.
 - Static module bundling across `src/`; `@0xp/panio/std` and `@0xp/panio/hal` APIs lower as intrinsics.
 - `async function` / `await` lowering to flat C11 `switch (state)` frames.
 - `program.spawn(...)`, `program.spawn1(...)` (dual-core boards with automatic `_Atomic` state promotion), `program.on(event, ...)`, `program.watch(key, ...)`, `program.every(duration, ...)`, `sleep(duration)`.
-- Compile-time static SRAM budget check against target board limit.
+- Compile-time static SRAM budget check against target board limit, which keeps 256 B free for the stack on AVR.
 
 **Deferred Past v0**
 

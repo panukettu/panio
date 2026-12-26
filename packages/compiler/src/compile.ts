@@ -1,7 +1,10 @@
+import type { Node } from "typescript/ast";
 import type { Program } from "typescript/async";
 
+import { analyzeLengths } from "./analysis/lengths.ts";
 import { checkPins } from "./analysis/pins.ts";
 import { buildModel } from "./analysis/program.ts";
+import { resizedArrays } from "./analysis/resizes.ts";
 import { checkSubset } from "./analysis/subset.ts";
 import { analyzeUsage } from "./analysis/usage.ts";
 import { generate } from "./generate.ts";
@@ -11,6 +14,7 @@ import { type DiagnosticLog, createLog, fromTypeScript, hasErrors } from "./repo
 import { withSession } from "./session.ts";
 import type {
   Analysis,
+  ArraySource,
   CheckResult,
   CompileOutput,
   CompileResult,
@@ -67,9 +71,19 @@ function measure(
   return { memory, output: { source, header, features } };
 }
 
+function createAnalysis(project: Project, reporter: DiagnosticLog): Analysis {
+  const analysis = {
+    project,
+    reporter,
+    resolving: new Set<Node>(),
+    resized: new Set<ArraySource>(),
+  };
+  return { ...analysis, resized: resizedArrays(analysis) };
+}
+
 /** Everything after loading is synchronous: the type facts are already collected. */
 function build(project: Project, log: DiagnosticLog): Build | undefined {
-  const analysis: Analysis = { project, reporter: log, resolving: new Set() };
+  const analysis = createAnalysis(project, log);
   checkSubset(analysis);
   const model = buildModel(analysis);
   if (model === undefined) {
@@ -77,9 +91,10 @@ function build(project: Project, log: DiagnosticLog): Build | undefined {
   }
   checkPins(analysis, [...model.devices.values()]);
   const ownership = analyzeUsage(analysis, model);
-  return hasErrors(log.diagnostics)
+  const capacities = hasErrors(log.diagnostics) ? undefined : analyzeLengths(analysis, model);
+  return capacities === undefined || hasErrors(log.diagnostics)
     ? undefined
-    : measure(analysis, model, generate(analysis, model, ownership));
+    : measure(analysis, model, generate({ analysis, model, ownership, capacities }));
 }
 
 /** Typechecks, validates and compiles a project to C11. */

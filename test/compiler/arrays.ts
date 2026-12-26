@@ -52,6 +52,7 @@ const program = new Program(board, {
     history: [1, 2, 3],
     levels: new Array<u8>(4).fill(0),
     spots: [{ x: 1, y: 2 }, ORIGIN] as Point[],
+    recent: [] as u16[],
   },
 });
 const queue = new Channel<i32, 2>(2);
@@ -539,6 +540,99 @@ async function awaited(): Promise<void> {
   log(`${(await firstAbove(pair, 9)) ?? -1}\n`);
 }
 
+/* ---- Growth ---- */
+
+const stack: number[] = [];
+const words: string[] = ["one"];
+const path: Point[] = [];
+
+/** Adds an element and keeps the last three. */
+function keep(xs: number[], x: number): number {
+  const alias = xs;
+  const length = alias.push(x);
+  while (xs.length > 3) alias.shift();
+  return length;
+}
+
+function drain(xs: number[]): number {
+  let sum = 0;
+  while (xs.length > 0) sum = sum * 10 + xs.pop()!;
+  return sum;
+}
+
+function growth(ready: boolean): void {
+  log(
+    `${stack.length} ${stack[0] ?? -1} ${stack.at(-1) ?? -2} ${stack.pop() ?? -3} ${stack.push()}\n`,
+  );
+  log(`${stack.push(stack.length + 5, stack.length + 1)} ${stack[0]!} ${stack[1]!}\n`);
+  log(`${stack.pop()! + 1} ${stack.shift()! * 2} ${stack.shift() === undefined}\n`);
+  ready && stack.push(4);
+  ready || stack.push(5);
+  while (stack.push(stack.length * 300) < 4) log(`${stack.length} `);
+  [1, 2].forEach((x) => stack.push(-x));
+  if (stack.pop() && ready) stack.pop();
+  const { length } = stack;
+  log(
+    `${length} ${stack.reduce(add, 0)} ${stack.indexOf(300)} ${stack.find((x) => x > 300) ?? 0}\n`,
+  );
+  for (const x of stack) log(`${x} `);
+  stack.length = 0;
+  log(`${stack.length} ${stack.includes(4)}\n`);
+  for (let i = 1; i < 6; i++) log(`${keep(stack, i)} `);
+  log(`${drain(stack)} ${stack.length}\n`);
+}
+
+/** The array starts over whenever its declaration runs. */
+function renew(n: number): number {
+  const xs = [n];
+  if (n > 1) xs.push(n * 2, n * 3);
+  xs.shift();
+  const length = xs.push(7);
+  return length * 100 + total(xs);
+}
+
+function structs(): void {
+  words.push("two", path.length === 0 ? "none" : "some");
+  log(`${words.shift() ?? ""} ${words.pop()!} ${words[0]!} ${words.length}\n`);
+  path.push({ x: 1, y: 2 }, { ...ORIGIN, x: 3 });
+  const first = path.shift();
+  log(`${first?.x ?? 0} ${path[0]?.x ?? 0} ${path.pop()?.y ?? 0} ${path.pop()?.y ?? -1}\n`);
+}
+
+async function pausing(): Promise<void> {
+  for (let round = 0; round < 2; round++) {
+    const seen: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      seen.push(round * 10 + i);
+      await sleep(ms(1));
+    }
+    log(`${seen.shift() ?? 0} ${total(seen)} ${seen.length}\n`);
+  }
+}
+
+program.watch("recent", (recent) => {
+  log(`recent ${recent.length} ${recent.at(-1) ?? 0}\n`);
+});
+
+async function recents(): Promise<void> {
+  const { recent } = program.state;
+  recent.pop();
+  recent.push();
+  recent.length = 0;
+  await sleep(ms(2));
+  log("quiet\n");
+  recent.push(3);
+  keep(program.state.recent, 4);
+  await sleep(ms(2));
+  recent.shift();
+  await sleep(ms(2));
+  drain(recent);
+  await sleep(ms(2));
+  recent.push(8);
+  recent.length = 0;
+  await sleep(ms(2));
+}
+
 /* ---- State ---- */
 
 program.watch("history", (history) => {
@@ -610,6 +704,11 @@ program.spawn(async () => {
   counts[0] = await paused("first");
   log(`${counts[0]!}\n`);
   await state();
+  growth(true);
+  log(`${renew(1)} ${renew(2)} ${renew(1)}\n`);
+  structs();
+  await pausing();
+  await recents();
 });
 
 program.spawn(async () => {

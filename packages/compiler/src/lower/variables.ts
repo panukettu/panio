@@ -21,7 +21,7 @@ import { cIdentifier, declare } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, Expr, FunctionScope, TypeFact } from "../types.ts";
 import { declareArray } from "./arrays.ts";
-import { paramLength } from "./elements.ts";
+import { lowerLength } from "./elements.ts";
 import { lowerAs, lowerExpression, memberType, stateExpr } from "./expressions.ts";
 import { placeType } from "./sizes.ts";
 import { INVALID, coerce, fail, localName, zeroOf } from "./values.ts";
@@ -163,9 +163,8 @@ function elementValue(
   }
   const key = elementKey(element);
   const array = declarationRef(analysis, element.parent.parent);
-  return array?.kind === "arrayParam" && key === "length"
-    ? paramLength(scope, array.node)
-    : fieldValue(source(), key);
+  const length = array && key === "length" ? lowerLength(scope, element, array) : undefined;
+  return length ?? fieldValue(source(), key);
 }
 
 /** Evaluates the destructured value once, when the first element needs it. */

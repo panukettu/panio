@@ -45,7 +45,7 @@ import type {
 } from "../types.ts";
 import { lowerAwait } from "./await.ts";
 import { lowerCall, lowerResultCall } from "./calls.ts";
-import { paramLength } from "./elements.ts";
+import { lowerLength } from "./elements.ts";
 import { lowerQuotient } from "./math.ts";
 import { COMPARISONS, NUMBER_OPERATORS, commonNumber, compareNumbers, toInt32 } from "./numbers.ts";
 import {
@@ -161,11 +161,10 @@ function lowerProperty(scope: FunctionScope, node: PropertyAccessExpression): Ex
   return ref === undefined ? lowerField(scope, node) : lowerNamedMember(scope, node, ref);
 }
 
-/** A member of something that is not a value; only the length of a parameter is one. */
+/** A member of something that is not a value; only the length of an array is one. */
 function lowerNamedMember(scope: FunctionScope, node: PropertyAccessExpression, ref: Ref): Expr {
-  return ref.kind === "arrayParam" && node.name.text === "length"
-    ? (paramLength(scope, ref.node) ?? INVALID)
-    : fail(scope, node, `\`${node.getText()}\` cannot be read on the device`);
+  const length = node.name.text === "length" ? lowerLength(scope, node, ref) : undefined;
+  return length ?? fail(scope, node, `\`${node.getText()}\` cannot be read on the device`);
 }
 
 function lowerField(scope: FunctionScope, node: PropertyAccessExpression): Expr {
@@ -260,9 +259,14 @@ function lowerFlag(scope: FunctionScope, node: Node): string {
     : coerce(scope, node, lowerExpression(scope, node), BOOL);
 }
 
-function lowerLogical(scope: FunctionScope, node: BinaryExpression, operator: string): Expr {
-  const left = lowerFlag(scope, node.left);
-  const right = capture(scope, () => lowerFlag(scope, node.right));
+function lowerLogical(
+  scope: FunctionScope,
+  node: BinaryExpression,
+  operator: string,
+  lowerSide = lowerFlag,
+): Expr {
+  const left = lowerSide(scope, node.left);
+  const right = capture(scope, () => lowerSide(scope, node.right));
   if (right.setup.length === 0) {
     return { code: `(${left} ${operator} ${right.value})`, type: BOOL };
   }
@@ -389,6 +393,11 @@ export function truthOf(scope: FunctionScope, node: Node, expr: Expr): string {
 }
 
 export function lowerCondition(scope: FunctionScope, node: Node): string {
+  const target = unwrap(node);
+  const logical = isBinaryExpression(target) ? LOGICAL[target.operatorToken.kind] : undefined;
+  if (isBinaryExpression(target) && logical !== undefined) {
+    return lowerLogical(scope, target, logical, lowerCondition).code;
+  }
   return mayBeMissing(scope, node)
     ? optionalTruth(scope, node, optionalValue(scope, node))
     : truthOf(scope, node, lowerExpression(scope, node));

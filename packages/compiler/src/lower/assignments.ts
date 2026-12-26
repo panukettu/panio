@@ -11,17 +11,29 @@ import {
   isPropertyAccessExpression,
 } from "typescript/ast";
 
-import { arraySource } from "../analysis/arrays.ts";
+import { arraySource, assignedLength } from "../analysis/arrays.ts";
+import { evaluate } from "../analysis/constants.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { containsAwait, containsCall, unwrap } from "../ast.ts";
 import { valueType } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, Expr, FunctionScope } from "../types.ts";
-import { elementTarget } from "./elements.ts";
-import { combineNumbers, lowerAs, lowerExpression } from "./expressions.ts";
+import { arrayView, elementTarget } from "./elements.ts";
+import { combineNumbers, lowerAs, lowerCondition, lowerExpression } from "./expressions.ts";
+import { clear } from "./growth.ts";
+import { outcomeOf, returnsOptional } from "./methods.ts";
 import { checkOperandOrder } from "./order.ts";
 import { isUnshared } from "./sharing.ts";
-import { INVALID, coerce, constantExpr, fail, group, temporary } from "./values.ts";
+import {
+  INVALID,
+  capture,
+  coerce,
+  constantExpr,
+  fail,
+  group,
+  temporary,
+  ungroup,
+} from "./values.ts";
 
 /** Something that can be assigned. */
 interface Place {
@@ -97,7 +109,7 @@ function elementPlace(scope: FunctionScope, node: ElementAccessExpression): Plac
   }
   const { type, code, isInside, mark } = target;
   const store = (value: string): string => {
-    const change = `${code} = ${value};${mark && ` ${mark}`}`;
+    const change = `${code} = ${value};${mark && ` ${mark};`}`;
     return isInside === undefined ? change : `if (${isInside}) { ${change} }`;
   };
   const current = { code, type: valueType(type) };
@@ -122,7 +134,7 @@ function arrayProblem({ codegen }: FunctionScope, node: Node): string | undefine
   }
   const isLength = isPropertyAccessExpression(node) && node.name.text === "length";
   return isLength && arraySource(resolveRef(codegen.analysis, node.expression)) !== undefined
-    ? "the length of an array cannot change yet"
+    ? "the only length that can be assigned is 0; add elements with `push`"
     : undefined;
 }
 
@@ -180,10 +192,22 @@ function assign(scope: FunctionScope, { left, right }: BinaryExpression): void {
   scope.lines.push(place.store(evaluateFirst(scope, place, value, right).code));
 }
 
+/** The array that `xs.length = 0` empties. */
+function emptiedArray({ codegen }: FunctionScope, node: BinaryExpression): Node | undefined {
+  const { analysis } = codegen;
+  const isZero =
+    node.operatorToken.kind === SyntaxKind.EqualsToken && evaluate(analysis, node.right) === 0;
+  return isZero ? assignedLength(analysis, node) : undefined;
+}
+
 function lowerAssignment(scope: FunctionScope, node: BinaryExpression): boolean {
   const { kind } = node.operatorToken;
   const operator = COMPOUND[kind];
-  if (kind === SyntaxKind.EqualsToken) {
+  const emptied = emptiedArray(scope, node);
+  const array = emptied && arrayView(scope, emptied);
+  if (array !== undefined) {
+    clear(scope, array);
+  } else if (kind === SyntaxKind.EqualsToken) {
     assign(scope, node);
   } else if (operator !== undefined) {
     checkOperandOrder(scope, node, [node.left, node.right]);
@@ -201,12 +225,37 @@ function lowerStep(scope: FunctionScope, node: Node): boolean {
   return operator !== undefined;
 }
 
+/** `ok && f()` and `ok || f()`, where only the calls count. */
+function lowerGuarded(scope: FunctionScope, node: BinaryExpression): boolean {
+  const { kind } = node.operatorToken;
+  const isAnd = kind === SyntaxKind.AmpersandAmpersandToken;
+  if (!isAnd && kind !== SyntaxKind.BarBarToken) {
+    return false;
+  }
+  const test = lowerCondition(scope, node.left);
+  const { setup } = capture(scope, () => {
+    lowerEffect(scope, node.right);
+  });
+  scope.lines.push(`if (${isAnd ? ungroup(test) : `!${group(test)}`}) {`, ...setup, "}");
+  return true;
+}
+
+/** Calls a method such as `pop`, whose result may be missing. */
+function lowerOutcome(scope: FunctionScope, node: Node): boolean {
+  const isCall = returnsOptional(scope, node);
+  const { isPresent, value } = isCall ? outcomeOf(scope, node) : { value: INVALID };
+  if (value !== INVALID) {
+    scope.lines.push(`(void)${group(isPresent ?? value.code)};`);
+  }
+  return isCall;
+}
+
 /** Lowers an expression whose value is not used. */
 export function lowerEffect(scope: FunctionScope, node: Node): void {
   const target = unwrap(node);
   const isDone = isBinaryExpression(target)
-    ? lowerAssignment(scope, target)
-    : lowerStep(scope, target);
+    ? lowerAssignment(scope, target) || lowerGuarded(scope, target)
+    : lowerStep(scope, target) || lowerOutcome(scope, target);
   if (isDone) {
     return;
   }

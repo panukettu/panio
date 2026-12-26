@@ -61,43 +61,6 @@ export class Bytes<N extends number> {
   }
 }
 
-export class FixedArray<T, N extends number> {
-  readonly capacity: N;
-  readonly #slots: Slot<T>[] = [];
-
-  constructor(capacity: N) {
-    this.capacity = capacity;
-  }
-
-  get length(): number {
-    return this.#slots.length;
-  }
-
-  get(index: number): T {
-    return elementAt(this.#slots, index).item;
-  }
-
-  set(index: number, value: T): void {
-    elementAt(this.#slots, index).item = value;
-  }
-
-  push(value: T): boolean {
-    if (this.length >= this.capacity) {
-      return false;
-    }
-    this.#slots.push({ item: value });
-    return true;
-  }
-
-  pop(): T | undefined {
-    return this.#slots.pop()?.item;
-  }
-
-  clear(): void {
-    this.#slots.length = 0;
-  }
-}
-
 /** Capacity and length count UTF-8 bytes, matching the on-device representation. */
 export class FixedString<N extends number> {
   readonly capacity: N;

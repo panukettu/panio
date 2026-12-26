@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -177,9 +177,9 @@ describe("Static Panio TS", () => {
       source: "const o: { a?: number } = { a: 1 };\ndelete o.a; //!",
     },
     {
-      name: "Array.push",
+      name: "Array.unshift",
       code: "DYNAMIC_ALLOC",
-      source: "declare const list: number[];\nlist.push(1); //!",
+      source: "declare const list: number[];\nlist.unshift(1); //!",
     },
     { name: "new Map", code: "DYNAMIC_ALLOC", source: "const m = new Map<string, number>(); //!" },
     {
@@ -609,6 +609,144 @@ describe("Static Panio TS", () => {
       });`,
     },
     {
+      name: "push through a cast to a readonly array",
+      code: "UNSUPPORTED",
+      source: `const xs: readonly u8[] = [1, 2];
+      program.spawn(async () => {
+        (xs as u8[]).push(3); //!
+      });`,
+    },
+    {
+      name: "pop from an array without a name",
+      code: "UNSUPPORTED",
+      source: `program.spawn(async () => {
+        [1, 2].pop(); //!
+      });`,
+    },
+    {
+      name: "clearing a parameter that is readonly",
+      code: "UNSUPPORTED",
+      source: `const xs = [1];
+      function clear(all: readonly number[]): void { (all as number[]).length = 0; } //!
+      program.spawn(async () => clear(xs));`,
+    },
+    {
+      name: "push of a spread array",
+      code: "UNSUPPORTED",
+      source: `const xs = [1];
+      program.spawn(async () => {
+        xs.push(...[1, 2]); //!
+      });`,
+    },
+    {
+      name: "length other than 0",
+      code: "UNSUPPORTED",
+      source: `const xs = [1, 2, 3];
+      program.spawn(async () => {
+        xs.length = 1; //!
+      });`,
+    },
+    {
+      name: "length that is multiplied by 0",
+      code: "UNSUPPORTED",
+      source: `const xs = [1, 2, 3];
+      program.spawn(async () => {
+        xs.length *= 0; //!
+      });`,
+    },
+    {
+      name: "length that is counted down",
+      code: "UNSUPPORTED",
+      source: `const xs = [1, 2, 3];
+      program.spawn(async () => {
+        xs.length--; //!
+      });`,
+    },
+    {
+      name: "element added through an alias of a growing array",
+      code: "ARRAY_INDEX",
+      source: `const xs: number[] = [];
+      const alias = xs;
+      program.spawn(async () => {
+        xs.push(1);
+        alias[xs.length] = 2; //!
+      });`,
+    },
+    {
+      name: "index that a growing array never reaches",
+      code: "ARRAY_INDEX",
+      source: `const xs: number[] = [];
+      program.spawn(async () => {
+        xs.push(1, 2);
+        log(\`\${xs[2] ?? 0}\`); //!
+      });`,
+    },
+    {
+      name: "push without a check",
+      code: "ARRAY_UNBOUNDED",
+      source: `const xs: number[] = [];
+      program.every(ms(5), () => {
+        xs.push(1); //!
+      });`,
+    },
+    {
+      name: "push to the array of a for...of loop",
+      code: "ARRAY_ITERATION",
+      source: `const xs = [1];
+      const alias = xs;
+      program.spawn(async () => {
+        for (const x of xs) {
+          alias.push(x); //!
+        }
+      });`,
+    },
+    {
+      name: "callback whose helper clears the array",
+      code: "ARRAY_ITERATION",
+      source: `const xs = [1];
+      function clear(all: number[]): void { all.length = 0; }
+      program.spawn(async () => {
+        xs.forEach(() => {
+          clear(xs); //!
+        });
+      });`,
+    },
+    {
+      name: "loop that waits while another handler changes the length",
+      code: "ARRAY_ITERATION",
+      source: `const xs = [1];
+      program.every(ms(5), () => { xs.pop(); });
+      program.spawn(async () => {
+        for (const x of xs) { //!
+          await sleep(ms(x));
+        }
+      });`,
+    },
+    {
+      name: "array that shrinks on another core",
+      code: "CROSS_CORE_ARRAY",
+      source: `const xs = [1];
+      program.every(ms(5), () => log(\`\${xs.length}\`));
+      program.spawn1(async () => { xs.pop(); }); //!`,
+    },
+    {
+      name: "pushed element that a later argument can remove",
+      code: "EVALUATION_ORDER",
+      source: `const xs = [1];
+      function clear(): number { xs.length = 0; return 2; }
+      program.spawn(async () => {
+        xs.push(xs[0]!, clear()); //!
+      });`,
+    },
+    {
+      name: "length read in one expression with a push",
+      code: "EVALUATION_ORDER",
+      source: `const xs = [1];
+      program.spawn(async () => {
+        log(\`\${xs.length * xs.push(2)}\`); //!
+      });`,
+    },
+    {
       name: "async recursion through another function",
       code: "ASYNC_RECURSION",
       source: `async function a(): Promise<void> {
@@ -974,6 +1112,44 @@ test("keeps tables in flash and reports where each array lives", async () => {
   expect(passed?.memory?.arraysBytes).toBe(2 + 2 * headerBytes);
 });
 
+test("reports the room for arrays that grow, and keeps SRAM free for the stack of AVR", async () => {
+  const app = `${PRELUDE}
+    const program = new Program(board, { state: { seen: [1] as u16[], n: 0 as u8 } });
+    const history: u32[] = [];
+    const queue: u8[] = [];
+    program.watch("seen", (seen) => log(\`\${seen.length}\`));
+    program.every(ms(5), () => {
+      history.push(1);
+      if (history.length > 32) history.shift();
+      if (program.state.seen.length < 4) program.state.seen.push(2);
+      if (queue.length < 3) queue.push(1);
+    });
+    program.spawn(async () => {
+      const trail: u8[] = [];
+      for (let i = 0; i < 5; i++) {
+        trail.push(1);
+        await sleep(ms(5));
+      }
+    });`;
+  const [nano, pico] = await Promise.all(
+    (["arduino-nano", "pico"] as const).map(async (board) => compile(board, { "main.ts": app })),
+  );
+  expect(nano?.diagnostics).toEqual([]);
+  expect(nano?.memory?.arrays).toEqual([
+    { name: "seen", element: "u16", length: 4, storage: "state", bytes: 8 },
+    { name: "history", element: "u32", length: 33, storage: "static", bytes: 132 },
+    { name: "queue", element: "u8", length: 3, storage: "static", bytes: 3 },
+    { name: "trail", element: "u8", length: 5, storage: "frame", bytes: 5 },
+  ]);
+  const headerBytes = 8;
+  expect(nano?.memory?.arraysBytes).toBe(132 + 3 + 2 * headerBytes);
+  expect(nano?.memory?.stateBytes).toBe(8 + headerBytes + 1);
+  const stackOf = (result: CompileResult | undefined) =>
+    result?.memory?.items.filter(({ category }) => category === "stack");
+  expect(stackOf(nano)).toEqual([{ name: "stack margin", category: "stack", bytes: 256 }]);
+  expect(stackOf(pico)).toEqual([]);
+});
+
 describe("generated C11", () => {
   let outDir: string;
 
@@ -991,12 +1167,17 @@ describe("generated C11", () => {
   }
 
   /** Compiles a project with the C harness of the same name, runs it and returns its output. */
-  async function execute(harness: string, board: BoardId, files: Files, defines: string[] = []) {
+  async function execute(
+    harness: string,
+    board: BoardId,
+    files: Files,
+    defines: string[] = [],
+    change = (source: string) => source,
+  ) {
     const { diagnostics, output, memory } = await compile(board, files);
     expect(diagnostics).toEqual([]);
-    const dir = join(outDir, `${harness}-${board}`);
-    await mkdir(dir);
-    await Bun.write(join(dir, "app.c"), output?.source ?? "");
+    const dir = await mkdtemp(join(outDir, `${harness}-${board}-`));
+    await Bun.write(join(dir, "app.c"), change(output?.source ?? ""));
     await Bun.write(join(dir, "panio_gen.h"), output?.header ?? "");
     const binary = join(dir, "app");
     const compiled = run([
@@ -1012,7 +1193,7 @@ describe("generated C11", () => {
       exitCode: 0,
       stdout: expect.not.stringContaining("FAIL"),
     });
-    return { stdout, header: output?.header ?? "", memory };
+    return { dir, stdout, header: output?.header ?? "", memory };
   }
 
   test("runs the spec v0 app", async () => {
@@ -1207,12 +1388,12 @@ describe("generated C11", () => {
       });
     `;
     const files = { "main.ts": app.replace("type f32", "type bool, type f32") };
-    const { header } = await execute("wifi", "picow", files, RADIOS);
+    const { dir, header } = await execute("wifi", "picow", files, RADIOS);
     expect(header).toContain("panio_WifiConnection_t");
     const unflagged = run([
       "cc",
       ...["-std=c11", "-fsyntax-only", "-Iruntime/include", "-Iruntime/rt"],
-      join(outDir, "wifi-picow/app.c"),
+      join(dir, "app.c"),
     ]);
     expect(unflagged.exitCode).not.toBe(0);
     expect(unflagged.stderr).toContain("PANIO_USE_WIFI=1");
@@ -1328,6 +1509,43 @@ describe("generated C11", () => {
     await Promise.all([pressed, released]);
     return simulator.logs.join("");
   }
+
+  test("drops writes past the end of an array that has room for them", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board, { state: { xs: [] as u8[] } });
+      program.watch("xs", (xs) => log(\`changed \${xs[0] ?? 0} \`));
+      program.spawn(async () => {
+        const { xs } = program.state;
+        xs[0] = 5;
+        await sleep(ms(5));
+        log(\`\${xs.length} \${xs[0] ?? 99} \`);
+        xs.push(1, 2);
+        xs[0] = 7;
+      });`;
+    const { stdout } = await execute("arrays", "pico", { "main.ts": app });
+    expect(stdout).toBe("0 99 changed 7 ");
+  });
+
+  test("resets the device when an array has no room left", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      const xs: u8[] = [];
+      program.spawn(async () => {
+        for (let i = 0; i < 3; i++) xs.push(i, i);
+        log("done");
+      });`;
+    const line = app.split("\n").findIndex((text) => text.includes("push")) + 1;
+    const build = async (harness: string, room: number) =>
+      execute(harness, "pico", { "main.ts": app }, [], (source) => {
+        const parts = source.split("&hdr_xs.length, 6,");
+        expect(parts).toHaveLength(2);
+        return parts.join(`&hdr_xs.length, ${room},`);
+      });
+    expect((await build("arrays", 6)).stdout).toBe("done");
+    expect((await build("fault", 5)).stdout).toBe(
+      `panio: array capacity exceeded at main.ts:${line}`,
+    );
+  });
 
   test("logs the same in C as in JavaScript", async () => {
     const path = join(ROOT, "test/compiler/language.ts");

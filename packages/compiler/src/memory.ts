@@ -16,6 +16,12 @@ import type {
 /** `sizeof(panio_rt_t)` with the table sizes from `emit/limits.ts`. */
 const RT_BYTES = { avr: 313, rp2: 916, esp32: 916 };
 
+/**
+ * Room for the calls of a firmware on AVR, where the stack grows towards the static data without a
+ * check. An app with an LED, a button and logs needs 184 bytes; helpers that build texts need more.
+ */
+const AVR_STACK_BYTES = 256;
+
 function rtItems({ hal, cores }: BoardManifest): readonly MemoryBreakdownItem[] {
   return Array.from({ length: cores }, (_, core) => ({
     name: `executor of core ${core}`,
@@ -35,6 +41,10 @@ function halItems(
   ];
 }
 
+function stackItems({ hal }: BoardManifest): readonly MemoryBreakdownItem[] {
+  return hal === "avr" ? [{ name: "stack margin", category: "stack", bytes: AVR_STACK_BYTES }] : [];
+}
+
 function sumOf(items: readonly MemoryBreakdownItem[], category?: MemoryCategory): number {
   let total = 0;
   for (const item of items) {
@@ -44,12 +54,12 @@ function sumOf(items: readonly MemoryBreakdownItem[], category?: MemoryCategory)
 }
 
 function reportArray(array: ArrayInstance, abi: Abi): ArrayReport {
-  const { name, element, length, storage } = array;
+  const { name, element, capacity, storage } = array;
   const bytes = layoutOf(arrayType(array), abi).size;
-  return { name, element: describeType(element), length, storage, bytes };
+  return { name, element: describeType(element), length: capacity, storage, bytes };
 }
 
-/** Static SRAM of the firmware. The stack uses what is left. */
+/** Static SRAM of the firmware, and what is kept free for the stack. */
 export function reportMemory(
   board: BoardManifest,
   { statics, arrays, features }: Pick<GeneratedProgram, "statics" | "arrays" | "features">,
@@ -58,6 +68,7 @@ export function reportMemory(
   const items: readonly MemoryBreakdownItem[] = [
     ...halItems(board, features),
     ...rtItems(board),
+    ...stackItems(board),
     ...statics
       .filter(({ isInFlash }) => isInFlash !== true)
       .map(({ label, category, type }) => ({

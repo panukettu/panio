@@ -203,6 +203,10 @@ const FLASH_MACROS = [
 
 const HEADER_MACROS = ["#define PANIO_ARR_FLASH 1u", "#define PANIO_ARR_UNWATCHED UINT8_MAX"];
 
+function hasHeaders({ ownership, analysis }: Codegen): boolean {
+  return ownership.passedArrays.size > 0 || analysis.resized.size > 0;
+}
+
 function featuresOf({ devices }: ProgramModel): Features {
   const kinds = new Set([...devices.values()].map(({ kind }) => kind));
   return { wifi: kinds.has("Wifi"), ble: kinds.has("Ble") };
@@ -265,7 +269,7 @@ function emitHeader(
     '#include "panio_rt.h"',
     "",
     ...FLASH_MACROS,
-    ...(codegen.ownership.passedArrays.size === 0 ? [] : HEADER_MACROS),
+    ...(hasHeaders(codegen) ? HEADER_MACROS : []),
     "",
     ...tableChecks(usage),
     "",

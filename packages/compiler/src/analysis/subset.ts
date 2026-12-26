@@ -30,7 +30,7 @@ import { ownerFunction } from "./callbacks.ts";
 import { resolveRef } from "./refs.ts";
 
 const DYNAMIC_CLASSES = new Set(["Array", "Map", "Set", "WeakMap", "WeakSet"]);
-const GROWING_METHODS = new Set(["push", "unshift", "splice"]);
+const GROWING_METHODS = new Set(["unshift", "splice"]);
 
 function reject(code: DiagnosticCode, message: string) {
   return ({ reporter }: Analysis, node: Node): void => {
@@ -63,7 +63,7 @@ function checkCall(analysis: Analysis, node: CallExpression): void {
   const { arrays } = analysis.project.facts;
   if (GROWING_METHODS.has(expression.name.text) && arrays.has(expression.expression)) {
     const method = `Array.${expression.name.text}`;
-    const message = `\`${method}\` changes the length of an array, which is not supported yet; use a \`Channel<T, N>\` or a fixed length`;
+    const message = `\`${method}\` is not supported yet; use \`push\`, \`pop\` or \`shift\``;
     analysis.reporter.error(node, "DYNAMIC_ALLOC", message);
   }
 }
