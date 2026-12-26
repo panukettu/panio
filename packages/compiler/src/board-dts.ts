@@ -27,7 +27,7 @@ function boardDoc(board: BoardManifest): string {
     `${memory(sramBytes)} SRAM`,
     `${memory(flashBytes)} flash`,
     cores === 1 ? "1 core" : "2 cores",
-    wireless.map((radio) => WIRELESS[radio]).join(", ") || "no wireless",
+    wireless.map((radio) => WIRELESS[radio]).join(", ") || "no supported wireless",
   ];
   return `  /** ${features.join(" · ")} */`;
 }
@@ -84,7 +84,9 @@ function pinLines(
   const { id, capabilities } = pin;
   const aliases = Object.keys(board.pinAliases).filter((alias) => board.pinAliases[alias] === id);
   const names =
-    name === pin.name ? [pin.name, ...aliases].join(" / ") : `@see board.pins.${pin.name}`;
+    name === pin.name
+      ? [pin.name, ...aliases].join(" / ")
+      : `Alias of {@link board.pins.${pin.name}}`;
   const routes = buses.flatMap(({ kind, id: busId, signals }) => {
     const bus = `${kind}${busId}`;
     const usable = signals.filter(({ pins }) => pins.includes(id));

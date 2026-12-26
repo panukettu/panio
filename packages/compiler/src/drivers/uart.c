@@ -60,7 +60,17 @@ static panio_poll_t panio_uart_next(panio_uart_t *dev, panio_uart_read_op_t *op,
     panio_rt_sleep_ms(ctx->rt, ctx->task_id, 1);
     return PANIO_POLL_PENDING;
   }
-  if (op->err == PANIO_OK && dev->count == 0) {
+  while (op->err == PANIO_OK && dev->count != 0) {
+    uint8_t byte = dev->rx_buf[dev->head++];
+    if (dev->head == sizeof dev->rx_buf) dev->head = 0;
+    dev->count--;
+    if (!dev->discard_line) {
+      op->byte.value = byte;
+      return PANIO_POLL_READY;
+    }
+    dev->discard_line = byte != '\n';
+  }
+  if (op->err == PANIO_OK) {
     uint16_t cap = (uint16_t)(sizeof dev->rx_buf - dev->head);
     panio_err_t status = panio_hal_uart_read_async(dev->bus, dev->rx_buf + dev->head, cap,
                                                    &dev->count, ctx->task_id, &op->err);
@@ -71,14 +81,8 @@ static panio_poll_t panio_uart_next(panio_uart_t *dev, panio_uart_read_op_t *op,
     }
     op->err = status;
   }
-  if (op->err != PANIO_OK) {
-    dev->count = 0;
-    op->byte.error = panio_uart_error(op->err);
-  } else {
-    op->byte.value = dev->rx_buf[dev->head++];
-    if (dev->head == sizeof dev->rx_buf) dev->head = 0;
-    dev->count--;
-  }
+  dev->count = 0;
+  op->byte.error = panio_uart_error(op->err);
   return PANIO_POLL_READY;
 }
 
@@ -136,7 +140,7 @@ static panio_poll_t panio_uart_read_line(panio_uart_t *dev, panio_uart_read_op_t
       dev->rx_busy = false;
       if (op->err != PANIO_OK) {
         op->line.error = op->byte.error;
-      } else if (op->overflow || !panio_uart_decode(dev, op->length)) {
+      } else if (!panio_uart_decode(dev, op->length)) {
         op->line.error = PANIO_SYM_buffer_overflow;
       } else {
         op->line.ok = true;
@@ -145,8 +149,13 @@ static panio_poll_t panio_uart_read_line(panio_uart_t *dev, panio_uart_read_op_t
       return PANIO_POLL_READY;
     }
     size_t limit = sizeof dev->line_buf - (byte != '\r');
-    if (op->length >= limit) op->overflow = true;
-    if (!op->overflow) dev->line_buf[op->length++] = (char)byte;
+    if (op->length >= limit) {
+      dev->rx_busy = false;
+      dev->discard_line = true;
+      op->line.error = PANIO_SYM_buffer_overflow;
+      return PANIO_POLL_READY;
+    }
+    dev->line_buf[op->length++] = (char)byte;
   }
   return PANIO_POLL_PENDING;
 }

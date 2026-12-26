@@ -97,7 +97,7 @@ async function open(files: Files, config: object = {}) {
     const file = path.join(root, name);
     return service.getSemanticDiagnostics(file).filter(({ source }) => source === "panio");
   };
-  return { root, plugin, languageService, service, complete, hover, diagnose };
+  return { root, plugin, languageService, service, at, complete, hover, diagnose };
 }
 
 type Entries = readonly ts.CompletionEntry[];
@@ -205,9 +205,16 @@ describe("hover", () => {
     expect(await hoverOn("pico", `const u8 = 1; const y = u${CURSOR}8;`)).toBe("");
   });
 
-  test("the space before a name shows nothing", async () => {
-    expect(await hoverOn("pico", `new Led(board.pins. ${CURSOR} LED);`)).toBe("");
-    expect(await hoverOn("pico", `new Led(board.pins./* ${CURSOR} */LED);`)).toBe("");
+  test("spaces and comments before a pin preserve TypeScript's quick info", async () => {
+    const files = {
+      "src/space.ts": `${HEADER}new Led(board.pins. ${CURSOR} LED);`,
+      "src/comment.ts": `${HEADER}new Led(board.pins./* ${CURSOR} */LED);`,
+    };
+    const { at, languageService, service } = await open(projectOn("pico", files));
+    for (const name of Object.keys(files)) {
+      const original = languageService.getQuickInfoAtPosition(...at(name));
+      expect(service.getQuickInfoAtPosition(...at(name))).toStrictEqual(original);
+    }
   });
 
   test("a board id in panio.config.ts shows the board", async () => {

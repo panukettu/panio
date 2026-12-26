@@ -20,13 +20,12 @@ static void panio_buzzer_tone(panio_buzzer_t *dev, uint16_t freq_hz) {
 
 /* @snippet panio_buzzer_beep */
 static panio_poll_t panio_buzzer_beep(panio_buzzer_t *dev, panio_buzzer_op_t *op,
-                                      uint16_t freq_hz, uint32_t duration_ms,
                                       const panio_ctx_t *ctx) {
   if (!op->started) {
-    panio_buzzer_tone(dev, freq_hz);
+    panio_buzzer_tone(dev, op->freq_hz);
     op->generation = dev->generation;
     op->started = true;
-    panio_rt_sleep_ms(ctx->rt, ctx->task_id, duration_ms == 0 ? 1 : duration_ms);
+    panio_rt_sleep_ms(ctx->rt, ctx->task_id, op->duration_ms == 0 ? 1 : op->duration_ms);
     return PANIO_POLL_PENDING;
   }
   if (op->generation == dev->generation) panio_buzzer_off(dev);

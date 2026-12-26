@@ -33,7 +33,7 @@ static panio_poll_t panio_ultrasonic_read(panio_ultrasonic_t *dev, panio_ultraso
     dev->active_task = ctx->task_id;
     dev->phase = PANIO_SONAR_TRIGGER;
     panio_hal_gpio_write(dev->trigger, true);
-    panio_rt_sleep_ms(ctx->rt, ctx->task_id, 1);
+    panio_rt_sleep_ms(ctx->rt, ctx->task_id, 2);
     return PANIO_POLL_PENDING;
   }
   if (dev->active_task != ctx->task_id) {
@@ -43,12 +43,13 @@ static panio_poll_t panio_ultrasonic_read(panio_ultrasonic_t *dev, panio_ultraso
   if (dev->phase == PANIO_SONAR_TRIGGER) {
     dev->phase = PANIO_SONAR_WAIT;
     panio_hal_gpio_write(dev->trigger, false);
-    panio_rt_sleep_ms(ctx->rt, ctx->task_id, (dev->max_us + 2999UL) / 1000);
+    panio_rt_sleep_ms(ctx->rt, ctx->task_id, (dev->max_us + 3999UL) / 1000);
     return PANIO_POLL_PENDING;
   }
-  op->result.ok = dev->phase == PANIO_SONAR_DONE;
+  uint16_t echo_us = (uint16_t)(dev->fall_us - dev->rise_us);
+  op->result.ok = dev->phase == PANIO_SONAR_DONE && echo_us <= dev->max_us;
   if (op->result.ok) {
-    op->result.value = (uint16_t)(dev->fall_us - dev->rise_us) / 58.0f;
+    op->result.value = echo_us / 58.0f;
   } else {
     op->result.error = PANIO_SYM_timeout;
   }

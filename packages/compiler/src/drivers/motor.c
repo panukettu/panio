@@ -1,7 +1,7 @@
 /* @snippet panio_servo_write_us */
 static void panio_servo_write_us(panio_servo_t *dev, float us) {
   if (!dev->attached) {
-    panio_hal_pwm_configure(dev->pin, 50);
+    if (panio_hal_pwm_configure(dev->pin, 50) != PANIO_OK) return;
     dev->attached = true;
   }
   if (!(us > 0.0f)) us = 0.0f;
@@ -12,7 +12,7 @@ static void panio_servo_write_us(panio_servo_t *dev, float us) {
 /* @snippet panio_servo_write */
 static void panio_servo_write(panio_servo_t *dev, float degrees) {
   float fraction = degrees / dev->range_deg;
-  if (fraction < 0.0f) fraction = 0.0f;
+  if (!(fraction > 0.0f)) fraction = 0.0f;
   if (fraction > 1.0f) fraction = 1.0f;
   panio_servo_write_us(dev, dev->min_us + ((float)dev->max_us - dev->min_us) * fraction);
 }
@@ -29,7 +29,7 @@ static void panio_motor_set(panio_motor_t *dev, bool first, bool second, uint16_
   if (!dev->configured) {
     panio_hal_gpio_configure(dev->in1, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
     panio_hal_gpio_configure(dev->in2, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
-    panio_hal_pwm_configure(dev->pwm_pin, dev->freq_hz);
+    if (panio_hal_pwm_configure(dev->pwm_pin, dev->freq_hz) != PANIO_OK) return;
     dev->configured = true;
   }
   panio_hal_gpio_write(dev->in1, first);

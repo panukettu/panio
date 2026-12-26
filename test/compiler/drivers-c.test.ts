@@ -3,6 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import ts from "ts5";
+
 import { getBoard } from "#boards";
 import { doctor } from "#builder";
 import { generateBoardDts } from "#compiler";
@@ -52,7 +54,7 @@ enum { RX_SIZE = 4, TX_SIZE = 2 };
 typedef struct {
   uint32_t baud;
   uint8_t bus, tx, rx;
-  bool tx_busy, rx_busy, cut;
+  bool tx_busy, rx_busy, cut, discard_line;
   uint16_t head, count;
   uint8_t rx_buf[RX_SIZE];
   char line_buf[RX_SIZE + 1], tx_buf[TX_SIZE + 1];
@@ -70,7 +72,7 @@ typedef struct {
 } panio_uart_text_op_t;
 typedef struct {
   panio_err_t err;
-  bool started, overflow;
+  bool started;
   uint16_t length;
   struct { bool ok; uint8_t error, value; } byte;
   struct { bool ok; uint8_t error; const char *value; } line;
@@ -87,7 +89,11 @@ typedef struct {
   bool inverted, configured;
 } panio_motor_t;
 typedef struct { uint8_t pin; float volume; uint32_t generation; } panio_buzzer_t;
-typedef struct { uint32_t generation; bool started; } panio_buzzer_op_t;
+typedef struct {
+  uint32_t generation, duration_ms;
+  uint16_t freq_hz;
+  bool started;
+} panio_buzzer_op_t;
 typedef struct {
   panio_rt_t *rt;
   void (*emit)(int32_t delta);
@@ -181,7 +187,7 @@ typedef struct {
 
 const HARNESS = String.raw`
 static panio_rt_t rt;
-static uint8_t adc_busy, i2c_busy;
+static uint8_t adc_busy, i2c_busy, pwm_busy;
 static panio_err_t uart_fault;
 static const uint8_t *pending_tx;
 static uint32_t pwm_hz[MOCK_PINS];
@@ -203,6 +209,10 @@ static panio_err_t transfer(uint8_t bus, uint8_t address, const uint8_t *tx, uin
 }
 
 static panio_err_t configure_pwm(uint8_t pin, uint32_t hz) {
+  if (pwm_busy) {
+    pwm_busy--;
+    return PANIO_ERR_BUSY;
+  }
   pwm_hz[pin] = hz;
   return panio_hal_pwm_configure(pin, hz);
 }
@@ -244,7 +254,7 @@ static panio_err_t uart_read(uint8_t bus, uint8_t *rx, uint16_t cap, uint16_t *l
 static void reset(void) {
   mock_reset(0);
   panio_rt_init(&rt);
-  adc_busy = i2c_busy = 0;
+  adc_busy = i2c_busy = pwm_busy = 0;
   uart_fault = PANIO_OK;
   memset(pwm_hz, 0, sizeof pwm_hz);
 }
@@ -361,17 +371,27 @@ static void check_lines(void) {
   input("\r\n12");
   run(2);
   assert(line.line.ok && !strcmp(line.line.value, "abcd"));
-  input("3456");
+  input("345");
   start(uart_read_line, &over);
-  input("7\nok");
   run(1);
-  assert(!over.line.ok && !over.line.error);
-  run(1);
-  assert(over.line.error == PANIO_SYM_buffer_overflow);
-  input("\n");
+  assert(!over.line.ok && over.line.error == PANIO_SYM_buffer_overflow);
+  input("67\nok\n");
   start(uart_read_line, &next);
-  run(1);
+  run(3);
   assert(next.line.ok && !strcmp(next.line.value, "ok"));
+}
+
+static void check_byte_after_overflow(void) {
+  reset();
+  uart = (panio_uart_t){.tx = 0, .rx = 1, .baud = 9600};
+  panio_uart_init(&uart);
+  panio_uart_read_op_t over = {0}, byte = {0};
+  input("123456\n!");
+  start(uart_read_line, &over);
+  run(2);
+  assert(over.line.error == PANIO_SYM_buffer_overflow);
+  start(uart_read_byte, &byte);
+  assert(byte.byte.ok && byte.byte.value == '!');
 }
 
 static void check_uart_recovery(void) {
@@ -400,10 +420,15 @@ static void check_uart_recovery(void) {
 static void check_motors(void) {
   reset();
   panio_servo_t servo = {.pin = 4, .min_us = 1000, .max_us = 2000, .range_deg = 90};
+  pwm_busy = 1;
+  panio_servo_write(&servo, 45);
+  assert(!mock.duty[4]);
   panio_servo_write(&servo, 45);
   assert(pwm_hz[4] == 50 && mock.duty[4] == 4915);
   panio_servo_write(&servo, 180);
   assert(mock.duty[4] == 6554);
+  panio_servo_write(&servo, NAN);
+  assert(mock.duty[4] == 3277);
   panio_servo_write(&servo, -5);
   assert(mock.duty[4] == 3277);
   panio_servo_detach(&servo);
@@ -412,6 +437,9 @@ static void check_motors(void) {
   panio_servo_write_us(&servo, 25000);
   assert(pwm_hz[4] == 50 && mock.duty[4] == 65535);
   panio_motor_t motor = {.pwm_pin = 4, .in1 = 6, .in2 = 7, .freq_hz = 2000, .inverted = true};
+  pwm_busy = 1;
+  panio_motor_drive(&motor, 0.25f);
+  assert(!mock.levels[6] && !mock.levels[7] && mock.duty[4] == 65535);
   panio_motor_coast(&motor);
   assert(pwm_hz[4] == 2000 && !mock.levels[6] && !mock.levels[7] && !mock.duty[4]);
   panio_motor_drive(&motor, 0.25f);
@@ -425,15 +453,13 @@ static void check_motors(void) {
 }
 
 static panio_buzzer_t buzzer = {.pin = 4, .volume = 0.5f};
-static uint32_t duration_ms = 5;
-static panio_poll_t beep(void *op, const panio_ctx_t *ctx) {
-  return panio_buzzer_beep(&buzzer, op, 440, duration_ms, ctx);
-}
+TASK(buzzer_beep, buzzer)
 
 static void check_buzzer(void) {
   reset();
-  panio_buzzer_op_t first = {0}, second = {0};
-  start(beep, &first);
+  panio_buzzer_op_t first = {.freq_hz = 440, .duration_ms = 5};
+  panio_buzzer_op_t second = {.freq_hz = 220, .duration_ms = 0};
+  start(buzzer_beep, &first);
   run(4);
   assert(pwm_hz[4] == 440 && mock.duty[4] == 16384);
   buzzer.volume = 2;
@@ -442,9 +468,8 @@ static void check_buzzer(void) {
   assert(pwm_hz[4] == 880 && mock.duty[4] == 32768);
   panio_buzzer_tone(&buzzer, 0);
   assert(!mock.duty[4]);
-  duration_ms = 0;
-  start(beep, &second);
-  assert(mock.duty[4]);
+  start(buzzer_beep, &second);
+  assert(pwm_hz[4] == 220 && mock.duty[4]);
   run(1);
   assert(!mock.duty[4]);
 }
@@ -482,11 +507,13 @@ TASK(ultrasonic_read, sonar)
 static void check_sonar(void) {
   reset();
   panio_ultrasonic_init(&sonar);
-  panio_ultrasonic_op_t read = {0}, other = {0}, late = {0};
+  panio_ultrasonic_op_t read = {0}, other = {0}, late = {0}, missing = {0};
   start(ultrasonic_read, &read);
   assert(mock.levels[6]);
   start(ultrasonic_read, &other);
   assert(other.result.error == PANIO_SYM_timeout);
+  run(1);
+  assert(mock.levels[6]);
   run(1);
   assert(!mock.levels[6]);
   assert(panio_rt_isr_push((panio_isr_event_t){PANIO_EVENT_GPIO_EDGE, 7, 1, 65500}));
@@ -494,12 +521,18 @@ static void check_sonar(void) {
   run(0);
   assert(read.result.ok && read.result.value == 10);
   start(ultrasonic_read, &late);
-  run(1);
-  mock_gpio_edge(7, true);
   run(2);
-  assert(!late.result.error);
-  run(1);
+  assert(panio_rt_isr_push((panio_isr_event_t){PANIO_EVENT_GPIO_EDGE, 7, 1, 1000}));
+  assert(panio_rt_isr_push((panio_isr_event_t){PANIO_EVENT_GPIO_EDGE, 7, 0, 6000}));
+  run(0);
   assert(late.result.error == PANIO_SYM_timeout && !late.result.ok);
+  start(ultrasonic_read, &missing);
+  run(2);
+  mock_gpio_edge(7, true);
+  run(3);
+  assert(!missing.result.error);
+  run(1);
+  assert(missing.result.error == PANIO_SYM_timeout && !missing.result.ok);
 }
 `;
 
@@ -568,6 +601,7 @@ static void check_clock(void) {
   SENT(0x0F);
   assert(lost.reading.error == PANIO_SYM_time_lost);
   panio_ds3231_op_t set = {.year=2100, .month=1, .day=1, .hours=23, .minutes=45, .seconds=56};
+  REPLY(0x88);
   start(ds3231_set, &set);
   run(3);
   SENT(0, 0x56, 0x45, 0x23, 6, 1, 0x81, 0, 0x0F, 0x0F, 0x0B);
@@ -592,7 +626,7 @@ static void check_dates(void) {
   start(ds3231_set, &leap);
   run(3);
   assert(leap.result.ok);
-  SENT(0, 0, 0, 0, 3, 0x29, 2, 0, 0x0F, 0x0F, 0);
+  SENT(0, 0, 0, 0, 3, 0x29, 2, 0, 0x0F, 0x0F, 0x03);
 }
 
 static panio_ina219_t meter = {.address = 0x40, .shunt_ohms = 0.1f};
@@ -677,10 +711,11 @@ static void check_pwm(void) {
   assert(init.result.error == PANIO_SYM_not_initialized);
   init = (panio_pca9685_op_t){0};
   start(pca9685_init, &init);
-  run(3);
+  run(4);
   SENT(0, 0x30, 0xFE, 121, 0, 0x20);
-  run(2);
+  run(1);
   SENT(0, 0xA0);
+  run(1);
   assert(init.result.ok);
   start(pca9685_set_duty, &invalid);
   assert(invalid.result.error == PANIO_SYM_invalid_channel);
@@ -696,6 +731,20 @@ static void check_pwm(void) {
   run(1);
   SENT(18, 0, 0, 0xEC, 1);
   assert(pulse.result.ok);
+
+  pwm.freq_hz = 51;
+  init = (panio_pca9685_op_t){0};
+  start(pca9685_init, &init);
+  run(6);
+  SENT(0, 0x30, 0xFE, 119, 0, 0x20, 0, 0xA0);
+  pulse = (panio_pca9685_op_t){.us = 1020};
+  start(pca9685_set_pulse_us, &pulse);
+  run(1);
+  SENT(6, 0, 0, 213, 0);
+  pulse = (panio_pca9685_op_t){.us = 65535};
+  start(pca9685_set_pulse_us, &pulse);
+  run(1);
+  SENT(6, 0, 16, 0, 0);
 }
 
 static panio_bme280_t bme = {.address = 0x76, .ready = true};
@@ -736,6 +785,7 @@ int main(void) {
   check_adc();
   check_uart();
   check_lines();
+  check_byte_after_overflow();
   check_uart_recovery();
   check_motors();
   check_buzzer();
@@ -825,12 +875,45 @@ test.skipIf(!avr)(
 test("board declarations document hardware, bus routing and pin aliases for hover", () => {
   const nano = generateBoardDts(getBoard("arduino-nano"));
   expect(nano).toMatch(
-    /\/\*\* .*atmega328p.*16 MHz.*2 KiB SRAM.*32 KiB flash.*1 core.*no wireless.*\*\/\n  export interface PanioBoard/u,
+    /\/\*\* .*atmega328p.*16 MHz.*2 KiB SRAM.*32 KiB flash.*1 core.*no supported wireless.*\*\/\n  export interface PanioBoard/u,
   );
   expect(nano).toMatch(/\/\*\* .*SDA A4.*SCL A5.*\*\/\n    readonly i2c0/u);
-  expect(nano).toMatch(/\/\*\* .*D13.*13.*spi0.sck.*\*\/\n      readonly LED/u);
+  expect(nano).toContain(
+    "/** Alias of {@link board.pins.D13} (pin 13) · spi0.sck */\n      readonly LED",
+  );
   expect(nano).toMatch(/\/\*\* .*LED.*spi0.sck.*\*\/\n      readonly D13/u);
+  expect(generateBoardDts(getBoard("arduino-uno-v2"))).toContain("no supported wireless");
   const pico = generateBoardDts(getBoard("picow"));
   expect(pico).toContain("Wi-Fi, BLE");
   expect(pico).toMatch(/\/\*\* .*i2c0.sda.*spi0.miso.*uart1.tx.*\*\/\n      readonly GP4/u);
+});
+
+test("TypeScript quick info links a pin alias to its physical pin", () => {
+  const source = 'import { board } from "@0xp/panio/board"; board.pins.LED;';
+  const files = new Map([
+    ["board.d.ts", generateBoardDts(getBoard("arduino-nano"))],
+    ["main.ts", source],
+  ]);
+  const service = ts.createLanguageService({
+    getCompilationSettings: () => ({ noLib: true }),
+    getCurrentDirectory: () => "",
+    getDefaultLibFileName: ts.getDefaultLibFilePath,
+    getScriptFileNames: () => [...files.keys()],
+    getScriptVersion: () => "1",
+    getScriptSnapshot: (name) => {
+      const file = files.get(name);
+      return file === undefined ? undefined : ts.ScriptSnapshot.fromString(file);
+    },
+    fileExists: (name) => files.has(name),
+    readFile: (name) => files.get(name),
+  });
+  const info = service.getQuickInfoAtPosition("main.ts", source.indexOf("LED"));
+  service.dispose();
+  expect(info?.documentation).toContainEqual(
+    expect.objectContaining({
+      kind: "linkName",
+      text: "board.pins.D13",
+      target: expect.objectContaining({ fileName: "board.d.ts" }),
+    }),
+  );
 });

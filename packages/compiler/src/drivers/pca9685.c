@@ -41,7 +41,7 @@ static panio_poll_t panio_pca9685_init(panio_pca9685_t *dev, panio_pca9685_op_t 
       break;
     case 3:
       op->step++;
-      panio_rt_sleep_ms(ctx->rt, ctx->task_id, 1);
+      panio_rt_sleep_ms(ctx->rt, ctx->task_id, 2);
       return PANIO_POLL_PENDING;
     default:
       op->tx[1] = 0xA0;
@@ -50,16 +50,13 @@ static panio_poll_t panio_pca9685_init(panio_pca9685_t *dev, panio_pca9685_op_t 
   return panio_pca9685_send(dev, op, 2, ctx);
 }
 
-/* @snippet panio_pca9685_set_duty */
-static panio_poll_t panio_pca9685_set_duty(const panio_pca9685_t *dev, panio_pca9685_op_t *op,
-                                           const panio_ctx_t *ctx) {
-  if (op->step != 0) return panio_pca9685_send(dev, op, 0, ctx);
+/* @snippet panio_pca9685_set_ticks */
+static panio_poll_t panio_pca9685_set_ticks(const panio_pca9685_t *dev, panio_pca9685_op_t *op,
+                                            uint16_t ticks, const panio_ctx_t *ctx) {
   if (op->channel > 15 || !dev->ready) {
     op->result.error = op->channel > 15 ? PANIO_SYM_invalid_channel : PANIO_SYM_not_initialized;
     return PANIO_POLL_READY;
   }
-  float duty = op->duty > 1.0f ? 1.0f : op->duty;
-  uint16_t ticks = duty > 0.0f ? (uint16_t)(duty * 4096.0f + 0.5f) : 0;
   uint16_t on = ticks == 4096 ? 4096 : 0;
   uint16_t off = ticks == 0 ? 4096 : ticks - on;
   op->tx[0] = 0x06 + 4 * op->channel;
@@ -70,10 +67,20 @@ static panio_poll_t panio_pca9685_set_duty(const panio_pca9685_t *dev, panio_pca
   return panio_pca9685_send(dev, op, 5, ctx);
 }
 
+/* @snippet panio_pca9685_set_duty */
+static panio_poll_t panio_pca9685_set_duty(const panio_pca9685_t *dev, panio_pca9685_op_t *op,
+                                           const panio_ctx_t *ctx) {
+  if (op->step != 0) return panio_pca9685_send(dev, op, 0, ctx);
+  float duty = op->duty > 1.0f ? 1.0f : op->duty;
+  uint16_t ticks = duty > 0.0f ? (uint16_t)(duty * 4096.0f + 0.5f) : 0;
+  return panio_pca9685_set_ticks(dev, op, ticks, ctx);
+}
+
 /* @snippet panio_pca9685_set_pulse_us */
 static panio_poll_t panio_pca9685_set_pulse_us(const panio_pca9685_t *dev, panio_pca9685_op_t *op,
                                                const panio_ctx_t *ctx) {
-  float period_us = 4096.0f * (dev->prescale + 1) / 25.0f;
-  op->duty = op->us / period_us;
-  return panio_pca9685_set_duty(dev, op, ctx);
+  if (op->step != 0) return panio_pca9685_send(dev, op, 0, ctx);
+  uint16_t divisor = dev->prescale + 1;
+  uint32_t ticks = ((uint32_t)op->us * 25 + divisor / 2) / divisor;
+  return panio_pca9685_set_ticks(dev, op, ticks > 4096 ? 4096 : (uint16_t)ticks, ctx);
 }

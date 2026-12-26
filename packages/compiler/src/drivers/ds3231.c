@@ -79,7 +79,8 @@ static panio_err_t panio_ds3231_update(const panio_ds3231_t *dev, panio_ds3231_o
     op->tx[7] = panio_ds3231_bcd(op->year % 100);
   } else {
     op->tx[0] = 0x0F;
-    op->tx[1] = op->rx[0] & 0x7F;
+    /* A1F and A2F clear on zero, including alarms raised since the read. */
+    op->tx[1] = (uint8_t)((op->rx[0] & 0x7Fu) | 0x03u);
   }
   return panio_hal_i2c_write_async(dev->bus, dev->address, op->tx, op->step == 0 ? 8 : 2,
                                    ctx->task_id, &op->err);
