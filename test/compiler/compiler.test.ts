@@ -1300,6 +1300,14 @@ describe("Static Panio TS", () => {
       p.every(ms(5), () => p.devices.led.toggle());
       p.spawn1(async () => p.devices.led.on()); //!`,
     },
+    ...["ch.trySend(1)", "(ch.tryRecv() !== undefined)"].map((change) => ({
+      name: `a channel query combined with ${change}`,
+      code: "EVALUATION_ORDER",
+      source: `const ch = new Channel<u8, 2>(2);
+      program.spawn(async () => {
+        if (ch.isEmpty() === ${change}) log("changed"); //!
+      });`,
+    })),
     {
       name: "framebuffer larger than SRAM",
       code: "SRAM_OVERFLOW",
@@ -1311,6 +1319,14 @@ describe("Static Panio TS", () => {
       code: "DURATION_RANGE",
       source: `program.every(ms(0), () => log("x")); //!`,
     },
+    ...["-5", "0.5", "3_000_000_000", "NaN", "Infinity"].map((duration) => ({
+      name: `a buzzer duration of ${duration} ms`,
+      code: "DURATION_RANGE",
+      source: `const p = new Program(board, { devices: { bz: new Buzzer(board.pins.GP12) } });
+      p.spawn(async () => {
+        await p.devices.bz.beep(440, ms(${duration})); //!
+      });`,
+    })),
     {
       name: "more timers than the executor has",
       code: "LIMIT_EXCEEDED",
@@ -1777,6 +1793,43 @@ describe("Static Panio TS", () => {
     expect((await compile("pico", { "main.ts": source })).diagnostics).toEqual([]);
   });
 
+  test("configures each I2C bus on its owning core at the slowest declared frequency", async () => {
+    const app = `${PRELUDE}
+      const p = new Program(board, { devices: {
+        idle: new BME280(board.i2c0, { ${i2c}, frequency: hz(100_000) }),
+        oled: ${oled},
+        clock: new DS3231(board.i2c1, { sda: board.pins.GP6, scl: board.pins.GP7 }),
+      } });
+      p.spawn1(async () => { await p.devices.oled.init(); });`;
+    const { diagnostics, output } = await compile("pico", { "main.ts": app });
+    expect(diagnostics).toEqual([]);
+    const cores = output?.source.split("void panio_app_core1_init(void)");
+    expect(cores?.map((source) => source.match(/panio_hal_i2c_configure\(.*\);/gu))).toEqual([
+      ["panio_hal_i2c_configure(1, 6, 7, 400000u);"],
+      ["panio_hal_i2c_configure(0, 4, 5, 100000u);"],
+    ]);
+  });
+
+  test("rejects analog inputs on different cores that share the ADC", async () => {
+    const app = `${PRELUDE}
+      const p = new Program(board, { devices: {
+        left: new AnalogInput(board.pins.GP26),
+        right: new AnalogInput(board.pins.GP27),
+      } });
+      p.spawn(async () => { await p.devices.left.read(); });
+      p.spawn1(async () => { await p.devices.right.readRatio(); });`;
+    const { diagnostics } = await compile("pico", { "main.ts": app });
+    expect(diagnostics).toMatchObject([
+      {
+        code: "CROSS_CORE_DEVICE",
+        severity: "error",
+        message: expect.stringContaining(
+          "`right` shares the ADC with `left`, which is also used on core 0",
+        ),
+      },
+    ]);
+  });
+
   const outputs = (devices: string): string =>
     `const p = new Program(board, { devices: { ${devices} } });`;
 
@@ -1814,6 +1867,13 @@ describe("Static Panio TS", () => {
       `),
     ],
     ["as many edges as the executor can listen to", "arduino-nano", outputs(EIGHT_EDGES)],
+    [
+      "read-only channel queries in the same expression",
+      "pico",
+      `const p = new Program(board);
+      const ch = new Channel<u8, 2>(2);
+      p.spawn(async () => { if (ch.isEmpty() === ch.isFull()) log("partly full"); });`,
+    ],
     [
       "questions about a channel from either core",
       "pico",
@@ -2050,6 +2110,36 @@ test("reports the devices, channels and executor slots of a program", async () =
   });
   const broken = await checkProject({ ...options, virtualFiles: { "main.ts": `${app}\nnope();` } });
   expect(broken.report).toBeUndefined();
+});
+
+test("omits both reports when SRAM overflow accompanies a code generation error", async () => {
+  const app = `${PRELUDE}
+    const p = new Program(board, { devices: { strip: new NeoPixel(board.pins.D6, 600) } });
+    p.spawn(async () => p.devices.strip.fill(256, 0, 0));`;
+  const { diagnostics, memory, report } = await compile("arduino-nano", { "main.ts": app });
+  expect(diagnostics.map(({ code }) => code)).toEqual(["SRAM_OVERFLOW", "NUMBER_RANGE"]);
+  expect(memory).toBeUndefined();
+  expect(report).toBeUndefined();
+});
+
+test("reports string elements for channels and arrays holding AVR UART lines", async () => {
+  const app = `${PRELUDE}
+    const p = new Program(board, { devices: {
+      port: new Uart(board.uart0, { tx: board.pins.D1, rx: board.pins.D0 }),
+    } });
+    const lines = new Channel<string, 2>(2);
+    const words: string[] = [""];
+    p.spawn(async () => {
+      const line = await p.devices.port.readLine();
+      if (line.ok) {
+        words[0] = line.value;
+        lines.trySend(words[0]!);
+      }
+    });`;
+  const { diagnostics, memory, report } = await compile("arduino-nano", { "main.ts": app });
+  expect(diagnostics).toEqual([]);
+  expect(report?.channels).toMatchObject([{ name: "lines", element: "string" }]);
+  expect(memory?.arrays).toMatchObject([{ name: "words", element: "string" }]);
 });
 
 test("keeps tables in flash and reports where each array lives", async () => {
@@ -2308,6 +2398,35 @@ describe("generated C11", () => {
       });
     `;
     await execute("queue", "pico", { "main.ts": app });
+  });
+
+  test("captures channel length and device dimensions in local constants", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board, { devices: {
+        strip: new NeoPixel(board.pins.GP2, 3),
+        oled: new SSD1306(board.i2c0, {
+          sda: board.pins.GP4, scl: board.pins.GP5, width: 128, height: 64,
+        }),
+      } });
+      const ch = new Channel<u8, 2>(2);
+      function show(): void {
+        const n = ch.length;
+        const count = program.devices.strip.count;
+        const canvas = program.devices.oled.canvas;
+        const w = program.devices.oled.canvas.width;
+        const { height: h } = canvas;
+        log(\`\${n} \${count} \${w}x\${h}\`);
+      }
+      program.spawn(async () => {
+        const n = ch.length;
+        log(\`\${n}\`);
+        ch.trySend(7);
+        await sleep(ms(1));
+        log(\` \${n} \`);
+        show();
+      });`;
+    const { stdout } = await execute("language", "pico", { "main.ts": app });
+    expect(stdout).toBe("0 0 1 3 128x64");
   });
 
   test("shares state and a channel between cores", async () => {

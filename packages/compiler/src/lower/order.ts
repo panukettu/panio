@@ -29,7 +29,7 @@ import {
   writtenTarget,
 } from "../ast.ts";
 import { resolveBinding } from "../scope.ts";
-import type { Analysis, ArraySource, Codegen, FunctionScope, Ref } from "../types.ts";
+import type { Analysis, ArraySource, Codegen, FunctionScope, MemberRef } from "../types.ts";
 
 /** What an expression does besides computing its value. */
 interface Effects {
@@ -42,9 +42,11 @@ interface Effects {
   readonly named: ReadonlySet<Node | undefined>;
 }
 
-function isImpureMethod(owner: Ref, isInCallback: boolean): boolean {
-  const isChannel = owner.kind === "instance" && owner.className === "Channel";
-  return isChannel || (isInCallback && owner.kind !== "global");
+function isImpureMethod({ owner, name }: MemberRef, isInCallback: boolean): boolean {
+  if (owner.kind === "instance" && owner.className === "Channel") {
+    return name !== "isEmpty" && name !== "isFull";
+  }
+  return isInCallback && owner.kind !== "global";
 }
 
 /** User code and channels can change what other operands read; awaited calls run beforehand. */
@@ -61,7 +63,7 @@ function isImpureCall(analysis: Analysis, node: Node, isInCallback: boolean): bo
       return isInCallback && callee.name === "log";
     }
     case "member": {
-      return isImpureMethod(callee.owner, isInCallback);
+      return isImpureMethod(callee, isInCallback);
     }
     default: {
       return false;

@@ -119,7 +119,7 @@ export function memberType(type: CType, name: string): CType | undefined {
     ?.type;
 }
 
-export function stateExpr(scope: FunctionScope, name: string): Expr | undefined {
+function stateExpr(scope: FunctionScope, name: string): Expr | undefined {
   const field = scope.codegen.model.state.get(name);
   return field?.kind === "scalar"
     ? { code: `g_state.${field.cName}`, type: field.type }
@@ -151,8 +151,7 @@ function canvasProperty(
   return size === undefined ? undefined : constantExpr(scope, size);
 }
 
-function staticMember(scope: FunctionScope, node: PropertyAccessExpression): Expr | undefined {
-  const ref = resolveRef(scope.codegen.analysis, node);
+export function memberValue(scope: FunctionScope, ref: Ref | undefined): Expr | undefined {
   if (ref?.kind === "stateField") {
     return stateExpr(scope, ref.name);
   }
@@ -168,14 +167,14 @@ function staticMember(scope: FunctionScope, node: PropertyAccessExpression): Exp
 }
 
 function lowerProperty(scope: FunctionScope, node: PropertyAccessExpression): Expr {
-  const known = staticMember(scope, node);
+  const { analysis } = scope.codegen;
+  const known = memberValue(scope, resolveRef(analysis, node));
   if (known !== undefined) {
     return known;
   }
   if (isOptionalChain(node)) {
     return lowerPresent(scope, node);
   }
-  const { analysis } = scope.codegen;
   const ref = resolveRef(analysis, node.expression);
   const fact = analysis.project.facts.ofNode.get(unwrap(node.expression));
   return ref === undefined || (fact && isString(fact))
@@ -521,7 +520,7 @@ export function lowerExpression(scope: FunctionScope, node: Node): Expr {
   const target = unwrap(node);
   const constant = evaluate(analysis, target);
   if (constant !== undefined) {
-    return constantExpr(scope, constant);
+    return constantExpr(scope, constant, node);
   }
   if (analysis.heap !== undefined && arraySource(resolveRef(analysis, target)) !== undefined) {
     const array = arrayView(scope, target);

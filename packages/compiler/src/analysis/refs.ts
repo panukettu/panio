@@ -61,6 +61,7 @@ import type {
   ArraySource,
   FunctionNode,
   InstanceRef,
+  MemberRef,
   PanioExport,
   Project,
   RadioKind,
@@ -244,11 +245,26 @@ export function bindingElementRef(analysis: Analysis, node: BindingElement): Ref
   return owner && name !== undefined ? memberOf(analysis, owner, name) : undefined;
 }
 
-/** State fields and objects built inside functions are runtime values: a variable holds a copy. */
+function isValueProperty({ owner, name }: MemberRef): boolean {
+  if (owner.kind === "instance") {
+    return (
+      (owner.className === "Channel" && name === "length") ||
+      (owner.className === "NeoPixel" && name === "count")
+    );
+  }
+  return (
+    owner.kind === "member" && owner.name === "canvas" && (name === "width" || name === "height")
+  );
+}
+
+/** A variable holds a copy of a value, but can give a device or event another name. */
 function aliased(ref: Ref | undefined, declaration: Node): Ref | undefined {
+  if (ref === undefined || ref.kind === "stateField") {
+    return undefined;
+  }
   const isCopy =
-    ref?.kind === "stateField" ||
-    (ref?.kind === "record" && enclosingFunction(declaration) !== undefined);
+    (ref.kind === "member" && isValueProperty(ref)) ||
+    (ref.kind === "record" && enclosingFunction(declaration) !== undefined);
   return isCopy ? undefined : ref;
 }
 

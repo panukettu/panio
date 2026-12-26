@@ -5,8 +5,6 @@ import {
   isCallExpression,
 } from "typescript/ast";
 
-import { evaluate } from "../analysis/constants.ts";
-import { wholeMs } from "../analysis/program.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { unwrap } from "../ast.ts";
 import { DURATION, VOID, resultOf, valueType } from "../ctypes.ts";
@@ -54,17 +52,10 @@ function awaitWhile(scope: FunctionScope, node: Node, isPending: string): void {
   scope.lines.push("PANIO_FALLTHROUGH;", resume, `if (${isPending}) return PANIO_POLL_PENDING;`);
 }
 
-function sleepDuration(scope: FunctionScope, node: Node): string {
-  const { analysis } = scope.codegen;
-  const value = evaluate(analysis, node);
-  return typeof value === "object" && value.kind === "duration"
-    ? `${wholeMs(analysis, node, value.us) ?? 1}u`
-    : lowerAs(scope, node, DURATION);
-}
-
 function awaitSleep(scope: FunctionScope, call: CallExpression): Expr {
   const [duration = call] = call.arguments;
-  scope.lines.push(`panio_rt_sleep_ms(ctx->rt, ctx->task_id, ${sleepDuration(scope, duration)});`);
+  const ms = lowerAs(scope, duration, DURATION);
+  scope.lines.push(`panio_rt_sleep_ms(ctx->rt, ctx->task_id, ${ms});`);
   const resume = suspensionPoint(scope, call);
   scope.lines.push("return PANIO_POLL_PENDING;", resume);
   return DONE;

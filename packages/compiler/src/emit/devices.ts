@@ -372,26 +372,32 @@ function attach(codegen: Codegen, device: Device): readonly string[] {
     return [configureBle(device)];
   }
   const fn = ATTACH[device.kind];
+  if (fn === undefined) {
+    // Constant dimensions or an idle bus sibling can leave the device unreferenced in C.
+    return device.kind === "Wifi" ? [] : [`(void)&${device.cName};`];
+  }
   const pull = "pull" in device ? [`PANIO_GPIO_PULL_${device.pull.toUpperCase()}`] : [];
   const args = [`&${device.cName}`, ...pull].join(", ");
-  return fn === undefined ? [] : [`${use(codegen, fn)}(${args});`];
+  return [`${use(codegen, fn)}(${args});`];
 }
 
-/** One bus has one clock, so it runs at the speed of its slowest device. */
-function configureI2c(settings: readonly I2cSettings[]): readonly string[] {
-  const buses = Map.groupBy(settings, ({ bus }) => bus.id);
-  return [...buses].flatMap(([id, [first, ...rest]]) => {
-    const hz = Math.min(...[...(first ? [first] : []), ...rest].map((entry) => entry.frequencyHz));
-    return first ? [`panio_hal_i2c_configure(${id}, ${first.sda}, ${first.scl}, ${hz}u);`] : [];
-  });
-}
-
-function initOn(codegen: Codegen, core: CoreId): readonly string[] {
-  const devices = [...codegen.model.devices.values()].filter(
-    (device) => coreOf(codegen, device) === core,
-  );
-  const i2c = devices.flatMap((device) => ("i2c" in device ? [device.i2c] : []));
-  return [...configureI2c(i2c), ...devices.flatMap((device) => attach(codegen, device))];
+/** The core using an I2C bus configures it at the speed of its slowest device. */
+function initDevices(codegen: Codegen, devices: readonly Device[]): CodeUnit["init"] {
+  const init: Record<CoreId, string[]> = { 0: [], 1: [] };
+  const i2cDevices = devices.filter((device) => "i2c" in device);
+  for (const [id, group] of Map.groupBy(i2cDevices, ({ i2c }) => i2c.bus.id)) {
+    const [first] = group;
+    if (first !== undefined) {
+      const { sda, scl } = first.i2c;
+      const hz = Math.min(...group.map(({ i2c }) => i2c.frequencyHz));
+      const core = group.some((device) => coreOf(codegen, device) === 1) ? 1 : 0;
+      init[core].push(`panio_hal_i2c_configure(${id}, ${sda}, ${scl}, ${hz}u);`);
+    }
+  }
+  for (const device of devices) {
+    init[coreOf(codegen, device)].push(...attach(codegen, device));
+  }
+  return init;
 }
 
 export function emitDevices(codegen: Codegen): CodeUnit {
@@ -400,6 +406,6 @@ export function emitDevices(codegen: Codegen): CodeUnit {
     statics: devices.flatMap((device) => objectsOf(codegen, device)),
     prototypes: [],
     functions: [],
-    init: { 0: initOn(codegen, 0), 1: initOn(codegen, 1) },
+    init: initDevices(codegen, devices),
   };
 }

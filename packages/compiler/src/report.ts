@@ -1,4 +1,4 @@
-import { describeType } from "./ctypes.ts";
+import { describeType, isString } from "./ctypes.ts";
 import { coreOf } from "./emit/devices.ts";
 import type {
   Codegen,
@@ -34,7 +34,7 @@ export function outlineProgram(
     devices: reportDevices(codegen),
     channels: [...channels.values()].map(({ name, element, capacity }) => ({
       name,
-      element: describeType(element),
+      element: isString(element) ? "string" : describeType(element),
       capacity,
     })),
   };

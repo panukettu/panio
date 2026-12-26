@@ -34,7 +34,7 @@ import type { CType, Expr, FunctionScope, TypeFact } from "../types.ts";
 import { declareArray } from "./arrays.ts";
 import { lowerEffect } from "./assignments.ts";
 import { arrayView, lowerLength, viewOf } from "./elements.ts";
-import { lowerAs, lowerExpression, stateExpr } from "./expressions.ts";
+import { lowerAs, lowerExpression, memberValue } from "./expressions.ts";
 import { defineOwned, putValue } from "./managed.ts";
 import { definePointer, defineHeldName } from "./pointers.ts";
 import { placeType } from "./sizes.ts";
@@ -186,10 +186,7 @@ function elementValue(
   source: () => Expr,
 ): Expr | undefined {
   const ref = bindingElementRef(scope.codegen.analysis, element);
-  if (ref?.kind === "stateField") {
-    return stateExpr(scope, ref.name);
-  }
-  return fieldValue(scope, element, source());
+  return memberValue(scope, ref) ?? fieldValue(scope, element, source());
 }
 
 /** Keeps a value until the statement ends. */
@@ -336,9 +333,12 @@ function lowerIdentifier(scope: FunctionScope, node: VariableDeclaration, name: 
   if (initializer !== undefined && lowerNewArray(scope, node, name, unwrap(initializer))) {
     return;
   }
+  if (isStaticVariable(analysis, node)) {
+    return;
+  }
   if (initializer !== undefined && isAlias(analysis, node)) {
     runAlias(scope, initializer);
-  } else if (!isStaticVariable(analysis, node)) {
+  } else {
     lowerNamed(scope, name, initializer);
   }
 }

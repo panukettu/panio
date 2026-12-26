@@ -1,5 +1,6 @@
 import type { Node } from "typescript/ast";
 
+import { wholeMs } from "../analysis/program.ts";
 import {
   BOOL,
   DURATION,
@@ -132,7 +133,11 @@ function flashText(chars: string, { length }: string): string {
   return `(panio_string_t){${chars}, ${length}, 0}`;
 }
 
-export function constantExpr(scope: FunctionScope, value: Constant): Expr {
+export function constantExpr(
+  scope: FunctionScope,
+  value: Constant,
+  node: Node = scope.codegen.model.node,
+): Expr {
   if (typeof value === "number") {
     return numberExpr(value);
   }
@@ -146,9 +151,13 @@ export function constantExpr(scope: FunctionScope, value: Constant): Expr {
     return { code, type: text, constant: value };
   }
   if (value.kind === "duration") {
-    return { code: `${Math.ceil(value.us / 1000)}u`, type: DURATION, constant: value };
+    return {
+      code: `${wholeMs(scope.codegen.analysis, node, value.us) ?? 1}u`,
+      type: DURATION,
+      constant: value,
+    };
   }
-  return fail(scope, scope.unit?.node ?? scope.codegen.model.node, "a frequency is not a value");
+  return fail(scope, node, "a frequency is not a value");
 }
 
 export function cast(expr: Expr, type: ScalarType): string {

@@ -334,7 +334,8 @@ function sharesHardware(a: Device, b: Device): boolean {
   const first = busOf(a);
   const second = busOf(b);
   const isSameBus = first !== undefined && first.bus === second?.bus && first.id === second.id;
-  return a === b || isSameBus;
+  const isSameAdc = a.kind === "AnalogInput" && b.kind === "AnalogInput";
+  return a === b || isSameBus || isSameAdc;
 }
 
 /** Why `device` cannot belong to core 1, given the devices of core 0. */
@@ -346,7 +347,8 @@ function core1Conflict(device: Device, core0: Iterable<Device>): string | undefi
   if (rival === undefined) {
     return undefined;
   }
-  const reason = rival === device ? "is" : `shares its bus with \`${rival.name}\`, which is`;
+  const shared = device.kind === "AnalogInput" ? "the ADC" : "its bus";
+  const reason = rival === device ? "is" : `shares ${shared} with \`${rival.name}\`, which is`;
   return `\`${device.name}\` ${reason} also used on core 0; keep each peripheral on one core`;
 }
 

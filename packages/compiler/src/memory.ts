@@ -1,6 +1,6 @@
 import type { BoardManifest } from "#boards";
 
-import { abiOf, describeType, layoutOf } from "./ctypes.ts";
+import { abiOf, describeType, isString, layoutOf } from "./ctypes.ts";
 import { arrayType } from "./lower/arrays.ts";
 import type {
   Abi,
@@ -56,7 +56,13 @@ function sumOf(items: readonly MemoryBreakdownItem[], category?: MemoryCategory)
 function reportArray(array: ArrayInstance, abi: Abi): ArrayReport {
   const { name, element, capacity, storage } = array;
   const bytes = storage === "heap" ? 0 : layoutOf(arrayType(array), abi).size;
-  return { name, element: describeType(element), length: capacity, storage, bytes };
+  return {
+    name,
+    element: isString(element) ? "string" : describeType(element),
+    length: capacity,
+    storage,
+    bytes,
+  };
 }
 
 /** Static SRAM of the firmware, and what is kept free for the stack. */

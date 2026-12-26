@@ -233,8 +233,9 @@ export async function compileProject(options: ProjectOptions): Promise<CompileRe
     const settled = settle(project, options, log.diagnostics);
     const result = build(settled);
     const diagnostics = settled.log.diagnostics.toSorted(byPosition);
-    const isComplete =
-      !hasErrors(diagnostics) || diagnostics.some(({ code }) => code === "SRAM_OVERFLOW");
+    const isComplete = diagnostics.every(
+      ({ severity, code }) => severity !== "error" || code === "SRAM_OVERFLOW",
+    );
     return {
       diagnostics,
       ...(result && isComplete && result.reports),
