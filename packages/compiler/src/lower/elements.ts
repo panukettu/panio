@@ -209,8 +209,11 @@ function lowerIndex(scope: FunctionScope, node: Node): Expr {
 }
 
 /** An index as an integer, which can still be outside any array. */
-export function integerIndex(scope: FunctionScope, node: Node): Expr {
-  const index = lowerIndex(scope, node);
+export function integerIndex(
+  scope: FunctionScope,
+  node: Node,
+  index = lowerIndex(scope, node),
+): Expr {
   if (index === INVALID || intOf(index.type) !== undefined) {
     return index;
   }

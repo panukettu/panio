@@ -226,10 +226,14 @@ export interface PreparedCall {
 function argumentsOf(
   scope: FunctionScope,
   call: CallExpression,
-  { parameters }: FunctionNode,
+  callee: FunctionNode,
 ): readonly Argument[] {
-  const { ofNode } = scope.codegen.analysis.project.facts;
-  const hasArray = parameters.some(({ name }) => ofNode.get(name)?.kind === "sequence");
+  const { analysis } = scope.codegen;
+  const { ofNode } = analysis.project.facts;
+  const { parameters } = callee;
+  const hasArray =
+    returnedArray(analysis, callee)?.kind === "new" ||
+    parameters.some(({ name }) => ofNode.get(name)?.kind === "sequence");
   return parameters.map((parameter, index) => {
     const node = call.arguments[index] ?? parameter.initializer;
     const isPlainNumber = ofNode.get(parameter.name)?.kind === "number";

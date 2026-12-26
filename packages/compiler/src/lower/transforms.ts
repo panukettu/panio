@@ -12,12 +12,13 @@ import type {
   Expr,
   FunctionNode,
   FunctionScope,
+  OptionalExpr,
   ScalarType,
 } from "../types.ts";
 import { fillElements, restart, slotOf } from "./arrays.ts";
 import { type CallbackRun, callbackOf, runCallback } from "./callbacks.ts";
 import { saturate } from "./calls.ts";
-import { arrayView, integerIndex, isWritable, lengthOf, placeAt } from "./elements.ts";
+import { arrayView, integerIndex, isWritable, lengthOf, placeAt, pointerOf } from "./elements.ts";
 import { lowerAs } from "./expressions.ts";
 import {
   type Item,
@@ -36,6 +37,7 @@ import {
   writeItems,
 } from "./items.ts";
 import { type MethodCall, callbackArguments, eachElement } from "./methods.ts";
+import { mayBeMissing, optionalValue } from "./optionals.ts";
 import { checkLateReads } from "./order.ts";
 import { isUndefined } from "./presence.ts";
 import { placeType } from "./sizes.ts";
@@ -49,18 +51,28 @@ type Change = (scope: FunctionScope, method: MethodCall) => void;
 
 /* ---- Positions ---- */
 
+function positionOf(scope: FunctionScope, node: Node): OptionalExpr {
+  const optional = mayBeMissing(scope, node) ? optionalValue(scope, node) : undefined;
+  return { ...optional, value: integerIndex(scope, node, optional?.value) };
+}
+
 /** Evaluates a position in an array; `undefined` is the same as a missing one. */
-function lowerPosition(scope: FunctionScope, node: Node | undefined): string | undefined {
+function lowerPosition(
+  scope: FunctionScope,
+  node: Node | undefined,
+  missing = "0",
+): string | undefined {
   if (node === undefined || isUndefined(scope, node)) {
     return undefined;
   }
-  const position = integerIndex(scope, node);
+  const { value: position, isPresent } = positionOf(scope, node);
   const code = position === INVALID ? "0" : saturate(scope, position, "i32");
-  if (position.constant !== undefined) {
+  if (position.constant !== undefined && isPresent === undefined) {
     return code;
   }
   const from = temporary(scope, "from", I32);
-  scope.lines.push(`${from} = ${code};`);
+  const value = isPresent === undefined ? code : `${isPresent} ? ${code} : ${missing}`;
+  scope.lines.push(`${from} = ${value};`);
   return from;
 }
 
@@ -84,10 +96,11 @@ function lowerRange(
   array: ArrayView,
   [first, last]: readonly Expression[],
 ): readonly [start: string, end: string] {
-  const positions = [lowerPosition(scope, first), lowerPosition(scope, last)] as const;
+  const start = lowerPosition(scope, first);
+  const end = lowerPosition(scope, last, lengthOf(array));
   return [
-    slotAtPosition(scope, array, positions[0], "0"),
-    slotAtPosition(scope, array, positions[1], lengthOf(array)),
+    slotAtPosition(scope, array, start, "0"),
+    slotAtPosition(scope, array, end, lengthOf(array)),
   ];
 }
 
@@ -142,6 +155,7 @@ function slice(scope: FunctionScope, { call, array }: MethodCall, out: ArrayView
 
 /** All arguments are evaluated before the first element is copied. */
 function concat(scope: FunctionScope, { call, array }: MethodCall, out: ArrayView): void {
+  checkLateReads(scope, call, [...call.arguments]);
   const { analysis } = scope.codegen;
   const items: Item[] = [];
   const keep = (item: Item): unknown =>
@@ -240,8 +254,8 @@ function movedItem(scope: FunctionScope, item: Item, method: MethodCall, added: 
   const isSame =
     arraySource(resolveRef(analysis, item.node)) ===
     arraySource(resolveRef(analysis, method.receiver));
-  const [data, own] = [array, method.array].map((view) => `(const void *)&${placeAt(view, "0")}`);
-  const start = isSame ? added : `(${data} == ${own} ? ${added} : 0)`;
+  const sameHeader = `(const void *)${pointerOf(array)} == (const void *)${pointerOf(method.array)}`;
+  const start = isSame ? added : `(${sameHeader} ? ${added} : 0)`;
   return { ...item, part: { ...item.part, start } };
 }
 

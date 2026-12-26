@@ -3,16 +3,27 @@ import {
   type Node,
   SyntaxKind,
   isArrayLiteralExpression,
+  isArrowFunction,
   isBinaryExpression,
+  isCallExpression,
   isElementAccessExpression,
   isExpressionStatement,
+  isForStatement,
   isObjectLiteralExpression,
   isParameterDeclaration,
   isPropertyAccessExpression,
+  isReturnStatement,
   isSpreadElement,
 } from "typescript/ast";
 
-import { arrayElements, isListed, outermost, unwrap, writtenTarget } from "../ast.ts";
+import {
+  arrayElements,
+  enclosingFunction,
+  isListed,
+  outermost,
+  unwrap,
+  writtenTarget,
+} from "../ast.ts";
 import { canSuspend } from "../lower/promises.ts";
 import type {
   Analysis,
@@ -25,6 +36,7 @@ import type {
 } from "../types.ts";
 import { type ArrayCall, IN_PLACE_METHODS, arrayCallAt, ownerFunction } from "./callbacks.ts";
 import { evaluate } from "./constants.ts";
+import { registrationMethod } from "./program.ts";
 import { arrayOwner, entryOf, isImmutable, replacedArray, resolveRef } from "./refs.ts";
 import { isElided } from "./results.ts";
 
@@ -155,10 +167,44 @@ export function changeAt(analysis: Analysis, node: Node): ArrayChange | undefine
   return method && changeByMethod(method);
 }
 
+function ignoresResult(analysis: Analysis, node: FunctionNode | undefined): boolean {
+  if (node === undefined) {
+    return false;
+  }
+  const call = outermost(node).parent;
+  return (
+    analysis.project.facts.ofFunction.get(node)?.returns.kind === "void" ||
+    arrayCallAt(analysis.project, call)?.method === "forEach" ||
+    (isCallExpression(call) && registrationMethod(analysis, call) !== undefined)
+  );
+}
+
+const GUARDS = new Set([SyntaxKind.AmpersandAmpersandToken, SyntaxKind.BarBarToken]);
+
+function isEffect(analysis: Analysis, node: Node): boolean {
+  const expression = outermost(node);
+  const { parent } = expression;
+  if (isBinaryExpression(parent)) {
+    return (
+      parent.right === expression &&
+      GUARDS.has(parent.operatorToken.kind) &&
+      isEffect(analysis, parent)
+    );
+  }
+  if (isForStatement(parent)) {
+    return parent.initializer === expression || parent.incrementor === expression;
+  }
+  if (isReturnStatement(parent)) {
+    return ignoresResult(analysis, enclosingFunction(parent));
+  }
+  return isArrowFunction(parent) ? ignoresResult(analysis, parent) : isExpressionStatement(parent);
+}
+
 /** Whether nothing gets the elements that `splice` removes, so that they need no room. */
-function isDiscarded({ project }: Analysis, node: Node): boolean {
-  const isSplice = arrayCallAt(project, node)?.method === "splice";
-  return isSplice && isExpressionStatement(outermost(node).parent);
+function isDiscarded(analysis: Analysis, node: Node): boolean {
+  return (
+    arrayCallAt(analysis.project, unwrap(node))?.method === "splice" && isEffect(analysis, node)
+  );
 }
 
 /** Records the array that an expression changes, and the one that it stands for. */

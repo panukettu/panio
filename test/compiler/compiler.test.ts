@@ -190,6 +190,37 @@ describe("Static Panio TS", () => {
       });`,
     "in a variable of the module": `const all = p.state.xs;
       p.every(ms(5), () => log(\`\${all.length}\`)); //!`,
+    "in a property of a module object": `const box = { arr: p.state.xs };
+      p.state.xs = [9];
+      log(\`\${box.arr[0]!}\`); //!`,
+    "in the increment after continue": `p.every(ms(5), () => {
+        const xs = p.state.xs;
+        for (let i = 0; i < 2; i += xs[0]!) { //!
+          bump();
+          continue;
+        }
+      });`,
+    "in the do condition after continue": `p.every(ms(5), () => {
+        const xs = p.state.xs;
+        do {
+          bump();
+          continue;
+        } while (xs[0]! === 1); //!
+      });`,
+    "after a failed case test": `p.every(ms(5), () => {
+        const xs = p.state.xs;
+        switch (xs.length) {
+          case bump(): break;
+          case 2: log(\`\${xs.length}\`); break; //!
+        }
+      });`,
+    "in a default before a case test": `p.every(ms(5), () => {
+        const xs = p.state.xs;
+        switch (xs.length) {
+          default: log(\`\${xs.length}\`); break; //!
+          case bump(): break;
+        }
+      });`,
     "in a watcher that waits": `p.watch("xs", async (xs) => {
         await sleep(ms(1));
         log(\`\${xs.length}\`); //!
@@ -239,6 +270,13 @@ describe("Static Panio TS", () => {
       });`,
     "until a later argument is known": `p.every(ms(5), () => {
         log(\`\${both(p.state.xs, bump())}\`); //!
+      });`,
+    "until a default argument is known": `function pair(a: readonly number[], b = bump()): number { //!
+        return a.length + b;
+      }
+      p.every(ms(5), () => log(\`\${pair(p.state.xs)}\`));`,
+    "in a spread before a replacement": `p.spawn(async () => {
+        one.push(...p.state.xs, bump()); //!
       });`,
   };
 
@@ -852,6 +890,16 @@ describe("Static Panio TS", () => {
       });`,
     },
     {
+      name: "concat spread changed by a later argument",
+      code: "EVALUATION_ORDER",
+      source: `const xs = [1];
+      const ys = [2];
+      program.spawn(async () => {
+        const all = xs.concat(...ys, ys.pop()!); //!
+        log(\`\${all.length}\`);
+      });`,
+    },
+    {
       name: "length other than 0",
       code: "UNSUPPORTED",
       source: `const xs = [1, 2, 3];
@@ -1305,6 +1353,25 @@ describe("Static Panio TS", () => {
     expect(diagnostics.map(({ line, message }) => [line, message])).toEqual([]);
   });
 
+  test("keeps a module property captured after a state replacement", async () => {
+    const source = `${PRELUDE}${REPLACED_STATE}
+      bump();
+      const box = { arr: p.state.xs };
+      log(\`\${box.arr[0]!}\`);`;
+    expect((await compile("pico", { "main.ts": source })).diagnostics).toEqual([]);
+  });
+
+  test("skips a default that replaces a state array when the argument is supplied", async () => {
+    const source = `${PRELUDE}${REPLACED_STATE}
+      function pair(a: readonly number[], b = bump()): number { return a.length + b; }
+      p.spawn(async () => {
+        const xs = p.state.xs;
+        log(\`\${pair(xs, 2)}\`);
+        log(\`\${xs.length}\`);
+      });`;
+    expect((await compile("pico", { "main.ts": source })).diagnostics).toEqual([]);
+  });
+
   test("accepts an index that is the length of another array", async () => {
     const source = `const program = new Program(board);
       const xs = [1, 2];
@@ -1336,6 +1403,36 @@ describe("Static Panio TS", () => {
       program.spawn1(async () => { log(\`\${await sum(2)}\`); });`;
     const { diagnostics } = await compile("pico", { "main.ts": `${PRELUDE}${source}` });
     expect(diagnostics).toEqual([]);
+  });
+
+  test("lets both cores discard splice results in guards and for loops", async () => {
+    const source = `${PRELUDE}
+      const program = new Program(board);
+      const left = [1, 2, 3];
+      const right = [4, 5, 6];
+      function trim(xs: number[]): void {
+        xs.length > 3 && (xs.splice(0, 1));
+        xs.length < 3 || xs.splice(-1);
+        for (xs.splice(0, 1); xs.length > 1; xs.splice(0, 1)) log("trim");
+      }
+      program.spawn(async () => trim(left));
+      program.spawn1(async () => trim(right));`;
+    expect((await compile("pico", { "main.ts": source })).diagnostics).toEqual([]);
+  });
+
+  test("lets recursive functions discard splice results in forEach callbacks", async () => {
+    const source = `${PRELUDE}
+      const program = new Program(board);
+      const xs = [1, 2, 3];
+      const steps: readonly i32[] = [1];
+      function trim(n: i32): void {
+        if (n <= 0) return;
+        steps.forEach((step) => xs.splice(0, step));
+        steps.forEach((step) => { return xs.splice(-step); });
+        trim(n - 1);
+      }
+      program.spawn(async () => trim(2));`;
+    expect((await compile("pico", { "main.ts": source })).diagnostics).toEqual([]);
   });
 
   test("lets core 1 use state and fields named like a characteristic", async () => {
@@ -1978,6 +2075,61 @@ describe("generated C11", () => {
     expect(source).toMatch(/, v_at\w* < hdr_xs\.length/u);
     expect(source).toMatch(/panio_at\(v_\w+, hdr_xs\.length\)/u);
     expect(source).toMatch(/panio_start_index\(v_\w+, hdr_xs\.length\)/u);
+  });
+
+  test("keeps integer array results separate from fractional calls", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      function countTo(n: i32, step = 1): number[] {
+        const xs: number[] = [];
+        for (let i = 1; i <= n && xs.length < 3; i++) xs.push(i * step);
+        return xs;
+      }
+      program.spawn(async () => {
+        const few: i32[] = countTo(1);
+        const many = countTo(9, 0.5);
+        log(\`\${few[0]!} \${many[2]!}\`);
+      });`;
+    const { stdout } = await execute("arrays", "pico", { "main.ts": app });
+    expect(stdout).toBe("1 1.5");
+  });
+
+  test("uses each array method's defaults for missing optional positions", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      function range(start?: i32, end?: i32): void {
+        const xs = [1, 2, 3];
+        const part = xs.slice(start, end);
+        xs.fill(9, start, end);
+        log(\`\${part.length} \${xs[0]!}\${xs[1]!}\${xs[2]!} \`);
+        xs.splice(start!, end);
+        log(\`\${xs.length} \`);
+      }
+      program.spawn(async () => {
+        range();
+        range(1, -1);
+        range(0, 0);
+        range(1, 2);
+      });`;
+    const { stdout } = await execute("arrays", "pico", { "main.ts": app });
+    expect(stdout).toBe("3 999 3 1 193 3 0 123 3 1 193 1 ");
+  });
+
+  test("compares SRAM headers when unshift can spread itself or a flash table", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      const table: readonly u8[] = [3, 4];
+      const xs: u8[] = [1, 2];
+      function prepend(to: u8[], from: readonly u8[]): void { to.unshift(...from); }
+      program.spawn(async () => {
+        prepend(xs, xs);
+        prepend(xs, table);
+        for (const x of xs) log(\`\${x}\`);
+      });`;
+    const { stdout, dir } = await execute("arrays", "arduino-nano", { "main.ts": app });
+    expect(stdout).toBe("341212");
+    const source = await Bun.file(join(dir, "app.c")).text();
+    expect(source).toContain("(const void *)v_from == (const void *)v_to");
   });
 
   test("logs the same in C as in JavaScript", async () => {

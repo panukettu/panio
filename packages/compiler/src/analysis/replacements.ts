@@ -9,10 +9,10 @@ import {
   type Node,
   type SwitchStatement,
   SyntaxKind,
-  type VariableDeclaration,
   isAwaitExpression,
   isBinaryExpression,
   isCallExpression,
+  isCaseClause,
   isConditionalExpression,
   isDoStatement,
   isElementAccessExpression,
@@ -20,6 +20,8 @@ import {
   isForStatement,
   isIdentifier,
   isIfStatement,
+  isPropertyAccessExpression,
+  isSpreadElement,
   isSwitchStatement,
   isVariableDeclaration,
   isWhileStatement,
@@ -38,9 +40,9 @@ import { resolveBinding } from "../scope.ts";
 import type { Analysis, ArrayNode, FunctionNode, ProgramModel } from "../types.ts";
 import { arraySource } from "./arrays.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback, ownerFunction } from "./callbacks.ts";
-import { arrayName, replacedArray, resolveRef } from "./refs.ts";
+import { arrayName, recordProperty, replacedArray, resolveRef } from "./refs.ts";
 import { passedArrays, projectNodes } from "./resizes.ts";
-import { type ArrayBindings, arraysFor, bindArrays, calledFunctions, callsAt } from "./usage.ts";
+import { type ArrayBindings, arraysFor, bindArrays, callsAt } from "./usage.ts";
 
 /**
  * After `program.state.xs = ...`, JavaScript lets old names keep the old array, and C has only one
@@ -50,7 +52,7 @@ interface Replacements {
   readonly analysis: Analysis;
   /** The arrays that each parameter stands for. */
   readonly bindings: ArrayBindings;
-  readonly byFunction: Map<FunctionNode, ReadonlySet<ArrayNode>>;
+  readonly byRoot: Map<Node, ReadonlySet<ArrayNode>>;
   /** The arrays of all fields that some code replaces. */
   readonly all: ReadonlySet<ArrayNode>;
   /** Those that some handler replaces, and so any `await` can. */
@@ -63,20 +65,48 @@ function replacedIn(analysis: Analysis, nodes: readonly Node[]): readonly ArrayN
   return nodes.flatMap((node) => replacedArray(analysis, node) ?? []);
 }
 
-/** The arrays that a call of the function can replace. */
+function omittedDefaults(analysis: Analysis, call: CallExpression): readonly Node[] {
+  const callee = resolveRef(analysis, call.expression);
+  if (callee?.kind !== "function") {
+    return [];
+  }
+  const omitted = callee.node.parameters.slice(call.arguments.length);
+  return omitted.flatMap(({ initializer }) => initializer ?? []);
+}
+
+/** Defaults run at the call site. Only the body runs for every call. */
+function callParts(analysis: Analysis, call: CallExpression): readonly Node[] {
+  const bodies = callsAt(analysis, call).flatMap(({ callee }) => callee.body ?? []);
+  return [...omittedDefaults(analysis, call), ...bodies];
+}
+
+/** Replacements in a body or default initializer, including calls through other functions. */
+function reachableReplacements(analysis: Analysis, root: Node): ReadonlySet<ArrayNode> {
+  const result = new Set<ArrayNode>();
+  const roots = new Set([root]);
+  for (const part of roots) {
+    const nodes = [part, ...bodyDescendants(analysis.project, part)];
+    for (const array of replacedIn(analysis, nodes)) {
+      result.add(array);
+    }
+    const calls = nodes.filter(isCallExpression);
+    for (const called of calls.flatMap((call) => callParts(analysis, call))) {
+      roots.add(called);
+    }
+  }
+  return result;
+}
+
 function replacedBy(
-  { analysis, byFunction }: Pick<Replacements, "analysis" | "byFunction">,
-  node: FunctionNode,
+  { analysis, byRoot }: Pick<Replacements, "analysis" | "byRoot">,
+  root: Node,
 ): ReadonlySet<ArrayNode> {
-  const known = byFunction.get(node);
+  const known = byRoot.get(root);
   if (known !== undefined) {
     return known;
   }
-  const replaced = [...calledFunctions(analysis, node)].flatMap((called) =>
-    replacedIn(analysis, bodyDescendants(analysis.project, called)),
-  );
-  const result = new Set(replaced);
-  byFunction.set(node, result);
+  const result = reachableReplacements(analysis, root);
+  byRoot.set(root, result);
   return result;
 }
 
@@ -87,8 +117,8 @@ function replacedAt(replacements: Replacements, node: Node): ReadonlySet<ArrayNo
     return byHandlers;
   }
   if (isCallExpression(node)) {
-    const calls = callsAt(analysis, node);
-    return new Set(calls.flatMap(({ callee }) => [...replacedBy(replacements, callee)]));
+    const parts = callParts(analysis, node);
+    return new Set(parts.flatMap((part) => [...replacedBy(replacements, part)]));
   }
   const replaced = replacedArray(analysis, node);
   return replaced === undefined ? NONE : new Set([replaced]);
@@ -96,7 +126,7 @@ function replacedAt(replacements: Replacements, node: Node): ReadonlySet<ArrayNo
 
 /** The replaceable arrays that an expression can stand for. */
 function heldBy({ analysis, bindings, all }: Replacements, node: Node): ReadonlySet<ArrayNode> {
-  const source = arraySource(resolveRef(analysis, node));
+  const source = arraySource(resolveRef(analysis, isSpreadElement(node) ? node.expression : node));
   const arrays = source === undefined ? [] : arraysFor(bindings, source);
   return new Set(arrays.filter((array) => all.has(array)));
 }
@@ -117,9 +147,9 @@ interface Hold {
 }
 
 /** A call needs its receiver after all arguments, and each argument after those that follow. */
-function callHolds({ project }: Analysis, node: CallExpression): readonly Hold[] {
-  const values = [...node.arguments];
-  const receiver = arrayCallAt(project, node)?.receiver;
+function callHolds(analysis: Analysis, node: CallExpression): readonly Hold[] {
+  const values = [...node.arguments, ...omittedDefaults(analysis, node)];
+  const receiver = arrayCallAt(analysis.project, node)?.receiver;
   return [
     ...(receiver ? [{ array: receiver, during: values }] : []),
     ...values.map((array, index) => ({ array, during: values.slice(index + 1) })),
@@ -192,8 +222,15 @@ function join(a: Stale, b: Stale): Stale {
   return a && b ? a.union(b) : (a ?? b);
 }
 
-function declarationOf({ project }: Analysis, node: Identifier): Node | undefined {
-  const binding = isMemberName(node) ? undefined : resolveBinding(project, node);
+function declarationOf(analysis: Analysis, node: Identifier): Node | undefined {
+  const { parent } = node;
+  if (isMemberName(node)) {
+    const owner = isPropertyAccessExpression(parent)
+      ? resolveRef(analysis, parent.expression)
+      : undefined;
+    return owner?.kind === "record" ? recordProperty(owner.node, node.text)?.parent : undefined;
+  }
+  const binding = resolveBinding(analysis.project, node);
   return binding?.kind === "declaration" ? binding.node : undefined;
 }
 
@@ -217,21 +254,28 @@ function follow(walk: Walk, nodes: readonly (Node | undefined)[], start: Stale):
 }
 
 /** The names get their arrays again when their declaration runs. */
-function walkVariable(walk: Walk, node: VariableDeclaration): Stale {
-  const declared = new Set([node, ...descendants(node.name)]);
-  return follow(walk, [node.initializer], walk.stale)?.difference(declared);
+function walkDeclaration(walk: Walk, node: Node): Stale {
+  const isVariable = isVariableDeclaration(node);
+  const declared = new Set(isVariable ? [node, ...descendants(node.name)] : [node]);
+  const parts = isVariable ? [node.initializer] : children(node);
+  return follow(walk, parts, walk.stale)?.difference(declared);
 }
 
 /** Two rounds are enough: a name that the first one leaves alone stays as it is. */
-function repeat(walk: Walk, kind: Target["kind"], parts: readonly (Node | undefined)[]): Stale {
+function repeat(
+  walk: Walk,
+  kind: Target["kind"],
+  parts: readonly (Node | undefined)[],
+  afterContinue?: Node,
+): Stale {
   let start: Stale = walk.stale;
   let end: Stale;
   for (let round = 0; round < 2; round += 1) {
     const target: Target = { kind };
     walk.targets.push(target);
-    start = join(start, follow(walk, parts, start));
+    const next = join(follow(walk, parts, start), target.next);
+    start = join(start, follow(walk, [afterContinue], next));
     walk.targets.pop();
-    start = join(start, target.next);
     end = join(end, target.end);
   }
   return join(start, end);
@@ -255,17 +299,32 @@ function walkBinary(walk: Walk, node: BinaryExpression): Stale {
     : walkParts(walk, node);
 }
 
-/** Every clause can be the first that runs, or follow the one before it. */
-function walkSwitch(walk: Walk, { expression, caseBlock }: SwitchStatement): Stale {
-  const start = follow(walk, [expression], walk.stale);
-  const target: Target = { kind: "switch" };
-  let stale = start;
-  walk.targets.push(target);
+/** A match skips the remaining tests. The default runs after every test has failed. */
+function caseEntries(walk: Walk, { expression, caseBlock }: SwitchStatement) {
+  let start = follow(walk, [expression], walk.stale);
+  const matched = new Map<Node, Stale>();
   for (const clause of caseBlock.clauses) {
-    stale = follow(walk, children(clause), join(start, stale));
+    if (isCaseClause(clause)) {
+      start = follow(walk, [clause.expression], start);
+      matched.set(clause, start);
+    }
+  }
+  return { matched, start };
+}
+
+function walkSwitch(walk: Walk, node: SwitchStatement): Stale {
+  const { clauses } = node.caseBlock;
+  const { matched, start } = caseEntries(walk, node);
+  const target: Target = { kind: "switch" };
+  let stale: Stale;
+  walk.targets.push(target);
+  for (const clause of clauses) {
+    const entry = isCaseClause(clause) ? matched.get(clause) : start;
+    stale = follow(walk, clause.statements, join(entry, stale));
   }
   walk.targets.pop();
-  return join(join(start, stale), target.end);
+  const unmatched = matched.size === clauses.length ? start : undefined;
+  return join(join(unmatched, stale), target.end);
 }
 
 function leave(kinds: readonly Target["kind"][], part: "next" | "end") {
@@ -288,7 +347,7 @@ function walkReturn(walk: Walk, node: Node): Stale {
 function walkFor(walk: Walk, node: ForStatement): Stale {
   const { initializer, condition, statement, incrementor } = node;
   const stale = follow(walk, [initializer], walk.stale);
-  return stale && repeat({ ...walk, stale }, "loop", [condition, statement, incrementor]);
+  return stale && repeat({ ...walk, stale }, "loop", [condition, statement], incrementor);
 }
 
 function walkForOf(walk: Walk, { expression, statement }: ForOfStatement): Stale {
@@ -298,7 +357,9 @@ function walkForOf(walk: Walk, { expression, statement }: ForOfStatement): Stale
 
 const HANDLERS: NodeHandlers<Walk, Stale> = {
   [SyntaxKind.Identifier]: handle(isIdentifier, walkName),
-  [SyntaxKind.VariableDeclaration]: handle(isVariableDeclaration, walkVariable),
+  [SyntaxKind.VariableDeclaration]: walkDeclaration,
+  [SyntaxKind.PropertyAssignment]: walkDeclaration,
+  [SyntaxKind.ShorthandPropertyAssignment]: walkDeclaration,
   [SyntaxKind.BinaryExpression]: handle(isBinaryExpression, walkBinary),
   [SyntaxKind.ConditionalExpression]: handle(
     isConditionalExpression,
@@ -317,7 +378,7 @@ const HANDLERS: NodeHandlers<Walk, Stale> = {
     repeat(walk, "loop", [expression, statement]),
   ),
   [SyntaxKind.DoStatement]: handle(isDoStatement, (walk, { expression, statement }) =>
-    repeat(walk, "loop", [statement, expression]),
+    repeat(walk, "loop", [statement], expression),
   ),
   [SyntaxKind.ReturnStatement]: walkReturn,
   [SyntaxKind.BreakStatement]: leave(["loop", "switch"], "end"),
@@ -351,7 +412,7 @@ function namesIn(
 ): ReadonlyMap<Node, ReadonlySet<ArrayNode>> {
   const entries = nodes.filter(isIdentifier).flatMap((node) => {
     const declaration = declarationOf(replacements.analysis, node);
-    const arrays = heldBy(replacements, node);
+    const arrays = heldBy(replacements, isMemberName(node) ? node.parent : node);
     return declaration === undefined || arrays.size === 0 ? [] : [[declaration, arrays] as const];
   });
   return new Map(entries);
@@ -376,14 +437,14 @@ function findReplacements(
   { registrations }: ProgramModel,
   nodes: readonly Node[],
 ): Replacements {
-  const byFunction = new Map<FunctionNode, ReadonlySet<ArrayNode>>();
+  const byRoot = new Map<Node, ReadonlySet<ArrayNode>>();
   const passed = passedArrays(analysis, nodes).flatMap((arrays) => [...arrays]);
   const byHandlers = registrations.flatMap(({ handler }) => [
-    ...replacedBy({ analysis, byFunction }, handler),
+    ...replacedBy({ analysis, byRoot }, handler),
   ]);
   return {
     analysis,
-    byFunction,
+    byRoot,
     bindings: bindArrays(passed),
     all: new Set(replacedIn(analysis, nodes)),
     byHandlers: new Set(byHandlers),
@@ -410,5 +471,6 @@ export function checkReplacements(analysis: Analysis, model: ProgramModel): void
       checkNames(replacements, node, [body]);
     }
   }
-  checkNames(replacements, undefined, model.boot);
+  const modules = [...analysis.project.modules.values()].map(({ file }) => file);
+  checkNames(replacements, undefined, modules);
 }
