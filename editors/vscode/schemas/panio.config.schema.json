@@ -1,0 +1,67 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Panio project",
+  "type": "object",
+  "required": ["board"],
+  "additionalProperties": false,
+  "definitions": {
+    "board": {
+      "type": "string",
+      "enum": [
+        "pico",
+        "esp32-c3",
+        "arduino-nano",
+        "picow",
+        "pico2",
+        "pico2w",
+        "esp32-s3",
+        "esp32-c6",
+        "esp32-c5",
+        "arduino-micro",
+        "arduino-uno-v2"
+      ]
+    }
+  },
+  "properties": {
+    "$schema": { "type": "string" },
+    "board": {
+      "$ref": "#/definitions/board",
+      "description": "Board the project runs on"
+    },
+    "entry": {
+      "type": "string",
+      "description": "Entry module under src/",
+      "pattern": "^src/.+\\.ts$",
+      "default": "src/main.ts"
+    },
+    "serial": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "baud": {
+          "type": "integer",
+          "description": "Baud rate of the serial log",
+          "minimum": 1,
+          "default": 115200
+        }
+      }
+    },
+    "targets": {
+      "type": "array",
+      "description": "Other boards the project is built for",
+      "items": { "$ref": "#/definitions/board" },
+      "uniqueItems": true
+    },
+    "memory": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "heap": {
+          "type": "integer",
+          "description": "Bytes of SRAM reserved for arrays that grow",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

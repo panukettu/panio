@@ -34,6 +34,11 @@ const BUN_FFI: Pattern = {
   message: "native Rust FFI belongs only in packages/flasher",
 };
 
+const BUN_RUNTIME: Pattern = {
+  regex: "^bun(:|$)",
+  message: "the VS Code extension and its tsserver plugin run on Node, not on Bun",
+};
+
 const DEEP_INTERNAL: Pattern = {
   regex: String.raw`^(@0xp/panio/|#)(.+/)?(src|dist)(/|$)`,
   message:
@@ -88,6 +93,8 @@ export default defineConfig({
     ".panio/**",
     ".agents/**",
     "node_modules/**",
+    "editors/vscode/dist/**",
+    "editors/vscode/node_modules/**",
   ],
   options: {
     reportUnusedDisableDirectives: "error",
@@ -496,6 +503,14 @@ export default defineConfig({
         ["core", "hal-sim"],
         "desktop UI reaches Panio only through @0xp/panio (and @0xp/panio/hal-sim for simulation)",
         [CHILD_PROCESS, BUN_FFI],
+      ),
+    },
+    {
+      files: ["editors/vscode/src/**"],
+      rules: allowOnly(
+        ["hal", "boards"],
+        "the VS Code extension reaches Panio through its CLI: it may import only @0xp/panio/hal and #boards",
+        [BUN_RUNTIME, BUN_FFI],
       ),
     },
   ],

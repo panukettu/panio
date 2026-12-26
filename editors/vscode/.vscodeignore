@@ -1,0 +1,5 @@
+**
+!package.json
+!dist/**
+!schemas/**
+!node_modules/panio-ts-plugin/**

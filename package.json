@@ -57,16 +57,19 @@
     "sim": "bun packages/hal-sim/src/cli.ts",
     "build:cli": "bun scripts/build-aot.ts cli",
     "build:sim": "bun scripts/build-aot.ts sim",
-    "build:aot": "bun scripts/build-aot.ts all"
+    "build:aot": "bun scripts/build-aot.ts all",
+    "build:vscode": "bun scripts/build-vscode.ts"
   },
   "dependencies": {
     "typescript": "^7.1.2"
   },
   "devDependencies": {
     "@types/bun": "^1.5.0",
+    "@types/vscode": "^1.96.0",
     "oxfmt": "^0.84.0",
     "oxlint": "^1.99.0",
-    "oxlint-tsgolint": "^7.1.2000"
+    "oxlint-tsgolint": "^7.1.2000",
+    "ts5": "npm:typescript@^5.8.3"
   },
   "engines": {
     "bun": ">=1.5.0"

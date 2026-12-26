@@ -8,4 +8,7 @@ native/flasher/target/
 *.elf
 *.hex
 *.bin
+*.vsix
+editors/vscode/dist/
+editors/vscode/node_modules/
 .DS_Store

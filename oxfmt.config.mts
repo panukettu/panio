@@ -12,5 +12,15 @@ export default defineConfig({
   bracketSpacing: true,
   arrowParens: "always",
   sortImports: true,
-  ignorePatterns: ["runtime/**", "native/**", "dist/**", "build/**", ".panio/**", ".agents/**"],
+  ignorePatterns: [
+    "runtime/**",
+    "native/**",
+    "dist/**",
+    "build/**",
+    ".panio/**",
+    ".agents/**",
+    "editors/vscode/dist/**",
+    "editors/vscode/node_modules/**",
+    "*.vsix",
+  ],
 } satisfies OxfmtConfig);

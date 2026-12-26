@@ -1,0 +1,183 @@
+{
+  "name": "panio-vscode",
+  "displayName": "Panio",
+  "version": "0.1.0",
+  "description": "Pin-aware completions, instant diagnostics, build, flash and monitor for Panio firmware",
+  "categories": [
+    "Linters",
+    "Other",
+    "Programming Languages"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/panukettu/panio.git",
+    "directory": "editors/vscode"
+  },
+  "publisher": "panio",
+  "type": "commonjs",
+  "main": "./dist/extension.js",
+  "contributes": {
+    "typescriptServerPlugins": [
+      {
+        "name": "panio-ts-plugin",
+        "enableForWorkspaceTypeScriptVersions": true
+      }
+    ],
+    "jsonValidation": [
+      {
+        "fileMatch": "panio.config.json",
+        "url": "./schemas/panio.config.schema.json"
+      }
+    ],
+    "configuration": {
+      "title": "Panio",
+      "properties": {
+        "panio.binaryPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "markdownDescription": "Path of the `panio` executable. When empty, it is looked up in the workspace, then on `PATH`."
+        },
+        "panio.simBinaryPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "markdownDescription": "Path of the `panio-sim` executable. When empty, it is looked up in the workspace, then on `PATH`."
+        },
+        "panio.checkOnSave": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Run `panio check` when a TypeScript file of a Panio project is saved."
+        },
+        "panio.tsPlugin.diagnostics": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Report syntax that Panio cannot compile while typing."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "panio.check",
+        "title": "Check Project",
+        "category": "Panio"
+      },
+      {
+        "command": "panio.build",
+        "title": "Build Firmware",
+        "category": "Panio"
+      },
+      {
+        "command": "panio.flash",
+        "title": "Flash Board",
+        "category": "Panio"
+      },
+      {
+        "command": "panio.monitor",
+        "title": "Open Serial Monitor",
+        "category": "Panio"
+      },
+      {
+        "command": "panio.dev",
+        "title": "Start Dev Session",
+        "category": "Panio"
+      },
+      {
+        "command": "panio.init",
+        "title": "Create Project",
+        "category": "Panio"
+      },
+      {
+        "command": "panio.doctor",
+        "title": "Check Toolchains",
+        "category": "Panio"
+      },
+      {
+        "command": "panio.selectBoard",
+        "title": "Select Board",
+        "category": "Panio"
+      },
+      {
+        "command": "panio.selectPort",
+        "title": "Select Port",
+        "category": "Panio"
+      },
+      {
+        "command": "panio.openSimulator",
+        "title": "Open Simulator",
+        "category": "Panio"
+      }
+    ],
+    "taskDefinitions": [
+      {
+        "type": "panio",
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "string",
+            "enum": [
+              "check",
+              "build",
+              "flash",
+              "monitor",
+              "dev",
+              "doctor"
+            ],
+            "description": "The panio command to run"
+          },
+          "board": {
+            "type": "string",
+            "description": "Board to use instead of the configured one"
+          },
+          "port": {
+            "type": "string",
+            "description": "Port to use instead of the only match"
+          },
+          "force": {
+            "type": "boolean",
+            "description": "Build before flashing even if the firmware is up to date"
+          }
+        }
+      }
+    ],
+    "problemMatchers": [
+      {
+        "name": "panio",
+        "label": "Panio problems",
+        "owner": "panio",
+        "source": "panio",
+        "fileLocation": [
+          "autoDetect",
+          "${workspaceFolder}"
+        ],
+        "pattern": {
+          "regexp": "^(.+):(\\d+):(\\d+): (error|warning) \\[([A-Z0-9_]+)\\]: (.+)$",
+          "file": 1,
+          "line": 2,
+          "column": 3,
+          "severity": 4,
+          "code": 5,
+          "message": 6
+        }
+      }
+    ]
+  },
+  "activationEvents": [
+    "onCommand:panio.init",
+    "workspaceContains:**/panio.config.json",
+    "workspaceContains:**/panio.config.ts"
+  ],
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Panio runs the compiler that is installed in the workspace."
+    },
+    "virtualWorkspaces": false
+  }
+}

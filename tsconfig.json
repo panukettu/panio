@@ -7,6 +7,7 @@
     "allowJs": true,
     "types": ["bun"],
     "moduleResolution": "bundler",
+    "paths": { "#boards": ["./packages/boards/src/index.ts"] },
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "noEmit": true,
@@ -20,5 +21,15 @@
     "noUnusedParameters": true,
     "noPropertyAccessFromIndexSignature": true
   },
-  "exclude": ["node_modules", "dist", "build", ".panio", ".agents", "runtime", "native", "desktop"]
+  "exclude": [
+    "node_modules",
+    "dist",
+    "build",
+    ".panio",
+    ".agents",
+    "runtime",
+    "native",
+    "desktop",
+    "editors/vscode"
+  ]
 }

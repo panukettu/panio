@@ -1,0 +1,233 @@
+import { describe, expect, test } from "bun:test";
+import path from "node:path";
+import { Readable } from "node:stream";
+
+import { BOARD_IDS, getBoard } from "#boards";
+
+import manifest from "../../editors/vscode/package.json" with { type: "json" };
+import schema from "../../editors/vscode/schemas/panio.config.schema.json" with { type: "json" };
+import { resolveBinary } from "../../editors/vscode/src/extension/binary.ts";
+import { toProblems, withoutShown } from "../../editors/vscode/src/extension/problems.ts";
+import { decodeBoard, decodeEvent } from "../../editors/vscode/src/extension/protocol.ts";
+import { readRecords } from "../../editors/vscode/src/extension/runner.ts";
+import type { BinaryName, Diagnostic } from "../../editors/vscode/src/extension/types.ts";
+import { activeBoard, configuredBoard } from "../../editors/vscode/src/shared/config-reader.ts";
+
+type Files = Readonly<Record<string, string>>;
+
+/* ---- Binary ---- */
+
+const HOSTS = {
+  darwin: { home: "/Users/me", root: "/work/app", bin: "/opt/tools", exe: "" },
+  linux: { home: "/home/me", root: "/work/app", bin: "/usr/local/bin", exe: "" },
+  win32: { home: "C:\\Users\\me", root: "C:\\work\\app", bin: "C:\\tools", exe: ".exe" },
+} as const;
+
+describe.each(["darwin", "linux", "win32"] as const)("binary on %s", (platform) => {
+  const { home, root, bin, exe } = HOSTS[platform];
+  const { join } = platform === "win32" ? path.win32 : path.posix;
+  const bun = join(bin, `bun${exe}`);
+  const entry = join(root, "node_modules/@0xp/panio/packages/cli/src/index.ts");
+  const linked = join(root, `node_modules/.bin/panio${exe}`);
+  const built = join(root, `dist/panio${exe}`);
+  const script = join(root, "package.json");
+  const global = join(bin, `panio${exe}`);
+  const everything: Files = {
+    [bun]: "",
+    [entry]: "",
+    [linked]: "",
+    [built]: "",
+    [script]: `{ "scripts": { "panio": "bun cli.ts", "sim": "bun sim.ts" } }`,
+    [global]: "",
+  };
+
+  function resolve(files: Files, setting = "", name: BinaryName = "panio") {
+    const readText = (file: string) => files[file];
+    return resolveBinary(
+      { name, setting, directories: [join(root, "firmware"), root] },
+      { platform, home, path: bin, readText, isFile: (file) => file in files },
+    );
+  }
+
+  test("prefers the workspace over PATH, nearest installation first", () => {
+    const files = { ...everything };
+    const order = [
+      [entry, { command: bun, args: [entry] }],
+      [linked, { command: linked, args: [] }],
+      [built, { command: built, args: [] }],
+      [script, { command: bun, args: ["run", "--cwd", root, "panio"] }],
+      [global, { command: global, args: [] }],
+    ] as const;
+    for (const [file, invocation] of order) {
+      expect(resolve(files)).toEqual(invocation);
+      delete files[file];
+    }
+    expect(() => resolve(files)).toThrow("panio.binaryPath");
+  });
+
+  test("uses the configured path, or fails when it does not exist", () => {
+    const configured = join(home, "panio-dev");
+    const files = { ...everything, [configured]: "" };
+    expect(resolve(files, configured)).toEqual({ command: configured, args: [] });
+    expect(() => resolve(everything, configured)).toThrow(configured);
+  });
+
+  test("resolves the simulator the same way", () => {
+    expect(resolve(everything, "", "panio-sim")).toEqual({
+      command: bun,
+      args: ["run", "--cwd", root, "sim"],
+    });
+    expect(() => resolve({}, "", "panio-sim")).toThrow("panio.simBinaryPath");
+  });
+
+  test.skipIf(platform === "win32")("looks in the folders a GUI app has no PATH for", () => {
+    for (const folder of [".bun/bin", ".local/bin", ".panio/bin"]) {
+      const file = join(home, folder, "panio");
+      expect(resolve({ [file]: "" })).toEqual({ command: file, args: [] });
+    }
+  });
+});
+
+/* ---- Protocol ---- */
+
+async function collect<T>(chunks: readonly (string | Buffer)[], decode: (line: string) => T) {
+  return Array.fromAsync(readRecords(Readable.from(chunks), decode));
+}
+
+describe("protocol", () => {
+  const failure = { type: "error", code: "PORT_NOT_FOUND", message: "no board – none" };
+
+  test("reads events across chunks and skips the types it does not know", async () => {
+    const memory = { totalSramBytes: 100, sramLimitBytes: 400, sramPct: 25, items: [] };
+    const lines = [
+      { type: "from_the_future", value: 1 },
+      { type: "memory_report", board: "pico", report: memory },
+      failure,
+    ];
+    const bytes = Buffer.from(lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
+    const chunks = [...bytes].map((byte) => Buffer.of(byte));
+
+    expect(await collect(chunks, decodeEvent)).toMatchObject([
+      { type: "memory_report", report: { sramPct: 25 } },
+      failure,
+    ]);
+  });
+
+  test("reads the untyped lines of `panio boards --json`", async () => {
+    const text = BOARD_IDS.map((id) => JSON.stringify(getBoard(id))).join("\n");
+    const boards = await collect([text.slice(0, 99), text.slice(99)], decodeBoard);
+    expect(boards.map(({ id }) => id)).toEqual([...BOARD_IDS]);
+    expect(boards[0]).toMatchObject({ name: "Raspberry Pi Pico", mcu: "rp2040" });
+  });
+
+  test("rejects output that is not from panio", async () => {
+    expect(collect(["Segmentation fault\n"], decodeEvent)).rejects.toThrow("Segmentation fault");
+    expect(collect([`{"type":"error"}\n`], decodeEvent)).rejects.toThrow("code");
+    expect(collect([`${JSON.stringify(failure)}\n`], decodeBoard)).rejects.toThrow("no board");
+  });
+});
+
+/* ---- Diagnostics ---- */
+
+describe("problems", () => {
+  const root = path.resolve("/work/app");
+  const main = path.join(root, "src/main.ts");
+  const config = path.join(root, "panio.config.ts");
+  const text = `const a = 1;\n  new Map();\nled.on("x y");\n`;
+  const project = {
+    root,
+    configFile: config,
+    readText: (file: string) => (file === main ? text : undefined),
+  };
+  const found: Diagnostic = {
+    file: "src/main.ts",
+    line: 2,
+    col: 3,
+    code: "DYNAMIC_ALLOC",
+    severity: "error",
+    message: "`new Map` allocates on the heap",
+  };
+
+  test("cover the token at the reported place", () => {
+    const places: Diagnostic[] = [
+      found,
+      { ...found, line: 3, col: 8 },
+      { ...found, line: 3, col: 4 },
+      { ...found, line: 99, col: 1 },
+    ];
+    expect(toProblems(project, places).map(({ line, start, end }) => [line, start, end])).toEqual([
+      [1, 2, 5],
+      [2, 7, 12],
+      [2, 3, 4],
+      [98, 0, 1],
+    ]);
+  });
+
+  test("leave out TypeScript errors and put project errors on the config", () => {
+    const diagnostics: Diagnostic[] = [
+      { ...found, code: "TS2322" },
+      { ...found, file: "", line: 1, col: 1, code: "SRAM_OVERFLOW" },
+    ];
+    expect(toProblems(project, diagnostics)).toMatchObject([
+      { file: config, line: 0, start: 0, code: "SRAM_OVERFLOW" },
+    ]);
+  });
+
+  test("are left out where the TypeScript plugin shows them already", () => {
+    const problems = toProblems(project, [found, { ...found, code: "BLOCKING_LOOP" }]);
+    const shown = { code: 90_019, line: 1, start: 2, message: "[DYNAMIC_ALLOC] `new Map` ..." };
+    const codes = (...others: (typeof shown)[]) =>
+      withoutShown(problems, others).map(({ code }) => code);
+
+    expect(codes(shown)).toEqual(["BLOCKING_LOOP"]);
+    expect(codes()).toEqual(["DYNAMIC_ALLOC", "BLOCKING_LOOP"]);
+    expect(codes({ ...shown, line: 5 }, { ...shown, code: 2322 })).toHaveLength(2);
+  });
+
+  test("have a problem matcher for the text output", () => {
+    const [matcher] = manifest.contributes.problemMatchers;
+    const match = new RegExp(matcher!.pattern.regexp, "u").exec(
+      "src/main.ts:2:3: error [DYNAMIC_ALLOC]: `new Map` allocates",
+    );
+    expect(match?.slice(1)).toEqual([
+      "src/main.ts",
+      "2",
+      "3",
+      "error",
+      "DYNAMIC_ALLOC",
+      "`new Map` allocates",
+    ]);
+  });
+});
+
+/* ---- Config ---- */
+
+describe("config", () => {
+  const read = (files: Files) => (file: string) => files[path.relative("/app", file)];
+
+  test("reads the literal board of either format", () => {
+    const boards = [
+      { "panio.config.ts": `export default defineConfig({ board: "pico2w" });` },
+      {
+        "panio.config.ts": `/* board: "pico" */ export default { // board: "pico"\n 'board': 'picow' };`,
+      },
+      { "panio.config.ts": `const url = "http://x"; export default { board: "picow" };` },
+      { "panio.config.json": `{ "targets": ["pico"], "board": "esp32-c5" }` },
+      { "panio.config.ts": `export default defineConfig({ board: process.env.BOARD });` },
+      {},
+    ].map((files) => configuredBoard("/app", read(files)));
+    expect(boards).toEqual(["pico2w", "picow", "picow", "esp32-c5", undefined, undefined]);
+  });
+
+  test("prefers the board that types were generated for", () => {
+    const files = {
+      "panio.config.ts": `export default { board: "pico" };`,
+      [path.join(".panio", "board.d.ts")]: `    readonly id: "esp32-c3";`,
+    };
+    expect(activeBoard("/app", read(files))).toBe("esp32-c3");
+  });
+
+  test("has a schema with every board", () => {
+    expect(schema.definitions.board.enum.toSorted()).toEqual(BOARD_IDS.toSorted());
+  });
+});
