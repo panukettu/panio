@@ -7,6 +7,7 @@ export { doctor } from "./doctor.ts";
 export { flash } from "./flash.ts";
 export { initProject } from "./init.ts";
 export { monitor } from "./monitor.ts";
+export { listPorts } from "./ports.ts";
 export type {
   BuildOptions,
   BuildTarget,

@@ -34,6 +34,7 @@ export interface CliRuntime extends CliServices {
 export type CommandName =
   | "init"
   | "boards"
+  | "ports"
   | "check"
   | "build"
   | "flash"

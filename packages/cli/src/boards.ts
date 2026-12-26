@@ -18,8 +18,8 @@ export function formatBoardList(boards: readonly BoardManifest[]): Lines {
   return formatTable([["BOARD", "NAME", "MCU", "SRAM", "FLASH", "HAL", "PROTOCOL"], ...rows]);
 }
 
-function usbId(value: number): string {
-  return value.toString(16).padStart(4, "0");
+export function formatUsbId(vid: number, pid: number): string {
+  return [vid, pid].map((id) => id.toString(16).padStart(4, "0")).join(":");
 }
 
 function formatProperties(board: BoardManifest): Lines {
@@ -32,7 +32,7 @@ function formatProperties(board: BoardManifest): Lines {
     ["Flash", formatBytes(board.flashBytes)],
     ["Protocol", flashBaud === undefined ? flashProtocol : `${flashProtocol}, ${flashBaud} baud`],
     ["Toolchain", `${board.toolchain}, ${board.sdk}`],
-    ["USB", usb.map(({ vid, pid }) => `${usbId(vid)}:${usbId(pid)}`).join(", ") || "none"],
+    ["USB", usb.map(({ vid, pid }) => formatUsbId(vid, pid)).join(", ") || "none"],
     ["Wireless", wireless.join(", ") || "none"],
   ]);
 }

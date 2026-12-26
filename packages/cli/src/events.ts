@@ -10,6 +10,7 @@ import {
 } from "@0xp/panio";
 
 import { formatDoctorReport } from "./doctor-report.ts";
+import { deviceName } from "./ports.ts";
 import { displayPath, formatBytes, formatPercent, formatTable } from "./text.ts";
 import type {
   BuildEventMap,
@@ -71,10 +72,7 @@ function formatSerialData({ timestampMs, line }: SerialDataEvent): string {
 }
 
 export function formatError({ message, candidates = [] }: CliError): Lines {
-  const ports = candidates.map(({ port, manufacturer, product }) => [
-    `  ${port}`,
-    [manufacturer, product].filter((text) => text !== null).join(" "),
-  ]);
+  const ports = candidates.map((candidate) => [`  ${candidate.port}`, deviceName(candidate)]);
   return [`error: ${message}`, ...formatTable(ports)];
 }
 

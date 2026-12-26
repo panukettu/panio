@@ -123,9 +123,18 @@ describe("command line", () => {
   test("shows the usage and the version", async () => {
     const help = await run(["--help"]);
     expect(help).toMatchObject({ code: 0, stderr: "" });
-    for (const name of ["init", "boards", "check", "build", "flash", "monitor", "dev", "doctor"]) {
-      expect(help.stdout).toContain(`\n  ${name}`);
-    }
+    const names = help.stdout.matchAll(/^ {2}([a-z]+)/gmu).map(([, name]) => name);
+    expect([...names]).toEqual([
+      "init",
+      "boards",
+      "ports",
+      "check",
+      "build",
+      "flash",
+      "monitor",
+      "dev",
+      "doctor",
+    ]);
     const monitorHelp = await run(["monitor", "-h"]);
     expect(monitorHelp.code).toBe(0);
     expect(monitorHelp.stdout).toContain("--baud");
@@ -147,6 +156,7 @@ describe("command line", () => {
     [["init", "uno"], `unknown board "uno"`],
     [["boards", "uno"], `unknown board "uno"`],
     [["check", "--board", "uno"], `unknown board "uno"`],
+    [["ports", "pico"], `"ports" does not accept the argument "pico"`],
     [["monitor", "--baud", "fast"], `--baud is "fast"`],
     [["monitor", "--baud", "0"], `--baud is "0"`],
     [["monitor", "--baud", "9600.5"], `--baud is "9600.5"`],
@@ -203,6 +213,64 @@ describe("boards", () => {
   });
 });
 
+/* ---- ports ---- */
+
+describe("ports", () => {
+  test("lists the ports of every board or of one", async () => {
+    const runtime = { flasherOptions: fakeFlasher(await createDir()) };
+    expect(await run(["ports"], runtime)).toEqual({
+      code: 0,
+      stdout: [
+        "PORT                 KIND        BOARD                                   USB ID     DEVICE",
+        "/dev/cu.usbmodem101  serial      esp32-s3, esp32-c3, esp32-c6, esp32-c5  303a:1001  Espressif USB JTAG/serial debug unit",
+        "/Volumes/RPI-RP2     uf2_volume  pico, picow",
+        "",
+      ].join("\n"),
+      stderr: "",
+    });
+    const json = await run(["ports", "--board", "esp32-c3", "--json"], runtime);
+    expect(json).toMatchObject({ code: 0, stderr: "" });
+    expect(records(json.stdout)).toEqual([
+      {
+        type: "ports",
+        ports: [
+          {
+            port: SERIAL_PORT,
+            kind: "serial",
+            vid: 0x303a,
+            pid: 0x1001,
+            manufacturer: "Espressif",
+            product: "USB JTAG/serial debug unit",
+            serialNumber: "AA:BB",
+            boardHints: ["esp32-s3", "esp32-c3", "esp32-c6", "esp32-c5"],
+          },
+        ],
+      },
+    ]);
+  });
+
+  test("reports that nothing is connected", async () => {
+    const args = ["ports", "--board", "arduino-nano"];
+    const runtime = { flasherOptions: fakeFlasher(await createDir()) };
+    const text = await run(args, runtime);
+    expect(text).toEqual({ code: 0, stdout: "no ports detected\n", stderr: "" });
+    const json = await run([...args, "--json"], runtime);
+    expect(json).toEqual({ code: 0, stdout: `{"type":"ports","ports":[]}\n`, stderr: "" });
+  });
+
+  test("reports a missing flasher", async () => {
+    const message = "no executable flasher at /nonexistent/panio-flasher";
+    const text = await run(["ports"], { flasherOptions: NO_FLASHER });
+    expect(text).toMatchObject({ code: 1, stdout: "" });
+    expect(text.stderr).toStartWith(`error: ${message}`);
+    const json = await run(["ports", "--json"], { flasherOptions: NO_FLASHER });
+    expect(json).toMatchObject({ code: 1, stderr: "" });
+    expect(records(json.stdout)).toEqual([
+      { type: "error", code: "BINARY_NOT_FOUND", message: expect.stringContaining(message) },
+    ]);
+  });
+});
+
 /* ---- init and check ---- */
 
 describe("init and check", () => {
@@ -221,8 +289,7 @@ describe("init and check", () => {
       stderr: "",
     });
     const kept = await run(["init", "esp32-c3"], { cwd });
-    expect(kept.stdout).toContain("kept panio.config.ts\n");
-    expect(kept.stdout).toContain("board.d.ts for pico\n");
+    expect(kept.stdout).toBe("kept panio.config.ts\nkept tsconfig.json\nkept src/main.ts\n");
 
     const checked = await run(["check"], { cwd });
     expect(checked).toMatchObject({ code: 0, stderr: "" });
@@ -251,10 +318,10 @@ describe("init and check", () => {
     expect(inside.code).toBe(1);
     expect(inside.stdout).toMatch(diagnostic);
     const outside = await run(["check", "--dir", path.basename(cwd)]);
-    expect(outside.stdout).toContain(`\n${path.basename(cwd)}/src/main.ts:13:25: error [TS2365]`);
+    expect(outside.stdout).toStartWith(`${path.basename(cwd)}/src/main.ts:13:25: error [TS2365]`);
     const json = await run(["check", "--json"], { cwd });
     expect(json.code).toBe(1);
-    expect(records(json.stdout)[1]).toMatchObject({
+    expect(records(json.stdout)[0]).toMatchObject({
       type: "diagnostics",
       diagnostics: [{ file: "src/main.ts", line: 13, col: 25, code: "TS2365" }],
     });
@@ -594,7 +661,7 @@ describe("panio", () => {
     expect(panio(cwd, "init", "arduino-nano")).toMatchObject({ code: 0, stderr: "" });
     const checked = panio(cwd, "check", "--json");
     expect(checked).toMatchObject({ code: 0, stderr: "" });
-    expect(typesOf(checked.stdout)).toEqual(["board_dts_written", "diagnostics", "memory_report"]);
+    expect(typesOf(checked.stdout)).toEqual(["diagnostics", "memory_report"]);
   });
 
   test("Ctrl-C in a terminal stops the monitor and leaves no flasher behind", async () => {

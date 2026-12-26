@@ -9,11 +9,13 @@ import {
   doctor,
   flash,
   initProject,
+  listPorts,
   listProjectBoards,
   monitor,
 } from "@0xp/panio";
 
 import { formatBoard, formatBoardList } from "./boards.ts";
+import { formatPorts } from "./ports.ts";
 import type { CommandContext, CommandHandler, CommandName, Outcome } from "./types.ts";
 
 export const EXIT_OK = 0;
@@ -34,6 +36,18 @@ function printBoards({ options: { board }, output }: CommandContext): number {
     output.print([manifest], () => formatBoard(manifest));
   }
   return EXIT_OK;
+}
+
+async function printPorts({ options, output, onEvent }: CommandContext): Promise<number> {
+  const result = await listPorts(options.board, options.flasherOptions);
+  if (result.ok) {
+    const { value: ports } = result;
+    output.print([{ type: "ports", ports }], () => formatPorts(ports));
+  } else {
+    const { code, message } = result;
+    onEvent({ type: "error", code, message });
+  }
+  return exitCode(result);
 }
 
 async function runMonitor({ options, onEvent }: CommandContext): Promise<number> {
@@ -75,6 +89,7 @@ const HANDLERS: Readonly<Record<CommandName, CommandHandler>> = {
     return EXIT_OK;
   },
   boards: async (context) => printBoards(context),
+  ports: printPorts,
   check: async ({ options, onEvent }) => exitCode(await check(options, onEvent)),
   build: async ({ options, onEvent }) => exitCode(await build(options, onEvent)),
   flash: async ({ options, onEvent }) => exitCode(await flash(options, onEvent)),

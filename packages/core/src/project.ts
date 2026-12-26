@@ -19,14 +19,23 @@ export async function openProject({ projectRoot, board }: ProjectOptions): Promi
   return { root, config, board: getBoard(board ?? config.board) };
 }
 
+async function hasContent(file: string, content: string): Promise<boolean> {
+  const current = Bun.file(file);
+  return (await current.exists()) && (await current.text()) === content;
+}
+
+/** Leaves an up-to-date file alone, since editors reload the project after every write. */
 export async function writeBoardDts(
   root: string,
   board: BoardManifest,
   onEvent: EventSink,
 ): Promise<void> {
   const file = path.join(root, ".panio", "board.d.ts");
-  await Bun.write(file, generateBoardDts(board));
-  onEvent({ type: "board_dts_written", path: file, board: board.id });
+  const content = generateBoardDts(board);
+  if (!(await hasContent(file, content))) {
+    await Bun.write(file, content);
+    onEvent({ type: "board_dts_written", path: file, board: board.id });
+  }
 }
 
 export function compilerOptions({ root, config, board }: Project): CompilerOptions {

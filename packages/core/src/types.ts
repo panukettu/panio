@@ -120,7 +120,10 @@ export interface InitResult {
   readonly files: readonly InitFile[];
 }
 
-export type CheckOptions = ProjectOptions;
+export interface CheckOptions extends ProjectOptions {
+  /** Unsaved source texts by path from the project root, read instead of the files on disk. */
+  readonly virtualFiles?: Readonly<Record<string, string>>;
+}
 
 export interface CoreCheckResult extends CheckResult {
   readonly ok: boolean;

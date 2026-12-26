@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
-import { chmod, mkdtemp, readdir, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, rm, stat, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -17,6 +17,7 @@ import {
   doctor,
   flash,
   initProject,
+  listPorts,
   loadConfig,
   monitor,
 } from "@0xp/panio";
@@ -258,6 +259,67 @@ test("check reports the target board's memory and source positions", async () =>
   expect(pico.diagnostics).toContainEqual(
     expect.objectContaining({ file: "src/main.ts", line: 10, code: "TS2339" }),
   );
+});
+
+test("check reads unsaved files instead of the ones on disk", async () => {
+  const saved = slice("D2");
+  const root = await createProject({
+    "panio.config.ts": configFor("arduino-nano"),
+    "src/main.ts": saved,
+  });
+  const edited = await check({
+    projectRoot: root,
+    virtualFiles: {
+      "src/main.ts": `import { STEP } from "./step.ts";\n${saved}log(STEP);\n`,
+      "src/step.ts": "export const STEP: string = 5;\n",
+    },
+  });
+  expect(edited.ok).toBe(false);
+  expect(edited.diagnostics).toEqual([
+    expect.objectContaining({ file: "src/step.ts", line: 1, code: "TS2322" }),
+  ]);
+  expect(await readdir(path.join(root, "src"))).toEqual(["main.ts"]);
+  expect(await Bun.file(path.join(root, "src/main.ts")).text()).toBe(saved);
+  expect(await check({ projectRoot: root })).toMatchObject({ ok: true, diagnostics: [] });
+});
+
+test("check writes board.d.ts only when its content changes", async () => {
+  const root = await createProject({
+    "panio.config.ts": configFor("arduino-nano"),
+    "src/main.ts": slice("D2"),
+  });
+  const file = path.join(root, ".panio/board.d.ts");
+  const { onEvent, all } = recorder();
+  await check({ projectRoot: root }, onEvent);
+  await utimes(file, 0, 0);
+  const { ino } = await stat(file);
+  await check({ projectRoot: root }, onEvent);
+  expect(await stat(file)).toMatchObject({ ino, mtimeMs: 0 });
+
+  await check({ projectRoot: root, board: "arduino-micro" }, onEvent);
+  expect((await stat(file)).mtimeMs).toBeGreaterThan(0);
+  expect(all("board_dts_written").map(({ board }) => board)).toEqual([
+    "arduino-nano",
+    "arduino-micro",
+  ]);
+});
+
+/* ---- listPorts ---- */
+
+test("listPorts filters by board and reports a missing flasher", async () => {
+  const flasherOptions = fakeFlasher(await createProject());
+  const portsOf = async (board?: BoardId) => {
+    const result = await listPorts(board, flasherOptions);
+    if (!result.ok) throw new Error(result.message);
+    return result.value.map(({ port }) => port);
+  };
+  expect(await portsOf()).toEqual([SERIAL_PORT, "/Volumes/RPI-RP2"]);
+  expect(await portsOf("pico")).toEqual(["/Volumes/RPI-RP2"]);
+  expect(await portsOf("arduino-nano")).toEqual([]);
+  expect(await listPorts("pico", { binaryPath: "/nonexistent/panio-flasher" })).toMatchObject({
+    ok: false,
+    code: "BINARY_NOT_FOUND",
+  });
 });
 
 /* ---- build ---- */

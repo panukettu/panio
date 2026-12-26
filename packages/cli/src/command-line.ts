@@ -14,6 +14,7 @@ import type {
 export const COMMANDS: Readonly<Record<CommandName, CommandSpec>> = {
   init: { summary: "Create a project", argument: "board", flags: ["dir"] },
   boards: { summary: "List the boards, or show the pinout of one", argument: "id", flags: [] },
+  ports: { summary: "List the connected ports, or those of one board", flags: ["board"] },
   check: { summary: "Report errors and the SRAM estimate", flags: ["board", "dir"] },
   build: { summary: "Compile the firmware", flags: ["board", "dir"] },
   flash: {
