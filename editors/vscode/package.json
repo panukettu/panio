@@ -1,7 +1,7 @@
 {
   "name": "panio-vscode",
   "displayName": "Panio",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Pin-aware completions, instant diagnostics, build, flash and monitor for Panio firmware",
   "categories": [
     "Linters",
