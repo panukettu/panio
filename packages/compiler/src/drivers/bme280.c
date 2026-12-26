@@ -1,18 +1,21 @@
-/* @snippet panio_bme280_start */
-/* Reads len registers from first into dev->rx + offset. */
+/* @snippet panio_bme280_registers */
+/* Every command starts with a nonzero register. Keep both buffers reserved through the
+ * last poll, including the gaps between calibration reads. */
 static panio_err_t panio_bme280_registers(panio_bme280_t *dev, panio_bme280_op_t *op,
                                           const panio_ctx_t *ctx, uint8_t first, uint8_t offset,
                                           uint8_t len) {
+  if (op->step == 0 && dev->tx[0] != 0) return PANIO_ERR_BUSY;
   dev->tx[0] = first;
-  return panio_hal_i2c_write_read_async(dev->bus, dev->address, dev->tx, 1, &dev->rx[offset], len,
-                                        ctx->task_id, &op->err);
+  panio_err_t status = panio_hal_i2c_write_read_async(
+      dev->bus, dev->address, dev->tx, 1, &dev->rx[offset], len, ctx->task_id, &op->err);
+  if (op->step == 0 && status != PANIO_OK) dev->tx[0] = 0;
+  return status;
 }
 
-/* Returns true while the task has to wait for the transfer that returned err. */
-static bool panio_bme280_start(panio_bme280_op_t *op, panio_err_t err) {
-  op->step += 1;
-  if (err != PANIO_OK) op->err = err;
-  return err == PANIO_OK;
+/* @snippet panio_bme280_start */
+static bool panio_bme280_start(panio_bme280_op_t *op, panio_err_t status, const panio_ctx_t *ctx) {
+  /* The error symbol is unused until completion, so it can count retries in the existing frame. */
+  return panio_i2c_retry(status, &op->step, &op->result.error, &op->err, ctx);
 }
 
 /* @snippet panio_bme280_init */
@@ -71,12 +74,13 @@ static panio_poll_t panio_bme280_init(panio_bme280_t *dev, panio_bme280_op_t *op
   bool identified = op->step != 1 || op->err != PANIO_OK || dev->rx[0] == PANIO_BME280_CHIP_ID;
   bool healthy = op->err == PANIO_OK && identified;
   if (healthy && op->step < 4) {
-    if (panio_bme280_start(op, panio_bme280_transfer(dev, op, ctx))) return PANIO_POLL_PENDING;
+    if (panio_bme280_start(op, panio_bme280_transfer(dev, op, ctx), ctx)) return PANIO_POLL_PENDING;
   } else if (healthy && op->step == 4) {
     op->step += 1;
     panio_rt_sleep_ms(ctx->rt, ctx->task_id, 10); /* first conversion */
     return PANIO_POLL_PENDING;
   }
+  if (op->step != 0) dev->tx[0] = 0;
   op->result.ok = op->err == PANIO_OK && identified;
   if (op->result.ok) {
     panio_bme280_parse(dev);
@@ -115,8 +119,9 @@ static float panio_bme280_humidity(const panio_bme280_t *dev, int32_t adc, int32
   int32_t slope = (((t * dev->h6) >> 10) * (((t * dev->h3) >> 11) + 32768)) >> 10;
   int32_t value = offset * (((slope + 2097152) * dev->h2 + 8192) >> 14);
   value -= ((((value >> 15) * (value >> 15)) >> 7) * dev->h1) >> 4;
-  int32_t clamped = value < 0 ? 0 : value > 419430400 ? 419430400 : value;
-  return (float)(clamped >> 12) / 1024.0f;
+  if (value < 0) return 0.0f;
+  if (value > 419430400) return 100.0f;
+  return (float)(value >> 12) / 1024.0f;
 }
 
 static int32_t panio_bme280_adc20(const uint8_t *bytes) {
@@ -126,8 +131,11 @@ static int32_t panio_bme280_adc20(const uint8_t *bytes) {
 static panio_poll_t panio_bme280_read(panio_bme280_t *dev, panio_bme280_op_t *op,
                                       const panio_ctx_t *ctx) {
   bool starts = dev->ready && op->step == 0;
-  if (starts && panio_bme280_start(op, panio_bme280_registers(dev, op, ctx, 0xF7, 0, 8)))
-    return PANIO_POLL_PENDING;
+  if (starts) {
+    panio_err_t status = panio_bme280_registers(dev, op, ctx, 0xF7, 0, 8);
+    if (panio_bme280_start(op, status, ctx)) return PANIO_POLL_PENDING;
+  }
+  if (op->step != 0) dev->tx[0] = 0;
   op->reading.ok = dev->ready && op->err == PANIO_OK;
   if (!op->reading.ok) {
     op->reading.error = dev->ready ? panio_i2c_error(op->err) : PANIO_SYM_not_initialized;
