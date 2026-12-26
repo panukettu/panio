@@ -8,6 +8,7 @@ import {
   isCaseClause,
 } from "typescript/ast";
 
+import { isPure } from "../analysis/constants.ts";
 import { BOOL, declare } from "../ctypes.ts";
 import type { Expr, FunctionScope } from "../types.ts";
 import { compareValues, lowerExpression } from "./expressions.ts";
@@ -16,8 +17,9 @@ import { capture, chooseCode, localName, plain, ungroup } from "./values.ts";
 
 /** Cases that share a body. */
 export interface CaseGroup {
-  /** Empty for `default`. */
+  /** Empty for a `default` without a `case` next to it. */
   readonly tests: readonly Expression[];
+  readonly isDefault: boolean;
   readonly body: readonly Statement[];
 }
 
@@ -41,7 +43,7 @@ export function branchesOf(clauses: readonly CaseOrDefaultClause[]): readonly Ca
     isDefault ||= !isCaseClause(clause);
     tests.push(...(isCaseClause(clause) ? [clause.expression] : []));
     if (clause.statements.length > 0 || index === clauses.length - 1) {
-      branches.push({ tests: isDefault ? [] : tests, body: clauseBody([...clause.statements]) });
+      branches.push({ tests, isDefault, body: clauseBody([...clause.statements]) });
       tests = [];
       isDefault = false;
     }
@@ -75,20 +77,40 @@ function lowerTests(
     : chooseCode(scope, BOOL, isEqual, plain("true"), rest);
 }
 
-/** Every `case` goes into the `else` of the one before, where its tests can have lines of their own. */
+/** The last group runs whether one of its tests holds or not, so only their effects count. */
+function lowerLast(scope: FunctionScope, subject: Expr, group: CaseGroup): void {
+  if (!group.tests.every((test) => isPure(scope.codegen.analysis, test))) {
+    scope.lines.push(`(void)${lowerTests(scope, subject, group.tests)};`);
+  }
+  lowerBranch(scope, group);
+}
+
+/**
+ * Every `case` goes into the `else` of the one before, where its tests can have lines of their own.
+ * After the last one, `otherwise` runs, which goes back to a `default` that had tests itself.
+ */
 function lowerCases(
   scope: FunctionScope,
   subject: Expr,
   [group, ...others]: readonly CaseGroup[],
-  fallback: CaseGroup | undefined,
+  otherwise: () => void,
 ): void {
   if (group === undefined) {
-    lowerBranch(scope, fallback);
+    otherwise();
     return;
   }
-  scope.lines.push(`if (${ungroup(lowerTests(scope, subject, group.tests))}) {`);
+  if (group.isDefault && others.length === 0) {
+    lowerLast(scope, subject, group);
+    return;
+  }
+  const label = group.isDefault ? localName(scope, "other") : undefined;
+  const next = label === undefined ? otherwise : () => scope.lines.push(`goto ${label};`);
+  scope.lines.push(
+    `if (${ungroup(lowerTests(scope, subject, group.tests))}) {`,
+    ...(label === undefined ? [] : [`${label}:;`]),
+  );
   lowerBranch(scope, group);
-  const rest = capture(scope, () => lowerCases(scope, subject, others, fallback)).setup;
+  const rest = capture(scope, () => lowerCases(scope, subject, others, next)).setup;
   scope.lines.push(...(rest.length === 0 ? [] : ["} else {", ...rest]), "}");
 }
 
@@ -103,8 +125,8 @@ export function lowerSwitch(scope: FunctionScope, node: SwitchStatement): void {
   scope.breakTargets.push({ kind: "switch" });
   const groups = branchesOf([...node.caseBlock.clauses]);
   const cases = groups.filter(({ tests }) => tests.length > 0);
-  const fallback = groups.find(({ tests }) => tests.length === 0);
-  lowerCases(scope, subject, cases, fallback);
+  const fallback = groups.find(({ isDefault }) => isDefault);
+  lowerCases(scope, subject, cases, () => lowerBranch(scope, fallback));
   scope.breakTargets.pop();
   scope.lines.push("}");
 }

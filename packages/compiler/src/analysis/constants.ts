@@ -10,6 +10,7 @@ import {
   SyntaxKind,
   type VariableDeclaration,
   isArrayLiteralExpression,
+  isAwaitExpression,
   isBinaryExpression,
   isBindingElement,
   isCallExpression,
@@ -24,7 +25,16 @@ import {
   isVariableDeclaration,
 } from "typescript/ast";
 
-import { type NodeHandlers, arrayElements, filledArray, handle, isConst, unwrap } from "../ast.ts";
+import {
+  type NodeHandlers,
+  arrayElements,
+  children,
+  filledArray,
+  handle,
+  isConst,
+  unwrap,
+  writtenTarget,
+} from "../ast.ts";
 import { intRange, isIntName } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { Analysis, ArrayNode, Constant, Ref } from "../types.ts";
@@ -109,33 +119,45 @@ function evaluatePrefix(analysis: Analysis, node: PrefixUnaryExpression): Consta
   return typeof value === "number" ? NUMBER_PREFIXES[node.operator]?.(value) : undefined;
 }
 
-/** The fixed `length` of an array that `source` names or creates; its elements may have effects. */
-function evaluateLength(
-  analysis: Analysis,
-  array: ArrayNode,
-  source: Node | undefined,
-  key: string,
-): number | undefined {
-  if (key !== "length" || analysis.resized.has(array)) {
-    return undefined;
-  }
-  const isNew = source !== undefined && unwrap(source) === array;
-  const isPure =
-    !isNew || arrayElements(array).every((element) => evaluate(analysis, element) !== undefined);
-  return isPure ? arrayLength(analysis, array) : undefined;
+/** Whether nothing gets lost if `node` never runs: calls and assignments can have effects. */
+export function isPure(analysis: Analysis, node: Node): boolean {
+  const hasEffect =
+    isAwaitExpression(node) ||
+    writtenTarget(node) !== undefined ||
+    (isCallExpression(node) && filledArray(node) === undefined);
+  return hasEffect
+    ? evaluate(analysis, node) !== undefined
+    : children(node).every((child) => isPure(analysis, child));
+}
+
+/** What a constant can be read from: a literal in `node` is not created then. */
+function constantSource(analysis: Analysis, node: Node): Ref | undefined {
+  return isPure(analysis, node) ? resolveRef(analysis, node) : undefined;
+}
+
+function evaluateLength(analysis: Analysis, array: ArrayNode, key: string): number | undefined {
+  const isFixed = key === "length" && !analysis.resized.has(array);
+  return isFixed ? arrayLength(analysis, array) : undefined;
+}
+
+/** What fields are destructured from; a literal with effects is not a constant source either. */
+function patternSource(analysis: Analysis, declaration: Node): Ref | undefined {
+  const initializer = isVariableDeclaration(declaration) ? declaration.initializer : undefined;
+  const isRead = initializer === undefined || isPure(analysis, initializer);
+  return isRead ? declarationRef(analysis, declaration) : undefined;
 }
 
 /** A field destructured from a constant record, or the `length` of an array. */
 function evaluateElement(analysis: Analysis, node: BindingElement): Constant | undefined {
-  const owner = declarationRef(analysis, node.parent.parent);
+  const source = node.parent.parent;
+  const owner = patternSource(analysis, source);
   const name = node.propertyName ?? node.name;
   const key = name && propertyKey(name);
   if (owner === undefined || key === undefined || owner.kind === "global") {
     return undefined;
   }
-  const source = node.parent.parent;
   return owner.kind === "array" && isVariableDeclaration(source)
-    ? evaluateLength(analysis, owner.node, source.initializer, key)
+    ? evaluateLength(analysis, owner.node, key)
     : evaluateMember(analysis, owner, key);
 }
 
@@ -183,11 +205,10 @@ function evaluateProperty(
   analysis: Analysis,
   { expression, name }: PropertyAccessExpression,
 ): Constant | undefined {
-  const owner = resolveRef(analysis, expression);
-  if (owner?.kind !== "array") {
-    return owner && evaluateMember(analysis, owner, name.text);
-  }
-  return evaluateLength(analysis, owner.node, expression, name.text);
+  const owner = constantSource(analysis, expression);
+  return owner?.kind === "array"
+    ? evaluateLength(analysis, owner.node, name.text)
+    : owner && evaluateMember(analysis, owner, name.text);
 }
 
 function isLength(value: number): boolean {
@@ -209,7 +230,7 @@ function evaluateAccess(
   analysis: Analysis,
   { expression, argumentExpression }: ElementAccessExpression,
 ): Constant | undefined {
-  const table = resolveRef(analysis, expression);
+  const table = constantSource(analysis, expression);
   const index = evaluate(analysis, argumentExpression);
   if (table?.kind !== "array" || typeof index !== "number") {
     return undefined;

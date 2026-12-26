@@ -14,7 +14,7 @@ import {
 
 import { evaluate } from "../analysis/constants.ts";
 import { descendants, unwrap, writtenTarget } from "../ast.ts";
-import { intOf, intRange } from "../ctypes.ts";
+import { intOf, intRange, isOptional, optionalPlace } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { Analysis, FunctionScope, IntName } from "../types.ts";
 
@@ -25,10 +25,11 @@ interface Comparison {
   readonly limit: number;
 }
 
-/** An assignment of the form `variable = variable <operator> amount`; without an amount, by one. */
+/** An assignment that adds `amount` to the variable, or takes it away; without an amount, by one. */
 interface Update {
   readonly variables: readonly Node[];
-  readonly operator: SyntaxKind;
+  /** Absent for anything else that is assigned. */
+  readonly sign: number | undefined;
   readonly amount?: Node;
 }
 
@@ -52,18 +53,23 @@ const MIRRORED: Partial<Record<SyntaxKind, SyntaxKind>> = {
   [SyntaxKind.GreaterThanEqualsToken]: SyntaxKind.LessThanEqualsToken,
 };
 
-const SIGNS: Partial<Record<SyntaxKind, number>> = {
+/** Operators that assign what they compute. */
+const STEPS: Partial<Record<SyntaxKind, number>> = {
   [SyntaxKind.PlusPlusToken]: 1,
   [SyntaxKind.PlusEqualsToken]: 1,
-  [SyntaxKind.PlusToken]: 1,
   [SyntaxKind.MinusMinusToken]: -1,
   [SyntaxKind.MinusEqualsToken]: -1,
+};
+
+/** Operators whose result still has to be assigned. */
+const SIGNS: Partial<Record<SyntaxKind, number>> = {
+  [SyntaxKind.PlusToken]: 1,
   [SyntaxKind.MinusToken]: -1,
 };
 
 function integerAt(analysis: Analysis, node: Node | undefined): number | undefined {
   const value = node && evaluate(analysis, node);
-  return typeof value === "number" && Number.isInteger(value) ? value : undefined;
+  return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
 }
 
 function variableAt({ project }: Analysis, node: Node): VariableDeclaration | undefined {
@@ -90,7 +96,7 @@ function comparisonIn(
 /** Splits `i++`, `i -= 2` and `i = i + 1`. */
 function updateIn(node: Expression): Update | undefined {
   if (isPrefixUnaryExpression(node) || isPostfixUnaryExpression(node)) {
-    return { variables: [node.operand], operator: node.operator };
+    return { variables: [node.operand], sign: STEPS[node.operator] };
   }
   if (!isBinaryExpression(node)) {
     return undefined;
@@ -98,10 +104,14 @@ function updateIn(node: Expression): Update | undefined {
   const { left, operatorToken, right } = node;
   const sum = unwrap(right);
   if (operatorToken.kind !== SyntaxKind.EqualsToken) {
-    return { variables: [left], operator: operatorToken.kind, amount: sum };
+    return { variables: [left], sign: STEPS[operatorToken.kind], amount: sum };
   }
   return isBinaryExpression(sum)
-    ? { variables: [left, sum.left], operator: sum.operatorToken.kind, amount: sum.right }
+    ? {
+        variables: [left, sum.left],
+        sign: SIGNS[sum.operatorToken.kind],
+        amount: sum.right,
+      }
     : undefined;
 }
 
@@ -111,9 +121,8 @@ function stepOf(analysis: Analysis, node: Expression, counter: VariableDeclarati
   if (update?.variables.every((target) => variableAt(analysis, target) === counter) !== true) {
     return 0;
   }
-  const { operator, amount } = update;
-  const size = amount === undefined ? 1 : (integerAt(analysis, amount) ?? 0);
-  return (SIGNS[operator] ?? 0) * size;
+  const { sign, amount } = update;
+  return (sign ?? 0) * (amount === undefined ? 1 : (integerAt(analysis, amount) ?? 0));
 }
 
 /** The constant that a counter starts with in the header of its loop. */
@@ -150,8 +159,8 @@ function countOf(
 }
 
 function counterType({ locals }: FunctionScope, counter: Node): IntName | undefined {
-  const local = locals.get(counter);
-  return local && intOf(local.type);
+  const type = locals.get(counter)?.type;
+  return type && intOf(isOptional(type) ? optionalPlace(type) : type);
 }
 
 function checkExit(scope: FunctionScope, loop: ForStatement, comparison: Comparison): void {
@@ -177,32 +186,53 @@ function comparisonOf(
   return condition && isBinaryExpression(condition) ? comparisonIn(analysis, condition) : undefined;
 }
 
-function isWrittenIn(analysis: Analysis, body: Node, counter: VariableDeclaration): boolean {
-  return [body, ...descendants(body)].some((node) => {
-    const target = writtenTarget(node);
-    return target !== undefined && variableAt(analysis, target) === counter;
-  });
+/** Whether the body of a loop changes its counter, or another variable of the header does. */
+function isWrittenBy(
+  analysis: Analysis,
+  { initializer, statement }: ForStatement,
+  counter: VariableDeclaration,
+): boolean {
+  const parts = initializer === undefined ? [statement] : [initializer, statement];
+  return parts
+    .flatMap((part) => [part, ...descendants(part)])
+    .some((node) => {
+      const target = writtenTarget(node);
+      return target !== undefined && variableAt(analysis, target) === counter;
+    });
 }
 
-/** The size of a counter as its type gives it; plain numbers have at least 32 bits. */
+/**
+ * What a counter holds exactly, as its type gives it; plain numbers have at least 32 bits. An `f32`
+ * stops counting where it rounds.
+ */
 function declaredRange({ project }: Analysis, { name }: VariableDeclaration) {
   const fact = project.facts.ofNode.get(name);
-  return intRange(fact?.kind === "scalar" ? (intOf(fact) ?? "i32") : "i32");
+  const intName = fact?.kind === "scalar" ? intOf(fact) : undefined;
+  return fact?.kind === "number" ? intRange("i32") : intName && intRange(intName);
 }
 
 /** How often a loop runs that only counts from one constant to another. */
 export function constantRounds(analysis: Analysis, loop: ForStatement): number | undefined {
   const comparison = comparisonOf(analysis, loop);
+  if (comparison === undefined) {
+    return undefined;
+  }
+  const { counter } = comparison;
+  const start = startValue(analysis, loop, counter);
+  const range = declaredRange(analysis, counter);
+  const count = countOf(analysis, loop, comparison);
   if (
-    comparison === undefined ||
-    startValue(analysis, loop, comparison.counter) === undefined ||
-    isWrittenIn(analysis, loop.statement, comparison.counter)
+    start === undefined ||
+    range === undefined ||
+    count === undefined ||
+    isWrittenBy(analysis, loop, counter)
   ) {
     return undefined;
   }
-  const [min, max] = declaredRange(analysis, comparison.counter);
-  const { rounds, exit = Infinity } = countOf(analysis, loop, comparison) ?? {};
-  return exit >= min && exit <= max ? rounds : undefined;
+  const [min, max] = range;
+  return [start, count.exit].every((value) => value >= min && value <= max)
+    ? count.rounds
+    : undefined;
 }
 
 /** C counters wrap where JavaScript numbers go on, so a limit out of range never ends a loop. */

@@ -1,4 +1,5 @@
 import {
+  type AwaitExpression,
   type BinaryExpression,
   type CallExpression,
   type DoStatement,
@@ -12,6 +13,7 @@ import {
   SyntaxKind,
   type WhileStatement,
   isArrayLiteralExpression,
+  isAwaitExpression,
   isBinaryExpression,
   isCallExpression,
   isConditionalExpression,
@@ -33,12 +35,10 @@ import {
   children,
   filledArray,
   handle,
-  isArrayNode,
   isFunctionNode,
   unwrap,
 } from "../ast.ts";
 import { constantRounds } from "../lower/counters.ts";
-import { isPromiseCall } from "../lower/promises.ts";
 import { type CaseGroup, branchesOf } from "../lower/switch.ts";
 import type {
   Analysis,
@@ -46,6 +46,7 @@ import type {
   ArrayTerm,
   BlockStep,
   BranchStep,
+  Constant,
   CountStep,
   EachStep,
   FunctionNode,
@@ -170,12 +171,18 @@ function binaryTest(draft: Draft, node: BinaryExpression): LengthTest | undefine
   return comparisonTest(draft, node);
 }
 
+/** C rounds a constant to `f32`, so the smallest ones become 0 there, which is false. */
+function constantTest(value: Constant): LengthTest {
+  const isRounded = typeof value === "number" && value !== 0 && Math.fround(value) === 0;
+  return isRounded ? UNKNOWN : { kind: "known", value: Boolean(value) };
+}
+
 /** What a condition does, and what it says about lengths. */
 function testOf(draft: Draft, node: Node): LengthTest {
   const target = unwrap(node);
   const value = evaluate(draft.analysis, target);
   if (value !== undefined) {
-    return { kind: "known", value: Boolean(value) };
+    return constantTest(value);
   }
   if (isPrefixUnaryExpression(target) && target.operator === SyntaxKind.ExclamationToken) {
     return { kind: "not", test: testOf(draft, target.operand) };
@@ -295,7 +302,7 @@ function switchSteps(draft: Draft, { expression, caseBlock }: SwitchStatement): 
   const subject = isPlain ? lengthTerm(draft, expression) : undefined;
   let body = groupSteps(
     draft,
-    groups.find(({ tests }) => tests.length === 0),
+    groups.find(({ isDefault }) => isDefault),
   );
   for (const group of cases.toReversed()) {
     const test = caseTest(draft, subject, group.tests);
@@ -323,13 +330,13 @@ function creationSteps(draft: Draft, node: ArrayNode): LengthSteps {
     : elements;
 }
 
-/** What happens when a parameter gets no argument. */
-function defaultSteps(draft: Draft, { parameters }: FunctionNode): LengthSteps {
-  return [...parameters].flatMap(({ initializer }) =>
-    initializer === undefined || isArrayNode(unwrap(initializer))
-      ? stepsOf(draft, initializer)
-      : branchSteps(draft, UNKNOWN, initializer, undefined),
-  );
+/** The default values that a call evaluates for the arguments that it leaves out. */
+function defaultSteps(
+  draft: Draft,
+  { arguments: values }: CallExpression,
+  { parameters }: FunctionNode,
+): LengthSteps {
+  return parameters.slice(values.length).flatMap(({ initializer }) => stepsOf(draft, initializer));
 }
 
 function helperOf(draft: Draft, node: FunctionNode): number {
@@ -340,7 +347,7 @@ function helperOf(draft: Draft, node: FunctionNode): number {
   }
   const index = bodies.push([]) - 1;
   helpers.set(node, index);
-  bodies[index] = [...defaultSteps(draft, node), ...stepsOf(draft, node.body)];
+  bodies[index] = stepsOf(draft, node.body);
   return index;
 }
 
@@ -387,17 +394,27 @@ function callSteps(draft: Draft, node: CallExpression): LengthSteps {
   }
   const callee = resolveRef(analysis, node.expression);
   const before = childSteps(draft, node);
-  if (callee?.kind === "function") {
-    const args = argumentTerms(draft, node, callee.node);
-    return [...before, { kind: "call", helper: helperOf(draft, callee.node), args, node }];
+  if (callee?.kind !== "function") {
+    return before;
   }
-  return isPromiseCall(analysis, node) ? [...before, { kind: "pause" }] : before;
+  const args = argumentTerms(draft, node, callee.node);
+  return [
+    ...before,
+    ...defaultSteps(draft, node, callee.node),
+    { kind: "call", helper: helperOf(draft, callee.node), args, node },
+  ];
+}
+
+/** Other handlers can run at every `await`, even if what it waits for is already done. */
+function awaitSteps(draft: Draft, node: AwaitExpression): LengthSteps {
+  return [...childSteps(draft, node), { kind: "pause" }];
 }
 
 /* ---- Walking the source ---- */
 
 const HANDLERS: NodeHandlers<Draft, LengthSteps> = {
   [SyntaxKind.ArrayLiteralExpression]: handle(isArrayLiteralExpression, creationSteps),
+  [SyntaxKind.AwaitExpression]: handle(isAwaitExpression, awaitSteps),
   [SyntaxKind.BinaryExpression]: handle(isBinaryExpression, binarySteps),
   [SyntaxKind.CallExpression]: handle(isCallExpression, callSteps),
   [SyntaxKind.ConditionalExpression]: handle(

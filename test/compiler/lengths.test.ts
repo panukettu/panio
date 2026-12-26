@@ -474,7 +474,7 @@ class Generator {
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
 import { Program, log, ms, sleep } from "@0xp/panio/std";
-import type { u8 } from "@0xp/panio/hal";
+import type { f32, u8 } from "@0xp/panio/hal";
 const program = new Program(board, { state: { kept: [1, 2] as u8[], on: false } });
 const one: readonly u8[] = [1];
 const xs: u8[] = [];
@@ -699,6 +699,56 @@ const PROGRAMS: readonly (readonly [name: string, source: string, room: number |
     UNBOUNDED,
   ],
   ["push without elements", every("xs.push(); xs.pop();"), 0],
+  [
+    "a loop header that only reads its counter",
+    task("for (let i = 0; i < 2; i + 1) xs.push(1);"),
+    UNBOUNDED,
+  ],
+  [
+    "a counter that another variable of the loop header changes",
+    task("for (let i = 0, _ = one.some(() => { i = -10; return true; }); i < 2; i++) xs.push(1);"),
+    UNBOUNDED,
+  ],
+  [
+    "a counter that stops counting because `f32` rounds it",
+    task("for (let i: f32 = 16_777_216; i < 16_777_220; i++) xs.push(1);"),
+    UNBOUNDED,
+  ],
+  [
+    "a counter that can be undefined",
+    task("for (let i: u8 | undefined = 0; i < 4; i++) xs.push(1);"),
+    UNBOUNDED,
+  ],
+  [
+    "a counter that starts below any `i32`",
+    task("for (let i = -3_000_000_000; i < 2; i += 1_000_000_000) xs.push(1);"),
+    UNBOUNDED,
+  ],
+  [
+    "a default value that no call needs",
+    `function use(a: u8[] = [xs.pop() ?? 0]): number { return a.length; }\n${every("xs.push(1); use(ys);")}`,
+    UNBOUNDED,
+  ],
+  [
+    "a default value that every call needs",
+    `function use(a: u8[] = [xs.pop() ?? 0]): number { return a.length; }\n${every("xs.push(1); use();")}`,
+    1,
+  ],
+  [
+    "a constant that `f32` rounds to 0",
+    `const tiny = 1e-50;\n${every("if (tiny) return; xs.push(1);")}`,
+    UNBOUNDED,
+  ],
+  [
+    "two handlers that wait for a helper without an `await`",
+    `async function done(): Promise<void> {}\n${every(`if (xs.length < 4) { await done(); xs.push(1); }`, "async ").repeat(2)}`,
+    UNBOUNDED,
+  ],
+  [
+    "a case next to `default`",
+    every("switch (one.length) { case xs.push(1): default: log(`x`); }"),
+    `${UNBOUNDED}: default: log(\`x\`)`,
+  ],
 ];
 
 describe("length analysis", () => {

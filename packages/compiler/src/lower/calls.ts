@@ -146,7 +146,8 @@ function lowerResultTest(isOk: boolean): BuiltinCall {
   };
 }
 
-function lowerRgb565(scope: FunctionScope, _: CallExpression, args: readonly Node[]): Expr {
+function lowerRgb565(scope: FunctionScope, node: CallExpression, args: readonly Node[]): Expr {
+  checkOperandOrder(scope, node, args);
   const channels = args.map((argument) => lowerAs(scope, argument, U8));
   return { code: `${use(scope.codegen, "panio_rgb565")}(${channels.join(", ")})`, type: U16 };
 }

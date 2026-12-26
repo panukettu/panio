@@ -151,6 +151,10 @@ function problemWith(scope: FunctionScope, node: ArrayNode): Problem | undefined
   if (gap !== undefined) {
     return gap;
   }
+  if (arrayElements(node).length > MAX_ELEMENTS) {
+    const message = `an array can have at most ${MAX_ELEMENTS} elements`;
+    return { node, code: "LIMIT_EXCEEDED", message };
+  }
   if (arrayLength(scope.codegen.analysis, node) === undefined) {
     const message = `the length must be a constant integer in 0..${MAX_ELEMENTS}`;
     return { node, code: "NOT_CONSTANT", message };

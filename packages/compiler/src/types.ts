@@ -125,6 +125,8 @@ export interface MemoryReport {
   readonly channelsBytes: number;
   /** Only arrays with static storage of their own. */
   readonly arraysBytes: number;
+  /** Kept free on boards where nothing else checks the stack. */
+  readonly stackBytes: number;
   readonly totalSramBytes: number;
   readonly sramLimitBytes: number;
   readonly sramPct: number;

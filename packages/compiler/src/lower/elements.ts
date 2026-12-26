@@ -10,6 +10,7 @@ import {
 import { arraySource, arrayStorage } from "../analysis/arrays.ts";
 import { MAX_ELEMENTS, evaluate } from "../analysis/constants.ts";
 import { isImmutable, namesReadonly, resolveRef } from "../analysis/refs.ts";
+import { canBeSame } from "../analysis/resizes.ts";
 import { descendants, isFunctionNode, outermost, unwrap } from "../ast.ts";
 import {
   I64,
@@ -216,7 +217,10 @@ function canStillChange(index: Node): boolean {
   return isTarget && descendants(parent.right).some(isFunctionNode);
 }
 
-/** An index that is only known at run time; `run` makes sure that it is evaluated once. */
+/**
+ * An index that is only known at run time; `run` makes sure that it is evaluated once, and before the
+ * length that it can change.
+ */
 function dynamicSlot(scope: FunctionScope, node: Node, array: ArrayView, run: RunIndex): Slot {
   const { code, type } = narrowIndex(scope, integerIndex(scope, node));
   if (!hasHeader(array) && maxLength(array) === 0) {
@@ -229,8 +233,8 @@ function dynamicSlot(scope: FunctionScope, node: Node, array: ArrayView, run: Ru
   }
   const index = temporary(scope, "at", unsigned);
   const evaluated = run(`${index} = (${spell(unsigned)})${group(code)}`);
-  const value = evaluated === "" ? index : evaluated;
-  return { array, index, isInside: `${value} < ${lengthOf(array)}` };
+  const test = `${index} < ${lengthOf(array)}`;
+  return { array, index, isInside: evaluated === "" ? test : `(${evaluated}, ${test})` };
 }
 
 function slotAt(
@@ -299,12 +303,13 @@ function isWritable({ codegen: { analysis } }: FunctionScope, node: Node, view: 
     : ref?.kind !== "array" || !isImmutable(analysis, ref.node);
 }
 
-/** Whether `node` is written as the length of the array that `array` names. */
+/** Whether `node` is written as the length of the array that `array` can name in some call. */
 function isLengthOf({ codegen: { analysis } }: FunctionScope, node: Node, array: Node): boolean {
   const target = unwrap(node);
   const isLength = isPropertyAccessExpression(target) && target.name.text === "length";
-  const source = isLength ? arraySource(resolveRef(analysis, target.expression)) : undefined;
-  return source !== undefined && source === arraySource(resolveRef(analysis, array));
+  const measured = isLength ? arraySource(resolveRef(analysis, target.expression)) : undefined;
+  const written = arraySource(resolveRef(analysis, array));
+  return measured !== undefined && written !== undefined && canBeSame(analysis, measured, written);
 }
 
 /** The array whose element an assignment changes, unless that is not possible. */

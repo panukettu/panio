@@ -1,7 +1,7 @@
 /* @snippet panio_fault */
 /* An array that is too small is a bug in the length analysis, so the device starts over. Inlined, the
  * text would take stack from every push. */
-__attribute__((noinline)) static _Noreturn void panio_fault(const char *file, uint16_t line) {
+__attribute__((noinline)) static _Noreturn void panio_fault(const char *file, uint32_t line) {
   char chars[128];
   panio_text_t text;
   panio_text_begin(&text, chars, sizeof chars);
@@ -16,7 +16,7 @@ __attribute__((noinline)) static _Noreturn void panio_fault(const char *file, ui
 /* @snippet panio_arr_grow */
 /* Makes room for count elements at the end and returns the index of the first one. */
 static uint16_t panio_arr_grow(uint16_t *length, uint16_t capacity, uint16_t count,
-                               const char *file, uint16_t line) {
+                               const char *file, uint32_t line) {
   uint16_t at = *length;
   if (count > capacity - at) panio_fault(file, line);
   *length = (uint16_t)(at + count);

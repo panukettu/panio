@@ -582,6 +582,37 @@ function growth(ready: boolean): void {
   log(`${drain(stack)} ${stack.length}\n`);
 }
 
+/** Every `case` before the one that matches is evaluated, also next to `default`. */
+function choices(at: i32): void {
+  switch (at) {
+    case noisy(1):
+      log("one\n");
+      break;
+    case noisy(2):
+    default:
+      log("two or other\n");
+      break;
+    case noisy(3):
+      log("three\n");
+  }
+  switch (at) {
+    case 1:
+      log("first\n");
+      break;
+    case noisy(3):
+    case noisy(4):
+    default:
+      log("last\n");
+  }
+}
+
+function discards(): void {
+  stack.push(1, 2);
+  const {} = stack.pop()!;
+  log(`${stack.length}\n`);
+  stack.length = 0;
+}
+
 /** The array starts over whenever its declaration runs. */
 function renew(n: number): number {
   const xs = [n];
@@ -707,6 +738,8 @@ program.spawn(async () => {
   growth(true);
   log(`${renew(1)} ${renew(2)} ${renew(1)}\n`);
   structs();
+  [1, 2, 3, 4].forEach(choices);
+  discards();
   await pausing();
   await recents();
 });

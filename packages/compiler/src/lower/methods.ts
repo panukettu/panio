@@ -182,7 +182,7 @@ function soughtValue(scope: FunctionScope, node: Expression): Expr {
   return { code, type: value.type };
 }
 
-/** Where a search starts; a negative position counts from the end. */
+/** Where a search starts; a negative position counts from the end, after its code has run. */
 function startIndex(scope: FunctionScope, array: ArrayView, node: Node | undefined): string {
   if (node === undefined) {
     return "0";
@@ -191,10 +191,13 @@ function startIndex(scope: FunctionScope, array: ArrayView, node: Node | undefin
   if (position === INVALID) {
     return "0";
   }
+  const from = temporary(scope, "from", I32);
   const start = temporary(scope, "start", U16);
-  const from = saturate(scope, position, "i32");
   const helper = use(scope.codegen, "panio_start_index");
-  scope.lines.push(`${start} = ${helper}(${from}, ${lengthOf(array)});`);
+  scope.lines.push(
+    `${from} = ${saturate(scope, position, "i32")};`,
+    `${start} = ${helper}(${from}, ${lengthOf(array)});`,
+  );
   return start;
 }
 
@@ -292,7 +295,7 @@ function constantAt(scope: FunctionScope, array: ArrayView, position: number): O
     : { value: readElement(scope, array, String(position < 0 ? length + position : position)) };
 }
 
-/** `xs.at(i)`, where a negative index counts from the end. */
+/** `xs.at(i)`, where a negative index counts from the end, after its code has run. */
 function at(scope: FunctionScope, { array, call }: MethodCall): OptionalExpr {
   const [argument = call] = call.arguments;
   const constant = evaluate(scope.codegen.analysis, argument);
@@ -303,11 +306,12 @@ function at(scope: FunctionScope, { array, call }: MethodCall): OptionalExpr {
   if (index === INVALID) {
     return { value: INVALID };
   }
+  const position = temporary(scope, "position", I32);
   const place = temporary(scope, "at", U16);
-  const position = saturate(scope, index, "i32");
+  const evaluated = `${position} = ${saturate(scope, index, "i32")}`;
   const code = `${use(scope.codegen, "panio_at")}(${position}, ${lengthOf(array)})`;
   return {
-    isPresent: `((${place} = ${code}) != UINT16_MAX)`,
+    isPresent: `((${evaluated}, ${place} = ${code}) != UINT16_MAX)`,
     value: readElement(scope, array, place),
   };
 }

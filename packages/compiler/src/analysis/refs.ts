@@ -44,6 +44,7 @@ import type {
   SequenceFact,
   ValueDeclaration,
 } from "../types.ts";
+import { isPure } from "./constants.ts";
 
 type ArrayOwner = VariableDeclaration | PropertyAssignment | ParameterDeclaration;
 
@@ -264,8 +265,11 @@ export function resolveRef(analysis: Analysis, node: Node): Ref | undefined {
     return identifierRef(analysis, target);
   }
   if (isPropertyAccessExpression(target)) {
-    const owner = resolveRef(analysis, target.expression);
-    return owner && memberOf(analysis, owner, target.name.text);
+    const { expression, name } = target;
+    const isNew = isObjectLiteralExpression(unwrap(expression));
+    const owner =
+      isNew && !isPure(analysis, expression) ? undefined : resolveRef(analysis, expression);
+    return owner && memberOf(analysis, owner, name.text);
   }
   return isNewExpression(target) ? instanceRef(analysis, target) : literalRef(target);
 }
@@ -306,7 +310,7 @@ export function isImmutable(analysis: Analysis, node: ArrayNode): boolean {
   return !isNamed || sequenceOf(analysis, node)?.isReadonly === true;
 }
 
-function isReadonlyName({ project }: Analysis, name: Node | undefined): boolean {
+export function isReadonlyName({ project }: Analysis, name: Node | undefined): boolean {
   const fact = name && project.facts.ofNode.get(name);
   return fact?.kind === "sequence" && fact.isReadonly;
 }

@@ -256,6 +256,13 @@ describe("Static Panio TS", () => {
       });`,
     },
     {
+      name: "counter that can be undefined and wraps",
+      code: "NUMBER_RANGE",
+      source: `program.every(ms(5), () => {
+        for (let i: u8 | undefined = 0; i < 256; i++) log("x"); //!
+      });`,
+    },
+    {
       name: "constant index past the end",
       code: "ARRAY_INDEX",
       source: `const xs: u8[] = [1, 2];
@@ -747,6 +754,92 @@ describe("Static Panio TS", () => {
       });`,
     },
     {
+      name: "push to a readonly parameter through an object",
+      code: "UNSUPPORTED",
+      source: `const xs: readonly u8[] = [1, 2];
+      function add(all: readonly u8[]): void {
+        ({ all }.all as u8[]).push(9); //!
+      }
+      program.spawn(async () => add(xs));`,
+    },
+    {
+      name: "constant element of a new array that also removes one",
+      code: "UNSUPPORTED",
+      source: `const xs: u8[] = [1, 2];
+      program.spawn(async () => {
+        log(\`\${[4, xs.pop()!][0]!}\`); //!
+      });`,
+    },
+    {
+      name: "constant field of a new object that also removes an element",
+      code: "UNSUPPORTED",
+      source: `const xs: u8[] = [1, 2];
+      program.spawn(async () => {
+        log(\`\${{ a: 4, b: xs.pop()! }.a}\`); //!
+      });`,
+    },
+    {
+      name: "array out of a new object that also removes an element",
+      code: "UNSUPPORTED",
+      source: `const xs: u8[] = [1, 2];
+      const ys: u8[] = [3];
+      program.spawn(async () => {
+        log(\`\${{ all: ys, b: xs.pop()! }.all.length}\`); //!
+      });`,
+    },
+    {
+      name: "color whose channels change the same array",
+      code: "EVALUATION_ORDER",
+      source: `const xs: u8[] = [1, 2, 3];
+      program.spawn(async () => {
+        log(\`\${rgb565(xs.pop()!, xs.pop()!, xs.pop()!)}\`); //!
+      });`,
+    },
+    {
+      name: "array literal with more elements than a length can count",
+      code: "LIMIT_EXCEEDED",
+      source: `const xs: u8[] = [${"0,".repeat(32_768)}]; //!
+      program.spawn(async () => { xs.pop(); });`,
+    },
+    {
+      name: "local array literal with 65,536 elements",
+      code: "LIMIT_EXCEEDED",
+      source: `program.spawn(async () => {
+        const xs: u8[] = [${"0,".repeat(65_536)}]; //!
+        xs.pop();
+      });`,
+    },
+    {
+      name: "loop that awaits a helper without an await while another handler changes the length",
+      code: "ARRAY_ITERATION",
+      source: `const xs = [1];
+      async function show(x: number): Promise<void> { log(\`\${x}\`); }
+      program.every(ms(5), () => { xs.pop(); });
+      program.spawn(async () => {
+        for (const x of xs) { //!
+          await show(x);
+        }
+      });`,
+    },
+    {
+      name: "element added through two parameters for the same array",
+      code: "ARRAY_INDEX",
+      source: `const xs = [1];
+      function add(a: number[], b: number[]): void {
+        a[b.length] = 2; //!
+      }
+      function both(a: number[], b: number[]): void { add(b, a); }
+      program.spawn(async () => both(xs, xs));`,
+    },
+    {
+      name: "element added through a parameter and the name of the array",
+      code: "ARRAY_INDEX",
+      source: `const p = new Program(board, { state: { xs: [1] } });
+      p.watch("xs", (all) => {
+        all[p.state.xs.length] = 2; //!
+      });`,
+    },
+    {
       name: "async recursion through another function",
       code: "ASYNC_RECURSION",
       source: `async function a(): Promise<void> {
@@ -992,6 +1085,16 @@ describe("Static Panio TS", () => {
     expect((await compile("pico", { "main.ts": source })).diagnostics).toEqual([]);
   });
 
+  test("accepts an index that is the length of another array", async () => {
+    const source = `const program = new Program(board);
+      const xs = [1, 2];
+      const ys = [3];
+      function copy(a: number[], b: number[]): void { a[b.length] = b[0]!; }
+      program.spawn(async () => { copy(xs, ys); copy(ys, xs); });`;
+    const { diagnostics } = await compile("pico", { "main.ts": `${PRELUDE}${source}` });
+    expect(diagnostics).toEqual([]);
+  });
+
   test("lets core 1 have an array that the module body fills", async () => {
     const source = `const program = new Program(board, { state: { n: 5 } });
       const xs: i32[] = [program.state.n, 2];
@@ -1148,6 +1251,8 @@ test("reports the room for arrays that grow, and keeps SRAM free for the stack o
     result?.memory?.items.filter(({ category }) => category === "stack");
   expect(stackOf(nano)).toEqual([{ name: "stack margin", category: "stack", bytes: 256 }]);
   expect(stackOf(pico)).toEqual([]);
+  expect(nano?.memory?.stackBytes).toBe(256);
+  expect(pico?.memory?.stackBytes).toBe(0);
 });
 
 describe("generated C11", () => {
@@ -1526,8 +1631,8 @@ describe("generated C11", () => {
     expect(stdout).toBe("0 99 changed 7 ");
   });
 
-  test("resets the device when an array has no room left", async () => {
-    const app = `${PRELUDE}
+  test("resets the device when an array has no room left, and names the line", async () => {
+    const app = `${PRELUDE}${"\n".repeat(70_000)}
       const program = new Program(board);
       const xs: u8[] = [];
       program.spawn(async () => {
@@ -1545,6 +1650,26 @@ describe("generated C11", () => {
     expect((await build("fault", 5)).stdout).toBe(
       `panio: array capacity exceeded at main.ts:${line}`,
     );
+  });
+
+  /** C leaves the order open, and the host compiler happens to pick the one of JavaScript. */
+  test("evaluates a position before the length that it changes", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      const xs: u8[] = [9, 8, 1, 1, 2, 2, 1];
+      program.spawn(async () => {
+        log(\`\${xs[xs.pop()!] ?? 77} \`);
+        log(\`\${xs.at(xs.pop()!) ?? 77} \`);
+        log(\`\${xs.indexOf(1, xs.pop()!)} \`);
+        log(\`\${xs.includes(1, xs.pop()!)} \`);
+        log(\`\${xs.length}\`);
+      });`;
+    const { stdout, dir } = await execute("arrays", "pico", { "main.ts": app });
+    expect(stdout).toBe("8 1 2 true 3");
+    const source = await Bun.file(join(dir, "app.c")).text();
+    expect(source).toMatch(/, v_at\w* < hdr_xs\.length/u);
+    expect(source).toMatch(/panio_at\(v_\w+, hdr_xs\.length\)/u);
+    expect(source).toMatch(/panio_start_index\(v_\w+, hdr_xs\.length\)/u);
   });
 
   test("logs the same in C as in JavaScript", async () => {

@@ -14,13 +14,14 @@ import {
 } from "typescript/ast";
 
 import { bodyDescendants } from "../analysis/callbacks.ts";
-import { evaluate, isStaticVariable } from "../analysis/constants.ts";
+import { evaluate, isPure, isStaticVariable } from "../analysis/constants.ts";
 import { bindingElementRef, declarationRef, isAlias, propertyKey } from "../analysis/refs.ts";
 import { isArrayNode, unwrap } from "../ast.ts";
 import { cIdentifier, declare } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, Expr, FunctionScope, TypeFact } from "../types.ts";
 import { declareArray } from "./arrays.ts";
+import { lowerEffect } from "./assignments.ts";
 import { lowerLength } from "./elements.ts";
 import { lowerAs, lowerExpression, memberType, stateExpr } from "./expressions.ts";
 import { placeType } from "./sizes.ts";
@@ -207,10 +208,12 @@ function lowerDestructuring(
   scope: FunctionScope,
   { name, initializer }: VariableDeclaration,
 ): void {
-  if (isObjectBindingPattern(name) && initializer !== undefined) {
-    lowerPattern(scope, name, sharedSource(scope, initializer));
-  } else {
+  if (!isObjectBindingPattern(name) || initializer === undefined) {
     fail(scope, name, "array destructuring is not supported");
+  } else if (name.elements.length > 0) {
+    lowerPattern(scope, name, sharedSource(scope, initializer));
+  } else if (!isPure(scope.codegen.analysis, initializer)) {
+    lowerEffect(scope, initializer);
   }
 }
 

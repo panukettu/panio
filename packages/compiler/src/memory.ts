@@ -86,6 +86,7 @@ export function reportMemory(
     tasksBytes: sumOf(items, "tasks"),
     channelsBytes: sumOf(items, "channels"),
     arraysBytes: sumOf(items, "arrays"),
+    stackBytes: sumOf(items, "stack"),
     totalSramBytes,
     sramLimitBytes: board.sramBytes,
     sramPct: (totalSramBytes / board.sramBytes) * 100,
