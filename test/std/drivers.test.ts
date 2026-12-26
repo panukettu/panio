@@ -1,12 +1,26 @@
 import { expect, test } from "bun:test";
 
-import { err, hz, ok } from "@0xp/panio/hal";
+import { type Hal, err, hz, ok } from "@0xp/panio/hal";
 import { ADS1115, DS3231, INA219, MPU6050, PCA9685 } from "@0xp/panio/std";
 
 import { createBoard, MockHal } from "./mock-hal.ts";
 
 const { i2c0, pins } = createBoard(new MockHal().hal, 2);
 const wiring = { sda: pins.GP4, scl: pins.GP5 };
+
+function interruptWrite(hal: Hal, register: number, value: number, interrupt: () => void): Hal {
+  return {
+    ...hal,
+    i2c: {
+      ...hal.i2c,
+      write: async (bus, address, data) => {
+        const result = await hal.i2c.write(bus, address, data);
+        if (data[0] === register && data[1] === value) interrupt();
+        return result;
+      },
+    },
+  };
+}
 
 test("MPU6050 checks the chip ID before writing, propagates I2C failures", async () => {
   const mock = new MockHal();
@@ -51,6 +65,41 @@ test("MPU6050 waits for wake and decodes all seven signed big-endian samples at 
   );
 });
 
+test("MPU6050 overlapping reads keep their own samples and fail cleanly on detach", async () => {
+  const mock = new MockHal();
+  mock.i2cRegisters[0x75] = 0x68;
+  const imu = new MPU6050(i2c0, wiring);
+  imu.attachHal(mock.hal);
+  const init = imu.init();
+  await mock.advance(50);
+  expect(await init).toEqual(ok(undefined));
+  mock.i2cRegisters[0x3b] = 0x40;
+  const first = imu.read();
+  mock.i2cRegisters[0x3b] = 0x20;
+  expect(await Promise.all([first, imu.read()])).toMatchObject([
+    { ok: true, value: { accelX: 1 } },
+    { ok: true, value: { accelX: 0.5 } },
+  ]);
+  const pending = imu.read();
+  imu.detachHal();
+  expect(await pending).toEqual(err("bus_error"));
+});
+
+test("MPU6050 cannot finish initialization after reattachment", async () => {
+  const mock = new MockHal();
+  mock.i2cRegisters[0x75] = 0x68;
+  const imu = new MPU6050(i2c0, wiring);
+  const hal = interruptWrite(mock.hal, 0x1c, 0, () => {
+    imu.detachHal();
+    imu.attachHal(hal);
+  });
+  imu.attachHal(hal);
+  const init = imu.init();
+  await mock.advance(50);
+  expect(await init).toEqual(err("bus_error"));
+  expect(await imu.read()).toEqual(err("not_initialized"));
+});
+
 test.each([
   [0x52, 0],
   [0x72, 12],
@@ -78,6 +127,32 @@ test("DS3231 refuses lost time, sets a 24h date with weekday, clears only OSF", 
     { address: 0x68, data: [0x0f, 0x0b] },
   ]);
 });
+
+test.each([
+  [1999, 12, 31, 23, 59, 59],
+  [2200, 1, 1, 0, 0, 0],
+  [2000, 0, 1, 0, 0, 0],
+  [2000, 13, 1, 0, 0, 0],
+  [2000, 1, 0, 0, 0, 0],
+  [2000, 4, 31, 0, 0, 0],
+  [2100, 2, 29, 0, 0, 0],
+  [2023, 2, 29, 0, 0, 0],
+  [2024, 2, 29, 24, 0, 0],
+  [2024, 2, 29, 0, 60, 0],
+  [2024, 2, 29, 0, 0, 60],
+  [2024, 2, 29, 0, -1, 0],
+  [2024, 2, 29, 0, 0, 0.5],
+  [2024, 2, NaN, 0, 0, 0],
+] as const)(
+  "DS3231 rejects %i-%i-%i %i:%i:%i without writing time or OSF",
+  async (year, month, day, hours, minutes, seconds) => {
+    const mock = new MockHal();
+    const clock = new DS3231(i2c0, wiring);
+    clock.attachHal(mock.hal);
+    expect(await clock.set(year, month, day, hours, minutes, seconds)).toEqual(err("invalid_time"));
+    expect(mock.i2cWrites).toBeEmpty();
+  },
+);
 
 test("INA219 reads two separate words, including negative shunt voltage and bus flags", async () => {
   const { hal } = new MockHal();
@@ -152,6 +227,55 @@ test("ADS1115 rejects channel 4 and times out on a busy converter", async () => 
   await mock.advance(100);
   expect(await reading).toEqual(err("timeout"));
   expect(mock.i2cWrites).toEqual([{ address: 0x48, data: [1, 0xcb, 0x83] }]);
+});
+
+test.each([0, 1])("ADS1115 aborts when detached %i ms into a read", async (elapsed) => {
+  const mock = new MockHal();
+  mock.i2cRegisters[1] = 0x80;
+  const adc = new ADS1115(i2c0, wiring);
+  adc.attachHal(mock.hal);
+  const reading = adc.read(0);
+  if (elapsed > 0) await mock.advance(elapsed);
+  adc.detachHal();
+  await mock.advance(10);
+  expect(await reading).toEqual(err("bus_error"));
+});
+
+test.each([0x20, 0xa0])(
+  "PCA9685 stops initialization on detach at MODE1 write %i",
+  async (mode) => {
+    const mock = new MockHal();
+    const pwm = new PCA9685(i2c0, wiring);
+    const hal = interruptWrite(mock.hal, 0, mode, () => {
+      pwm.detachHal();
+      if (mode === 0xa0) pwm.attachHal(hal);
+    });
+    pwm.attachHal(hal);
+    const init = pwm.init();
+    await mock.advance(1);
+    expect(await init).toEqual(err("bus_error"));
+    expect(await pwm.setDuty(0, 1)).toEqual(err("not_initialized"));
+  },
+);
+
+test("PCA9685 uses 4096 steps and full overrides at both rounded endpoints", async () => {
+  const mock = new MockHal();
+  const pwm = new PCA9685(i2c0, wiring);
+  pwm.attachHal(mock.hal);
+  const init = pwm.init();
+  await mock.advance(1);
+  expect(await init).toEqual(ok(undefined));
+  for (const duty of [NaN, 0.00001, 1 / 4096, 0.75, 4095 / 4096, 0.99999]) {
+    await pwm.setDuty(0, duty);
+  }
+  expect(mock.i2cWrites.slice(-6).map(({ data }) => data)).toEqual([
+    [6, 0, 0, 0, 16],
+    [6, 0, 0, 0, 16],
+    [6, 0, 0, 1, 0],
+    [6, 0, 0, 0, 12],
+    [6, 0, 0, 255, 15],
+    [6, 0, 16, 0, 0],
+  ]);
 });
 
 test("PCA9685 sleeps before changing prescale and settles before restarting", async () => {

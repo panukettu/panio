@@ -28,6 +28,29 @@ export interface Ds3231Time {
 const STATUS = 0x0f;
 const OSF = 0x80;
 
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) {
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    return leap ? 29 : 28;
+  }
+  return [4, 6, 9, 11].includes(month) ? 30 : 31;
+}
+
+function inRange(value: number, min: number, max: number): boolean {
+  return Number.isInteger(value) && value >= min && value <= max;
+}
+
+function validTime({ year, month, day, hours, minutes, seconds }: Ds3231Time): boolean {
+  return (
+    inRange(year, 2000, 2199) &&
+    inRange(month, 1, 12) &&
+    inRange(day, 1, daysInMonth(year, month)) &&
+    inRange(hours, 0, 23) &&
+    inRange(minutes, 0, 59) &&
+    inRange(seconds, 0, 59)
+  );
+}
+
 function fromBcd(value: number): number {
   return (value >> 4) * 10 + (value & 0x0f);
 }
@@ -61,6 +84,19 @@ function weekday(year: number, month: number, day: number): u8 {
   const offset = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4][month - 1] ?? 0;
   return (
     ((y + Math.floor(y / 4) - Math.floor(y / 100) + Math.floor(y / 400) + offset + day) % 7) + 1
+  );
+}
+
+function encode({ year, month, day, hours, minutes, seconds }: Ds3231Time): Uint8Array {
+  return Uint8Array.of(
+    0,
+    bcd(seconds),
+    bcd(minutes),
+    bcd(hours),
+    weekday(year, month, day),
+    bcd(day),
+    bcd(month) | (year >= 2100 ? 0x80 : 0),
+    bcd(year % 100),
   );
 }
 
@@ -106,30 +142,30 @@ export class DS3231 implements HalDevice {
     hours: u8,
     minutes: u8,
     seconds: u8,
-  ): Promise<Result<void, I2cError>> {
-    if (this.#hal === undefined) {
+  ): Promise<Result<void, I2cError | "invalid_time">> {
+    const time = { year, month, day, hours, minutes, seconds };
+    if (!validTime(time)) {
+      return err("invalid_time");
+    }
+    const hal = this.#hal;
+    if (hal === undefined) {
       return err("bus_error");
     }
-    const data = Uint8Array.of(
-      0,
-      bcd(seconds),
-      bcd(minutes),
-      bcd(hours),
-      weekday(year, month, day),
-      bcd(day),
-      bcd(month) | (year >= 2100 ? 0x80 : 0),
-      bcd(year % 100),
-    );
-    const { i2c } = this.#hal;
-    const set = await i2c.write(this.#bus, this.#address, data);
+    const set = await hal.i2c.write(this.#bus, this.#address, encode(time));
     if (!set.ok) {
       return set;
     }
+    return this.#hal === hal ? this.#clearOsf(hal) : err("bus_error");
+  }
+
+  async #clearOsf(hal: Hal): Promise<Result<void, I2cError>> {
     const status = await this.#status();
-    if (!status.ok) {
-      return status;
+    if (this.#hal !== hal) {
+      return err("bus_error");
     }
-    return i2c.write(this.#bus, this.#address, Uint8Array.of(STATUS, status.value & ~OSF));
+    return status.ok
+      ? hal.i2c.write(this.#bus, this.#address, Uint8Array.of(STATUS, status.value & ~OSF))
+      : status;
   }
 
   async #status(): Promise<Result<u8, I2cError>> {

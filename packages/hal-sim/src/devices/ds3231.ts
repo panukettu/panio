@@ -29,13 +29,22 @@ function timestamp({ year, month, day, hours, minutes, seconds }: RtcTime): numb
 
 const STATUS = 0x0f;
 
+export interface VirtualDS3231Options extends VirtualI2cOptions {
+  readonly time?: RtcTime;
+}
+
 export class VirtualDS3231 extends ByteRegisters {
   readonly kind = "ds3231";
   #setAtMs = 0;
 
-  constructor({ address = 0x68 }: VirtualI2cOptions = {}) {
+  constructor({ address = 0x68, time }: VirtualDS3231Options = {}) {
     super(address);
-    this.#store(new Date(Date.UTC(2000, 0, 1)));
+    if (time === undefined) {
+      this.#store(new Date(Date.UTC(2000, 0, 1)));
+      this.registers[STATUS] = 0x80;
+    } else {
+      this.setTime(time);
+    }
   }
 
   override connect(host: DeviceHost): void {

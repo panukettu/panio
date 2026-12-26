@@ -26,6 +26,7 @@ const SSD1306_DEFAULT_HEIGHT = 64;
 const BME280_ADDRESSES: ReadonlySet<number> = new Set([0x76, 0x77]);
 const BME280_CHIP_ID = 0xd0;
 const ADS1115_ADDRESSES: ReadonlySet<number> = new Set([0x48, 0x49, 0x4a, 0x4b]);
+const PCA9685_SLEEP_OR_AI = 0x30;
 
 const ST7789_RESET = 0x01;
 const ST7789_COLUMNS = 0x2a;
@@ -58,26 +59,30 @@ function isIna219(data: Uint8Array): boolean {
   return (reg === 0 && data.length === 3) || ((reg === 1 || reg === 2) && data.length === 1);
 }
 
-function detectPowerOrPwm({ address, data }: UnmatchedI2c): VirtualI2cDevice | undefined {
-  const [reg] = data;
-  if ((reg === 0 && data.length === 2) || reg === 0xfe) {
-    return new VirtualPCA9685({ address });
+function isPca9685({ address, data }: UnmatchedI2c): boolean {
+  if (address < 0x40 || address > 0x7f) {
+    return false;
+  }
+  const [reg, mode = 0] = data;
+  return reg === 0xfe || (reg === 0 && data.length === 2 && (mode & PCA9685_SLEEP_OR_AI) !== 0);
+}
+
+function detectMeter({ address, data }: UnmatchedI2c): VirtualI2cDevice | undefined {
+  if (ADS1115_ADDRESSES.has(address) && data[0] === 1 && data.length === 3) {
+    return new VirtualADS1115({ address });
   }
   return isIna219(data) ? new VirtualINA219({ address }) : undefined;
 }
 
 function detectPeripheral(request: UnmatchedI2c): VirtualI2cDevice | undefined {
-  const { address, data } = request;
+  const { address } = request;
+  if (isPca9685(request)) {
+    return new VirtualPCA9685({ address });
+  }
   if (address === 0x68 || address === 0x69) {
     return detectMotionOrClock(request);
   }
-  if (address < 0x40 || address > 0x4f) {
-    return undefined;
-  }
-  if (ADS1115_ADDRESSES.has(address) && data[0] === 1 && data.length === 3) {
-    return new VirtualADS1115({ address });
-  }
-  return detectPowerOrPwm(request);
+  return address >= 0x40 && address <= 0x4f ? detectMeter(request) : undefined;
 }
 
 /** Recognizes the supported displays and sensors by the first bytes a driver sends them. */

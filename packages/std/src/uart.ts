@@ -1,5 +1,6 @@
 import {
   Bytes,
+  Channel,
   type Hal,
   type Pin,
   type Result,
@@ -27,97 +28,153 @@ export interface UartOptions {
 const LF = 10;
 const CR = 13;
 
+class UartSession {
+  readonly uart: UartHal;
+  readonly reads = new Channel<void, 1>(1);
+  readonly writes = new Channel<void, 1>(1);
+  readonly rx: Bytes<number>;
+  readonly tx: Bytes<number>;
+  readonly line: Bytes<number>;
+  offset = 0;
+  length = 0;
+  discarding = false;
+  cancelRead: (() => void) | undefined;
+
+  constructor(uart: UartHal, rxSize: number, txSize: number) {
+    this.uart = uart;
+    this.rx = new Bytes(Math.max(1, rxSize));
+    this.line = new Bytes(rxSize + 1);
+    this.tx = new Bytes(txSize);
+  }
+}
+
 export class Uart implements HalDevice {
   readonly #bus: UartBusRef;
   readonly #config: UartConfig;
-  readonly #rx: Bytes<number>;
-  readonly #tx: Bytes<number>;
-  readonly #line: Bytes<number>;
-  #discarding = false;
-  #uart: UartHal | undefined;
-  #offset = 0;
-  #length = 0;
+  readonly #rxSize: number;
+  readonly #txSize: number;
+  #session: UartSession | undefined;
 
   constructor(bus: UartBusRef, options: UartOptions) {
     const { tx, rx, baud = 9600, rxBufferSize = 64, txBufferSize = 32 } = options;
     this.#bus = bus;
     this.#config = { tx, rx, baud };
-    this.#rx = new Bytes(Math.max(1, rxBufferSize));
-    this.#line = new Bytes(rxBufferSize + 1);
-    this.#tx = new Bytes(txBufferSize);
+    this.#rxSize = rxBufferSize;
+    this.#txSize = txBufferSize;
   }
 
   attachHal({ uart }: Hal): void {
-    this.#uart = uart;
-    this.#discarding = false;
-    this.#offset = 0;
-    this.#length = 0;
+    this.detachHal();
     uart.configure(this.#bus, this.#config);
+    this.#session = new UartSession(uart, this.#rxSize, this.#txSize);
   }
 
   detachHal(): void {
-    this.#uart = undefined;
+    this.#session?.cancelRead?.();
+    this.#session = undefined;
   }
 
   async write(text: string): Promise<Result<void, UartError | "buffer_overflow">> {
-    const encoded = encodeUtf8(text, this.#tx);
-    return encoded.ok ? this.#write(encoded.value) : encoded;
+    return this.#run("writes", async ({ uart, tx }) => {
+      const encoded = encodeUtf8(text, tx);
+      if (!encoded.ok) {
+        return encoded;
+      }
+      await uart.write(this.#bus, encoded.value);
+      return ok(undefined);
+    });
   }
 
   async writeByte(value: u8): Promise<Result<void, UartError>> {
-    return this.#write(Uint8Array.of(value));
-  }
-
-  async #write(bytes: Uint8Array): Promise<Result<void, UartError>> {
-    if (this.#uart === undefined) {
-      return err("framing");
-    }
-    await this.#uart.write(this.#bus, bytes);
-    return ok(undefined);
+    return this.#run("writes", async ({ uart }) => {
+      await uart.write(this.#bus, Uint8Array.of(value));
+      return ok(undefined);
+    });
   }
 
   async readByte(): Promise<Result<u8, UartError>> {
-    while (this.#discarding) {
-      const byte = await this.#nextByte();
-      if (!byte.ok) {
-        return byte;
-      }
-      this.#discarding = byte.value !== LF;
-    }
-    return this.#nextByte();
-  }
-
-  async #nextByte(): Promise<Result<u8, UartError>> {
-    if (this.#uart === undefined) {
-      return err("framing");
-    }
-    if (this.#offset === this.#length) {
-      const result = await this.#uart.read(this.#bus, this.#rx.raw());
-      if (!result.ok) {
-        return result;
-      }
-      this.#length = result.value;
-      this.#offset = 0;
-    }
-    const byte = this.#rx.get(this.#offset);
-    this.#offset += 1;
-    return ok(byte);
+    return this.#run("reads", async (session) => this.#readByte(session));
   }
 
   async readLine(): Promise<Result<string, UartError | "buffer_overflow">> {
+    return this.#run("reads", async (session) => this.#readLine(session));
+  }
+
+  async #run<T, E>(
+    direction: "reads" | "writes",
+    transfer: (session: UartSession) => Promise<Result<T, E>>,
+  ): Promise<Result<T, E | "framing">> {
+    const session = this.#session;
+    if (session === undefined) {
+      return err("framing");
+    }
+    const queue = session[direction];
+    await queue.send(undefined);
+    try {
+      if (this.#session !== session) {
+        return err("framing");
+      }
+      const result = await transfer(session);
+      return this.#session === session ? result : err("framing");
+    } finally {
+      queue.tryRecv();
+    }
+  }
+
+  async #fill(session: UartSession): Promise<Result<number, UartError>> {
+    const detached = new Promise<Result<never, UartError>>((resolve) => {
+      session.cancelRead = () => resolve(err("framing"));
+    });
+    try {
+      return await Promise.race([session.uart.read(this.#bus, session.rx.raw()), detached]);
+    } finally {
+      session.cancelRead = undefined;
+    }
+  }
+
+  async #nextByte(session: UartSession): Promise<Result<u8, UartError>> {
+    if (this.#session !== session) {
+      return err("framing");
+    }
+    if (session.offset === session.length) {
+      const result = await this.#fill(session);
+      if (!result.ok) {
+        return result;
+      }
+      session.length = result.value;
+      session.offset = 0;
+    }
+    const byte = session.rx.get(session.offset);
+    session.offset += 1;
+    return ok(byte);
+  }
+
+  async #readByte(session: UartSession): Promise<Result<u8, UartError>> {
+    while (session.discarding) {
+      const byte = await this.#nextByte(session);
+      if (!byte.ok) {
+        return byte;
+      }
+      session.discarding = byte.value !== LF;
+    }
+    return this.#nextByte(session);
+  }
+
+  async #readLine(session: UartSession): Promise<Result<string, UartError | "buffer_overflow">> {
+    const { line } = session;
     let length = 0;
-    let byte = await this.readByte();
+    let byte = await this.#readByte(session);
     while (byte.ok && byte.value !== LF) {
-      const limit = byte.value === CR ? this.#line.length : this.#line.length - 1;
+      const limit = byte.value === CR ? line.length : line.length - 1;
       if (length >= limit) {
-        this.#discarding = true;
+        session.discarding = true;
         return err("buffer_overflow");
       }
-      this.#line.set(length, byte.value);
+      line.set(length, byte.value);
       length += 1;
-      byte = await this.readByte();
+      byte = await this.#readByte(session);
     }
-    return byte.ok ? ok(decodeLine(this.#line, length)) : byte;
+    return byte.ok ? ok(decodeLine(line, length)) : byte;
   }
 }
 

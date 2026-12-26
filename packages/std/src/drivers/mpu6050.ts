@@ -60,14 +60,15 @@ function decode(bytes: Bytes<14>, accel: number, gyro: number): Mpu6050Reading {
   };
 }
 
+type Mpu6050Hal = Pick<Hal, "i2c" | "clock">;
+
 export class MPU6050 implements HalDevice {
   readonly #bus: I2cBusRef;
   readonly #address: u8;
   readonly #config: I2cConfig;
   readonly #accel;
   readonly #gyro;
-  readonly #samples = new Bytes(14);
-  #hal: Hal | undefined;
+  #hal: Mpu6050Hal | undefined;
   #initialized = false;
 
   constructor(bus: I2cBusRef, options: MPU6050Options) {
@@ -86,10 +87,10 @@ export class MPU6050 implements HalDevice {
     this.#gyro = GYRO[gyroRangeDps];
   }
 
-  attachHal(hal: Hal): void {
-    this.#hal = hal;
+  attachHal({ i2c, clock }: Hal): void {
+    this.#hal = { i2c, clock };
     this.#initialized = false;
-    hal.i2c.configure(this.#bus, this.#config);
+    i2c.configure(this.#bus, this.#config);
   }
 
   detachHal(): void {
@@ -99,54 +100,69 @@ export class MPU6050 implements HalDevice {
 
   async init(): Promise<Result<void, I2cError | "wrong_chip_id">> {
     this.#initialized = false;
-    if (this.#hal === undefined) {
+    const hal = this.#hal;
+    if (hal === undefined) {
       return err("bus_error");
     }
-    const awake = await this.#wake(this.#hal);
+    const awake = await this.#wake(hal);
+    if (this.#hal !== hal) {
+      return err("bus_error");
+    }
     if (!awake.ok) {
       return awake;
     }
-    const gyro = await this.#write(0x1b, this.#gyro.select << 3);
-    if (!gyro.ok) {
-      return gyro;
-    }
-    const accel = await this.#write(0x1c, this.#accel.select << 3);
-    this.#initialized = accel.ok;
-    return accel;
+    await hal.clock.sleep(ms(50));
+    return this.#hal === hal ? this.#setRanges(hal) : err("bus_error");
   }
 
   async read(): Promise<Result<Mpu6050Reading, I2cError | "not_initialized">> {
-    if (!this.#initialized || this.#hal === undefined) {
+    const hal = this.#hal;
+    if (!this.#initialized || hal === undefined) {
       return err("not_initialized");
     }
-    const result = await this.#hal.i2c.writeRead(
+    const samples = new Bytes(14);
+    const result = await hal.i2c.writeRead(
       this.#bus,
       this.#address,
       Uint8Array.of(0x3b),
-      this.#samples.raw(),
+      samples.raw(),
     );
-    return result.ok ? ok(decode(this.#samples, this.#accel.scale, this.#gyro.scale)) : result;
+    if (this.#hal !== hal) {
+      return err("bus_error");
+    }
+    return result.ok ? ok(decode(samples, this.#accel.scale, this.#gyro.scale)) : result;
   }
 
-  async #wake({ i2c, clock }: Hal): Promise<Result<void, I2cError | "wrong_chip_id">> {
+  async #wake(hal: Mpu6050Hal): Promise<Result<void, I2cError | "wrong_chip_id">> {
     const id = new Bytes(1);
-    const result = await i2c.writeRead(this.#bus, this.#address, Uint8Array.of(0x75), id.raw());
+    const result = await hal.i2c.writeRead(this.#bus, this.#address, Uint8Array.of(0x75), id.raw());
+    if (this.#hal !== hal) {
+      return err("bus_error");
+    }
     if (!result.ok) {
       return result;
     }
     if (id.get(0) !== 0x68) {
       return err("wrong_chip_id");
     }
-    const wake = await this.#write(0x6b, 1);
-    if (wake.ok) {
-      await clock.sleep(ms(50));
-    }
-    return wake;
+    return hal.i2c.write(this.#bus, this.#address, Uint8Array.of(0x6b, 1));
   }
 
-  async #write(reg: u8, value: u8): Promise<Result<void, I2cError>> {
-    return (
-      this.#hal?.i2c.write(this.#bus, this.#address, Uint8Array.of(reg, value)) ?? err("bus_error")
-    );
+  async #setRanges(hal: Mpu6050Hal): Promise<Result<void, I2cError>> {
+    const settings = [
+      Uint8Array.of(0x1b, this.#gyro.select << 3),
+      Uint8Array.of(0x1c, this.#accel.select << 3),
+    ];
+    for (const data of settings) {
+      const result = await hal.i2c.write(this.#bus, this.#address, data);
+      if (this.#hal !== hal) {
+        return err("bus_error");
+      }
+      if (!result.ok) {
+        return result;
+      }
+    }
+    this.#initialized = true;
+    return ok(undefined);
   }
 }

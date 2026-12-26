@@ -3,6 +3,17 @@ import { ByteRegisters } from "./registers.ts";
 
 const FULL = 0x10_00;
 const PRE_SCALE = 0xfe;
+const ALLCALL = 0x01;
+const SLEEP = 0x10;
+const AUTO_INCREMENT = 0x20;
+const RESTART = 0x80;
+
+function modeAfterWrite(previous: number, mode: number): number {
+  if ((mode & SLEEP) !== 0) {
+    return mode;
+  }
+  return (mode & RESTART) !== 0 ? mode & ~RESTART : mode | (previous & RESTART);
+}
 
 export class VirtualPCA9685 extends ByteRegisters {
   readonly kind = "pca9685";
@@ -10,7 +21,7 @@ export class VirtualPCA9685 extends ByteRegisters {
   constructor({ address = 0x40 }: VirtualI2cOptions = {}) {
     super(address);
     this.increment = false;
-    this.registers[0] = 1;
+    this.registers[0] = SLEEP | ALLCALL;
     this.registers[PRE_SCALE] = 0x1e;
   }
 
@@ -37,11 +48,16 @@ export class VirtualPCA9685 extends ByteRegisters {
   }
 
   override write(data: Uint8Array): void {
-    if (data[0] === PRE_SCALE && data.length > 1 && (this.view.getUint8(0) & 0x10) === 0) {
+    const previous = this.view.getUint8(0);
+    if (data[0] === PRE_SCALE && data.length > 1 && (previous & SLEEP) === 0) {
       return;
     }
     super.write(data);
-    this.increment = (this.view.getUint8(0) & 0x20) !== 0;
+    const mode = this.view.getUint8(0);
+    if (data[0] === 0 && data.length > 1) {
+      this.registers[0] = modeAfterWrite(previous, mode);
+    }
+    this.increment = (mode & AUTO_INCREMENT) !== 0;
     if (data.length > 1) {
       this.report();
     }

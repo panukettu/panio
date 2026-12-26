@@ -10,6 +10,7 @@ export class Buzzer implements HalDevice {
   readonly #pin: Pin<number, "pwm">;
   readonly #duty: f32;
   #hal: Hal | undefined;
+  #generation = 0;
 
   constructor(pin: Pin<number, "pwm">, { volume = 1 }: BuzzerOptions = {}) {
     this.#pin = pin;
@@ -30,17 +31,22 @@ export class Buzzer implements HalDevice {
       this.off();
       return;
     }
+    this.#generation += 1;
     this.#hal?.pwm.configure(this.#pin, hz(frequencyHz));
     this.#hal?.pwm.setDuty(this.#pin, this.#duty);
   }
 
   off(): void {
+    this.#generation += 1;
     this.#hal?.pwm.stop(this.#pin);
   }
 
   async beep(frequencyHz: u16, duration: Duration): Promise<void> {
     this.tone(frequencyHz);
+    const generation = this.#generation;
     await this.#hal?.clock.sleep(duration);
-    this.off();
+    if (generation === this.#generation) {
+      this.off();
+    }
   }
 }

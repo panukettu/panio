@@ -16,6 +16,16 @@ test("AnalogInput averages full-scale ADC samples and returns a unit ratio", asy
   expect(await adc.readRatio()).toBe(1);
 });
 
+test("AnalogInput drops a partial average across detach and reattach", async () => {
+  const adc = new AnalogInput(createPin(26, "GP26", ["adc"]), { samples: 2 });
+  const hal = { ...new MockHal().hal, adc: { read: async () => 100 } };
+  adc.attachHal(hal);
+  const reading = adc.read();
+  adc.detachHal();
+  adc.attachHal(hal);
+  expect(await reading).toBe(0);
+});
+
 test("UART mixes bytes with UTF-8 lines across both partial and multi-line reads", async () => {
   const { board, sim } = createSimBoard("pico");
   const uart = new Uart(board.uart0, { tx: sim.pin("GP0"), rx: sim.pin("GP1"), rxBufferSize: 4 });
@@ -101,6 +111,67 @@ test("UART propagates a framing error mid-line", async () => {
   expect(await uart.readLine()).toEqual(err("framing"));
 });
 
+test("Concurrent UART lines and bytes receive consecutive input in call order", async () => {
+  const { board, sim } = createSimBoard("pico");
+  const uart = new Uart(board.uart0, { tx: sim.pin("GP0"), rx: sim.pin("GP1"), rxBufferSize: 3 });
+  uart.attachHal(board.hal);
+  const reads = Promise.all([uart.readLine(), uart.readByte(), uart.readLine()]);
+  sim.injectUartRx(0, new TextEncoder().encode("ab\n!cd\n"));
+  await sim.advance(0);
+  expect(await Promise.race([reads, Promise.resolve(undefined)])).toEqual([
+    ok("ab"),
+    ok(33),
+    ok("cd"),
+  ]);
+  sim.dispose();
+});
+
+test("UART queues complete writes in order while a read waits for input", async () => {
+  const { board, sim } = createSimBoard("pico");
+  const uart = new Uart(board.uart0, { tx: sim.pin("GP0"), rx: sim.pin("GP1") });
+  const { hal } = board;
+  uart.attachHal({
+    ...hal,
+    uart: {
+      ...hal.uart,
+      write: async (bus, bytes) => {
+        await hal.clock.sleep(ms(bytes.length));
+        await hal.uart.write(bus, bytes);
+      },
+    },
+  });
+  const read = uart.readByte();
+  const writes = Promise.all([uart.write("AB"), uart.writeByte(33), uart.write("C")]);
+  await sim.advance(4);
+  expect(sim.snapshot().uarts[0]?.tx).toEqual([65, 66, 33, 67]);
+  expect(await writes).toEqual([ok(undefined), ok(undefined), ok(undefined)]);
+  sim.injectUartRx(0, Uint8Array.of(42));
+  expect(await read).toEqual(ok(42));
+  sim.dispose();
+});
+
+test("Detached UART reads cannot take input from the next session on the same port", async () => {
+  const { board, sim } = createSimBoard("pico");
+  const uart = new Uart(board.uart0, { tx: sim.pin("GP0"), rx: sim.pin("GP1") });
+  uart.attachHal(board.hal);
+  const stale = Promise.all([uart.readLine(), uart.readByte()]);
+  sim.injectUartRx(0, Uint8Array.of(65));
+  await sim.advance(0);
+  uart.detachHal();
+  await sim.advance(0);
+  expect(await Promise.race([stale, Promise.resolve(undefined)])).toEqual([
+    err("framing"),
+    err("framing"),
+  ]);
+  uart.attachHal(board.hal);
+  const fresh = uart.readLine();
+  await sim.advance(0);
+  sim.injectUartRx(0, Uint8Array.of(66, 10));
+  await sim.advance(0);
+  expect(await Promise.race([fresh, Promise.resolve(undefined)])).toEqual(ok("B"));
+  sim.dispose();
+});
+
 test("Servo first pulses on write, clamps both units and reattaches after detach", () => {
   const mock = new MockHal();
   const servo = new Servo(pwm, { minUs: 1000, maxUs: 2000, rangeDeg: 90 });
@@ -161,6 +232,30 @@ test("Buzzer volume peaks at half duty and beep stops at the deadline", async ()
   expect(mock.pwmFrequencies.size).toBe(0);
 });
 
+test("A beep deadline cannot silence a newer tone", async () => {
+  const mock = new MockHal();
+  const buzzer = new Buzzer(pwm);
+  buzzer.attachHal(mock.hal);
+  const beep = buzzer.beep(440, ms(5));
+  buzzer.tone(880);
+  await mock.advance(5);
+  await beep;
+  expect(mock.pwmFrequencies.get(pwm.id)).toBe(880);
+});
+
+test("An old beep cannot stop a pin reused after detach", async () => {
+  const mock = new MockHal();
+  const buzzer = new Buzzer(pwm);
+  buzzer.attachHal(mock.hal);
+  const beep = buzzer.beep(440, ms(5));
+  buzzer.detachHal();
+  buzzer.attachHal(mock.hal);
+  mock.hal.pwm.configure(pwm, hz(50));
+  await mock.advance(5);
+  await beep;
+  expect(mock.pwmFrequencies.get(pwm.id)).toBe(50);
+});
+
 test("Encoder uses sampled edge payloads, cancels bounce, reverses and unsubscribes", async () => {
   const mock = new MockHal();
   const encoder = new RotaryEncoder(a, b);
@@ -186,6 +281,60 @@ test("Encoder uses sampled edge payloads, cancels bounce, reverses and unsubscri
   expect(turns).toEqual([1, -1]);
   expect(encoder.position()).toBe(0);
   expect(reverse.position()).toBe(0);
+});
+
+test("Reattaching an encoder releases both inputs on the previous board", async () => {
+  const first = new MockHal();
+  const encoder = new RotaryEncoder(a, b);
+  encoder.attachHal(first.hal);
+  encoder.attachHal(new MockHal().hal);
+  for (const pin of [a, b, a, b]) {
+    await first.drive(pin, !first.level(pin));
+  }
+  expect(encoder.position()).toBe(0);
+});
+
+test("Detaching during an ultrasonic trigger drives it low and skips the echo", async () => {
+  const mock = new MockHal();
+  const sensor = new Ultrasonic(a, b);
+  sensor.attachHal(mock.hal);
+  const reading = sensor.read();
+  sensor.detachHal();
+  expect(mock.level(a)).toBe(false);
+  sensor.attachHal(mock.hal);
+  await mock.advance(0.01);
+  expect(await Promise.race([reading, Promise.resolve(undefined)])).toEqual(err("timeout"));
+});
+
+test("Detaching while waiting for an echo unsubscribes and finishes the read immediately", async () => {
+  const mock = new MockHal();
+  const sensor = new Ultrasonic(a, b);
+  let listening = false;
+  const echo = mock.hal.gpio.edge(b, "both");
+  sensor.attachHal({
+    ...mock.hal,
+    gpio: {
+      ...mock.hal.gpio,
+      edge: () => ({
+        ...echo,
+        subscribe: (handler) => {
+          listening = true;
+          const unsubscribe = echo.subscribe(handler);
+          return () => {
+            listening = false;
+            unsubscribe();
+          };
+        },
+      }),
+    },
+  });
+  const reading = sensor.read();
+  await mock.advance(0.01);
+  expect(listening).toBe(true);
+  sensor.detachHal();
+  expect(listening).toBe(false);
+  await mock.advance(0);
+  expect(await Promise.race([reading, Promise.resolve(undefined)])).toEqual(err("timeout"));
 });
 
 test("Ultrasonic pulses for 10 µs and measures echo across a clock wrap", async () => {

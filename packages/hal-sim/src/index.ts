@@ -3,7 +3,7 @@ export type { SimCliRuntime } from "./cli.ts";
 export { VirtualADS1115 } from "./devices/ads1115.ts";
 export { VirtualBME280 } from "./devices/bme280.ts";
 export type { VirtualBME280Options } from "./devices/bme280.ts";
-export { VirtualDS3231 } from "./devices/ds3231.ts";
+export { VirtualDS3231, type VirtualDS3231Options } from "./devices/ds3231.ts";
 export { VirtualINA219, type VirtualINA219Options } from "./devices/ina219.ts";
 export { VirtualMPU6050 } from "./devices/mpu6050.ts";
 export { VirtualPCA9685 } from "./devices/pca9685.ts";

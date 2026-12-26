@@ -3,10 +3,18 @@ import type { BoardSpec, BusKind, BusSignal, HalFamily, PinCapability } from "@0
 export type SdkId = "avr-libc" | "pico-sdk" | "esp-idf";
 export type BoardPhase = 1 | 2;
 
+export interface PwmPrescaler {
+  readonly group: string;
+  readonly divisor: number;
+  /** Highest frequency the source group can use with this divisor. */
+  readonly maxGroupHz: number;
+}
+
 export interface PwmPin {
   readonly group: string;
   readonly channel?: string;
   readonly exactFreq: boolean;
+  readonly requiresPrescaler?: PwmPrescaler;
 }
 
 export interface LedcPool {

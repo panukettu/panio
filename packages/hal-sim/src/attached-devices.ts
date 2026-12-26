@@ -1,3 +1,4 @@
+import type { VirtualClock } from "./clock.ts";
 import type { PinBank } from "./pins.ts";
 import type {
   AttachedDevice,
@@ -27,10 +28,10 @@ export class AttachedDevices<Device extends VirtualI2cDevice | VirtualSpiDevice>
   readonly #devices = new Map<string, Device>();
   readonly #pins: PinBank;
   readonly #emit: EmitEvent;
-  readonly #nowMs: () => number;
+  readonly #clock: VirtualClock;
 
-  constructor(pins: PinBank, emit: EmitEvent, nowMs: () => number) {
-    this.#nowMs = nowMs;
+  constructor(pins: PinBank, emit: EmitEvent, clock: VirtualClock) {
+    this.#clock = clock;
     this.#pins = pins;
     this.#emit = emit;
   }
@@ -39,7 +40,8 @@ export class AttachedDevices<Device extends VirtualI2cDevice | VirtualSpiDevice>
     this.#devices.set(id, device);
     this.#emit({ type: "device_attached", deviceId: id, kind: device.kind });
     device.connect?.({
-      nowMs: this.#nowMs,
+      nowMs: this.#clock.hal.nowMs,
+      schedule: (delayUs, fire) => this.#clock.schedule(delayUs, fire),
       showPeripheral: (state) => this.#emit({ type: "peripheral_change", deviceId: id, ...state }),
       readPin: (pinId) => this.#pins.level(pinId),
       showFrame: (frame) => this.#emit({ type: "display_frame", deviceId: id, ...frame }),

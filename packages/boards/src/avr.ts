@@ -110,6 +110,13 @@ export const ARDUINO_MICRO: BoardManifest = {
   pinAliases: { LED: 13, A6: 4, A7: 6, A8: 8, A9: 9, A10: 10, A11: 12 },
 };
 
+const TCA0_DIV64 = {
+  group: "TCA0",
+  divisor: 64,
+  // avr_mega0.h switches to DIV1 below 32 steps per period.
+  maxGroupHz: Math.floor(AVR_BASE.clock.hz / 64 / 32),
+} as const;
+
 export const ARDUINO_UNO_V2: BoardManifest = {
   ...AVR_BASE,
   ...definePins({
@@ -125,9 +132,9 @@ export const ARDUINO_UNO_V2: BoardManifest = {
     ],
     pwm: {
       pins: {
-        3: { group: "TCB1", exactFreq: false },
+        3: { group: "TCB1", exactFreq: false, requiresPrescaler: TCA0_DIV64 },
         5: { group: "TCA0", exactFreq: true },
-        6: { group: "TCB0", exactFreq: false },
+        6: { group: "TCB0", exactFreq: false, requiresPrescaler: TCA0_DIV64 },
         9: { group: "TCA0", exactFreq: true },
         10: { group: "TCA0", exactFreq: true },
       },

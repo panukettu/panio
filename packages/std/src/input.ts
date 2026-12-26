@@ -150,6 +150,7 @@ export class RotaryEncoder implements HalDevice {
   }
 
   attachHal({ gpio }: Hal): void {
+    this.detachHal();
     gpio.configure(this.#a, "input", this.#options.pull);
     gpio.configure(this.#b, "input", this.#options.pull);
     this.#state = (Number(gpio.read(this.#a)) << 1) | Number(gpio.read(this.#b));
@@ -165,6 +166,8 @@ export class RotaryEncoder implements HalDevice {
   detachHal(): void {
     this.#unsubscribeA?.();
     this.#unsubscribeB?.();
+    this.#unsubscribeA = undefined;
+    this.#unsubscribeB = undefined;
   }
 
   position(): i32 {

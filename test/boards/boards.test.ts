@@ -184,6 +184,17 @@ describe("hardware facts", () => {
 });
 
 describe("PWM resources", () => {
+  test("Uno v2 D3 and D6 require the TCA0 DIV64 clock shared by D5, D9 and D10", () => {
+    const { pins } = getBoard("arduino-uno-v2").pwm;
+    for (const id of [3, 6]) {
+      expect(pins[id]?.requiresPrescaler).toEqual({ group: "TCA0", divisor: 64, maxGroupHz: 7812 });
+    }
+    for (const id of [5, 9, 10]) {
+      expect(pins[id]?.group).toBe("TCA0");
+      expect(pins[id]?.requiresPrescaler).toBeUndefined();
+    }
+  });
+
   test.each(listBoards())("$id describes exactly its PWM pins", (board) => {
     const ids = board.pins.filter((pin) => pin.capabilities.includes("pwm")).map(({ id }) => id);
     expect(Object.keys(board.pwm.pins).map(Number)).toEqual(ids.toSorted((a, b) => a - b));

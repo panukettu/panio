@@ -191,6 +191,7 @@ export interface VirtualI2cOptions {
 /** What an attached device sees of the simulated board. */
 export interface DeviceHost {
   readonly nowMs: () => number;
+  readonly schedule: (delayUs: number, fire: () => void) => void;
   readonly showPeripheral: (state: PeripheralState) => void;
   readonly readPin: (pinId: number) => boolean;
   readonly showFrame: (frame: DisplayFrame) => void;
@@ -297,7 +298,7 @@ export interface UartLogLine {
 export interface UartPort {
   readonly rx: number[];
   readonly tx: number[];
-  readonly readers: Set<() => void>;
+  readers: Set<() => void>;
 }
 
 export interface PinChangeEvent {

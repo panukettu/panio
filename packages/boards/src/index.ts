@@ -23,5 +23,6 @@ export type {
   BoardPwm,
   LedcPool,
   PwmPin,
+  PwmPrescaler,
   SdkId,
 } from "./types.ts";

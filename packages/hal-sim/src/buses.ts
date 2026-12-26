@@ -14,6 +14,7 @@ import {
 import type { BoardManifest } from "#boards";
 
 import { AttachedDevices } from "./attached-devices.ts";
+import type { VirtualClock } from "./clock.ts";
 import type { PinBank } from "./pins.ts";
 import type {
   EmitEvent,
@@ -56,11 +57,11 @@ export class I2cBuses {
     pins: PinBank,
     emit: EmitEvent,
     hooks: UnmatchedHooks,
-    nowMs: () => number,
+    clock: VirtualClock,
   ) {
     this.#board = board;
     this.#hooks = hooks;
-    this.devices = new AttachedDevices(pins, emit, nowMs);
+    this.devices = new AttachedDevices(pins, emit, clock);
     this.hal = {
       configure: (_bus, { sda, scl }) => pins.claimForBus("i2c", "up", [sda, scl]),
       write: async ({ id }, address, data) => this.#transact(id, address, data, NO_BYTES),
@@ -118,12 +119,12 @@ export class SpiBuses {
     pins: PinBank,
     emit: EmitEvent,
     hooks: UnmatchedHooks,
-    nowMs: () => number,
+    clock: VirtualClock,
   ) {
     this.#board = board;
     this.#pins = pins;
     this.#hooks = hooks;
-    this.devices = new AttachedDevices(pins, emit, nowMs);
+    this.devices = new AttachedDevices(pins, emit, clock);
     this.hal = {
       configure: ({ id }, { sck, mosi, miso, cs }) => {
         pins.claimForBus("spi", "none", [sck, mosi, miso, cs]);
@@ -167,6 +168,13 @@ export class SpiBuses {
   }
 }
 
+function wakeReaders(readers: UartPort["readers"]): void {
+  for (const wake of readers) {
+    wake();
+  }
+  readers.clear();
+}
+
 export class UartPorts {
   readonly hal: UartHal;
   readonly #board: BoardManifest;
@@ -179,7 +187,12 @@ export class UartPorts {
       board.buses.uart.map(({ id }) => [id, { rx: [], tx: [], readers: new Set() }]),
     );
     this.hal = {
-      configure: (_bus, { tx, rx }) => pins.claimForBus("uart", "up", [tx, rx]),
+      configure: ({ id }, { tx, rx }) => {
+        const port = this.#port(id);
+        wakeReaders(port.readers);
+        port.readers = new Set();
+        pins.claimForBus("uart", "up", [tx, rx]);
+      },
       write: async ({ id }, data) => this.#write(id, data),
       read: async ({ id }, into) => this.#read(id, into),
       log: (message) => {
@@ -194,10 +207,7 @@ export class UartPorts {
     for (const byte of bytes) {
       rx.push(byte);
     }
-    for (const wake of readers) {
-      wake();
-    }
-    readers.clear();
+    wakeReaders(readers);
   }
 
   lines(): readonly UartLogLine[] {
@@ -232,11 +242,15 @@ export class UartPorts {
   }
 
   async #read(busId: number, into: Uint8Array): Promise<Result<u32, UartError>> {
-    const { rx, readers } = this.#port(busId);
+    const port = this.#port(busId);
+    const { rx, readers } = port;
     while (rx.length === 0) {
       await new Promise<void>((resolve) => {
         readers.add(resolve);
       });
+      if (port.readers !== readers) {
+        return err("framing");
+      }
     }
     const received = rx.splice(0, into.length);
     into.set(received);
