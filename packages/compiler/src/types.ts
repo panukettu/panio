@@ -4,6 +4,7 @@ import type {
   ArrowFunction,
   BindingElement,
   CallExpression,
+  ConditionalExpression,
   FunctionDeclaration,
   FunctionExpression,
   ImportSpecifier,
@@ -11,6 +12,7 @@ import type {
   Node,
   ObjectLiteralExpression,
   ParameterDeclaration,
+  PropertyAssignment,
   SourceFile,
   VariableDeclaration,
 } from "typescript/ast";
@@ -25,6 +27,8 @@ export interface ProjectOptions {
   /** Entry module, relative to `projectRoot`. */
   readonly entry: string;
   readonly projectRoot: string;
+  /** Size of the heap for arrays that need one; they are errors when absent. */
+  readonly heapBytes?: number;
   /** File contents by path relative to `projectRoot`; they shadow files on disk. */
   readonly virtualFiles?: Readonly<Record<string, string>>;
 }
@@ -97,6 +101,7 @@ export type MemoryCategory =
   | "tasks"
   | "channels"
   | "arrays"
+  | "heap"
   | "stack";
 
 export interface MemoryBreakdownItem {
@@ -106,12 +111,12 @@ export interface MemoryBreakdownItem {
 }
 
 /** `flash` takes no SRAM on AVR; `frame` and `state` are part of a task frame and of `program.state`. */
-export type ArrayStorage = "flash" | "static" | "frame" | "state";
+export type ArrayStorage = "flash" | "static" | "frame" | "state" | "heap";
 
 export interface ArrayReport {
   readonly name: string;
   readonly element: string;
-  /** Elements that fit: the most that the array can ever have. */
+  /** Elements that fit: the most that the array can ever have. 0 on the heap, which has no such limit. */
   readonly length: number;
   readonly storage: ArrayStorage;
   readonly bytes: number;
@@ -126,6 +131,8 @@ export interface MemoryReport {
   readonly channelsBytes: number;
   /** Only arrays with static storage of their own. */
   readonly arraysBytes: number;
+  /** The region that arrays on the heap share. */
+  readonly heapBytes: number;
   /** Kept free on boards where nothing else checks the stack. */
   readonly stackBytes: number;
   readonly totalSramBytes: number;
@@ -227,7 +234,8 @@ export interface Field {
 export interface StructType {
   readonly kind: "struct";
   readonly name: string;
-  readonly role: "record" | "result" | "optional";
+  /** `header` describes an array, which is not a value. */
+  readonly role: "record" | "result" | "optional" | "header";
   readonly fields: readonly Field[];
   /** Declared by `panio_hal.h`. */
   readonly isExternal?: true;
@@ -423,6 +431,22 @@ export interface ArrayParamRef {
   readonly node: ParameterDeclaration;
 }
 
+/**
+ * What can stand for one array and later for another: a `let`, a name for what one of these held, a
+ * choice, the result of a function, or a state field.
+ */
+export type ArrayPointer =
+  | VariableDeclaration
+  | BindingElement
+  | ConditionalExpression
+  | FunctionNode
+  | PropertyAssignment;
+
+export interface ArrayPointerRef {
+  readonly kind: "arrayPointer";
+  readonly node: ArrayPointer;
+}
+
 export interface FunctionRef {
   readonly kind: "function";
   readonly node: FunctionNode;
@@ -443,6 +467,7 @@ export type Ref =
   | RecordRef
   | ArrayRef
   | ArrayParamRef
+  | ArrayPointerRef
   | FunctionRef;
 
 /** What the `return`s of a function give. */
@@ -450,7 +475,9 @@ export type ReturnedArray =
   /** The arrays that the function creates, by the value of each `return`. */
   | { readonly kind: "new"; readonly arrays: ReadonlyMap<Node, ArrayNode> }
   /** The same array every time, which exists without the call. */
-  | { readonly kind: "existing"; readonly ref: ArrayRef | ArrayParamRef };
+  | { readonly kind: "existing"; readonly ref: ArrayRef | ArrayParamRef }
+  /** One of several arrays, which only the device knows. */
+  | { readonly kind: "pointer" };
 
 export interface DurationValue {
   readonly kind: "duration";
@@ -469,15 +496,53 @@ export interface Reporter {
   readonly warn: (node: Node, code: DiagnosticCode, message: string) => void;
 }
 
+/** What a program needs the heap for; the analysis starts over until it finds nothing to add. */
+export interface HeapPlan {
+  /** Size of the region that all these arrays share. */
+  readonly bytes: number;
+  readonly arrays: Set<ArrayNode>;
+  /** State fields that keep a pointer, because something still uses the array that they had before. */
+  readonly fields: Set<Node>;
+  /** Arrays that a pointer can stand for. */
+  readonly shared: Set<ArrayNode>;
+}
+
+/** The arrays that each parameter and each pointer can stand for. */
+export type ArrayBindings = Map<ArraySource, Set<ArrayNode>>;
+
+/** An array that gets a name, together with the expression that gives it. */
+export interface ArrayFlow {
+  readonly to: ParameterDeclaration | ArrayPointer;
+  readonly from: ArraySource;
+  readonly value: Node;
+}
+
+/** Arrays whose elements have one type, because a pointer can stand for each of them. */
+export interface ElementClass {
+  /** Stands for all of them where the values decide the type. */
+  readonly node: Node;
+  /** The type that the source names. */
+  readonly type?: CType;
+  /** What TypeScript infers for all of them. */
+  readonly guess?: ScalarType;
+}
+
 export interface Analysis {
   readonly project: Project;
   readonly reporter: Reporter;
+  /** Absent for a build without a heap. */
+  readonly heap?: HeapPlan;
   /** Variables being resolved right now; breaks cycles such as `const a = a`. */
   readonly resolving: Set<Node>;
   /** What the functions that were looked at so far return, if that is one kind of array. */
   readonly returned: Map<FunctionNode, ReturnedArray | undefined>;
   /** Arrays whose length can change, and the parameters that stand for them. */
   readonly resized: ReadonlySet<ArraySource>;
+  /** Where pointers get their arrays. */
+  readonly flows: readonly ArrayFlow[];
+  readonly bindings: ArrayBindings;
+  /** Names for arrays that the program reads from `program.state`: only those can fire `watch`. */
+  readonly observed: ReadonlySet<ArraySource>;
 }
 
 /* ---- Program model ---- */
@@ -705,8 +770,8 @@ export interface ArrayUse {
   readonly isWritten: boolean;
 }
 
-/** An array that has a name of its own, or the parameter that stands for one. */
-export type ArraySource = ArrayNode | ParameterDeclaration;
+/** An array that has a name of its own, or the parameter or pointer that stands for one. */
+export type ArraySource = ArrayNode | ParameterDeclaration | ArrayPointer;
 
 export interface CallEdge {
   readonly callee: FunctionNode;
@@ -912,7 +977,7 @@ export interface ArrayInstance {
   readonly watchBit?: number;
 }
 
-/** An array that a parameter points to. */
+/** An array that a parameter or a variable points to. */
 export interface ArrayParam {
   readonly storage: "param";
   /** In the source, for messages. */
@@ -921,6 +986,12 @@ export interface ArrayParam {
   readonly code: string;
   readonly element: CType;
   readonly isReadonly: boolean;
+  /** Whether it can be on the heap, where an array grows as long as there is room. */
+  readonly isHeap: boolean;
+  /** Whether it can be the value of a state field. */
+  readonly isObserved: boolean;
+  /** Set where an expression puts a new array each time it runs. */
+  readonly isSlot?: true;
 }
 
 /** An array as one function reaches it. */
@@ -955,6 +1026,8 @@ export interface FunctionUnit {
   readonly arrayParams: ReadonlyMap<Node, ArrayParam>;
   /** Where a function that returns a new array puts it; the caller has the room for it. */
   readonly out?: OutParam;
+  /** What holds the result of a function that chooses between arrays; its caller owns the reference. */
+  readonly result?: ArrayParam;
   readonly returns: CType;
 }
 
@@ -987,6 +1060,12 @@ export interface Codegen {
   readonly functions: Map<FunctionUnit, LoweredFunction>;
   readonly channels: Map<NewExpression, ChannelInstance>;
   readonly arrays: PerUnit<ArrayInstance>;
+  /** By the arrays and pointers that belong to them. */
+  readonly elements: ReadonlyMap<ArraySource, ElementClass>;
+  /** Pointers that live as long as the program, by the array or the name that they are for. */
+  readonly pointers: Map<Node, ArrayParam>;
+  /** Element types of arrays that go through the helpers for the heap, by name. */
+  readonly heapElements: Map<string, CType>;
   /** Shared by all passes. */
   readonly inferences: PerUnit<Inference>;
   readonly flows: ValueFlow[];
@@ -1029,10 +1108,24 @@ export type CallbackResult =
 export interface CallbackTarget {
   readonly result: CallbackResult;
   readonly label: string;
+  /** How many regions are around the callback. */
+  readonly depth: number;
+}
+
+/** Code that ends together with the references that its variables hold. */
+export interface Region {
+  readonly kind: "block" | "statement";
+  readonly node: Node;
+  /** Its variables, by the name or the expression that they are for. */
+  readonly slots: Map<Node, ArrayParam>;
+  /** The statements that give the references back; they do nothing without one. */
+  readonly drops: string[];
 }
 
 export interface LoopTarget {
   readonly kind: "loop";
+  /** How many regions are around the body. */
+  readonly depth: number;
   /** Where `continue` goes when the loop has code to run before its next test. */
   readonly next?: string;
 }
@@ -1051,6 +1144,8 @@ export interface FunctionScope {
   /** Declarations of variables that expressions need, for the top of the function. */
   readonly temporaries: string[];
   readonly frameFields: Field[];
+  /** Statements for frame fields that have to be empty when the function starts. */
+  readonly resets: string[];
   /** Child frames of awaited calls, by union member name. */
   readonly awaited: Map<string, CType>;
   /** One entry per suspension point, so its size is the last `switch` state. */
@@ -1059,6 +1154,10 @@ export interface FunctionScope {
   readonly breakTargets: (LoopTarget | SwitchTarget)[];
   /** Inlined callbacks around the current statement, innermost last. */
   readonly callbacks: CallbackTarget[];
+  /** The code around the current statement, innermost last. */
+  readonly regions: Region[];
+  /** The arrays that expressions stood for when their code ran. */
+  readonly views: Map<Node, ArrayView>;
 }
 
 export interface OperandPair {
@@ -1138,6 +1237,8 @@ export interface StaticObject {
   /** Designated initializer; zero-initialized when absent. */
   readonly initializer?: string;
   readonly isInFlash?: true;
+  /** Set for memory that holds values of any type. */
+  readonly isAligned?: true;
   readonly label: string;
 }
 
@@ -1148,7 +1249,7 @@ export interface Handler {
   readonly name: string;
   readonly unit: FunctionUnit;
   /** Gets the array that the function returns, which nothing looks at. */
-  readonly out?: ArrayInstance;
+  readonly out?: ArrayView;
 }
 
 /** C code contributed by one part of the program. */

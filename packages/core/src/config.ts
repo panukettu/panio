@@ -3,7 +3,7 @@ import path from "node:path";
 
 import { BOARD_IDS, type BoardId, isBoardId } from "#boards";
 
-import type { ResolvedPanioConfig } from "./define-config.ts";
+import type { MemoryConfig, ResolvedPanioConfig } from "./define-config.ts";
 import type { ConfigErrorCode } from "./types.ts";
 
 type Fields = Readonly<Record<string, unknown>>;
@@ -67,9 +67,9 @@ function toEntry(value: unknown): string {
   return entry;
 }
 
-function toBaud(value: unknown): number {
-  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
-    throw new TypeError(`"serial.baud" is ${JSON.stringify(value)}, expected a positive integer`);
+function toPositive(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    throw new TypeError(`"${field}" is ${JSON.stringify(value)}, expected a positive integer`);
   }
   return value;
 }
@@ -78,7 +78,15 @@ function toSerial(value: unknown): ResolvedPanioConfig["serial"] {
   if (!isFields(value)) {
     throw new TypeError(`"serial" must be an object`);
   }
-  return { baud: toBaud(value["baud"] ?? DEFAULT_BAUD) };
+  return { baud: toPositive(value["baud"] ?? DEFAULT_BAUD, "serial.baud") };
+}
+
+function toMemory(value: unknown): MemoryConfig {
+  if (!isFields(value)) {
+    throw new TypeError(`"memory" must be an object`);
+  }
+  const { heap } = value;
+  return heap === undefined ? {} : { heap: toPositive(heap, "memory.heap") };
 }
 
 function resolveConfig(value: unknown): ResolvedPanioConfig {
@@ -86,10 +94,12 @@ function resolveConfig(value: unknown): ResolvedPanioConfig {
     throw new TypeError("expected a default export with a config object");
   }
   const board = toBoardId(value["board"], "board");
+  const { memory } = value;
   return {
     board,
     entry: toEntry(value["entry"] ?? DEFAULT_ENTRY),
     serial: toSerial(value["serial"] ?? {}),
+    ...(memory !== undefined && { memory: toMemory(memory) }),
     targets: [...new Set([board, ...toTargets(value["targets"] ?? [])])],
   };
 }

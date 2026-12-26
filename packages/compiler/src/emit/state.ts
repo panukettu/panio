@@ -1,19 +1,25 @@
-import { VOID, byAlignment, declare, headerOf } from "../ctypes.ts";
+import { dynamicField } from "../analysis/refs.ts";
+import { VOID, byAlignment, declare, headerOf, pointerTo } from "../ctypes.ts";
 import { arrayOf, arrayType, headerInitializer } from "../lower/arrays.ts";
+import { pointerOf } from "../lower/elements.ts";
 import { createScope } from "../lower/functions.ts";
 import { allUnits } from "../lower/per-unit.ts";
+import { fieldPointer } from "../lower/pointers.ts";
 import { coerce, constantExpr } from "../lower/values.ts";
 import type {
+  ArrayParam,
   CType,
   CodeUnit,
   Codegen,
   Field,
+  FunctionScope,
+  StateArray,
   StateField,
   StateScalar,
   StaticObject,
   StructType,
 } from "../types.ts";
-import { elementsObject } from "./arrays.ts";
+import { elementsObject, initialObjects } from "./arrays.ts";
 import { defineFunction, initializer } from "./format.ts";
 
 /** A field as C declares it. */
@@ -22,11 +28,29 @@ interface FieldValue {
   readonly initial: string;
 }
 
+/** A field that points to an array; one on the heap is created when the program starts. */
+function pointerValue(
+  scope: FunctionScope,
+  { array }: StateArray,
+  { element }: ArrayParam,
+): FieldValue {
+  const isOnHeap = scope.codegen.analysis.heap?.arrays.has(array) === true;
+  const initial = isOnHeap ? undefined : arrayOf(scope, array);
+  return {
+    type: pointerTo(headerOf(element)),
+    initial: initial === undefined ? "NULL" : pointerOf(initial),
+  };
+}
+
 function fieldValue(codegen: Codegen, field: StateField): FieldValue {
   const scope = createScope(codegen);
   if (field.kind === "scalar") {
     const { initial, type, node } = field;
     return { type, initial: coerce(scope, node, constantExpr(scope, initial), type) };
+  }
+  const pointer = fieldPointer(codegen, dynamicField(codegen.analysis, field.array));
+  if (pointer !== undefined) {
+    return pointerValue(scope, field, pointer);
   }
   const array = arrayOf(scope, field.array);
   if (array === undefined) {
@@ -87,6 +111,7 @@ export function emitState(codegen: Codegen, isWritten: (setter: string) => boole
   return {
     statics: [
       ...growingElements(codegen),
+      ...initialObjects(codegen),
       ...(fields.length === 0 ? [] : [stateObject(codegen, "state", "program.state", fields)]),
       ...(watched.length === 0
         ? []

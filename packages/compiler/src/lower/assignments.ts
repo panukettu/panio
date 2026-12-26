@@ -13,7 +13,7 @@ import {
 
 import { arraySource, assignedLength } from "../analysis/arrays.ts";
 import { evaluate } from "../analysis/constants.ts";
-import { replacedArray, resolveRef } from "../analysis/refs.ts";
+import { assignedPointer, replacedArray, resolveRef } from "../analysis/refs.ts";
 import { containsAwait, containsCall, unwrap } from "../ast.ts";
 import { valueType } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
@@ -23,6 +23,7 @@ import { combineNumbers, lowerAs, lowerCondition, lowerExpression } from "./expr
 import { clear } from "./growth.ts";
 import { outcomeOf, returnsOptional } from "./methods.ts";
 import { checkOperandOrder } from "./order.ts";
+import { assignPointer } from "./pointers.ts";
 import { lowerArrayEffect, replaceArray } from "./results.ts";
 import { isUnshared } from "./sharing.ts";
 import {
@@ -131,7 +132,9 @@ function evaluateFirst(scope: FunctionScope, place: Place, value: Expr, source: 
 /** Why an assignment to an array, or to its length, cannot be compiled. */
 function arrayProblem({ codegen }: FunctionScope, node: Node): string | undefined {
   if (arraySource(resolveRef(codegen.analysis, node)) !== undefined) {
-    return "only `program.state.<field> = ...` can replace a whole array";
+    return codegen.analysis.heap === undefined
+      ? "only `program.state.<field> = ...` can replace a whole array"
+      : "only a `let` or a field of `program.state` can get another array";
   }
   const isLength = isPropertyAccessExpression(node) && node.name.text === "length";
   return isLength && arraySource(resolveRef(codegen.analysis, node.expression)) !== undefined
@@ -201,17 +204,30 @@ function emptiedArray({ codegen }: FunctionScope, node: BinaryExpression): Node 
   return isZero ? assignedLength(analysis, node) : undefined;
 }
 
+/** `xs.length = 0`, or another array for a `let` or a state field. */
+function lowerArrayAssignment(scope: FunctionScope, node: BinaryExpression): boolean {
+  const { analysis } = scope.codegen;
+  const emptied = emptiedArray(scope, node);
+  const array = emptied && arrayView(scope, emptied);
+  const replaced = replacedArray(analysis, node);
+  const pointer = assignedPointer(analysis, node);
+  if (array !== undefined) {
+    clear(scope, array);
+  } else if (pointer !== undefined) {
+    assignPointer(scope, node, pointer);
+  } else if (replaced !== undefined) {
+    replaceArray(scope, node.right, replaced);
+  }
+  return [array, pointer, replaced].some((target) => target !== undefined);
+}
+
 function lowerAssignment(scope: FunctionScope, node: BinaryExpression): boolean {
   const { kind } = node.operatorToken;
   const operator = COMPOUND[kind];
-  const emptied = emptiedArray(scope, node);
-  const array = emptied && arrayView(scope, emptied);
-  const replaced = replacedArray(scope.codegen.analysis, node);
-  if (array !== undefined) {
-    clear(scope, array);
-  } else if (replaced !== undefined) {
-    replaceArray(scope, node.right, replaced);
-  } else if (kind === SyntaxKind.EqualsToken) {
+  if (lowerArrayAssignment(scope, node)) {
+    return true;
+  }
+  if (kind === SyntaxKind.EqualsToken) {
     assign(scope, node);
   } else if (operator !== undefined) {
     checkOperandOrder(scope, node, [node.left, node.right]);

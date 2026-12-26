@@ -10,10 +10,11 @@ import { evaluate } from "../analysis/constants.ts";
 import { unwrap } from "../ast.ts";
 import { U16, U32, valueType } from "../ctypes.ts";
 import { positionOf } from "../reporter.ts";
-import type { ArrayView, FunctionScope } from "../types.ts";
+import type { ArrayView, Codegen, FunctionScope } from "../types.ts";
 import { namedText } from "./arrays.ts";
 import { arrayView, capacityOf, lengthOf, markChange, placeAt, readElement } from "./elements.ts";
 import { lowerAs } from "./expressions.ts";
+import { heapCall } from "./pointers.ts";
 import { coerce, localName, temporary, use } from "./values.ts";
 
 /** Elements of an array that are copied together. */
@@ -31,9 +32,14 @@ export type Item =
 /* ---- Room ---- */
 
 /** Where `node` is in the source, as arguments for the function that reports a missing slot. */
-function sourcePlace({ codegen }: FunctionScope, node: Node): string {
+function sourcePlace(codegen: Codegen, node: Node, lastLine = Infinity): string {
   const { file, line } = positionOf(codegen.analysis.project.root, node);
-  return `${namedText(codegen, file)}, ${line}`;
+  return `${namedText(codegen, file)}, ${Math.min(line, lastLine)}`;
+}
+
+/** The same for the allocator, which keeps lines in 16 bits. */
+export function heapPlace(codegen: Codegen, node: Node): string {
+  return sourcePlace(codegen, node, 65_535);
 }
 
 /** Reserves the slots that `node` fills, or resets the device if there are none left. */
@@ -43,8 +49,13 @@ export function growCall(
   array: ArrayView,
   count: string,
 ): string {
-  const grow = use(scope.codegen, "panio_arr_grow");
-  const place = sourcePlace(scope, node);
+  const { codegen } = scope;
+  if (array.storage === "param" && array.isHeap) {
+    const args = [array.code, count, heapPlace(codegen, node)];
+    return heapCall(codegen, "extend", array.element, args);
+  }
+  const grow = use(codegen, "panio_arr_grow");
+  const place = sourcePlace(codegen, node);
   return `${grow}(&${lengthOf(array)}, ${capacityOf(array)}, ${count}, ${place})`;
 }
 
@@ -66,16 +77,21 @@ export function openGap(
   array: ArrayView,
   { at, removed, added }: Gap,
 ): void {
+  const { codegen, lines } = scope;
+  if (array.storage === "param" && array.isHeap) {
+    const args = [array.code, at, removed, added, heapPlace(codegen, node)];
+    lines.push(`${heapCall(codegen, "gap", array.element, args)};`);
+    return;
+  }
   const length = lengthOf(array);
   const kept = `${length} - ${removed}`;
   if (added !== "0") {
-    const fault = `${use(scope.codegen, "panio_fault")}(${sourcePlace(scope, node)})`;
-    scope.lines.push(`if (${added} > (uint32_t)(${capacityOf(array)} - (${kept}))) ${fault};`);
+    const isFull = `${added} > (uint32_t)(${capacityOf(array)} - (${kept}))`;
+    lines.push(`if (${isFull}) ${use(codegen, "panio_fault")}(${sourcePlace(codegen, node)});`);
   }
-  const [to, from] = [added, removed].map((count) => placeAt(array, `${at} + ${count}`));
-  const bytes = `(size_t)(${kept} - ${at}) * sizeof ${placeAt(array, "0")}`;
-  scope.lines.push(
-    `memmove(&${to}, &${from}, ${bytes});`,
+  const [to, from] = [added, removed].map((count) => `&${placeAt(array, `${at} + ${count}`)}`);
+  lines.push(
+    `memmove(${to}, ${from}, (size_t)(${kept} - ${at}) * sizeof ${placeAt(array, "0")});`,
     `${length} = (uint16_t)(${kept} + ${added});`,
   );
 }
@@ -230,14 +246,17 @@ export function writeItems(
   scope.lines.push(`(void)${at};`, "}");
 }
 
-/** Adds an item at the end, after a check that there is room for it. */
+/** Adds an item at the end, after a check that there is room for it, which can move the elements. */
 export function appendItem(scope: FunctionScope, node: Node, target: ArrayView, item: Item): void {
   const count = item.kind === "value" ? "1" : item.part.count;
   const slot = growCall(scope, node, target, count);
-  if (item.kind === "value") {
-    scope.lines.push(`${placeAt(target, slot)} = ${item.code};`);
-  } else {
+  if (item.kind === "part") {
     writeItems(scope, [item], target, slot);
+  } else if (target.storage === "param" && target.isHeap) {
+    const at = temporary(scope, "at", U16);
+    scope.lines.push(`${at} = ${slot};`, `${placeAt(target, at)} = ${item.code};`);
+  } else {
+    scope.lines.push(`${placeAt(target, slot)} = ${item.code};`);
   }
 }
 

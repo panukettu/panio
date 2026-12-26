@@ -1,8 +1,11 @@
-import { headerOf, spell } from "../ctypes.ts";
+import type { Node } from "typescript/ast";
+
+import { dynamicField } from "../analysis/refs.ts";
+import { headerOf, pointerTo, spell } from "../ctypes.ts";
 import { arrayType, headerInitializer } from "../lower/arrays.ts";
 import { allUnits } from "../lower/per-unit.ts";
 import { stringLiteral } from "../lower/values.ts";
-import type { ArrayInstance, CType, Codegen, StaticObject } from "../types.ts";
+import type { ArrayInstance, ArrayParam, CType, Codegen, StaticObject } from "../types.ts";
 import { defineFunction } from "./format.ts";
 
 /** The elements of an array that has storage of its own. */
@@ -21,7 +24,7 @@ export function elementsObject(array: ArrayInstance): StaticObject {
 /** Other arrays belong to a task frame or to the state. */
 function arrayObject(array: ArrayInstance): readonly StaticObject[] {
   const { storage } = array;
-  return storage === "frame" || storage === "state" ? [] : [elementsObject(array)];
+  return storage === "flash" || storage === "static" ? [elementsObject(array)] : [];
 }
 
 function headerObject(array: ArrayInstance): readonly StaticObject[] {
@@ -34,10 +37,36 @@ function headerObject(array: ArrayInstance): readonly StaticObject[] {
   return [{ name: header, category: "arrays", type, label, initializer: headerInitializer(array) }];
 }
 
-/** Headers come last because they point to the arrays. */
-export function arrayObjects({ arrays }: Codegen): readonly StaticObject[] {
-  const instances = allUnits(arrays);
+function pointerObject({ name, code, element }: ArrayParam): StaticObject {
+  const type = pointerTo(headerOf(element));
+  return { name: code, category: "arrays", type, label: `${name} (pointer to an array)` };
+}
+
+/** Headers come after the arrays that they point to. */
+function objectsOf(instances: readonly ArrayInstance[]): readonly StaticObject[] {
   return [...instances.flatMap(arrayObject), ...instances.flatMap(headerObject)];
+}
+
+/** Whether a state field points to the array, and so comes after it. */
+function isInitial({ analysis, model }: Codegen, node: Node): boolean {
+  return [...model.state.values()].some(
+    (field) =>
+      field.kind === "array" &&
+      field.array === node &&
+      dynamicField(analysis, field.array) !== undefined,
+  );
+}
+
+/** The arrays that the state fields with a pointer start with. */
+export function initialObjects(codegen: Codegen): readonly StaticObject[] {
+  const initial = [...codegen.arrays].filter(([node]) => isInitial(codegen, node));
+  return objectsOf(initial.flatMap(([, units]) => [...units.values()]));
+}
+
+export function arrayObjects(codegen: Codegen): readonly StaticObject[] {
+  const others = [...codegen.arrays].filter(([node]) => !isInitial(codegen, node));
+  const instances = others.flatMap(([, units]) => [...units.values()]);
+  return [...objectsOf(instances), ...[...codegen.pointers.values()].map(pointerObject)];
 }
 
 /** The arrays that generated code still refers to. */
@@ -46,7 +75,7 @@ export function usedArrays(
   used: ReadonlySet<string>,
 ): readonly ArrayInstance[] {
   return allUnits(arrays).filter(
-    ({ storage, code }) => storage === "frame" || storage === "state" || used.has(code),
+    ({ storage, code }) => (storage !== "flash" && storage !== "static") || used.has(code),
   );
 }
 

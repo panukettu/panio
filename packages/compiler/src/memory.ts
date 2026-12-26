@@ -55,7 +55,7 @@ function sumOf(items: readonly MemoryBreakdownItem[], category?: MemoryCategory)
 
 function reportArray(array: ArrayInstance, abi: Abi): ArrayReport {
   const { name, element, capacity, storage } = array;
-  const bytes = layoutOf(arrayType(array), abi).size;
+  const bytes = storage === "heap" ? 0 : layoutOf(arrayType(array), abi).size;
   return { name, element: describeType(element), length: capacity, storage, bytes };
 }
 
@@ -86,6 +86,7 @@ export function reportMemory(
     tasksBytes: sumOf(items, "tasks"),
     channelsBytes: sumOf(items, "channels"),
     arraysBytes: sumOf(items, "arrays"),
+    heapBytes: sumOf(items, "heap"),
     stackBytes: sumOf(items, "stack"),
     totalSramBytes,
     sramLimitBytes: board.sramBytes,

@@ -2,9 +2,11 @@ import { BOOL, CHAR, U8, cIdentifier, declare } from "../ctypes.ts";
 import { headerPointer } from "../lower/elements.ts";
 import { createScope, inputsOf } from "../lower/functions.ts";
 import { watchedArray } from "../lower/handlers.ts";
+import { heapCall, putCall, renewCall } from "../lower/pointers.ts";
 import { readChar } from "../lower/radios.ts";
 import { coerce, constantExpr } from "../lower/values.ts";
 import type {
+  ArrayParam,
   BleChar,
   BoundChar,
   ButtonDevice,
@@ -52,21 +54,72 @@ function argumentsFor(
   return out === undefined ? args : [...args, headerPointer(out).code];
 }
 
+/* ---- Arrays on the heap ---- */
+
+/** The slot for a new array that the handler returns, if it is on the heap. */
+function heapSlot({ out }: Handler): ArrayParam | undefined {
+  return out?.storage === "param" && out.isHeap ? out : undefined;
+}
+
+/** The parameter for the array of a state field, if the handler has to keep it alive. */
+function heapParam({ unit }: Handler): ArrayParam | undefined {
+  return [...unit.arrayParams.values()].find(({ isHeap }) => isHeap);
+}
+
+function drop(codegen: Codegen, { element }: ArrayParam, place: string): string {
+  return `${heapCall(codegen, "drop", element, [`&${place}`])};`;
+}
+
+/** Makes room for the result of a handler. */
+function renew(codegen: Codegen, handler: Handler): readonly string[] {
+  const slot = heapSlot(handler);
+  return slot ? [`${renewCall(codegen, handler.registration.node, slot)};`] : [];
+}
+
+/** Gives back what the frame of a handler still refers to when the handler is done. */
+function frameDrops(codegen: Codegen, handler: Handler): readonly string[] {
+  const { name, unit } = handler;
+  const [param, slot] = [heapParam(handler), heapSlot(handler)];
+  const field = (code: string): string => code.replace("f->", `frame_${name}.`);
+  return [
+    ...(param ? [drop(codegen, param, field(param.code))] : []),
+    ...(unit.result?.isHeap ? [drop(codegen, unit.result, field(unit.result.code))] : []),
+    ...(slot ? [drop(codegen, slot, slot.code)] : []),
+  ];
+}
+
+/* ---- Calls ---- */
+
 function storeArguments(
   codegen: Codegen,
   handler: Handler,
   values: readonly Expr[],
 ): readonly string[] {
   const args = argumentsFor(codegen, handler, values);
-  return inputsOf(handler.unit).map(
-    ({ name }, index) => `frame_${handler.name}.${name} = ${args[index] ?? "0"};`,
-  );
+  const param = heapParam(handler);
+  const stores = inputsOf(handler.unit).map(({ name }, index) => {
+    const place = `frame_${handler.name}.${name}`;
+    const value = args[index] ?? "0";
+    return param?.code === `f->${name}`
+      ? `${putCall(codegen, handler.registration.node, { ...param, code: place }, value)};`
+      : `${place} = ${value};`;
+  });
+  return [...renew(codegen, handler), ...stores];
+}
+
+/** Calls the handler, and gives back the array that it returns. */
+function callNow(codegen: Codegen, handler: Handler, values: readonly Expr[]): string {
+  const { cName, result } = handler.unit;
+  const code = `${cName}(${argumentsFor(codegen, handler, values).join(", ")})`;
+  const slot = heapSlot(handler);
+  if (slot !== undefined) {
+    return `{ ${[...renew(codegen, handler), `${code};`, drop(codegen, slot, slot.code)].join(" ")} }`;
+  }
+  return result?.isHeap ? `${heapCall(codegen, "release", result.element, [code])};` : `${code};`;
 }
 
 function call(codegen: Codegen, handler: Handler, values: readonly Expr[]): string {
-  return handler.unit.suspends
-    ? `start_${handler.name}();`
-    : `${handler.unit.cName}(${argumentsFor(codegen, handler, values).join(", ")});`;
+  return handler.unit.suspends ? `start_${handler.name}();` : callNow(codegen, handler, values);
 }
 
 /* ---- Async handlers ---- */
@@ -157,6 +210,7 @@ function asyncHandler(codegen: Codegen, handler: Handler, frame: StructType): Co
     ...defineFunction(`static panio_poll_t run_${name}(void *raw, const panio_ctx_t *ctx)`, [
       "(void)raw;",
       `while (poll_${unit.cName}(&frame_${name}, ctx) == PANIO_POLL_READY) {`,
+      ...frameDrops(codegen, handler),
       `pending_${name} -= 1;`,
       `if (pending_${name} == 0) return PANIO_POLL_READY;`,
       `load_${name}();`,
@@ -181,12 +235,25 @@ function asyncHandler(codegen: Codegen, handler: Handler, frame: StructType): Co
 
 /* ---- Tasks ---- */
 
+/** What a task does each time it wakes up, unless its own poll function is all that it needs. */
+function taskSteps(codegen: Codegen, handler: Handler): readonly string[] {
+  if (!handler.unit.suspends) {
+    return ["(void)raw;", "(void)ctx;", call(codegen, handler, []), "return PANIO_POLL_READY;"];
+  }
+  const drops = frameDrops(codegen, handler);
+  const poll = `poll_${handler.unit.cName}(raw, ctx)`;
+  const wait = `if (${poll} == PANIO_POLL_PENDING) return PANIO_POLL_PENDING;`;
+  return drops.length === 0 ? [] : [wait, ...drops, "return PANIO_POLL_READY;"];
+}
+
 function task(codegen: Codegen, handler: Handler): CodeUnit {
   const { name, unit, registration } = handler;
   const core: CoreId = registration.kind === "spawn1" ? 1 : 0;
   const frame = frameOf(codegen, handler);
-  const poll = frame ? `poll_${unit.cName}` : `run_${name}`;
+  const steps = taskSteps(codegen, handler);
+  const poll = steps.length === 0 ? `poll_${unit.cName}` : `run_${name}`;
   const argument = frame ? `&frame_${name}` : "NULL";
+  const signature = `static panio_poll_t run_${name}(void *raw, const panio_ctx_t *ctx)`;
   const spawn = [
     ...(frame ? storeArguments(codegen, handler, []) : []),
     `panio_rt_spawn(&g_rt${core}, ${poll}, ${argument});`,
@@ -194,14 +261,7 @@ function task(codegen: Codegen, handler: Handler): CodeUnit {
   return {
     statics: frame ? [{ name: `frame_${name}`, category: "tasks", type: frame, label: name }] : [],
     prototypes: [],
-    functions: frame
-      ? []
-      : defineFunction(`static panio_poll_t run_${name}(void *raw, const panio_ctx_t *ctx)`, [
-          "(void)raw;",
-          "(void)ctx;",
-          call(codegen, handler, []),
-          "return PANIO_POLL_READY;",
-        ]),
+    functions: steps.length === 0 ? [] : defineFunction(signature, steps),
     init: { ...NO_INIT, [core]: spawn },
   };
 }
@@ -235,6 +295,24 @@ function watchedValues(codegen: Codegen, field: StateField): readonly Expr[] {
     : ["value", "prev"].map((code) => ({ code, type: field.type }));
 }
 
+/** Keeps an array on the heap alive for a handler that can replace it in its state field. */
+function notify(codegen: Codegen, handler: Handler, values: readonly Expr[]): readonly string[] {
+  const param = heapParam(handler);
+  const [value] = values;
+  if (param === undefined || value === undefined || handler.unit.suspends) {
+    return [call(codegen, handler, values)];
+  }
+  const held = { ...param, code: "held" };
+  return [
+    "{",
+    `${declare(value.type, held.code)} = NULL;`,
+    `${putCall(codegen, handler.registration.node, held, value.code)};`,
+    call(codegen, handler, [{ ...value, code: held.code }]),
+    drop(codegen, held, held.code),
+    "}",
+  ];
+}
+
 function watcher(codegen: Codegen, field: StateField, handlers: readonly Handler[]): CodeUnit {
   const { name, cName } = field;
   const bit = codegen.watched.get(name) ?? 0;
@@ -242,7 +320,7 @@ function watcher(codegen: Codegen, field: StateField, handlers: readonly Handler
   const body = [
     "(void)user_ctx;",
     ...(field.kind === "scalar" ? compareField(field) : []),
-    ...handlers.map((handler) => call(codegen, handler, values)),
+    ...handlers.flatMap((handler) => notify(codegen, handler, values)),
   ];
   return {
     statics: [],

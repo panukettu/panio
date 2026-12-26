@@ -39,7 +39,13 @@ export async function writeBoardDts(
 }
 
 export function compilerOptions({ root, config, board }: Project): CompilerOptions {
-  return { board, entry: config.entry, projectRoot: root };
+  const heapBytes = config.memory?.heap;
+  return {
+    board,
+    entry: config.entry,
+    projectRoot: root,
+    ...(heapBytes !== undefined && { heapBytes }),
+  };
 }
 
 export function emitAnalysis(

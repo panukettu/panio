@@ -300,6 +300,12 @@ describe("init and check", () => {
     await Bun.write(main, source + table);
     const listed = await run(["check"], { cwd });
     expect(listed.stdout).toMatch(/^ARRAY +TYPE +STORAGE +SIZE\nsteps +i32\[3\] +flash +12 B$/mu);
+    const config = path.join(cwd, "panio.config.ts");
+    const heap = "memory: { heap: 512 },\n});";
+    await Bun.write(config, (await Bun.file(config).text()).replace(/\}\);/u, heap));
+    const open = "const all: number[] = [];\nprogram.every(ms(5), () => {\n  all.push(1);\n});\n";
+    await Bun.write(main, source + open);
+    expect((await run(["check"], { cwd })).stdout).toMatch(/^all +i32\[\] +heap +-$/mu);
 
     const json = await run(["check", "--board", "arduino-nano", "--json"], { cwd });
     expect(json).toMatchObject({ code: 0, stderr: "" });

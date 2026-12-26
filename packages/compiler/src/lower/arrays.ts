@@ -1,14 +1,18 @@
 import {
   type Node,
+  SyntaxKind,
   type VariableDeclaration,
   isArrayLiteralExpression,
+  isIdentifier,
   isObjectLiteralExpression,
   isOmittedExpression,
   isPropertyAssignment,
+  isVariableDeclaration,
 } from "typescript/ast";
 
 import {
   arrayHome,
+  arraySource,
   arrayStorage,
   isConstantArray,
   isDefaultValue,
@@ -18,8 +22,11 @@ import { MAX_ELEMENTS, arrayLength, evaluate } from "../analysis/constants.ts";
 import {
   arrayName,
   arrayOwner,
+  declarationRef,
+  dynamicField,
   entryOf,
   hasGuessedElements,
+  isImmutable,
   propertyKey,
   replacedArray,
   resolveRef,
@@ -38,8 +45,10 @@ import {
   valueType,
 } from "../ctypes.ts";
 import type {
+  Analysis,
   ArrayInstance,
   ArrayNode,
+  ArrayParam,
   ArrayStorage,
   ArrayView,
   CType,
@@ -54,8 +63,30 @@ import { lengthOf, placeAt } from "./elements.ts";
 import { lowerAs } from "./expressions.ts";
 import { appendItem, reserve, visitItem } from "./items.ts";
 import { findUnit, saveUnit } from "./per-unit.ts";
+import {
+  type Pointer,
+  defineGlobal,
+  defineSlot,
+  fieldPointer,
+  findSlot,
+  renewCall,
+  sharedElement,
+  stemOf,
+} from "./pointers.ts";
 import { inferredType } from "./sizes.ts";
 import { coerce, constantExpr, fail, localName, uniqueName } from "./values.ts";
+
+const UNKNOWN_ELEMENTS = "the elements need one type of a known size, e.g. `const xs: u8[] = ...`";
+
+/** Where an array can get a name, or cannot any more. */
+const NAMES = new Set([
+  SyntaxKind.VariableDeclaration,
+  SyntaxKind.PropertyAssignment,
+  SyntaxKind.Block,
+  SyntaxKind.ExpressionStatement,
+  SyntaxKind.ReturnStatement,
+  SyntaxKind.SourceFile,
+]);
 
 type ArrayDraft = Pick<ArrayInstance, "element" | "length" | "capacity" | "isGrowable" | "storage">;
 
@@ -76,8 +107,13 @@ function stateArray({ model }: Codegen, node: ArrayNode): StateArray | undefined
   return fields.find(({ array }) => array === node);
 }
 
+/** The state field that has room for the array; one that keeps a pointer has none. */
+function stateSlot(codegen: Codegen, node: ArrayNode): StateArray | undefined {
+  return dynamicField(codegen.analysis, node) === undefined ? stateArray(codegen, node) : undefined;
+}
+
 function storageOf({ codegen, unit }: FunctionScope, node: ArrayNode): ArrayStorage {
-  if (stateArray(codegen, node) !== undefined) {
+  if (stateSlot(codegen, node) !== undefined) {
     return "state";
   }
   const storage = arrayStorage(codegen.analysis, node);
@@ -116,12 +152,13 @@ export function elementType(scope: FunctionScope, node: ArrayNode): CType | unde
   if (isElided(analysis, node)) {
     return unit?.out?.array.element;
   }
-  return sizedElement(codegen, {
+  const source = {
     node,
     key: instanceKey(scope, node),
     fact: sequenceOf(analysis, node),
     isGuessed: hasGuessedElements(analysis, node),
-  });
+  };
+  return sharedElement(codegen, node) ?? sizedElement(codegen, source);
 }
 
 /* ---- Values that exist before the program starts ---- */
@@ -244,11 +281,6 @@ function nameOf({ codegen: { analysis } }: FunctionScope, node: ArrayNode): stri
     : arrayName(analysis, node);
 }
 
-/** `history_filter` for an array that reports call `history.filter()`. */
-function stemOf(name: string): string {
-  return name.replaceAll(/[ ().]+/gu, "_").replace(/_$/u, "");
-}
-
 function frameField(scope: FunctionScope, name: string, type: CType): string {
   const field = localName(scope, name);
   scope.frameFields.push({ name: field, type });
@@ -256,7 +288,7 @@ function frameField(scope: FunctionScope, name: string, type: CType): string {
 }
 
 function arrayPlace(scope: FunctionScope, node: ArrayNode, draft: ArrayDraft): string {
-  const field = stateArray(scope.codegen, node);
+  const field = stateSlot(scope.codegen, node);
   if (field !== undefined) {
     return draft.isGrowable
       ? uniqueName(scope.codegen, "arr_state", field.name)
@@ -268,17 +300,22 @@ function arrayPlace(scope: FunctionScope, node: ArrayNode, draft: ArrayDraft): s
     : uniqueName(scope.codegen, "arr", stem);
 }
 
-/** Only arrays that grow or are passed to functions need a header. */
+/** Whether functions or pointers can get the array. */
+function isPassed({ analysis, ownership }: Codegen, node: ArrayNode): boolean {
+  return ownership.passedArrays.has(node) || analysis.heap?.shared.has(node) === true;
+}
+
+/** Only arrays that grow, or that pointers can lead to, need a header. */
 function headerPlace(
   scope: FunctionScope,
   node: ArrayNode,
   { storage, element, isGrowable }: ArrayDraft,
 ): string | undefined {
-  const field = isGrowable ? stateArray(scope.codegen, node) : undefined;
+  const field = isGrowable ? stateSlot(scope.codegen, node) : undefined;
   if (field !== undefined) {
     return `g_state.${field.cName}`;
   }
-  if (!isGrowable && !scope.codegen.ownership.passedArrays.has(node)) {
+  if (!isGrowable && !isPassed(scope.codegen, node)) {
     return undefined;
   }
   const stem = stemOf(nameOf(scope, node));
@@ -322,7 +359,7 @@ function defineArray(scope: FunctionScope, node: ArrayNode): ArrayInstance | und
   }
   const element = elementType(scope, node);
   if (element === undefined) {
-    fail(scope, node, "the elements need one type of a known size, e.g. `const xs: u8[] = ...`");
+    fail(scope, node, UNKNOWN_ELEMENTS);
     return undefined;
   }
   const { arrays } = scope.codegen;
@@ -354,30 +391,117 @@ export function arrayOf(
   return known ?? defineArray(scope, node);
 }
 
+/* ---- Arrays on the heap ---- */
+
+function isOnHeap({ heap }: Analysis, node: ArrayNode): boolean {
+  return heap?.arrays.has(node) === true;
+}
+
+/** Whether a name stands for the array itself, which then lives as long as that name. */
+function isNamed({ codegen: { analysis } }: FunctionScope, node: ArrayNode): boolean {
+  let { parent }: Node = node;
+  while (!NAMES.has(parent.kind)) {
+    ({ parent } = parent);
+  }
+  const isVariable = isVariableDeclaration(parent) && isIdentifier(parent.name);
+  return isVariable
+    ? arraySource(declarationRef(analysis, parent)) === node
+    : isPropertyAssignment(parent);
+}
+
+/** An entry for the memory report; the code only uses the pointer. */
+function reportHeapArray(
+  { arrays }: Codegen,
+  node: Node,
+  key: string,
+  { name, code, element }: ArrayParam,
+): void {
+  const instance = { name, code, element, length: 0, capacity: 0, isGrowable: true };
+  saveUnit(arrays, node, key, { ...instance, storage: "heap" });
+}
+
+function defineHeapArray(
+  scope: FunctionScope,
+  node: ArrayNode,
+  element: CType,
+): ArrayParam | undefined {
+  const { codegen } = scope;
+  const { analysis } = codegen;
+  const field = dynamicField(analysis, node);
+  if (field !== undefined) {
+    const view = fieldPointer(codegen, field);
+    return view && { ...view, isSlot: true };
+  }
+  const pointer: Pointer = {
+    name: nameOf(scope, node),
+    element,
+    isReadonly: isImmutable(analysis, node),
+    isHeap: true,
+    isObserved: false,
+    isSlot: true,
+  };
+  const isKept = isNamed(scope, node);
+  const isGlobal = isKept && arrayHome(analysis, node) === undefined;
+  return isGlobal
+    ? defineGlobal(codegen, node, pointer)
+    : defineSlot(scope, node, isKept ? "block" : "statement", pointer);
+}
+
+/** The variable that keeps an array on the heap, defined where the array is created. */
+function heapArray(scope: FunctionScope, node: ArrayNode, user: Node): ArrayParam | undefined {
+  if (isForeign(scope, node, user) || isBroken(scope, node)) {
+    return undefined;
+  }
+  const known = findSlot(scope, node);
+  if (known !== undefined) {
+    return known;
+  }
+  const element = elementType(scope, node);
+  const view = element && defineHeapArray(scope, node, element);
+  if (view === undefined) {
+    fail(scope, node, UNKNOWN_ELEMENTS);
+  } else {
+    reportHeapArray(scope.codegen, node, instanceKey(scope, node), view);
+  }
+  return view;
+}
+
+/* ---- Results of handlers ---- */
+
+function heapHandlerSlot(codegen: Codegen, node: Node, name: string, element: CType): ArrayParam {
+  const isSlot = true;
+  const flags = { isReadonly: false, isHeap: true, isObserved: false, isSlot } as const;
+  const slot = defineGlobal(codegen, node, { name, element, ...flags });
+  reportHeapArray(codegen, node, "", slot);
+  return slot;
+}
+
 /** The room for the array that a handler returns, which nothing looks at. */
 export function handlerSlot(
   codegen: Codegen,
   { node, handler }: Registration,
   name: string,
-): ArrayInstance | undefined {
+): ArrayView | undefined {
   const { analysis, arrays, capacities } = codegen;
   const returns = analysis.project.facts.ofFunction.get(handler)?.returns;
   const fact = returns?.kind === "sequence" ? returns : undefined;
   const isGuessed = handler.type === undefined;
   const element = sizedElement(codegen, { node, key: "", fact, isGuessed });
-  return (
-    element &&
-    saveUnit(arrays, node, "", {
-      name: `${name}()`,
-      code: uniqueName(codegen, "arr", name),
-      header: uniqueName(codegen, "hdr", name),
-      element,
-      length: 0,
-      capacity: capacities.get(node) ?? 0,
-      isGrowable: true,
-      storage: "static",
-    })
-  );
+  if (element === undefined) {
+    return undefined;
+  }
+  return isOnHeap(analysis, node)
+    ? heapHandlerSlot(codegen, node, `${name}()`, element)
+    : saveUnit(arrays, node, "", {
+        name: `${name}()`,
+        code: uniqueName(codegen, "arr", name),
+        header: uniqueName(codegen, "hdr", name),
+        element,
+        length: 0,
+        capacity: capacities.get(node) ?? 0,
+        isGrowable: true,
+        storage: "static",
+      });
 }
 
 /* ---- Creation at run time ---- */
@@ -388,7 +512,11 @@ export function slotOf(
   node: ArrayNode,
   user: Node = node,
 ): ArrayView | undefined {
-  if (!isElided(scope.codegen.analysis, node)) {
+  const { analysis } = scope.codegen;
+  if (isOnHeap(analysis, node)) {
+    return heapArray(scope, node, user);
+  }
+  if (!isElided(analysis, node)) {
     return arrayOf(scope, node, user);
   }
   return isForeign(scope, node, user) || isBroken(scope, node) ? undefined : scope.unit?.out?.array;
@@ -455,10 +583,10 @@ function createListed(scope: FunctionScope, node: ArrayNode, array: ArrayView): 
   const create = isArrayLiteralExpression(node) ? listElements : repeatElement;
   if (array.storage !== "param") {
     create(scope, node, array);
-    restart(scope, array);
+    restart(scope, node, array);
     return;
   }
-  restart(scope, array);
+  restart(scope, node, array);
   if (length > 0) {
     reserve(scope, node, array, String(length));
     create(scope, node, array);
@@ -474,16 +602,16 @@ export function createElements(scope: FunctionScope, node: ArrayNode): ArrayView
   if (isListed(node)) {
     createListed(scope, node, array);
   } else {
-    restart(scope, array);
+    restart(scope, node, array);
     joinElements(scope, node, array);
   }
   return array;
 }
 
 /** Frames are used again without being cleared, and an array starts over where it is created. */
-export function restart({ lines }: FunctionScope, array: ArrayView): void {
+export function restart({ codegen, lines }: FunctionScope, node: Node, array: ArrayView): void {
   if (array.storage === "param") {
-    lines.push(`${lengthOf(array)} = 0;`);
+    lines.push(array.isSlot ? `${renewCall(codegen, node, array)};` : `${lengthOf(array)} = 0;`);
     return;
   }
   const { storage, header, element, length, isGrowable } = array;
@@ -510,6 +638,8 @@ export function declareArray(
   if (isConst(declaration)) {
     createElements(scope, node);
   } else {
-    fail(scope, declaration, "declare arrays with `const`; their elements can still change");
+    const message =
+      "declare arrays with `const`; their elements can still change. A `let` needs `memory.heap` in panio.config.ts";
+    fail(scope, declaration, message);
   }
 }

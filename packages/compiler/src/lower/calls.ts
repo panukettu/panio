@@ -317,8 +317,8 @@ function resultSlot(
 ): ArrayView | undefined {
   const isNew = returnedArray(scope.codegen.analysis, node)?.kind === "new";
   const slot = isNew ? slotOf(scope, call) : undefined;
-  if (slot?.storage === "frame") {
-    restart(scope, slot);
+  if (slot?.storage === "frame" || (slot?.storage === "param" && slot.isSlot)) {
+    restart(scope, call, slot);
   }
   return slot;
 }

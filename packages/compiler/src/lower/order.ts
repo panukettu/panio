@@ -9,8 +9,8 @@ import {
   isConditionalExpression,
   isElementAccessExpression,
   isIdentifier,
-  isParameterDeclaration,
   isPropertyAccessExpression,
+  isPropertyAssignment,
   isSpreadElement,
   isTemplateExpression,
 } from "typescript/ast";
@@ -21,6 +21,7 @@ import { evaluate } from "../analysis/constants.ts";
 import { isImmutable, resolveRef } from "../analysis/refs.ts";
 import {
   contains,
+  isCreatedArray,
   isMemberName,
   outermost,
   ownDescendants,
@@ -69,7 +70,7 @@ function isImpureCall(analysis: Analysis, node: Node, isInCallback: boolean): bo
 }
 
 /** Whether an array method calls a function by its name. */
-function callsNamed(analysis: Analysis, node: Node): boolean {
+export function callsNamed(analysis: Analysis, node: Node): boolean {
   const { project } = analysis;
   return [...(arrayCallAt(project, node)?.call.arguments ?? [])].some((argument) => {
     const ref = resolveRef(analysis, argument);
@@ -77,29 +78,31 @@ function callsNamed(analysis: Analysis, node: Node): boolean {
   });
 }
 
-/** An array that only the code of this function can reach. */
+/** An array that only the code of this function can reach, and only by one name. */
 function isPrivate({ analysis, ownership }: Codegen, source: ArraySource): boolean {
   return (
-    !isParameterDeclaration(source) &&
+    isCreatedArray(source) &&
     arrayHome(analysis, source) !== undefined &&
+    analysis.heap?.shared.has(source) !== true &&
     !ownership.passedArrays.has(source)
   );
 }
 
-/** Passing an array on does not look at it, and a length can be one that never changes. */
+/**
+ * Passing an array on does not look at it, unless a state field can get another one. A length can be
+ * one that never changes.
+ */
 function isArrayRead({ project, resized }: Analysis, node: Node, source: ArraySource): boolean {
   const { parent } = outermost(node);
   const isLength = isPropertyAccessExpression(parent) && parent.name.text === "length";
   const isPassed = isCallExpression(parent) && arrayCallAt(project, parent) === undefined;
-  return isLength ? resized.has(source) : !isPassed;
+  return isLength ? resized.has(source) : !isPassed || isPropertyAssignment(source);
 }
 
 function isSharedArray(codegen: Codegen, source: ArraySource): boolean {
   const { analysis } = codegen;
   const isFixed =
-    !isParameterDeclaration(source) &&
-    isImmutable(analysis, source) &&
-    !analysis.resized.has(source);
+    isCreatedArray(source) && isImmutable(analysis, source) && !analysis.resized.has(source);
   return !isFixed && !isPrivate(codegen, source);
 }
 

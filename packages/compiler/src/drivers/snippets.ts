@@ -15,7 +15,7 @@ import wifi from "./wifi.c" with { type: "text" };
 
 const MARKER = /^\/\* @snippet (?<name>\w+) \*\/\n/mu;
 
-function splitSnippets(source: string): readonly CSnippet[] {
+export function splitSnippets(source: string): readonly CSnippet[] {
   const [, ...parts] = source.split(MARKER);
   return parts.flatMap((name, index) =>
     index % 2 === 0 ? [{ name, code: parts[index + 1]?.trim() ?? "" }] : [],

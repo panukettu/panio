@@ -4,12 +4,22 @@ import type { Program } from "typescript/async";
 import { checkComparators } from "./analysis/comparators.ts";
 import { analyzeLengths } from "./analysis/lengths.ts";
 import { checkPins } from "./analysis/pins.ts";
+import {
+  checkWatched,
+  createPlan,
+  elementClasses,
+  observedSources,
+  planPointers,
+  planResized,
+  planSize,
+  pointerFlows,
+} from "./analysis/pointers.ts";
 import { buildModel } from "./analysis/program.ts";
 import { checkReplacements } from "./analysis/replacements.ts";
-import { resizedArrays } from "./analysis/resizes.ts";
+import { passedArrays, projectNodes, resizedArrays } from "./analysis/resizes.ts";
 import { checkReturns } from "./analysis/results.ts";
 import { checkSubset } from "./analysis/subset.ts";
-import { analyzeUsage } from "./analysis/usage.ts";
+import { analyzeUsage, bindArrays } from "./analysis/usage.ts";
 import { generate } from "./generate.ts";
 import { reportMemory } from "./memory.ts";
 import { loadProject } from "./project.ts";
@@ -24,6 +34,7 @@ import type {
   Diagnostic,
   FunctionNode,
   GeneratedProgram,
+  HeapPlan,
   MemoryReport,
   ProgramModel,
   Project,
@@ -76,20 +87,53 @@ function measure(
   return { memory, output: { source, header, features } };
 }
 
-function createAnalysis(project: Project, reporter: DiagnosticLog): Analysis {
-  const analysis = {
+function createAnalysis(project: Project, reporter: DiagnosticLog, heap?: HeapPlan): Analysis {
+  const base: Analysis = {
     project,
     reporter,
+    ...(heap && { heap }),
     resolving: new Set<Node>(),
     returned: new Map<FunctionNode, ReturnedArray | undefined>(),
     resized: new Set<ArraySource>(),
+    flows: [],
+    bindings: new Map(),
+    observed: new Set(),
   };
-  return { ...analysis, resized: resizedArrays(analysis) };
+  const nodes = projectNodes(base);
+  const flows = pointerFlows(base, nodes);
+  const passed = [
+    ...passedArrays(base, nodes).flatMap((arrays) => [...arrays]),
+    ...flows.map(({ to, from }) => [to, from] as const),
+  ];
+  const observed = observedSources(base, nodes, passed);
+  const named = { ...base, flows, bindings: bindArrays(passed), observed };
+  planPointers(named, nodes);
+  const analysis = { ...named, resized: resizedArrays(named) };
+  planResized(analysis);
+  return analysis;
 }
 
-/** Everything after loading is synchronous: the type facts are already collected. */
-function build(project: Project, log: DiagnosticLog): Build | undefined {
-  const analysis = createAnalysis(project, log);
+/** Everything that code generation starts from. */
+type Analyzed = Parameters<typeof generate>[0];
+
+/** Finds the sizes of all arrays, once it is known which ones are on the heap. */
+function measureArrays(
+  analysis: Analysis,
+  log: DiagnosticLog,
+  model: ProgramModel,
+): Pick<Analyzed, "capacities" | "elements"> | undefined {
+  const elements = elementClasses(analysis);
+  checkWatched(analysis, model);
+  const capacities = hasErrors(log.diagnostics) ? undefined : analyzeLengths(analysis, model);
+  return capacities && { capacities, elements };
+}
+
+/** The result is only valid if `isSettled` still holds at the end. */
+function analyze(
+  analysis: Analysis,
+  log: DiagnosticLog,
+  isSettled: () => boolean,
+): Analyzed | undefined {
   checkSubset(analysis);
   checkReturns(analysis);
   checkComparators(analysis);
@@ -100,10 +144,43 @@ function build(project: Project, log: DiagnosticLog): Build | undefined {
   checkPins(analysis, [...model.devices.values()]);
   const ownership = analyzeUsage(analysis, model);
   checkReplacements(analysis, model);
-  const capacities = hasErrors(log.diagnostics) ? undefined : analyzeLengths(analysis, model);
-  return capacities === undefined || hasErrors(log.diagnostics)
+  const sizes = isSettled() ? measureArrays(analysis, log, model) : undefined;
+  return sizes && { analysis, model, ownership, ...sizes };
+}
+
+/** The last analysis, and what it reported. */
+interface Settled {
+  readonly log: DiagnosticLog;
+  readonly analyzed: Analyzed | undefined;
+}
+
+/** What goes on the heap changes what names stand for, so the analysis starts over when it does. */
+function settle(
+  project: Project,
+  { projectRoot, heapBytes }: ProjectOptions,
+  known: readonly Diagnostic[],
+): Settled {
+  const heap = heapBytes === undefined ? undefined : createPlan(heapBytes);
+  for (;;) {
+    const log = createLog(projectRoot);
+    for (const diagnostic of known) {
+      log.add(diagnostic);
+    }
+    const size = planSize(heap);
+    const isSettled = (): boolean => planSize(heap) === size;
+    const analysis = createAnalysis(project, log, heap);
+    const analyzed = isSettled() ? analyze(analysis, log, isSettled) : undefined;
+    if (isSettled()) {
+      return { log, analyzed };
+    }
+  }
+}
+
+/** Everything after loading is synchronous: the type facts are already collected. */
+function build({ log, analyzed }: Settled): Build | undefined {
+  return analyzed === undefined || hasErrors(log.diagnostics)
     ? undefined
-    : measure(analysis, model, generate({ analysis, model, ownership, capacities }));
+    : measure(analyzed.analysis, analyzed.model, generate(analyzed));
 }
 
 /** Typechecks, validates and compiles a project to C11. */
@@ -112,8 +189,9 @@ export async function compileProject(options: ProjectOptions): Promise<CompileRe
     const log = createLog(options.projectRoot);
     const project = await loadProject(session, options, log);
     await logTypeErrors(session.program, project, log);
-    const result = build(project, log);
-    const diagnostics = log.diagnostics.toSorted(byPosition);
+    const settled = settle(project, options, log.diagnostics);
+    const result = build(settled);
+    const diagnostics = settled.log.diagnostics.toSorted(byPosition);
     const isComplete =
       !hasErrors(diagnostics) || diagnostics.some(({ code }) => code === "SRAM_OVERFLOW");
     return {

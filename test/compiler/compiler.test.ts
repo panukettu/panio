@@ -127,12 +127,13 @@ function bleDevice(characteristics: string, name = "panio", service = "181a"): s
   return `new Ble(board.ble, { name: "${name}", service: "${service}", characteristics: { ${characteristics} } })`;
 }
 
-async function compile(board: BoardId, files: Files): Promise<CompileResult> {
+async function compile(board: BoardId, files: Files, heapBytes?: number): Promise<CompileResult> {
   return compileProject({
     board: getBoard(board),
     entry: "main.ts",
     projectRoot: PROJECT,
     virtualFiles: files,
+    ...(heapBytes !== undefined && { heapBytes }),
   });
 }
 
@@ -141,6 +142,7 @@ describe("Static Panio TS", () => {
     readonly name: string;
     readonly code: string;
     readonly board?: BoardId;
+    readonly heapBytes?: number;
     /** The line that ends with \`//!\` is the one to be reported. */
     readonly source: string;
   }
@@ -1306,15 +1308,79 @@ describe("Static Panio TS", () => {
       const ch = p.devices.ble.chars.led;
       p.spawn1(async () => ch.set(true)); //!`,
     },
+    {
+      name: "heap array created on core 1",
+      code: "CROSS_CORE_ARRAY",
+      heapBytes: 256,
+      source: `program.spawn1(async () => {
+        const xs: i32[] = []; //!
+        while (true) { xs.push(1); await sleep(ms(5)); }
+      });`,
+    },
+    {
+      name: "heap array of the module body read on core 1",
+      code: "CROSS_CORE_ARRAY",
+      heapBytes: 256,
+      source: `const xs: i32[] = [];
+      program.every(ms(5), () => xs.push(1));
+      const last = () => xs[0] ?? 0; //!
+      program.spawn1(async () => { log(\`\${last()}\`); });`,
+    },
+    {
+      name: "heap state array read on core 1",
+      code: "CROSS_CORE_ARRAY",
+      heapBytes: 256,
+      source: `const p = new Program(board, { state: { xs: [1] } });
+      p.every(ms(5), () => { const next = [p.state.xs.length]; p.state.xs = next; });
+      p.spawn1(async () => { log(\`\${p.state.xs.length}\`); }); //!`,
+    },
+    {
+      name: "array in two watched state fields",
+      code: "UNSUPPORTED",
+      heapBytes: 256,
+      source: `const p = new Program(board, { state: { xs: [1], ys: [2] } });
+      p.watch("xs", () => log("xs"));
+      p.watch("ys", () => log("ys"));
+      p.every(ms(5), () => { p.state.xs = p.state.ys; }); //!`,
+    },
+    {
+      name: "arrays with elements of two sizes in one let",
+      code: "UNSUPPORTED",
+      heapBytes: 256,
+      source: `const bytes: u8[] = [1];
+      const words: i32[] = [2];
+      program.every(ms(5), () => {
+        let xs = bytes;
+        xs[0] = 1;
+        xs = words; //!
+        log(\`\${xs[0] ?? 0}\`);
+      });`,
+    },
+    {
+      name: "arrays with elements of two sizes in one choice",
+      code: "UNSUPPORTED",
+      heapBytes: 256,
+      source: `const bytes: u8[] = [1];
+      const words: i32[] = [2];
+      const pick = (isByte: boolean) => (isByte ? bytes : words); //!
+      program.every(ms(5), () => log(\`\${pick(true)[0] ?? 0}\`));`,
+    },
+    {
+      name: "array with more elements than any array can have",
+      code: "LIMIT_EXCEEDED",
+      heapBytes: 256,
+      source: `const xs: u8[] = [];
+      for (let i = 0; i < 40_000; i++) xs.push(1); //!`,
+    },
   ];
 
   test.each(REJECTIONS.map((entry) => [entry.name, entry] as const))(
     "rejects %s",
-    async (_, { code, board = "pico", source }) => {
+    async (_, { code, board = "pico", source, heapBytes }) => {
       const program = /new Program/u.test(source) ? "" : "const program = new Program(board);\n";
       const main = `${PRELUDE}${program}${source}\n`;
       const line = main.split("\n").findIndex((text) => text.endsWith("//!")) + 1;
-      const { diagnostics, output } = await compile(board, { "main.ts": main });
+      const { diagnostics, output } = await compile(board, { "main.ts": main }, heapBytes);
       const own = diagnostics.filter((entry) => !entry.code.startsWith("TS"));
       expect(new Set(own.map((entry) => entry.code as string))).toEqual(new Set([code]));
       expect(own[0]).toMatchObject({ file: "main.ts", line, severity: "error" });
@@ -1654,8 +1720,9 @@ describe("generated C11", () => {
     files: Files,
     defines: string[] = [],
     change = (source: string) => source,
+    heapBytes?: number,
   ) {
-    const { diagnostics, output, memory } = await compile(board, files);
+    const { diagnostics, output, memory } = await compile(board, files, heapBytes);
     expect(diagnostics).toEqual([]);
     const dir = await mkdtemp(join(outDir, `${harness}-${board}-`));
     await Bun.write(join(dir, "app.c"), change(output?.source ?? ""));
@@ -1665,7 +1732,8 @@ describe("generated C11", () => {
       "cc",
       ...["-std=c11", "-Os", "-Wall", "-Wextra", "-Werror", "-DPANIO_HOST_TEST", ...defines],
       ...["runtime/include", "runtime/rt", "test/runtime", dir].map((path) => `-I${path}`),
-      ...["runtime/rt/panio_rt.c", "test/runtime/mock_hal.c", `test/compiler/${harness}.c`],
+      ...["runtime/rt/panio_rt.c", "runtime/rt/panio_heap.c", "test/runtime/mock_hal.c"],
+      `test/compiler/${harness}.c`,
       ...[join(dir, "app.c"), "-o", binary, "-lm"],
     ]);
     expect(compiled).toEqual({ exitCode: 0, stdout: "", stderr: "" });
@@ -2154,5 +2222,99 @@ describe("generated C11", () => {
     ]);
     expect(pico.stdout.split("\n")).toEqual(expected);
     expect(nano.stdout.split("\n")).toEqual(expected);
+  });
+
+  const SANITIZERS = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
+
+  async function executeOnHeap(harness: string, board: BoardId, files: Files, heapBytes: number) {
+    return execute(harness, board, files, SANITIZERS, undefined, heapBytes);
+  }
+
+  test("runs array-heap.ts in C as in JavaScript, and gives all memory back", async () => {
+    const path = join(ROOT, "test/compiler/array-heap.ts");
+    const main = await Bun.file(path).text();
+    const files = { "main.ts": main.slice(main.indexOf("\n")) };
+    const expected = (await runInBun(path)).split("\n");
+    const [pico, nano] = await Promise.all([
+      executeOnHeap("array-heap", "pico", files, 4096),
+      executeOnHeap("array-heap", "arduino-nano", files, 1024),
+    ]);
+    expect(pico.stdout.split("\n")).toEqual(expected);
+    expect(nano.stdout.split("\n")).toEqual(expected);
+  });
+
+  test("gives back the arrays that handlers return", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board, { state: { n: 0 as i32, kept: [1] as i32[] } });
+      const idle: i32[] = [0];
+      function open(): i32[] {
+        const xs: i32[] = [];
+        while (xs.length < program.state.n) xs.push(xs.length);
+        log(\`\${xs.length} \`);
+        return xs;
+      }
+      function either(): i32[] {
+        program.state.n += 1;
+        if (program.state.n > 2) return program.state.kept;
+        return [program.state.n];
+      }
+      async function later(): Promise<i32[]> {
+        const xs = either();
+        await sleep(ms(1));
+        program.state.kept = xs;
+        return xs;
+      }
+      program.every(ms(400), open as () => void);
+      program.every(ms(550), either as () => void);
+      program.every(ms(700), later as () => void);
+      program.spawn(async () => { await sleep(ms(1900)); program.state.kept = idle; });`;
+    const { stdout } = await executeOnHeap("array-heap", "pico", { "main.ts": app }, 1024);
+    expect(stdout).toBe("0 2 3 4 5 ");
+  });
+
+  test("names the line of an array that the heap has no room for", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      const xs: u32[] = [];
+      program.every(ms(1), () => {
+        xs.push(1);
+      });`;
+    const line = app.split("\n").findIndex((text) => text.includes("push")) + 1;
+    const { stdout } = await executeOnHeap("fault", "pico", { "main.ts": app }, 200);
+    expect(stdout).toMatch(
+      new RegExp(
+        `^panio: out of heap at main.ts:${line} \\(need \\d+B, used \\d+/\\d+B, peak \\d+B\\)$`,
+        "u",
+      ),
+    );
+  });
+
+  test("links the allocator only for arrays that need it", async () => {
+    const app = (body: string) => ({
+      "main.ts": `${PRELUDE}
+      const program = new Program(board);
+      const xs: i32[] = [];
+      program.every(ms(5), () => { ${body} });`,
+    });
+    const bounded = app("if (xs.length < 4) xs.push(1);");
+    const open = app("xs.push(1);");
+    const [without, unused, used] = await Promise.all([
+      compile("arduino-nano", bounded),
+      compile("arduino-nano", bounded, 256),
+      compile("arduino-nano", open, 256),
+    ]);
+    expect(without.output?.source).not.toContain("panio_heap");
+    expect(without.output?.header).not.toContain("panio_heap");
+    expect(unused.output).toEqual(without.output);
+    expect(unused.memory?.heapBytes).toBe(0);
+    expect(used.output?.source).toMatch(
+      /void panio_app_init\(void\) \{\n +panio_heap_init\(g_heap, sizeof g_heap\);/u,
+    );
+    expect(used.memory).toMatchObject({
+      heapBytes: 256,
+      arrays: [{ name: "xs", element: "i32", length: 0, storage: "heap", bytes: 0 }],
+    });
+    const bytes = used.memory?.items.map((item) => item.bytes) ?? [];
+    expect(used.memory?.totalSramBytes).toBe(bytes.reduce((sum, item) => sum + item, 0));
   });
 });

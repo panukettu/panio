@@ -34,15 +34,17 @@ import {
   handle,
   isFunctionNode,
   isMemberName,
+  outermost,
   writtenTarget,
 } from "../ast.ts";
 import { resolveBinding } from "../scope.ts";
 import type { Analysis, ArrayNode, FunctionNode, ProgramModel } from "../types.ts";
 import { arraySource } from "./arrays.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback, ownerFunction } from "./callbacks.ts";
+import { addAll } from "./length-steps.ts";
 import { arrayName, recordProperty, replacedArray, resolveRef } from "./refs.ts";
-import { passedArrays, projectNodes } from "./resizes.ts";
-import { type ArrayBindings, arraysFor, bindArrays, callsAt } from "./usage.ts";
+import { projectNodes } from "./resizes.ts";
+import { arraysFor, callsAt } from "./usage.ts";
 
 /**
  * After `program.state.xs = ...`, JavaScript lets old names keep the old array, and C has only one
@@ -50,8 +52,6 @@ import { type ArrayBindings, arraysFor, bindArrays, callsAt } from "./usage.ts";
  */
 interface Replacements {
   readonly analysis: Analysis;
-  /** The arrays that each parameter stands for. */
-  readonly bindings: ArrayBindings;
   readonly byRoot: Map<Node, ReadonlySet<ArrayNode>>;
   /** The arrays of all fields that some code replaces. */
   readonly all: ReadonlySet<ArrayNode>;
@@ -125,16 +125,24 @@ function replacedAt(replacements: Replacements, node: Node): ReadonlySet<ArrayNo
 }
 
 /** The replaceable arrays that an expression can stand for. */
-function heldBy({ analysis, bindings, all }: Replacements, node: Node): ReadonlySet<ArrayNode> {
+function heldBy({ analysis, all }: Replacements, node: Node): ReadonlySet<ArrayNode> {
   const source = arraySource(resolveRef(analysis, isSpreadElement(node) ? node.expression : node));
-  const arrays = source === undefined ? [] : arraysFor(bindings, source);
+  const arrays = source === undefined ? [] : arraysFor(analysis.bindings, source);
   return new Set(arrays.filter((array) => all.has(array)));
 }
 
+/** With a heap, the field gets a pointer, so that the old array can live on without it. */
 function report({ analysis }: Replacements, node: Node, arrays: ReadonlySet<ArrayNode>): void {
+  if (analysis.heap !== undefined) {
+    addAll(
+      analysis.heap.fields,
+      [...arrays].map((array) => outermost(array).parent),
+    );
+    return;
+  }
   const [array] = arrays;
   const name = array === undefined ? "xs" : arrayName(analysis, array);
-  const message = `\`program.state.${name}\` can be replaced while this still uses the old array; read \`program.state.${name}\` again afterwards`;
+  const message = `\`program.state.${name}\` can be replaced while this still uses the old array; read \`program.state.${name}\` again afterwards, or set \`memory.heap\` in panio.config.ts`;
   analysis.reporter.error(node, "ARRAY_REPLACED", message);
 }
 
@@ -438,14 +446,12 @@ function findReplacements(
   nodes: readonly Node[],
 ): Replacements {
   const byRoot = new Map<Node, ReadonlySet<ArrayNode>>();
-  const passed = passedArrays(analysis, nodes).flatMap((arrays) => [...arrays]);
   const byHandlers = registrations.flatMap(({ handler }) => [
     ...replacedBy({ analysis, byRoot }, handler),
   ]);
   return {
     analysis,
     byRoot,
-    bindings: bindArrays(passed),
     all: new Set(replacedIn(analysis, nodes)),
     byHandlers: new Set(byHandlers),
   };

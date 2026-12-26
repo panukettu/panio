@@ -1,8 +1,9 @@
-import { isImmutable } from "../analysis/refs.ts";
+import { dynamicField, isReadonlySource } from "../analysis/refs.ts";
 import { returnedArray } from "../analysis/results.ts";
+import { fieldSource } from "../analysis/usage.ts";
 import { BOOL } from "../ctypes.ts";
 import type {
-  ArrayInstance,
+  ArrayView,
   CType,
   Codegen,
   EventOrigin,
@@ -15,6 +16,7 @@ import type {
 import { arrayOf, handlerSlot } from "./arrays.ts";
 import { connectArrays, headerPointer } from "./elements.ts";
 import { createScope, declaredName, unitOf } from "./functions.ts";
+import { fieldPointer } from "./pointers.ts";
 import { CHAR_TYPES } from "./radios.ts";
 import { fail, uniqueName } from "./values.ts";
 
@@ -48,8 +50,14 @@ function payloadTypes(origin: EventOrigin): readonly CType[] {
 }
 
 /** The array behind a state field, which a watcher gets instead of a copy. */
-export function watchedArray(codegen: Codegen, field: StateField): ArrayInstance | undefined {
-  return field.kind === "array" ? arrayOf(createScope(codegen), field.array) : undefined;
+export function watchedArray(codegen: Codegen, field: StateField): ArrayView | undefined {
+  if (field.kind !== "array") {
+    return undefined;
+  }
+  return (
+    fieldPointer(codegen, dynamicField(codegen.analysis, field.array)) ??
+    arrayOf(createScope(codegen), field.array)
+  );
 }
 
 function watchedTypes(codegen: Codegen, field: StateField): readonly CType[] {
@@ -79,7 +87,8 @@ function connectWatcher(
     return;
   }
   const scope = createScope(codegen);
-  if (!parameter.isReadonly && isImmutable(codegen.analysis, field.array)) {
+  const source = fieldSource(codegen.analysis, field.array);
+  if (!parameter.isReadonly && isReadonlySource(codegen.analysis, source)) {
     const message = `\`${field.name}\` is \`readonly\`, but the handler could change it; declare the parameter as \`readonly\``;
     fail(scope, node, message);
   }
@@ -100,7 +109,7 @@ function checkParameters(
 }
 
 /** Like a caller, a registration has the room for a new array that its handler returns. */
-function resultSlot(codegen: Codegen, registration: Registration): ArrayInstance | undefined {
+function resultSlot(codegen: Codegen, registration: Registration): ArrayView | undefined {
   const { handler } = registration;
   const isNew = returnedArray(codegen.analysis, handler)?.kind === "new";
   return isNew ? handlerSlot(codegen, registration, declaredName(handler) ?? "handler") : undefined;

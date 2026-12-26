@@ -6,6 +6,7 @@ import {
   isAwaitExpression,
   isBinaryExpression,
   isCallExpression,
+  isConditionalExpression,
   isPropertyAccessExpression,
 } from "typescript/ast";
 
@@ -29,7 +30,6 @@ import {
   valueType,
 } from "../ctypes.ts";
 import type {
-  ArrayInstance,
   ArrayParam,
   ArrayView,
   CType,
@@ -43,6 +43,7 @@ import { createElements, elementType, slotOf } from "./arrays.ts";
 import { combineNumbers, lowerExpression } from "./expressions.ts";
 import { commonNumber, isWide } from "./numbers.ts";
 import { checkOperandOrder } from "./order.ts";
+import { chosenArray, currentArray, describePointer } from "./pointers.ts";
 import { calledArray } from "./results.ts";
 import { INVALID, cast, constantExpr, fail, group, temporary, use } from "./values.ts";
 
@@ -86,6 +87,9 @@ export function viewOf(
   if (ref?.kind === "array") {
     return slotOf(scope, ref.node, node);
   }
+  if (ref?.kind === "arrayPointer") {
+    return currentArray(scope, node, ref.node);
+  }
   fail(scope, node, "only arrays that are named or created here can be used like this");
   return undefined;
 }
@@ -93,13 +97,23 @@ export function viewOf(
 /** The array that `node` names, creates or results in; emits the code that has to run for it. */
 export function arrayView(scope: FunctionScope, node: Node): ArrayView | undefined {
   const target = unwrap(node);
+  const view = evaluatedView(scope, target);
+  if (view !== undefined) {
+    scope.views.set(target, view);
+  }
+  return view;
+}
+
+function evaluatedView(scope: FunctionScope, target: Node): ArrayView | undefined {
   if (isAwaitExpression(target) || (isCallExpression(target) && !isArrayNode(target))) {
     return calledArray(scope, target);
   }
   const ref = resolveRef(scope.codegen.analysis, target);
-  return ref?.kind === "array" && ref.node === target
-    ? createElements(scope, ref.node)
-    : viewOf(scope, node, ref);
+  const isOwn = arraySource(ref) === target;
+  if (isOwn && isConditionalExpression(target)) {
+    return chosenArray(scope, target);
+  }
+  return isOwn && isArrayNode(target) ? createElements(scope, target) : viewOf(scope, target, ref);
 }
 
 /** Whether only the header knows how many elements there are. */
@@ -294,16 +308,15 @@ export interface ElementTarget {
   readonly mark: string;
 }
 
-export function markChange({ codegen, unit }: FunctionScope, view: ArrayView): string {
-  if (view === unit?.out?.array) {
-    return "";
-  }
+export function markChange({ codegen }: FunctionScope, view: ArrayView): string {
   if (view.storage !== "param") {
     return view.watchBit === undefined ? "" : `panio_rt_mark_dirty(&g_rt0, ${view.watchBit})`;
   }
-  const isWatching = codegen.model.registrations.some(
-    (entry) => entry.kind === "watch" && entry.field.kind === "array",
-  );
+  const isWatching =
+    view.isObserved &&
+    codegen.model.registrations.some(
+      (entry) => entry.kind === "watch" && entry.field.kind === "array",
+    );
   return isWatching ? `${use(codegen, "panio_arr_mark")}(${view.code}->watch)` : "";
 }
 
@@ -374,10 +387,20 @@ export function elementTarget(
 /* ---- Arguments ---- */
 
 function elementOf(scope: FunctionScope, ref: Ref | undefined): CType | undefined {
-  if (ref?.kind === "arrayParam") {
-    return scope.unit?.arrayParams.get(ref.node)?.element;
+  switch (ref?.kind) {
+    case "arrayParam": {
+      return scope.unit?.arrayParams.get(ref.node)?.element;
+    }
+    case "arrayPointer": {
+      return describePointer(scope.codegen, ref.node).element;
+    }
+    case "array": {
+      return elementType(scope, ref.node);
+    }
+    default: {
+      return undefined;
+    }
   }
-  return ref?.kind === "array" ? elementType(scope, ref.node) : undefined;
 }
 
 /** The type of an array argument, which decides what copy of the function is called. */
@@ -392,14 +415,13 @@ export function arrayArgument(
   return element && pointerTo(headerOf(element));
 }
 
-/** A pointer to the header of an array whose storage has one. */
-export function headerPointer({ element, header = "" }: ArrayInstance): Expr {
-  return { code: `&${header}`, type: pointerTo(headerOf(element)) };
+/** What a function gets instead of the array: a pointer to its header. */
+export function pointerOf(view: ArrayView): string {
+  return view.storage === "param" ? view.code : `&${view.header ?? ""}`;
 }
 
-/** What a function gets instead of the array. */
-export function pointerOf(view: ArrayView): string {
-  return view.storage === "param" ? view.code : headerPointer(view).code;
+export function headerPointer(view: ArrayView): Expr {
+  return { code: pointerOf(view), type: pointerTo(headerOf(view.element)) };
 }
 
 /** What a function stores in `parameter` belongs to the array that was passed. */

@@ -1,4 +1,5 @@
 import type {
+  ArrayTerm,
   CallStep,
   CountStep,
   EachStep,
@@ -22,6 +23,7 @@ import {
   canGrow,
   changedArrays,
   innerSteps,
+  isOpen,
   ownSteps,
   lengthConflicts,
   originsOf,
@@ -156,8 +158,15 @@ function narrow(
 
 /* ---- Steps ---- */
 
-function resize({ solver, env }: Run, step: ResizeStep, now: Limits): Limits {
-  const to = arrayAt(step.to, env);
+/** The array that a term stands for, unless it needs no limit. */
+function limitedAt({ solver, env }: Run, term: ArrayTerm): number | undefined {
+  const array = arrayAt(term, env);
+  return array === undefined || isOpen(solver.program, array) ? undefined : array;
+}
+
+function resize(run: Run, step: ResizeStep, now: Limits): Limits {
+  const { solver, env } = run;
+  const to = limitedAt(run, step.to);
   if (to === undefined) {
     return now;
   }
@@ -230,7 +239,7 @@ function check(run: Run, test: LengthTest, now: Limits | undefined): Outcome {
   }
   switch (test.kind) {
     case "length": {
-      const array = arrayAt(test.array, run.env);
+      const array = limitedAt(run, test.array);
       return {
         yes: narrow(now, array, test.operator, test.limit),
         no: narrow(now, array, OPPOSITES[test.operator], test.limit),
@@ -416,8 +425,8 @@ function walkCount(run: Run, step: CountStep, now: Limits, early: EarlyExits): L
 function walkEach(run: Run, step: EachStep, now: Limits, early: EarlyExits): Limits | undefined {
   const { solver, env } = run;
   const over = arrayAt(step.over, env);
-  const isOpen = over === undefined || pausesIn(solver, step.body) > 0;
-  const rounds = isOpen ? Infinity : (now[over] ?? 0);
+  const canChange = over === undefined || pausesIn(solver, step.body) > 0;
+  const rounds = canChange ? Infinity : (now[over] ?? 0);
   return repeat(solver, rounds, now, (start) => join(start, walkRound(run, step, start, early)));
 }
 

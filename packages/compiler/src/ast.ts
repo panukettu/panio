@@ -13,11 +13,13 @@ import {
   isBinaryExpression,
   isBindingElement,
   isCallExpression,
+  isConditionalExpression,
   isFunctionDeclaration,
   isFunctionExpression,
   isIdentifier,
   isNewExpression,
   isNonNullExpression,
+  isParameterDeclaration,
   isParenthesizedExpression,
   isPostfixUnaryExpression,
   isPrefixUnaryExpression,
@@ -27,7 +29,7 @@ import {
   isSpreadElement,
 } from "typescript/ast";
 
-import type { ArrayNode, FunctionNode } from "./types.ts";
+import type { ArrayNode, ArrayPointer, ArraySource, FunctionNode } from "./types.ts";
 
 export type NodeHandler<Context, Result> = (context: Context, node: Node) => Result | undefined;
 
@@ -96,6 +98,21 @@ export function filledArray(node: Node): NewExpression | undefined {
 /** Whether the source writes the array itself, unlike the result of a call. */
 export function isArrayNode(node: Node): node is ArrayNode {
   return isArrayLiteralExpression(node) || filledArray(node) !== undefined;
+}
+
+/** Whether `source` is an array itself, rather than a name for one. */
+export function isCreatedArray(source: ArraySource): source is ArrayNode {
+  return isArrayLiteralExpression(source) || isCallExpression(source);
+}
+
+/** Whether `source` can stand for another array later. */
+export function isArrayPointer(source: ArraySource): source is ArrayPointer {
+  return !isCreatedArray(source) && !isParameterDeclaration(source);
+}
+
+/** Whether `node` is one of the two values of `a ? b : c`. */
+export function isBranch(node: Node): boolean {
+  return isConditionalExpression(node.parent) && node.parent.condition !== node;
 }
 
 /** Whether the source tells how many elements the array starts with, and what they are. */

@@ -38,12 +38,11 @@ function formatDiagnostic(
 }
 
 function formatArrays({ arrays }: MemoryReport): Lines {
-  const rows = arrays.map(({ name, element, length, storage, bytes }): Lines => [
-    name,
-    `${element}[${length}]`,
-    storage,
-    `${bytes} B`,
-  ]);
+  const rows = arrays.map(({ name, element, length, storage, bytes }): Lines =>
+    storage === "heap"
+      ? [name, `${element}[]`, storage, "-"]
+      : [name, `${element}[${length}]`, storage, `${bytes} B`],
+  );
   return rows.length === 0 ? [] : formatTable([["ARRAY", "TYPE", "STORAGE", "SIZE"], ...rows]);
 }
 

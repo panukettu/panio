@@ -27,6 +27,11 @@ export function argumentsOf({ args }: CallStep, env: Env): Env {
   return args.map((arg) => arrayAt(arg, env));
 }
 
+/** Whether nobody knows the length: `to` stands for all arrays that need no limit. */
+export function isOpen({ initial }: LengthProgram, array: number): boolean {
+  return initial[array] === Infinity;
+}
+
 export function callKey(helper: number, env: Env): string {
   return `${helper}:${env.join(",")}`;
 }
@@ -164,7 +169,7 @@ export function originsOf(program: LengthProgram): readonly ReadonlySet<number>[
   return origins;
 }
 
-function addAll(set: Set<number>, values: Iterable<number>): void {
+export function addAll<T>(set: Set<T>, values: Iterable<T>): void {
   for (const value of values) {
     set.add(value);
   }
@@ -187,7 +192,8 @@ function iterationsIn(
 ): readonly Iteration[] {
   return reachedSteps(program, body).flatMap(({ step, env }) => {
     const over = step.kind === "each" ? arrayAt(step.over, env) : undefined;
-    return step.kind === "each" && over !== undefined ? [{ loop: step, env, over, others }] : [];
+    const isKnown = over !== undefined && !isOpen(program, over);
+    return step.kind === "each" && isKnown ? [{ loop: step, env, over, others }] : [];
   });
 }
 

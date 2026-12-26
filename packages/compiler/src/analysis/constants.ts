@@ -28,8 +28,10 @@ import {
   type NodeHandlers,
   arrayElements,
   children,
+  descendants,
   filledArray,
   handle,
+  isArrayNode,
   isConst,
   isFunctionNode,
   isListed,
@@ -113,16 +115,22 @@ function evaluatePrefix(analysis: Analysis, node: PrefixUnaryExpression): Consta
   return typeof value === "number" ? NUMBER_PREFIXES[node.operator]?.(value) : undefined;
 }
 
-/** Whether nothing gets lost if `node` never runs: calls and assignments can have effects. */
+/** Calls and assignments can have effects, and an array on the heap does not exist before. */
+function hasEffect({ heap }: Analysis, node: Node): boolean {
+  return (
+    isAwaitExpression(node) ||
+    writtenTarget(node) !== undefined ||
+    (isCallExpression(node) && filledArray(node) === undefined) ||
+    (isArrayNode(node) && heap?.arrays.has(node) === true)
+  );
+}
+
+/** Whether nothing gets lost if `node` never runs. */
 export function isPure(analysis: Analysis, node: Node): boolean {
   if (isFunctionNode(node)) {
     return true;
   }
-  const hasEffect =
-    isAwaitExpression(node) ||
-    writtenTarget(node) !== undefined ||
-    (isCallExpression(node) && filledArray(node) === undefined);
-  return hasEffect
+  return hasEffect(analysis, node)
     ? evaluate(analysis, node) !== undefined
     : children(node).every((child) => isPure(analysis, child));
 }
@@ -261,10 +269,19 @@ const EVALUATORS: NodeHandlers<Analysis, Constant | undefined> = {
   [SyntaxKind.ElementAccessExpression]: handle(isElementAccessExpression, evaluateAccess),
 };
 
+/** Whether the declaration has to store a pointer. */
+function definesPointer(analysis: Analysis, node: VariableDeclaration): boolean {
+  const names = [node, ...descendants(node.name).filter(isBindingElement)];
+  return names.some((name) => declarationRef(analysis, name)?.kind === "arrayPointer");
+}
+
 /** Whether the only thing that a declaration does is to name something that exists without it. */
 function isPlainAlias(analysis: Analysis, node: VariableDeclaration): boolean {
   const kind = declarationRef(analysis, node)?.kind;
   const { initializer } = node;
+  if (definesPointer(analysis, node)) {
+    return false;
+  }
   const canHaveEffects = kind === "array" || kind === "arrayParam" || kind === "record";
   return canHaveEffects && initializer !== undefined
     ? isPure(analysis, initializer)

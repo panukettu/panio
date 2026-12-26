@@ -106,6 +106,9 @@ export function arrayHome({ project }: Analysis, node: ArrayNode): FunctionNode 
 
 /** Arrays that nothing can change need no SRAM; a local array lives as long as its function runs. */
 export function arrayStorage(analysis: Analysis, node: ArrayNode): ArrayStorage {
+  if (analysis.heap?.arrays.has(node) === true) {
+    return "heap";
+  }
   if (isImmutable(analysis, node) && isConstantArray(analysis, node) && !isElided(analysis, node)) {
     return "flash";
   }
@@ -224,7 +227,9 @@ export function recordArray(
   }
 }
 
-/** The array or the parameter that an expression stands for. */
+/** The array, the parameter or the pointer that an expression stands for. */
 export function arraySource(ref: Ref | undefined): ArraySource | undefined {
-  return ref?.kind === "array" || ref?.kind === "arrayParam" ? ref.node : undefined;
+  const isArray =
+    ref?.kind === "array" || ref?.kind === "arrayParam" || ref?.kind === "arrayPointer";
+  return isArray ? ref.node : undefined;
 }

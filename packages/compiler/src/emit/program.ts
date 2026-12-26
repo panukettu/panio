@@ -1,8 +1,9 @@
-import { declare, spell } from "../ctypes.ts";
+import { declare, headerOf, spell } from "../ctypes.ts";
 import { selectSnippets } from "../drivers/snippets.ts";
 import { SSD1306_MIN_TX } from "../drivers/structs.ts";
 import { inputsOf } from "../lower/functions.ts";
 import { LIBM_FUNCTIONS } from "../lower/math.ts";
+import { sharedElement } from "../lower/pointers.ts";
 import { stringLiteral, symbolName } from "../lower/values.ts";
 import type {
   CSnippet,
@@ -35,6 +36,7 @@ import {
 import { emitDevices } from "./devices.ts";
 import { defineFunction } from "./format.ts";
 import { emitHandlers } from "./handlers.ts";
+import { emitHeap } from "./heap.ts";
 import { emitState } from "./state.ts";
 
 export interface ProgramParts {
@@ -120,6 +122,7 @@ function emitEntry(
   codegen: Codegen,
   units: readonly CodeUnit[],
   parts: ProgramParts,
+  heap: readonly StaticObject[],
 ): readonly string[] {
   const isDual = hasCore1(codegen);
   const core1 = [
@@ -132,6 +135,7 @@ function emitEntry(
   return [
     ...defineFunction("panio_rt_t *panio_app_rt0(void)", ["return &g_rt0;"]),
     ...defineFunction("void panio_app_init(void)", [
+      ...heap.map(({ name }) => `panio_heap_init(${name}, sizeof ${name});`),
       "panio_hal_init();",
       "panio_rt_init(&g_rt0);",
       ...initOf(units, 0),
@@ -205,6 +209,8 @@ const FLASH_MACROS = [
 
 const HEADER_MACROS = ["#define PANIO_ARR_FLASH 1u", "#define PANIO_ARR_UNWATCHED UINT8_MAX"];
 
+const HEAP_MACROS = ["#define PANIO_ARR_HEAP 2u"];
+
 function hasHeaders({ ownership, analysis }: Codegen): boolean {
   return ownership.passedArrays.size > 0 || analysis.resized.size > 0;
 }
@@ -240,6 +246,9 @@ function structNames(
   const functions = [...codegen.functions.values()];
   const frames = functions.flatMap(({ frame }) => frame ?? []);
   const inputs = functions.flatMap(({ unit }) => inputsOf(unit).map(({ type }) => type));
+  const pointers = [...codegen.elements.keys()].flatMap(
+    (source) => sharedElement(codegen, source) ?? [],
+  );
   const named = [...structs.values()].filter(({ name }) => used.has(name));
   const objects = statics.filter(({ category }) => category !== "channels" && category !== "tasks");
   const elements = [...codegen.channels.values()].map(({ element }) => element);
@@ -247,6 +256,7 @@ function structNames(
     ...named,
     ...elements,
     ...objects.map(({ type }) => type),
+    ...[...codegen.heapElements.values(), ...pointers].map(headerOf),
     ...inputs,
     ...frames,
   ]);
@@ -257,13 +267,24 @@ function usesLibm({ snippets }: Codegen, used: ReadonlySet<string>): boolean {
   return usesConstant || LIBM_FUNCTIONS.some((name) => snippets.has(name));
 }
 
+function includes(codegen: Codegen, used: ReadonlySet<string>): readonly string[] {
+  return [
+    ...(usesLibm(codegen, used) ? ["#include <math.h>"] : []),
+    "#include <string.h>",
+    "",
+    '#include "panio_rt.h"',
+    ...(codegen.heapElements.size > 0 ? ['#include "panio_heap.h"'] : []),
+    "",
+  ];
+}
+
 function emitHeader(
   codegen: Codegen,
   statics: readonly StaticObject[],
   used: ReadonlySet<string>,
   { usage }: ProgramParts,
 ): string {
-  const { symbols, analysis } = codegen;
+  const { symbols, analysis, heapElements } = codegen;
   const channels = declareChannels(codegen, used);
   const structs = structNames(codegen, statics, new Set([...used, ...wordsOf(channels)]));
   const names = [...symbols.values()].join(", ");
@@ -273,13 +294,10 @@ function emitHeader(
     "#define PANIO_GEN_H",
     "",
     ...radioChecks(featuresOf(codegen.model)),
-    ...(usesLibm(codegen, used) ? ["#include <math.h>"] : []),
-    "#include <string.h>",
-    "",
-    '#include "panio_rt.h"',
-    "",
+    ...includes(codegen, used),
     ...FLASH_MACROS,
     ...(hasHeaders(codegen) ? HEADER_MACROS : []),
+    ...(heapElements.size > 0 ? HEAP_MACROS : []),
     "",
     ...tableChecks(usage),
     "",
@@ -298,18 +316,21 @@ interface SourceParts {
   readonly prototypes: readonly string[];
   readonly statics: readonly StaticObject[];
   readonly code: readonly string[];
+  readonly helpers: readonly CSnippet[];
   readonly used: ReadonlySet<string>;
 }
 
-function emitSource(codegen: Codegen, { prototypes, statics, code, used }: SourceParts): string {
-  const snippets = selectSnippets(codegen.snippets);
+function emitSource(codegen: Codegen, parts: SourceParts): string {
+  const { prototypes, statics, code, helpers, used } = parts;
+  const needed = wordsOf(helpers.map((helper) => helper.code));
+  const snippets = selectSnippets([...codegen.snippets, ...needed]);
   internDriverSymbols(codegen, snippets);
   const rts = hasCore1(codegen) ? ["g_rt0", "g_rt1"] : ["g_rt0"];
   const lines = [
     '#include "panio_gen.h"',
     "",
     ...driverSwitches(codegen),
-    ...snippets.flatMap((snippet) => ["", snippet.code]),
+    ...[...snippets, ...helpers].flatMap((snippet) => ["", snippet.code]),
     "",
     ...prototypes,
     "",
@@ -324,19 +345,24 @@ function emitSource(codegen: Codegen, { prototypes, statics, code, used }: Sourc
   return `${lines.join("\n")}\n`;
 }
 
+function bodiesOf(units: readonly CodeUnit[]): readonly string[] {
+  return units.flatMap(({ functions, init }) => [...functions, ...init[0], ...init[1]]);
+}
+
 export function emitProgram(codegen: Codegen, parts: ProgramParts): GeneratedProgram {
   const functions = emitFunctions(codegen);
   const units = [emitDevices(codegen), functions, ...emitHandlers(codegen, parts.handlers)];
-  const entry = emitEntry(codegen, units, parts);
+  const { helpers, regions } = emitHeap(codegen, wordsOf([...bodiesOf(units), ...parts.boot]));
+  const entry = emitEntry(codegen, units, parts, regions);
   const lowered = [...units.flatMap((unit) => unit.functions), ...entry];
   const state = emitState(codegen, (name) => wordsOf(lowered).has(name));
   const code = [...state.functions, ...lowered];
-  const objects = [state, ...units].flatMap((unit) => unit.statics);
+  const objects = [...regions, ...[state, ...units].flatMap((unit) => unit.statics)];
   const used = wordsWithStatics(wordsOf(code), objects);
   const statics = objects.filter(isReferenced(used));
   const prototypes = units.flatMap((unit) => unit.prototypes);
   return {
-    source: emitSource(codegen, { prototypes, statics, code, used }),
+    source: emitSource(codegen, { prototypes, statics, code, helpers, used }),
     header: emitHeader(codegen, statics, used, parts),
     features: featuresOf(codegen.model),
     statics,

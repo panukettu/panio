@@ -169,11 +169,22 @@ describe("loadConfig", () => {
     });
   });
 
+  test("keeps the size of the heap, also one that only fits another board", async () => {
+    const root = await createProject({
+      "panio.config.ts": configFor("arduino-nano", "memory: { heap: 65_536 }"),
+    });
+    expect(await loadConfig(root)).toMatchObject({ memory: { heap: 65_536 } });
+  });
+
   test.each([
     ["an unknown board", `{ "board": "uno" }`, `"board" is "uno", expected one of pico, `],
     ["an unknown target", `{ "board": "pico", "targets": ["uno"] }`, `"targets[0]" is "uno"`],
     ["an entry outside src/", `{ "board": "pico", "entry": "src/../main.ts" }`, `"entry" is`],
     ["a baud rate in text", `{ "board": "pico", "serial": { "baud": "fast" } }`, `"serial.baud"`],
+    ["memory that is no object", `{ "board": "pico", "memory": 256 }`, `"memory" must be`],
+    ["an empty heap", `{ "board": "pico", "memory": { "heap": 0 } }`, `"memory.heap" is 0`],
+    ["half a byte", `{ "board": "pico", "memory": { "heap": 1.5 } }`, `"memory.heap" is 1.5`],
+    ["a heap in text", `{ "board": "pico", "memory": { "heap": "1" } }`, `"memory.heap" is "1"`],
     ["malformed JSON", `{ "board": `, "panio.config.json: "],
   ])("rejects %s", async (_, json, message) => {
     const root = await createProject({ "panio.config.json": json });

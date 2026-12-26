@@ -56,7 +56,7 @@ export default defineConfig({
 });
 ```
 
-Planned: `memory: { heap: <bytes> }` reserves a heap for arrays whose length `#compiler` cannot limit (see `specs/architecture.md` §3 Arrays). There is no heap by default.
+Optional: `memory: { heap: <bytes> }` reserves a heap on every target for arrays whose length `#compiler` cannot limit, `let` arrays and `cond ? a : b` (see `specs/architecture.md` §3 Arrays). There is no heap by default.
 
 ### Example User App (`src/main.ts` — Declarative `Program`, No `loop()`)
 
@@ -150,6 +150,7 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 - Growing arrays with `push`, `pop`, `shift`, `unshift`, `splice` and `xs.length = 0`. The compiler infers the capacity from length checks and constant loops, and reports `ARRAY_UNBOUNDED` where it cannot.
 - Arrays as parameters (`xs: number[]` takes arrays of any number type) and in `program.state` with `program.watch(...)`; `at`, `forEach`, `find`, `findIndex`, `some`, `every`, `includes`, `indexOf` and `reduce`, with inline or named callbacks.
 - New arrays from `map`, `filter`, `slice`, `concat` and functions, in memory that the caller reserves; `fill`, `reverse` and `sort` with a comparator. `program.state.xs = [...]` replaces a state array, and `ARRAY_REPLACED` reports code that still uses the old one.
+- Opt-in heap (`memory.heap`) with reference-counted arrays on core 0: growth without a limit, `let` arrays, `cond ? a : b`, functions that choose between arrays, and state arrays whose old value lives on.
 - Discriminated unions, `Bytes<N>`, `FixedString<N>` — _not lowered yet: `UNSUPPORTED` / `DYNAMIC_ALLOC` diagnostics (see `specs/architecture.md` §3)_.
 - Static module bundling across `src/`; `@0xp/panio/std` and `@0xp/panio/hal` APIs lower as intrinsics.
 - `async function` / `await` lowering to flat C11 `switch (state)` frames.

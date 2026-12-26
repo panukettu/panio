@@ -12,6 +12,7 @@ import { isPure } from "../analysis/constants.ts";
 import { BOOL, declare } from "../ctypes.ts";
 import type { Expr, FunctionScope } from "../types.ts";
 import { compareValues, lowerExpression } from "./expressions.ts";
+import { inRegion } from "./regions.ts";
 import { lowerStatement } from "./statements.ts";
 import { capture, chooseCode, localName, plain, ungroup } from "./values.ts";
 
@@ -52,9 +53,15 @@ export function branchesOf(clauses: readonly CaseOrDefaultClause[]): readonly Ca
 }
 
 function lowerBranch(scope: FunctionScope, group: CaseGroup | undefined): void {
-  for (const statement of group?.body ?? []) {
-    lowerStatement(scope, statement);
+  const [first] = group?.body ?? [];
+  if (first === undefined) {
+    return;
   }
+  inRegion(scope, "block", first.parent, () => {
+    for (const statement of group?.body ?? []) {
+      lowerStatement(scope, statement);
+    }
+  });
 }
 
 /** Whether the subject equals one of `tests`, each of which only runs if those before it failed. */

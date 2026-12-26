@@ -18,15 +18,23 @@ import {
 import { arraySource } from "../analysis/arrays.ts";
 import { bodyDescendants } from "../analysis/callbacks.ts";
 import { evaluate, isPure, isStaticVariable } from "../analysis/constants.ts";
-import { bindingElementRef, entryOf, isAlias, propertyKey, resolveRef } from "../analysis/refs.ts";
+import {
+  bindingElementRef,
+  declarationRef,
+  entryOf,
+  isAlias,
+  propertyKey,
+  resolveRef,
+} from "../analysis/refs.ts";
 import { contains, isArrayNode, unwrap } from "../ast.ts";
 import { cIdentifier, declare } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, Expr, FunctionScope, TypeFact } from "../types.ts";
 import { declareArray } from "./arrays.ts";
 import { lowerEffect } from "./assignments.ts";
-import { arrayView, lowerLength } from "./elements.ts";
+import { arrayView, lowerLength, viewOf } from "./elements.ts";
 import { lowerAs, lowerExpression, memberType, stateExpr } from "./expressions.ts";
+import { definePointer } from "./pointers.ts";
 import { placeType } from "./sizes.ts";
 import { INVALID, coerce, fail, localName, zeroOf } from "./values.ts";
 
@@ -183,18 +191,28 @@ function isStaticElement({ codegen }: FunctionScope, element: BindingElement): b
   return isConstant || isAlias(analysis, element);
 }
 
+function lowerElement(scope: FunctionScope, element: BindingElement, source: () => Expr): void {
+  const isStatic = isStaticElement(scope, element);
+  const expr = isStatic ? undefined : elementValue(scope, element, source);
+  if (expr !== undefined && element.name !== undefined && isIdentifier(element.name)) {
+    defineFromValue(scope, element.name, element, expr);
+  } else if (!isStatic) {
+    fail(scope, element, "only fields of plain structs can be destructured, one level at a time");
+  }
+}
+
 export function lowerPattern(
   scope: FunctionScope,
   pattern: ObjectBindingPattern,
   source: () => Expr,
 ): void {
+  const { analysis } = scope.codegen;
   for (const element of pattern.elements) {
-    const isStatic = isStaticElement(scope, element);
-    const expr = isStatic ? undefined : elementValue(scope, element, source);
-    if (expr !== undefined && element.name !== undefined && isIdentifier(element.name)) {
-      defineFromValue(scope, element.name, element, expr);
-    } else if (!isStatic) {
-      fail(scope, element, "only fields of plain structs can be destructured, one level at a time");
+    if (declarationRef(analysis, element)?.kind === "arrayPointer") {
+      const array = viewOf(scope, element, bindingElementRef(analysis, element));
+      definePointer(scope, element, array);
+    } else {
+      lowerElement(scope, element, source);
     }
   }
 }
@@ -251,17 +269,27 @@ function runAlias(scope: FunctionScope, node: Node): void {
   }
 }
 
-export function lowerVariable(scope: FunctionScope, node: VariableDeclaration): void {
+/** A variable that holds a value, or that only names an array or another object. */
+function lowerIdentifier(scope: FunctionScope, node: VariableDeclaration, name: Identifier): void {
   const { analysis } = scope.codegen;
-  const { name, initializer } = node;
+  const { initializer } = node;
   const created = initializer && unwrap(initializer);
-  if (!isIdentifier(name)) {
-    lowerDestructuring(scope, node);
-  } else if (created !== undefined && isArrayNode(created)) {
+  if (created !== undefined && isArrayNode(created)) {
     declareArray(scope, node, created);
   } else if (initializer !== undefined && isAlias(analysis, node)) {
     runAlias(scope, initializer);
   } else if (!isStaticVariable(analysis, node)) {
     lowerNamed(scope, name, initializer);
+  }
+}
+
+export function lowerVariable(scope: FunctionScope, node: VariableDeclaration): void {
+  const { name, initializer } = node;
+  if (!isIdentifier(name)) {
+    lowerDestructuring(scope, node);
+  } else if (declarationRef(scope.codegen.analysis, node)?.kind === "arrayPointer") {
+    definePointer(scope, node, initializer && arrayView(scope, initializer));
+  } else {
+    lowerIdentifier(scope, node, name);
   }
 }

@@ -7,6 +7,8 @@ import {
   isVariableDeclaration,
 } from "typescript/ast";
 
+import { canBeOnHeap } from "../analysis/pointers.ts";
+import { isReadonlySource } from "../analysis/refs.ts";
 import { returnedArray } from "../analysis/results.ts";
 import {
   I32,
@@ -25,6 +27,7 @@ import type {
   ArrayParam,
   CType,
   Codegen,
+  Expr,
   Field,
   FunctionNode,
   FunctionRole,
@@ -36,10 +39,12 @@ import type {
 } from "../types.ts";
 import { lowerEffect } from "./assignments.ts";
 import { findUnit, saveUnit } from "./per-unit.ts";
+import { describePointer } from "./pointers.ts";
 import { canSuspend } from "./promises.ts";
+import { inRegion } from "./regions.ts";
 import { returnsArray } from "./results.ts";
 import { placeType } from "./sizes.ts";
-import { lowerReturnValue, lowerStatement } from "./statements.ts";
+import { lowerBody, lowerReturnValue } from "./statements.ts";
 import { uniqueName, zeroOf } from "./values.ts";
 
 const MAX_STATES = 255;
@@ -112,8 +117,11 @@ function lowerParameter(codegen: Codegen, source: ParamSource): Field {
 
 function returnType(codegen: Codegen, node: FunctionNode, key: string): CType {
   const { project, reporter } = codegen.analysis;
-  if (returnedArray(codegen.analysis, node) !== undefined) {
-    return VOID;
+  const returned = returnedArray(codegen.analysis, node);
+  if (returned !== undefined) {
+    return returned.kind === "pointer"
+      ? pointerTo(headerOf(describePointer(codegen, node).element))
+      : VOID;
   }
   const fact = project.facts.ofFunction.get(node)?.returns ?? VOID;
   const isAnnotated = node.type !== undefined;
@@ -152,29 +160,51 @@ function arrayParams(
     if (element === undefined) {
       return [];
     }
-    const fact = codegen.analysis.project.facts.ofNode.get(node.name);
-    const isReadonly = fact?.kind === "sequence" && fact.isReadonly;
-    const code = `${owner}${name}`;
-    const place = loggedElement(element);
-    const text = node.name.getText();
-    return [[node, { storage: "param", name: text, code, element: place, isReadonly }] as const];
+    const { analysis } = codegen;
+    const param: ArrayParam = {
+      storage: "param",
+      name: node.name.getText(),
+      code: `${owner}${name}`,
+      element: loggedElement(element),
+      isReadonly: isReadonlySource(analysis, node),
+      isHeap: canBeOnHeap(analysis, node),
+      isObserved: analysis.observed.has(node),
+    };
+    return [[node, param] as const];
   });
   return new Map(entries);
 }
 
-function outParam(element: CType, owner: string): OutParam {
+function outParam({ analysis: { heap } }: Codegen, element: CType, owner: string): OutParam {
   const name = "out";
-  const code = `${owner}${name}`;
-  const place = loggedElement(bare(element));
   return {
     field: { name, type: pointerTo(headerOf(element)) },
-    array: { storage: "param", name, code, element: place, isReadonly: false },
+    array: {
+      storage: "param",
+      name,
+      code: `${owner}${name}`,
+      element: loggedElement(bare(element)),
+      isReadonly: false,
+      isHeap: heap !== undefined && heap.arrays.size > 0,
+      isObserved: false,
+    },
   };
 }
 
 /** Everything that a call of the function passes. */
 export function inputsOf({ params, out }: FunctionUnit): readonly Field[] {
   return out === undefined ? params : [...params, out.field];
+}
+
+/** The variable for the result of a function that chooses between arrays. */
+function resultPointer(
+  codegen: Codegen,
+  node: FunctionNode,
+  owner: string,
+): ArrayParam | undefined {
+  return returnedArray(codegen.analysis, node)?.kind === "pointer"
+    ? { ...describePointer(codegen, node), storage: "param", code: `${owner}ret` }
+    : undefined;
 }
 
 function createUnit(
@@ -190,6 +220,7 @@ function createUnit(
   const suspends = canSuspend(codegen.analysis, node);
   const isHandler = name === undefined && role.name !== undefined;
   const owner = suspends ? "f->" : "";
+  const result = resultPointer(codegen, node, owner);
   return {
     node,
     key,
@@ -197,34 +228,47 @@ function createUnit(
     suspends,
     params,
     arrayParams: arrayParams(codegen, node, params, owner),
-    ...(role.out && { out: outParam(role.out, owner) }),
+    ...(role.out && { out: outParam(codegen, role.out, owner) }),
+    ...(result && { result }),
     returns: isHandler ? VOID : returnType(codegen, node, key),
   };
 }
 
 /* ---- Bodies ---- */
 
-export function createScope(codegen: Codegen, unit?: FunctionUnit): FunctionScope {
-  const params = unit?.params ?? [];
-  const owner = unit?.suspends === true ? "f->" : "";
-  const locals = params.flatMap(({ name, type }, index) => {
-    const declaration: Node | undefined = unit?.node.parameters[index];
+/** Parameters that hold a value of their own; the others stand for an array. */
+function valueParams({ params, node, suspends }: FunctionUnit): ReadonlyMap<Node, Expr> {
+  const owner = suspends ? "f->" : "";
+  const values = params.flatMap(({ name, type }, index) => {
+    const declaration: Node | undefined = node.parameters[index];
     return declaration && type.kind !== "pointer"
       ? [[declaration, { code: `${owner}${name}`, type }] as const]
       : [];
   });
+  return new Map(values);
+}
+
+/** Frames are used again without being cleared. */
+function resultResets({ suspends, result }: FunctionUnit): string[] {
+  return suspends && result?.isHeap === true ? [`${result.code} = NULL;`] : [];
+}
+
+export function createScope(codegen: Codegen, unit?: FunctionUnit): FunctionScope {
   return {
     codegen,
     ...(unit && { unit }),
-    locals: new Map(locals),
-    localNames: new Set(params.map(({ name }) => name)),
+    locals: new Map(unit && valueParams(unit)),
+    localNames: new Set(unit?.params.map(({ name }) => name)),
     lines: [],
     temporaries: [],
     frameFields: [],
+    resets: unit ? resultResets(unit) : [],
     awaited: new Map(),
     suspensions: [],
     breakTargets: [],
     callbacks: [],
+    regions: [],
+    views: new Map(),
   };
 }
 
@@ -234,14 +278,16 @@ function lowerFunctionBody(scope: FunctionScope, { node, returns, suspends }: Fu
     return;
   }
   if (isBlock(body)) {
-    for (const statement of body.statements) {
-      lowerStatement(scope, statement);
-    }
-  } else if (returns.kind === "void" && !suspends && !returnsArray(scope)) {
-    lowerEffect(scope, body);
-  } else {
-    lowerReturnValue(scope, body);
+    lowerBody(scope, body);
+    return;
   }
+  inRegion(scope, "block", body, () => {
+    if (returns.kind === "void" && !suspends && !returnsArray(scope)) {
+      lowerEffect(scope, body);
+    } else {
+      lowerReturnValue(scope, body);
+    }
+  });
 }
 
 function frameType(scope: FunctionScope, unit: FunctionUnit): StructType {
@@ -281,6 +327,7 @@ function lowerSuspending(scope: FunctionScope, unit: FunctionUnit): LoweredFunct
     ...(scope.suspensions.length === 0 ? ["(void)ctx;"] : []),
     "switch (f->state) {",
     "case 0:;",
+    ...scope.resets,
     ...scope.lines,
     ...(isOpen(scope, unit) ? [`f->ret = ${zeroOf(unit.returns)};`] : []),
     "}",

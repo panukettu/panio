@@ -104,7 +104,10 @@ function declareTable(type: CType, name: string): string {
     : `static const ${declared} PANIO_PROGMEM`;
 }
 
-export function defineObject({ type, name, initializer, isInFlash }: StaticObject): string {
-  const declared = isInFlash === true ? declareTable(type, name) : `static ${declare(type, name)}`;
+export function defineObject(object: StaticObject): string {
+  const { type, name, initializer, isInFlash, isAligned } = object;
+  const aligned = isAligned === true ? "_Alignas(max_align_t) " : "";
+  const declared =
+    isInFlash === true ? declareTable(type, name) : `${aligned}static ${declare(type, name)}`;
   return `${declared}${initializer === undefined ? "" : ` = ${initializer}`};`;
 }

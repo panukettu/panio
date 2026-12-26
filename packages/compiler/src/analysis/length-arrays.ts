@@ -8,10 +8,18 @@ import {
   isSpreadElement,
 } from "typescript/ast";
 
-import { arrayElements, enclosingFunction, isFunctionNode, isListed, unwrap } from "../ast.ts";
+import {
+  arrayElements,
+  enclosingFunction,
+  isCreatedArray,
+  isFunctionNode,
+  isListed,
+  unwrap,
+} from "../ast.ts";
 import type {
   Analysis,
   ArrayNode,
+  ArraySource,
   ArrayTerm,
   FunctionNode,
   LengthSteps,
@@ -27,9 +35,12 @@ import { isElided, returnedArray } from "./results.ts";
 
 /* ---- Terms ---- */
 
-export function indexOf({ arrays }: Draft, node: ArrayNode): number {
-  const index = arrays.get(node) ?? arrays.size;
-  arrays.set(node, index);
+/** Arrays on the heap can get longer, and pointers can stand for any of them: they share one index. */
+export function indexOf({ analysis, arrays }: Draft, source: ArraySource): number {
+  const isLimited = isCreatedArray(source) && analysis.heap?.arrays.has(source) !== true;
+  const key = isLimited ? source : undefined;
+  const index = arrays.get(key) ?? arrays.size;
+  arrays.set(key, index);
   return index;
 }
 
@@ -48,7 +59,8 @@ export function termOf(draft: Draft, node: Node): ArrayTerm | undefined {
     const { parent } = source;
     return isFunctionNode(parent) ? { param: [...parent.parameters].indexOf(source) } : undefined;
   }
-  const home = isElided(analysis, source) ? arrayHome(analysis, source) : undefined;
+  const isResult = isCreatedArray(source) && isElided(analysis, source);
+  const home = isResult ? arrayHome(analysis, source) : undefined;
   return home === undefined ? indexOf(draft, source) : outTerm(home);
 }
 

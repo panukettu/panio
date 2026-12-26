@@ -50,6 +50,16 @@ const NOT_FOUND = -1;
 
 /* ---- Loops ---- */
 
+/** A callback can add elements to an array on the heap, but does not get to see them. */
+function fixedEnd(scope: FunctionScope, array: ArrayView): string | undefined {
+  if (array.storage !== "param" || !array.isHeap) {
+    return undefined;
+  }
+  const end = temporary(scope, "end", U16);
+  scope.lines.push(`${end} = ${lengthOf(array)};`);
+  return end;
+}
+
 /** Runs `body` for every element, from `start` on. */
 export function eachElement(
   scope: FunctionScope,
@@ -58,9 +68,10 @@ export function eachElement(
   start = "0",
 ): void {
   const index = localName(scope, "index");
-  const end = lengthOf(array);
-  const test = `${index} ${hasHeader(array) ? "<" : "!="} ${end}`;
-  scope.lines.push(`for (uint16_t ${index} = ${start}; ${test}; ${index}++) {`);
+  const end = fixedEnd(scope, array);
+  const test = `${index} ${hasHeader(array) ? "<" : "!="} ${lengthOf(array)}`;
+  const range = end === undefined ? test : `${index} < ${end} && ${test}`;
+  scope.lines.push(`for (uint16_t ${index} = ${start}; ${range}; ${index}++) {`);
   body({ index, element: readElement(scope, array, index) });
   scope.lines.push("}");
 }

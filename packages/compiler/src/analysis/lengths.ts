@@ -22,7 +22,6 @@ import {
   isForOfStatement,
   isForStatement,
   isIfStatement,
-  isParameterDeclaration,
   isPrefixUnaryExpression,
   isPropertyAccessExpression,
   isReturnStatement,
@@ -35,6 +34,7 @@ import {
   children,
   filledArray,
   handle,
+  isCreatedArray,
   isFunctionNode,
   unwrap,
 } from "../ast.ts";
@@ -55,6 +55,7 @@ import type {
   LengthOperator,
   LengthProblem,
   LengthProgram,
+  LengthResult,
   LengthSteps,
   LengthTest,
   ProgramModel,
@@ -77,11 +78,13 @@ import { solveLengths } from "./length-solver.ts";
 import { innerSteps, testedSteps } from "./length-steps.ts";
 import { arrayName, resolveRef } from "./refs.ts";
 import { returnedArray } from "./results.ts";
+import { fieldSource } from "./usage.ts";
 
 /** What is known so far about the lengths in a program. */
 export interface Draft {
   readonly analysis: Analysis;
-  readonly arrays: Map<ArrayNode, number>;
+  /** Those without a limit share the key `undefined`. */
+  readonly arrays: Map<ArrayNode | undefined, number>;
   readonly helpers: Map<FunctionNode, number>;
   /** What each helper does. */
   readonly bodies: LengthSteps[];
@@ -245,8 +248,7 @@ function forSteps(draft: Draft, node: ForStatement): LengthSteps {
 /** The length of an array that never changes. */
 function fixedLength({ analysis }: Draft, node: Node): number | undefined {
   const source = arraySource(resolveRef(analysis, node));
-  const isFixed =
-    source !== undefined && !isParameterDeclaration(source) && !analysis.resized.has(source);
+  const isFixed = source !== undefined && isCreatedArray(source) && !analysis.resized.has(source);
   return isFixed ? arrayLength(analysis, source) : undefined;
 }
 
@@ -445,7 +447,9 @@ export function stepsOf(draft: Draft, node: Node | undefined): LengthSteps {
 function handlerOf(draft: Draft, registration: Registration): LengthHandler {
   const { kind, handler, node } = registration;
   const isWatcher = kind === "watch" && registration.field.kind === "array";
-  const watched = isWatcher ? indexOf(draft, registration.field.array) : undefined;
+  const watched = isWatcher
+    ? indexOf(draft, fieldSource(draft.analysis, registration.field.array))
+    : undefined;
   const isNew = returnedArray(draft.analysis, handler)?.kind === "new";
   const args = [
     ...[...handler.parameters].map((_, index) => (index === 0 ? watched : undefined)),
@@ -462,14 +466,19 @@ function isLocal(analysis: Analysis, node: ArrayNode): boolean {
   return isCreatedOften && analysis.resized.has(node);
 }
 
+function initialLength(analysis: Analysis, node: ArrayNode | undefined): number {
+  if (node === undefined) {
+    return Infinity;
+  }
+  return isLocal(analysis, node) ? 0 : (arrayLength(analysis, node) ?? 0);
+}
+
 function programOf(draft: Draft, model: ProgramModel): LengthProgram {
   const { analysis, arrays, bodies: helpers } = draft;
   const boot = model.boot.flatMap((node) => stepsOf(draft, node));
   const handlers = model.registrations.map((registration) => handlerOf(draft, registration));
-  const initial = [...arrays.keys()].map((node) =>
-    isLocal(analysis, node) ? 0 : (arrayLength(analysis, node) ?? 0),
-  );
-  const locals = [...arrays].filter(([node]) => isLocal(analysis, node));
+  const initial = [...arrays.keys()].map((node) => initialLength(analysis, node));
+  const locals = [...arrays].filter(([node]) => node !== undefined && isLocal(analysis, node));
   return {
     initial,
     locals: new Set(locals.map(([, index]) => index)),
@@ -530,18 +539,39 @@ function reportConflict(
   analysis.reporter.error(node, "ARRAY_ITERATION", message);
 }
 
+/** Puts arrays without a limit on the heap, which leaves only those that are too long for any array. */
+function planUnlimited(
+  { heap }: Analysis,
+  arrays: readonly (ArrayNode | undefined)[],
+  { problems, conflicts }: LengthResult,
+): void {
+  const open = [...problems].filter(([, { isTooLong }]) => !isTooLong).map(([index]) => index);
+  for (const index of [...open, ...conflicts.map(({ over }) => over)]) {
+    const array = arrays[index];
+    if (array !== undefined) {
+      heap?.arrays.add(array);
+    }
+  }
+}
+
 /** Reserves room for the most elements that each array can ever have. */
 export function analyzeLengths(
   analysis: Analysis,
   model: ProgramModel,
 ): ReadonlyMap<ArrayNode, number> {
   const draft: Draft = { analysis, arrays: new Map(), helpers: new Map(), bodies: [] };
-  const { limits, problems, conflicts } = solveLengths(programOf(draft, model));
+  const result = solveLengths(programOf(draft, model));
+  const { limits, problems, conflicts } = result;
+  if (analysis.heap !== undefined) {
+    planUnlimited(analysis, [...draft.arrays.keys()], result);
+  }
   for (const conflict of conflicts) {
     reportConflict(draft, conflict);
   }
   for (const problem of causesOf(problems)) {
     reportProblem(analysis, problem);
   }
-  return new Map([...draft.arrays].map(([node, index]) => [node, limits[index] ?? 0]));
+  return new Map(
+    [...draft.arrays].flatMap(([node, index]) => (node ? [[node, limits[index] ?? 0]] : [])),
+  );
 }

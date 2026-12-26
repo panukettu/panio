@@ -46,6 +46,17 @@
         }
       }
     },
+    "memory": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "heap": {
+          "type": "integer",
+          "description": "Bytes of SRAM for arrays whose length or lifetime is only known at run time",
+          "minimum": 1
+        }
+      }
+    },
     "targets": {
       "type": "array",
       "description": "Other boards the project is built for",

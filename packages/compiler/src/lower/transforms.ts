@@ -4,7 +4,7 @@ import { arraySource } from "../analysis/arrays.ts";
 import type { ArrayCall } from "../analysis/callbacks.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { canBeSame } from "../analysis/resizes.ts";
-import { unwrap } from "../ast.ts";
+import { isArrayPointer, unwrap } from "../ast.ts";
 import { BOOL, I32, U16, VOID, declare, valueType } from "../ctypes.ts";
 import type {
   ArrayView,
@@ -25,7 +25,6 @@ import {
   appendArray,
   appendItem,
   countItems,
-  growCall,
   markAdded,
   markIf,
   openGap,
@@ -106,6 +105,14 @@ function lowerRange(
 
 /* ---- New arrays ---- */
 
+/** The callback can take elements out of an array on the heap, for which the new one has zeros. */
+function clearMissing({ lines }: FunctionScope, array: ArrayView, out: ArrayView): void {
+  if (array.storage === "param" && array.isHeap) {
+    const [length, first] = [lengthOf(out), placeAt(out, "0")];
+    lines.push(`if (${length} > 0) memset(&${first}, 0, ${length} * sizeof ${first});`);
+  }
+}
+
 /** The new array has all its slots from the start, but no code can see it yet. */
 function map(scope: FunctionScope, method: MethodCall, out: ArrayView): void {
   const { call, array } = method;
@@ -115,6 +122,7 @@ function map(scope: FunctionScope, method: MethodCall, out: ArrayView): void {
     return;
   }
   reserve(scope, call, out, lengthOf(array));
+  clearMissing(scope, array, out);
   eachElement(scope, array, (round) => {
     const result: CallbackResult = { kind: "value", code: placeAt(out, round.index), type };
     runCallback(scope, { callback, node: call, args: callbackArguments(round), result });
@@ -140,8 +148,10 @@ function filter(scope: FunctionScope, method: MethodCall, out: ArrayView): void 
       args: callbackArguments({ index, element }),
       result,
     });
-    const slot = placeAt(out, growCall(scope, call, out, "1"));
-    scope.lines.push(`if (${isMatch}) ${slot} = ${coerce(scope, call, element, out.element)};`);
+    scope.lines.push(`if (${isMatch}) {`);
+    const added = coerce(scope, call, element, out.element);
+    appendItem(scope, call, out, { kind: "value", node: call, code: added });
+    scope.lines.push("}");
   });
 }
 
@@ -251,9 +261,11 @@ function movedItem(scope: FunctionScope, item: Item, method: MethodCall, added: 
   }
   const { array } = item.part;
   const { analysis } = scope.codegen;
+  const source = arraySource(resolveRef(analysis, item.node));
   const isSame =
-    arraySource(resolveRef(analysis, item.node)) ===
-    arraySource(resolveRef(analysis, method.receiver));
+    source !== undefined &&
+    !isArrayPointer(source) &&
+    source === arraySource(resolveRef(analysis, method.receiver));
   const sameHeader = `(const void *)${pointerOf(array)} == (const void *)${pointerOf(method.array)}`;
   const start = isSame ? added : `(${sameHeader} ? ${added} : 0)`;
   return { ...item, part: { ...item.part, start } };
@@ -391,7 +403,7 @@ const CHANGES: Readonly<Record<string, Change>> = { fill, reverse, sort };
 function transform(scope: FunctionScope, method: MethodCall): ArrayView | undefined {
   const out = slotOf(scope, method.call);
   if (out !== undefined) {
-    restart(scope, out);
+    restart(scope, method.call, out);
     TRANSFORMS[method.method]?.(scope, method, out);
   }
   return out;

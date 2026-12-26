@@ -364,7 +364,7 @@ export function pointerTo(target: CType): PointerType {
 export function headerOf(element: CType): StructType {
   return {
     kind: "struct",
-    role: "record",
+    role: "header",
     name: `panio_array_${describeType(element)}_t`,
     fields: [
       { name: "data", type: pointerTo(bare(element)) },

@@ -27,7 +27,8 @@ import { readOnce } from "./for-of.ts";
 import { unitOf } from "./functions.ts";
 import { evaluatedOnce } from "./optionals.ts";
 import { optionalTruth } from "./presence.ts";
-import { lowerStatement } from "./statements.ts";
+import { dropsFrom, inRegion } from "./regions.ts";
+import { lowerBody } from "./statements.ts";
 import {
   INVALID,
   capture,
@@ -117,16 +118,20 @@ function storeResult(scope: FunctionScope, node: Node, result: CallbackResult): 
   scope.lines.push(`${result.code} = ${value};`);
 }
 
+function storeValue(scope: FunctionScope, node: Node, result: CallbackResult): void {
+  inRegion(scope, "statement", node, () => storeResult(scope, node, result));
+}
+
 /** `return` inside a callback that runs in place. */
 export function returnFromCallback(
   scope: FunctionScope,
-  { result, label }: CallbackTarget,
+  { result, label, depth }: CallbackTarget,
   node: Expression | undefined,
 ): void {
   if (node !== undefined) {
     storeResult(scope, node, result);
   }
-  scope.lines.push(`goto ${label};`);
+  scope.lines.push(...dropsFrom(scope, depth), `goto ${label};`);
 }
 
 /* ---- Calls ---- */
@@ -146,12 +151,8 @@ function defineParameter(scope: FunctionScope, node: ParameterDeclaration, value
 function runBlock(scope: FunctionScope, body: Block, result: CallbackResult): void {
   const label = localName(scope, "done");
   clearResult(scope, result);
-  scope.callbacks.push({ result, label });
-  const { setup: lines } = capture(scope, () => {
-    for (const statement of body.statements) {
-      lowerStatement(scope, statement);
-    }
-  });
+  scope.callbacks.push({ result, label, depth: scope.regions.length });
+  const { setup: lines } = capture(scope, () => lowerBody(scope, body));
   scope.callbacks.pop();
   const leave = `goto ${label};`;
   const rest = lines.at(-1) === leave ? lines.slice(0, -1) : lines;
@@ -190,6 +191,6 @@ export function runCallback(scope: FunctionScope, run: CallbackRun): void {
   if (body && isBlock(body)) {
     runBlock(scope, body, result);
   } else if (isArrowFunction(callback)) {
-    storeResult(scope, callback.body, result);
+    storeValue(scope, callback.body, result);
   }
 }

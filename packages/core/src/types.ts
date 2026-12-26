@@ -15,7 +15,12 @@ import type {
 
 import type { ResolvedPanioConfig } from "./define-config.ts";
 
-export type { PanioConfig, ResolvedPanioConfig, SerialConfig } from "./define-config.ts";
+export type {
+  MemoryConfig,
+  PanioConfig,
+  ResolvedPanioConfig,
+  SerialConfig,
+} from "./define-config.ts";
 
 /* ---- Failures ---- */
 

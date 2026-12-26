@@ -6,30 +6,22 @@ import {
   isCallExpression,
 } from "typescript/ast";
 
-import { descendants, isListed } from "../ast.ts";
-import type { Analysis, ArrayNode, ArraySource, Ref } from "../types.ts";
+import { descendants, isArrayPointer, isListed } from "../ast.ts";
+import type { Analysis, ArrayBindings, ArrayNode, ArraySource, Ref } from "../types.ts";
 import { type ArrayChange, arraySource, changeAt } from "./arrays.ts";
 import { evaluate } from "./constants.ts";
 import { registrationMethod } from "./program.ts";
-import {
-  isImmutable,
-  isReadonlyName,
-  memberOf,
-  namesReadonly,
-  replacedArray,
-  resolveRef,
-} from "./refs.ts";
+import { isReadonlySource, memberOf, namesReadonly, replacedArray, resolveRef } from "./refs.ts";
 import { isElided } from "./results.ts";
-import { arraysFor, bindArrays, callsAt } from "./usage.ts";
+import { arraysFor, callsAt } from "./usage.ts";
 
 /** The array that each parameter gets in one call. */
 type Arguments = ReadonlyMap<ArraySource, ArraySource>;
 
-/** Whether the array itself cannot change, whatever name an expression has for it. */
-function isFixed(analysis: Analysis, ref: Ref | undefined): boolean {
-  return ref?.kind === "arrayParam"
-    ? isReadonlyName(analysis, ref.node.name)
-    : ref?.kind === "array" && isImmutable(analysis, ref.node);
+/** What every call passes, and what each name can stand for. */
+interface Passed {
+  readonly calls: readonly Arguments[];
+  readonly bindings: ArrayBindings;
 }
 
 /** Reports a change of an array that is `readonly` or that nothing names. */
@@ -39,7 +31,9 @@ function checkMutable(analysis: Analysis, { receiver }: ArrayChange): void {
   if (isReplaced) {
     return;
   }
-  if (isFixed(analysis, resolveRef(analysis, receiver)) || namesReadonly(analysis, receiver)) {
+  const source = arraySource(resolveRef(analysis, receiver));
+  const isFixed = source !== undefined && isReadonlySource(analysis, source);
+  if (isFixed || namesReadonly(analysis, receiver)) {
     const message = "this array is `readonly` or has no name, so its length cannot change";
     analysis.reporter.error(receiver, "UNSUPPORTED", message);
   }
@@ -86,11 +80,15 @@ export function passedArrays(analysis: Analysis, nodes: readonly Node[]) {
 
 /** Follows two names of one function to its callers, until they are the same array. */
 function canMeet(
-  calls: readonly Arguments[],
+  passed: Passed,
   a: ArraySource,
   b: ArraySource,
   seen = new Map<ArraySource, Set<ArraySource>>(),
 ): boolean {
+  const { calls, bindings } = passed;
+  if (isArrayPointer(a) || isArrayPointer(b)) {
+    return !new Set(arraysFor(bindings, a)).isDisjointFrom(new Set(arraysFor(bindings, b)));
+  }
   const known = seen.get(a) ?? new Set();
   if (a === b || known.has(b)) {
     return a === b;
@@ -98,12 +96,14 @@ function canMeet(
   seen.set(a, known.add(b));
   return calls
     .filter((call) => call.has(a) || call.has(b))
-    .some((call) => canMeet(calls, call.get(a) ?? a, call.get(b) ?? b, seen));
+    .some((call) => canMeet(passed, call.get(a) ?? a, call.get(b) ?? b, seen));
 }
 
 /** Whether two names in a function stand for the same array in any call of it. */
 export function canBeSame(analysis: Analysis, a: ArraySource, b: ArraySource): boolean {
-  return a === b || canMeet(passedArrays(analysis, projectNodes(analysis)), a, b);
+  const { bindings } = analysis;
+  const calls = passedArrays(analysis, projectNodes(analysis));
+  return a === b || canMeet({ calls, bindings }, a, b);
 }
 
 /** The array that `node` creates, if only the device knows how many elements it starts with. */
@@ -114,10 +114,11 @@ function openArray(analysis: Analysis, node: Node): readonly ArrayNode[] {
 }
 
 /**
- * Finds the arrays whose length can change or is not known from the source, also through the
- * parameters that stand for them.
+ * Finds the arrays whose length can change or is not known from the source, and the names that stand
+ * for them. A pointer can also get an array with another length.
  */
 export function resizedArrays(analysis: Analysis): ReadonlySet<ArraySource> {
+  const { bindings, flows } = analysis;
   const nodes = projectNodes(analysis);
   const changes = nodes
     .map((node) => changeAt(analysis, node))
@@ -126,7 +127,6 @@ export function resizedArrays(analysis: Analysis): ReadonlySet<ArraySource> {
   for (const change of changes) {
     checkMutable(analysis, change);
   }
-  const bindings = bindArrays(passedArrays(analysis, nodes).flatMap((arrays) => [...arrays]));
   const resized = new Set<ArraySource>([
     ...nodes.flatMap((node) => openArray(analysis, node)),
     ...changes.flatMap(({ receiver }) => {
@@ -134,6 +134,6 @@ export function resizedArrays(analysis: Analysis): ReadonlySet<ArraySource> {
       return source === undefined ? [] : arraysFor(bindings, source);
     }),
   ]);
-  const parameters = [...bindings].filter(([, arrays]) => !arrays.isDisjointFrom(resized));
-  return new Set([...resized, ...parameters.map(([parameter]) => parameter)]);
+  const names = [...bindings].filter(([, arrays]) => !arrays.isDisjointFrom(resized));
+  return new Set([...resized, ...names.map(([name]) => name), ...flows.map(({ to }) => to)]);
 }

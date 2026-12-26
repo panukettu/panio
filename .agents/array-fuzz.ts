@@ -1,6 +1,6 @@
-/** Compares random programs over arrays. `bun .agents/array-fuzz.ts <seed> [programs]`; rejected statements are dropped. */
+/** Compares random programs over arrays. `bun .agents/array-fuzz.ts <seed> [programs] [heap]`; rejected statements are dropped. */
 import { compare } from "./compare-with-bun.ts";
-let seed = Number(process.argv[2]); const programs = Number(process.argv[3] ?? 6);
+let seed = Number(process.argv[2]); const programs = Number(process.argv[3] ?? 6); const hasHeap = process.argv[4] === "heap";
 const r = (n: number) => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >>> 8) % n; };
 const pick = <T>(xs: readonly T[]): T => xs[r(xs.length)]!;
 const TOP = `interface P { x: i32; y: i32 }
@@ -138,7 +138,53 @@ const newStmt = (d: number): string => pick([
   () => (d > 0 ? `switch (${pick(NUMBERS)()}) { case ${r(4)}: ${stmt(0)} break; case 9: log("nine"); break; default: ${stmt(0)} }` : `log("c");`), () => (d > 0 ? `for (let j = 0; j < 6 && ${pick(TESTS)()}; j += 2) { ${stmt(0)} }` : `log("f");`),
   () => `for (const e of ${any()}) { log(\`\${e};\`); }`, () => { const v = `v${id++}`; return `{ const ${v} = ${pick(NUMBERS)()}; log(\`\${${v}}\${${v} === k} \`); }`; }, () => { const v = `v${id++}`; return `{ let ${v} = 0; ${any()}.forEach((x) => { ${v} += x; }); ${d > 0 && r(2) === 0 ? "await sleep(ms(4)); " : ""}log(\`\${${v}} \`); }`; },
 ])();
-const stmt = (d = 1): string => (r(8) === 0 ? holdStmt() : r(5) < 2 ? resultStmt(d) : r(3) === 0 ? growStmt(d) : r(5) < 3 ? newStmt(d) : oldStmt(d));
+/* Arrays that names, fields, choices and calls pass around, and that all hold `i32`. */
+const HEAP_TOP = `
+const H: i32[] = [1, 2]; const HF: readonly i32[] = [3, 1, 4]; const IDLE: i32[] = [6];
+function either(isFirst: boolean, a: i32[], b: i32[]): i32[] { return isFirst ? a : b; }
+function orNew(isNew: boolean, xs: i32[]): i32[] { if (isNew) return [...xs.slice(-3), 9]; return xs; }
+function rec(n: i32): i32[] { if (n <= 0) return []; const xs = rec(n - 1); xs.unshift(n); return xs; }
+function walk(n: i32, xs: i32[]): i32[] { if (n <= 0) { return xs; } const next = [...xs.slice(-2), n]; return walk(n - 1, next); }
+function keepIt(xs: i32[]): void { program.state.sh = xs; }
+function hold(xs: i32[], next: i32[]): number { const before = xs.length; program.state.sh = next; program.state.su = next; if (xs.length < 9) xs.push(before); const all = sum(xs); return all * 100 + xs.length; }
+function local(xs: readonly i32[], v: i32): i32[] { let ys = [v]; const first = ys; for (const x of xs) { if (x > 4) break; if (x === 2) continue; ys = [...ys.slice(-3), x]; } first.push(ys.length); if (v > 2) return first; return ys; }
+function mostly(xs: i32[], v: i32): i32[] { let ys = v > 1 ? [v, ...xs.slice(0, 2)] : xs; if (v === 3) { ys = [3]; } return ys; }
+function views(xs: readonly i32[], v: i32): readonly i32[] { let ys = xs; if (v > 2) ys = HF; if (v > 4) ys = ys.slice(1); return ys; }
+async function lazyPick(xs: i32[], n: i32): Promise<i32[]> { const own = [...xs.slice(-2), n]; await sleep(ms(4)); own.push(xs.length); return n > 2 ? own : xs; }
+async function lazySwap(xs: i32[], n: i32): Promise<i32[]> { let ys = xs; for (let i = 0; i < 2; i++) { ys = i === n ? ys : [...ys.slice(-2), i]; await sleep(ms(4)); if (ys.length > 2) return ys; } return [n]; }
+async function lazyKeep(xs: i32[]): Promise<void> { await sleep(ms(4)); program.state.sh = xs; await sleep(ms(4)); program.state.su = [xs.length]; }
+function firstOver(xs: readonly i32[], n: i32): i32 { for (const x of xs.slice()) { const ys = [x, n]; for (const y of ys.concat(xs)) { if (y > n) return y; } } return -1; }
+function nested(xs: readonly i32[]): number { return xs.reduce((s, x) => { let ys = [x]; if (x > 3) return s; ys = [...ys, ...xs.slice(0, 2)]; if (ys.length > 2) { return s + sum(ys); } return s + 1; }, 0); }
+function note(x: i32): void { if (x > 2) program.state.sh = [x, ...program.state.sh.slice(-2)]; }
+function chop(ps: P[], isAll: boolean): P[] { let qs = ps.slice(0, 2); if (isAll) { qs = ps; } else { qs = [...qs, { x: 1, y: qs.length }]; } return qs; }
+function mixed(v: number, isBig: boolean): number[] { let xs = [v]; if (isBig) xs = [...xs, 0.5]; return isBig ? xs : [1, ...xs]; }
+async function relay(xs: i32[], n: i32): Promise<i32> { const ys = await lazyPick(xs, n); if (ys.length > 2) { return ys[0] ?? 0; } for (const y of ys) { const zs = await lazyPick([y, n], y); if (zs.length > 2) return sum(zs); await sleep(ms(1)); } return ys.length; }
+function names(isLong: boolean): string[] { return isLong ? GS.concat("x") : GS; }`;
+const WR = ["A", "A", "H", "LA", "program.state.sh", "program.state.sh", "program.state.su"]; const RD = [...WR, "B", "HF", "HF"];
+const choice = () => pick([oldCond, () => `${pick(RD)}.length > ${r(5)}`, () => "true", () => `i === ${r(3)}`])();
+/* An array that can be changed. */
+const src = (d = 2): string => { const s = () => (d > 0 ? src(d - 1) : pick(WR)); return pick([
+  () => pick(WR), () => pick(WR), () => `[${int(0)}, ${int(0)}]`, () => "[]", () => `[...${pick(RD)}.slice(-4), ${int(0)}]`, () => `${pick(RD)}.slice(${range()})`, () => `${pick(RD)}.filter(${tester()})`, () => `${s()}.slice(-3).concat(${pick(RD)}.slice(0, 3))`,
+  () => `(${choice()} ? ${s()} : ${s()})`, () => `(${choice()} ? ${s()} : ${s()})`, () => `either(${choice()}, ${s()}, ${s()})`, () => `orNew(${choice()}, ${s()})`, () => `rec(${r(4)})`, () => `walk(${r(3)}, ${s()})`, () => `local(${pick(RD)}, ${int(0)})`, () => `mostly(${s()}, ${int(0)})`, () => `${s()}.${inPlace()}`,
+])(); };
+const seen = (d = 2): string => pick([() => src(d), () => pick(RD), () => `views(${pick(RD)}, ${int(0)})`, () => `(${choice()} ? ${pick(RD)} : ${pick(RD)})`])();
+const heapStmt = (d: number): string => { const v = `h${id++}`; const inner = () => (d > 0 ? stmt(d - 1) : "k = (k + 1) % 5;"); const trim = "if (A.length > 9) A = A.slice(-3); if (H.length > 9) H.length = 0; if (LA.length > 9) LA.length = 0; if (program.state.sh.length > 9) program.state.sh = [k]; if (program.state.su.length > 9) program.state.su = [];"; return `${pick([
+  () => `A = ${src()};`, () => `A = ${src()};`, () => `B = ${seen()};`, () => `program.state.sh = ${src()};`, () => `program.state.sh = ${src()};`, () => `program.state.su = ${src()};`, () => `show(${seen()});`, () => `show(${seen()});`, () => `log(\`\${${seen()}.length} \`);`,
+  () => `${src()}.push(${int(0)});`, () => `${pick(WR)}.${pick(["pop()", "shift()", "splice(1, 1)", "splice(0, 1, 8, 9)", "unshift(k)", "length = 0", inPlace()])};`, () => `if (${pick(WR)}.length > 0) ${pick(WR)}.push(...${pick(RD)});`, () => `log(\`\${${src()}.${pick(["pop() ?? -1", "shift() ?? -1", "at(-1) ?? -1", "indexOf(2)", "push(4)"])}} \`);`,
+  () => `{ const ${v} = ${src()}; ${inner()} show(${v}); }`, () => `{ let ${v} = ${src()}; ${inner()} ${v} = ${src()}; ${inner()} show(${v}); }`, () => `{ let ${v} = ${seen()}; if (${choice()}) { ${v} = ${seen()}; } ${inner()} show(${v}); }`, () => `{ const { sh } = program.state; ${inner()} show(sh); }`,
+  () => `for (const x of ${seen()}) { log(\`\${x}^\`); ${inner()} ${pick(["", "", "break;", "if (x > 2) continue; A = [x];", "if (x > 3) { A = [...A.slice(-2), x]; break; }"])} }`, () => `{ let ${v}: i32[] = []; for (let j = 0; j < 4; j++) { const made = [j, ${int(0)}]; if (${choice()}) ${v} = made; ${pick(["", "if (j === 2) break;", "if (made.length > 2) continue;", inner().replaceAll(/\bi\b/g, "j")])} made.push(${v}.length); } show(${v}); }`,
+  () => `keepIt(${src()});`, () => `log(\`\${hold(${src()}, ${src()})} \`);`, () => `${seen()}.forEach((x) => { ${pick(["A = [x];", "if (x > 2) return; A = [...A.slice(-2), x];", "program.state.sh = [x];", "if (x > 1) { program.state.sh = A; return; }", "k = x % 5;"])} log(\`\${x}.\`); });`, () => `log(${seen()}.some((x) => { ${pick(["A = [x];", "program.state.sh = [x];", ""])} return x > ${r(4)}; }) ? "Y" : "N");`,
+  () => `{ let ${v} = ${src()}; while (${v}.length < 5) { ${v} = [...${v}, ${v}.length]; ${pick(["", "if (k === 2) break;", inner()])} } show(${v}); }`, () => `switch (A.length) { case 0: A = ${src()}; break; case 1: A.push(1); ${pick(["", "break;"])} default: { const ${v} = ${src()}; show(${v}); } }`, () => `show(${seen()}.map((x) => { ${pick(["A = [x, 1];", "program.state.su = [x];", ""])} return x + A.length; }));`,
+  () => `if (${src()}.length > ${r(4)} ${pick(["&&", "||"])} ${seen()}.length < ${r(5)}) { ${inner()} } else { ${inner()} }`, () => `{ let j = 0; while (j < 3 && ${src()}.length > ${r(3)}) { j++; ${inner()} ${pick(["", "continue;", "break;"])} } }`, () => `{ let j = 0; do { j++; if (${src()}.length > 3) continue; ${inner()} } while (${src()}.length > ${r(4)} && j < 3); }`,
+  () => `for (let j = 0; j < ${src()}.length && j < 4; j += ${src()}.length > 2 ? 2 : 1) { ${inner().replaceAll(/\bi\b/g, "j")} }`, () => `switch (${src()}.length) { case 0: log("0"); break; case 1: { const ${v} = ${src()}; show(${v}); break; } case 2: A = ${src()}; break; default: ${inner()} }`, () => `${choice()} ${pick(["&&", "||"])} ${src()}.push(${int(0)});`,
+  () => `log(${choice()} ? \`\${${src()}.length} \` : "- ");`, () => `k = ${choice()} ? (${src()}[${idx()}] ?? 1) % 5 : ${src()}.length % 5;`, () => `{ const ${v} = ${src()}[${idx()}] ?? ${src()}.at(-1) ?? k; log(\`\${${v}} \`); }`, () => `log(\`\${firstOver(${seen()}, ${int(0)})} \`);`, () => `log(\`\${nested(${seen()})} \`);`, () => `${seen()}.forEach(note);`,
+  () => `{ let ${v} = chop(GP, ${choice()}); ${inner()} ${v} = ${choice()} ? chop(${v}, false) : GP.slice(1); for (const { x, y } of ${v}) log(\`\${x}:\${y} \`); }`, () => `{ let ${v} = mixed(${pick(["2", "i", "0.25", "k"])}, ${choice()}); ${inner()} ${v} = ${choice()} ? [0.75, k] : ${v}; for (const x of ${v}) log(\`\${x} \`); }`, () => `{ let ${v} = 0; ${seen()}.forEach((x) => { const made = [x, k]; if (x > 3) return; const more = ${choice()} ? made : A; ${v} += more.length; }); log(\`\${${v}} \`); }`,
+  () => (d > 0 ? `log(\`\${await relay(${src()}, ${int(0)})} \`);` : `log("r");`), () => (d > 0 ? `{ let j = 0; while (j < 2 && ${src()}.length > 1) { j++; await sleep(ms(4)); ${inner()} } }` : `log("s");`), () => (d > 0 ? `if ((await lazyPick(${src()}, k)).length > 2) { ${inner()} await sleep(ms(4)); }` : `log("t");`), () => (d > 0 ? `{ let ${v}: i32[] = []; for (const x of ${seen()}) { if (x > 5) break; ${v} = await lazySwap([...${v}.slice(-2), x], k); if (${v}.length > 2) { ${inner()} continue; } await sleep(ms(1)); } show(${v}); }` : `log("u");`),
+  () => `program.state.su = program.state.sh;`, () => (d > 0 ? `{ const ${v} = ${src()}.slice(); program.state.sw = ${v}; await sleep(ms(5)); ${v}.push(k); const old = program.state.sw; program.state.sw = ${src()}.slice(); old.push(7); await sleep(ms(30)); show(old); }` : `log("j");`), () => `program.state.sh = program.state.sh;`, () => `{ let ${v} = [1, i]; ${v} = ${choice()} ? [2, 5] : ${v}.concat(3); show(${v}); }`, () => `{ let ${v} = names(${choice()}); if (${choice()}) ${v} = names(${choice()}).slice(0, 2); log(\`\${${v}.length} \${${v}[0] ?? "-"} \`); }`, () => `{ let ${v} = GP; if (${choice()}) ${v} = ${v}.slice(1); log(\`\${${v}.length} \${${v}[0]?.x ?? -1} \`); }`,
+  () => (d > 0 ? `A = await ${pick(["lazyPick", "lazySwap"])}(${src()}, ${int(0)});` : `log("a");`), () => (d > 0 ? `show(await ${pick(["lazyPick", "lazySwap"])}(${src()}, ${int(0)}));` : `log("b");`), () => (d > 0 ? `await lazyKeep(${src()});` : `log("c");`), () => (d > 0 ? `{ const ${v} = ${src()}; await sleep(ms(4)); ${inner()} show(${v}); }` : `log("e");`), () => (d > 0 ? `for (const x of ${seen()}) { await sleep(ms(4)); ${inner()} log(\`\${x}!\`); }` : `log("g");`), () => (d > 0 ? `{ const ${v} = await lazyPick(${src()}, k); program.state.sh = ${v}; await sleep(ms(4)); ${inner()} show(${v}); }` : `log("i");`),
+])()} ${trim}`; };
+const stmt = (d = 1): string => (hasHeap && r(3) > 0 ? heapStmt(d) : plainStmt(d));
+const plainStmt = (d: number): string => (r(8) === 0 ? holdStmt() : r(5) < 2 ? resultStmt(d) : r(3) === 0 ? growStmt(d) : r(5) < 3 ? newStmt(d) : oldStmt(d));
 const oldStmt = (d = 1): string => pick([
   () => `log(\`\${${num()}} \`);`, () => `log(\`\${B32[${idx()}] ?? 1} \${TF[${idx()}] ?? 0} \`);`, () => `log(TS[${idx()}] ?? "-"); log(GS[${idx()}] ?? "+");`,
   () => `G[wrap(${int()}, 4)] = ${num()};`, () => `L[wrap(${int()}, 3)] = ${num()};`, () => `L[wrap(${int()}, 3)]! += ${int()};`, () => `G[${r(4)}]! -= ${int()};`, () => `L[${r(3)}]!++;`,
@@ -152,19 +198,30 @@ const oldStmt = (d = 1): string => pick([
   () => (d > 0 ? `for (let j = 0; j < G.length; j++) { ${stmt(0).replaceAll(/\bi\b/g, "j")} }` : `log(\`\${G.length}\`);`), () => `k = (k + ${1 + r(3)}) % 5;`, () => `program.state.n = ${r(5)};`,
   () => (d > 0 ? `await sleep(ms(4));` : `log(".");`), () => (d > 0 ? `for (const e of T8) { await sleep(ms(4)); log(\`\${e}\`); k = (k + 1) % 4; }` : `log(",");`),
 ])();
-let same = 0, dropped = 0, kept = 0;
+const HEAP_WATCHERS = `
+program.watch("sh", (sh) => { log(\`[sh \${sum(sh)} \${sh.length}]\`); if (sh.length === 6) program.state.sh = [5]; });
+program.watch("sw", async (sw) => { await sleep(ms(3)); const before = sw.length; await sleep(ms(6)); log(\`[sw \${before} \${sum(sw)}]\`); });
+program.spawn(async () => { await sleep(ms(1900)); program.state.sh = IDLE; });`;
+/** In C a name that can stand for the array of a field or for another one always tells the watchers of the field; in JavaScript only a name read from `program.state` does. */
+async function onlyNotifiesMore(id: string): Promise<boolean> {
+  const [js, c] = await Promise.all(["js", "c"].map(async (name) => (await Bun.file(`${import.meta.dir}/temp/run/${id}/${name}.log`).text())));
+  const strip = (log: string) => log.replaceAll(/\[sh -?\d+ \d+\]/gu, "");
+  return hasHeap && strip(js!) === strip(c!) && c!.length > js!.length;
+}
+let same = 0, dropped = 0, kept = 0, notified = 0;
 for (let n = 0; n < programs; n++) {
-  let lines = Array.from({ length: 40 }, () => stmt()); let board: "arduino-nano" | "pico" = pick(["arduino-nano", "pico"]);
+  let lines = Array.from({ length: hasHeap ? 30 : 40 }, () => stmt()); let board: "arduino-nano" | "pico" = pick(["arduino-nano", "pico"]);
   for (let attempt = 0; attempt < 20; attempt++) {
-    const head = `${TOP}\nconst program = new Program(board, { state: { n: 2, seen: 0, sa: [1, 2, 3], sb: new Array<u8>(4).fill(0), sp: [{ x: 1, y: 2 }, ORIGIN] as P[], sq: [4] as i32[], sr: [] as number[] } });
+    const head = `${TOP}${hasHeap ? HEAP_TOP : ""}\nconst program = new Program(board, { state: { n: 2, seen: 0, sa: [1, 2, 3], sb: new Array<u8>(4).fill(0), sp: [{ x: 1, y: 2 }, ORIGIN] as P[], sq: [4] as i32[], sr: [] as number[]${hasHeap ? ", sh: [1, 2] as i32[], su: [] as i32[], sw: [4] as i32[]" : ""} } });${hasHeap ? HEAP_WATCHERS : ""}
 program.watch("sq", (sq) => { log(\`[sq \${sum(sq)} \${sq.length}]\`); });
 program.watch("sr", (sr) => { log(\`[sr \${sum(sr)} \${sr.length}]\`); });
 program.watch("sa", (sa) => { log(\`[sa \${sum(sa)} \${sa.length}]\`); });
 program.watch("sb", async (sb) => { const before = sum(sb); await sleep(ms(1)); log(\`[sb \${before} \${total(sb)}]\`); });
 program.watch("sp", () => { log(\`[sp \${program.state.sp.reduce((s, { x }) => s + x, 0)}]\`); });
-program.spawn(async () => {\nlet k = 1; let last = 0; const { sa, sq } = program.state;\nfor (let i = 0; i < 3; i++) {\nconst L: i32[] = [i, 4, 2]; const M = [2, i]; const LF: f32[] = [i, 0.5]; const LQ: i32[] = [i];\n`;
+program.spawn(async () => {\nlet k = 1; let last = 0; const { sa, sq } = program.state;\nfor (let i = 0; i < 3; i++) {\nconst L: i32[] = [i, 4, 2]; const M = [2, i]; const LF: f32[] = [i, 0.5]; const LQ: i32[] = [i];\n${hasHeap ? "let A: i32[] = [i, 1]; let B: readonly i32[] = HF; const LA: i32[] = [i];\n" : ""}`;
     const source = `${head}${lines.join("\n")}\n}\nlog(\`end \${k} \${last}\`);\n});`;
-    const result = await compare(`fuzz${process.argv[2]}_${n}_${attempt}`, source, board);
+    const id = `${hasHeap ? "heap" : "fuzz"}${process.argv[2]}_${n}_${attempt}`;
+    const result = await compare(id, source, board, hasHeap ? 400 : undefined);
     /* GCC 7 warns of an index past the capacity, also behind the length check that skips it. The sanitizers still look. */
     const warnings = [...result.matchAll(/-Werror=([a-z-]+)/g)]; const isSkipped = warnings.length > 0 && warnings.every(([, name]) => name === "array-bounds" || name === "aggressive-loop-optimizations");
     if (result.includes("SRAM_OVERFLOW") || isSkipped) { board = "pico"; continue; }
@@ -174,8 +231,9 @@ program.spawn(async () => {\nlet k = 1; let last = 0; const { sa, sq } = program
       if (before === lines.length) { console.log("STUCK", result.slice(0, 300)); break; }
       continue;
     }
-    if (result.startsWith("same")) { same++; kept += lines.length; } else console.log(`seed ${process.argv[2]} program ${n}.${attempt}: ${result.slice(0, 900)}`);
+    const isExtra = result.startsWith("DIFFERENT") && await onlyNotifiesMore(id); if (isExtra) notified++;
+    if (isExtra || result.startsWith("same")) { same++; kept += lines.length; } else console.log(`seed ${process.argv[2]} program ${n}.${attempt}: ${result.slice(0, 900)}`);
     break;
   }
 }
-console.log(JSON.stringify({ seed: process.argv[2], same, programs, statements: kept, dropped }));
+console.log(JSON.stringify({ seed: process.argv[2], same, programs, statements: kept, dropped, ...(hasHeap && { notified }) }));

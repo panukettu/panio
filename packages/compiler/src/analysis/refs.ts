@@ -2,6 +2,7 @@ import type { BusKind } from "@0xp/panio/hal";
 import {
   type BindingElement,
   type CallExpression,
+  type ConditionalExpression,
   type Expression,
   type Identifier,
   type NewExpression,
@@ -18,6 +19,7 @@ import {
   isBinaryExpression,
   isBindingElement,
   isCallExpression,
+  isConditionalExpression,
   isIdentifier,
   isNewExpression,
   isObjectLiteralExpression,
@@ -38,7 +40,9 @@ import {
   filledArray,
   handle,
   isArrayNode,
+  isBranch,
   isConst,
+  isCreatedArray,
   isFunctionNode,
   isListed,
   outermost,
@@ -49,7 +53,11 @@ import type {
   Analysis,
   ArrayNode,
   ArrayParamRef,
+  ArrayPointer,
+  ArrayPointerRef,
   ArrayRef,
+  ArraySource,
+  FunctionNode,
   InstanceRef,
   PanioExport,
   RadioKind,
@@ -58,9 +66,11 @@ import type {
   TypeFact,
   ValueDeclaration,
 } from "../types.ts";
+import { arraySource } from "./arrays.ts";
 import { type ArrayCall, COPYING_METHODS, IN_PLACE_METHODS, arrayCallAt } from "./callbacks.ts";
 import { isPure } from "./constants.ts";
-import { returnedArray } from "./results.ts";
+import { returnedArray, returnsArrays } from "./results.ts";
+import { arraysFor } from "./usage.ts";
 
 type ArrayOwner = VariableDeclaration | PropertyAssignment | ParameterDeclaration;
 
@@ -164,14 +174,27 @@ function namedValue(
   return value && resolveRef(analysis, value);
 }
 
+function pointerTo(node: ArrayPointer): ArrayPointerRef {
+  return { kind: "arrayPointer", node };
+}
+
+/** The state field that starts with `array`, if it only keeps a pointer to what it holds. */
+export function dynamicField({ heap }: Analysis, array: ArrayNode): PropertyAssignment | undefined {
+  const { parent } = outermost(array);
+  const isDynamic = heap?.fields.has(parent) === true || heap?.arrays.has(array) === true;
+  return isDynamic && isPropertyAssignment(parent) ? parent : undefined;
+}
+
 /** A state field with an array stands for that array, any other for the value it holds. */
 function stateMember(analysis: Analysis, program: NewExpression, name: string): Ref {
   const section = programConfig(analysis, program, "state");
   const value = section && recordProperty(section, name);
   const created = value && unwrap(value);
-  return created !== undefined && isArrayNode(created)
-    ? { kind: "array", node: created }
-    : { kind: "stateField", name };
+  if (created === undefined || !isArrayNode(created)) {
+    return { kind: "stateField", name };
+  }
+  const field = dynamicField(analysis, created);
+  return field === undefined ? { kind: "array", node: created } : pointerTo(field);
 }
 
 function objectMember(owner: Ref, name: string): Ref | undefined {
@@ -222,15 +245,43 @@ function aliased(ref: Ref | undefined, declaration: Node): Ref | undefined {
   return isCopy ? undefined : ref;
 }
 
+export function isDeclaredConst(node: BindingElement | VariableDeclaration): boolean {
+  let current: Node = node;
+  while (isBindingElement(current)) {
+    current = current.parent.parent;
+  }
+  return isVariableDeclaration(current) && isConst(current);
+}
+
+/** A name keeps what a pointer stands for when it gets it, and a `let` can get another array. */
+function namedRef(
+  { heap }: Analysis,
+  ref: Ref | undefined,
+  node: BindingElement | VariableDeclaration,
+): Ref | undefined {
+  const isAssignable = heap !== undefined && !isDeclaredConst(node);
+  const isPointer = isAssignable ? arraySource(ref) !== undefined : ref?.kind === "arrayPointer";
+  return isPointer ? pointerTo(node) : ref;
+}
+
+/** Whether a variable can get another array, which needs a heap. */
+function isAssignableArray({ project, heap }: Analysis, node: VariableDeclaration): boolean {
+  const isArray = project.facts.ofNode.get(node.name)?.kind === "sequence";
+  return heap !== undefined && isArray && !isConst(node) && isIdentifier(node.name);
+}
+
 function variableRef(analysis: Analysis, node: VariableDeclaration): Ref | undefined {
   const { resolving } = analysis;
+  if (isAssignableArray(analysis, node)) {
+    return pointerTo(node);
+  }
   if (!isConst(node) || node.initializer === undefined || resolving.has(node)) {
     return undefined;
   }
   resolving.add(node);
   const ref = aliased(resolveRef(analysis, node.initializer), node);
   resolving.delete(node);
-  return ref;
+  return namedRef(analysis, ref, node);
 }
 
 function parameterRef({ project }: Analysis, node: ParameterDeclaration): Ref | undefined {
@@ -246,7 +297,7 @@ export function declarationRef(analysis: Analysis, node: Node): Ref | undefined 
     return parameterRef(analysis, node);
   }
   if (isBindingElement(node)) {
-    return aliased(bindingElementRef(analysis, node), node);
+    return namedRef(analysis, aliased(bindingElementRef(analysis, node), node), node);
   }
   return isFunctionNode(node) ? { kind: "function", node } : undefined;
 }
@@ -305,10 +356,36 @@ function callRef(analysis: Analysis, node: CallExpression): Ref | undefined {
     return methodRef(analysis, method);
   }
   const callee = resolveRef(analysis, node.expression);
-  const returned = callee?.kind === "function" ? returnedArray(analysis, callee.node) : undefined;
+  return callee?.kind === "function" ? resultRef(analysis, node, callee.node) : undefined;
+}
+
+/** A function that is still being looked at calls itself, so its results are different arrays. */
+function isRecursiveResult(analysis: Analysis, callee: FunctionNode): boolean {
+  const { heap, resolving } = analysis;
+  return heap !== undefined && resolving.has(callee) && returnsArrays(analysis, callee);
+}
+
+function resultRef(
+  analysis: Analysis,
+  node: CallExpression,
+  callee: FunctionNode,
+): Ref | undefined {
+  const returned = returnedArray(analysis, callee);
+  if (returned?.kind === "pointer" || isRecursiveResult(analysis, callee)) {
+    return pointerTo(callee);
+  }
   return returned?.kind === "existing"
     ? existingRef(analysis, node, returned.ref)
     : returned && { kind: "array", node };
+}
+
+function choiceRef(analysis: Analysis, node: ConditionalExpression): Ref | undefined {
+  const isArray =
+    analysis.heap !== undefined &&
+    [node.whenTrue, node.whenFalse].every(
+      (value) => arraySource(resolveRef(analysis, value)) !== undefined,
+    );
+  return isArray ? pointerTo(node) : undefined;
 }
 
 function propertyRef(
@@ -326,6 +403,7 @@ const REFS: NodeHandlers<Analysis, Ref | undefined> = {
     resolveRef(analysis, expression),
   ),
   [SyntaxKind.CallExpression]: handle(isCallExpression, callRef),
+  [SyntaxKind.ConditionalExpression]: handle(isConditionalExpression, choiceRef),
   [SyntaxKind.Identifier]: handle(isIdentifier, identifierRef),
   [SyntaxKind.NewExpression]: handle(isNewExpression, instanceRef),
   [SyntaxKind.PropertyAccessExpression]: handle(isPropertyAccessExpression, propertyRef),
@@ -349,25 +427,31 @@ function ownerOf({ parent }: Node): ArrayOwner | undefined {
   return isOwner ? parent : undefined;
 }
 
-/** The method that changes the array `node` in place, or the `await` around it. */
+/** What is around `node` and results in the same array: a method that changes it, or a choice. */
 function passedThrough({ project }: Analysis, node: Node): Node | undefined {
   const { parent } = node;
-  if (isAwaitExpression(parent)) {
+  if (isAwaitExpression(parent) || isBranch(node)) {
     return parent;
   }
   const call = arrayCallAt(project, parent.parent);
   return call?.receiver === node && IN_PLACE_METHODS.has(call.method) ? call.call : undefined;
 }
 
-/** The largest expression that still stands for the array: `[2, 1].reverse()` for `[2, 1]`. */
-function carrierOf(analysis: Analysis, node: ArrayNode): Node {
+/** All expressions that stand for the array, the largest one first: `[2, 1].reverse()`, `[2, 1]`. */
+function carriersOf(analysis: Analysis, node: ArrayNode): readonly [Node, ...Node[]] {
   let carrier = outermost(node);
+  const smaller: Node[] = [];
   let next = passedThrough(analysis, carrier);
   while (next !== undefined) {
+    smaller.unshift(carrier);
     carrier = outermost(next);
     next = passedThrough(analysis, carrier);
   }
-  return carrier;
+  return [carrier, ...smaller];
+}
+
+function carrierOf(analysis: Analysis, node: ArrayNode): Node {
+  return carriersOf(analysis, node)[0];
 }
 
 /** The parameter that `argument` is for, if it is one of a user function. */
@@ -396,6 +480,13 @@ export function replacedArray(analysis: Analysis, node: Node): ArrayNode | undef
     resolveRef(analysis, target.expression)?.kind === "state";
   const ref = isField ? resolveRef(analysis, target) : undefined;
   return ref?.kind === "array" ? ref.node : undefined;
+}
+
+/** The `let` or the state field that gets another array to point to. */
+export function assignedPointer(analysis: Analysis, node: Node): ArrayPointer | undefined {
+  const target = assignedTarget(node);
+  const ref = target && resolveRef(analysis, target);
+  return ref?.kind === "arrayPointer" ? ref.node : undefined;
 }
 
 /** Where an array goes, and what the source says about that place. */
@@ -428,7 +519,26 @@ function returnTarget(analysis: Analysis, carrier: Node): ArrayTarget | undefine
 }
 
 function ownFact(analysis: Analysis, node: ArrayNode): TypeFact | undefined {
-  return analysis.project.facts.ofNode.get(unwrap(carrierOf(analysis, node)));
+  const { ofNode } = analysis.project.facts;
+  return carriersOf(analysis, node)
+    .map((carrier) => ofNode.get(unwrap(carrier)))
+    .find((fact) => fact !== undefined);
+}
+
+/** What the source says about the arrays that a pointer can stand for. */
+export function pointerFact({ project }: Analysis, node: ArrayPointer): TypeFact | undefined {
+  if (isFunctionNode(node)) {
+    return project.facts.ofFunction.get(node)?.returns;
+  }
+  return isConditionalExpression(node) || node.name === undefined
+    ? undefined
+    : project.facts.ofNode.get(node.name);
+}
+
+function pointerTarget(analysis: Analysis, pointer: ArrayPointer): ArrayTarget {
+  const isAnnotated =
+    isPropertyAssignment(pointer) || (isVariableDeclaration(pointer) && pointer.type !== undefined);
+  return { fact: pointerFact(analysis, pointer), isNamed: true, isAnnotated };
 }
 
 /** An argument. A parameter for numbers of any size says nothing about those of a new array. */
@@ -444,21 +554,29 @@ function passedTarget(
     : target;
 }
 
-function targetOf(analysis: Analysis, node: ArrayNode): ArrayTarget | undefined {
-  const carrier = carrierOf(analysis, node);
+/** Where an assignment or a `return` puts an array. */
+function storedTarget(analysis: Analysis, carrier: Node): ArrayTarget | undefined {
   const { parent } = carrier;
-  const owner = ownerOf(carrier);
-  if (owner !== undefined) {
-    return namedTarget(analysis, owner);
-  }
-  const parameter = parameterOf(analysis, carrier);
-  if (parameter !== undefined) {
-    return passedTarget(analysis, node, parameter);
+  const pointer = assignedPointer(analysis, parent);
+  if (pointer !== undefined) {
+    return pointerTarget(analysis, pointer);
   }
   const replaced = replacedArray(analysis, parent);
   return replaced === undefined
     ? returnTarget(analysis, carrier)
     : { fact: sequenceOf(analysis, replaced), isNamed: false, isAnnotated: true };
+}
+
+function targetOf(analysis: Analysis, node: ArrayNode): ArrayTarget | undefined {
+  const carrier = carrierOf(analysis, node);
+  const owner = ownerOf(carrier);
+  if (owner !== undefined) {
+    return namedTarget(analysis, owner);
+  }
+  const parameter = parameterOf(analysis, carrier);
+  return parameter === undefined
+    ? storedTarget(analysis, carrier)
+    : passedTarget(analysis, node, parameter);
 }
 
 /** What the source says about the elements: where the array goes counts more than what it is. */
@@ -475,12 +593,13 @@ export function hasGuessedElements(analysis: Analysis, node: ArrayNode): boolean
 
 /** Whether no expression may change the array: it is declared readonly, or nothing names it. */
 export function isImmutable(analysis: Analysis, node: ArrayNode): boolean {
-  if (carrierOf(analysis, node) !== outermost(node)) {
+  const carriers = carriersOf(analysis, node).slice(0, -1);
+  if (!carriers.every((carrier) => isConditionalExpression(unwrap(carrier)))) {
     return false;
   }
   const target = targetOf(analysis, node);
   return target === undefined
-    ? isArrayNode(node)
+    ? isArrayNode(node) && analysis.heap?.shared.has(node) !== true
     : target.isNamed && sequenceOf(analysis, node)?.isReadonly === true;
 }
 
@@ -503,6 +622,21 @@ function describeArray(node: Node): string {
     return isMethod ? `${describeArray(target.expression)}.${target.name.text}` : target.name.text;
   }
   return isCallExpression(target) ? `${describeArray(target.expression)}()` : "array";
+}
+
+/** Whether no expression may change an array through this name for it. */
+export function isReadonlySource(analysis: Analysis, source: ArraySource): boolean {
+  if (isCreatedArray(source)) {
+    return isImmutable(analysis, source);
+  }
+  if (isParameterDeclaration(source)) {
+    return isReadonlyName(analysis, source.name);
+  }
+  const fact = pointerFact(analysis, source);
+  return (
+    (fact?.kind === "sequence" && fact.isReadonly) ||
+    arraysFor(analysis.bindings, source).some((array) => isImmutable(analysis, array))
+  );
 }
 
 export function isReadonlyName({ project }: Analysis, name: Node | undefined): boolean {

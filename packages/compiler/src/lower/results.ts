@@ -4,6 +4,7 @@ import {
   type Expression,
   type Node,
   isAwaitExpression,
+  isCallExpression,
 } from "typescript/ast";
 
 import { arraySource } from "../analysis/arrays.ts";
@@ -11,25 +12,51 @@ import { arrayCallAt } from "../analysis/callbacks.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { returnedArray } from "../analysis/results.ts";
 import { contains, unwrap } from "../ast.ts";
-import type { ArrayNode, ArrayView, Expr, FunctionScope } from "../types.ts";
+import { declare, headerOf, pointerTo } from "../ctypes.ts";
+import type { Analysis, ArrayNode, ArrayParam, ArrayView, Expr, FunctionScope } from "../types.ts";
 import { arrayOf, restart } from "./arrays.ts";
 import { awaitCall, lowerAwait } from "./await.ts";
 import { lowerCall } from "./calls.ts";
-import { arrayView, lengthOf, viewOf } from "./elements.ts";
+import { arrayView, lengthOf, pointerOf, viewOf } from "./elements.ts";
 import { appendArray, markIf } from "./items.ts";
+import { keepResult, setPointer } from "./pointers.ts";
 import { isPromiseCall } from "./promises.ts";
 import { methodArray, splice } from "./transforms.ts";
 import { INVALID, fail } from "./values.ts";
 
-/** Runs a call that has no value in C, and returns the array that it stands for. */
+/** The argument that a function gives back. */
+function returnedArgument(analysis: Analysis, call: CallExpression): Node | undefined {
+  const callee = resolveRef(analysis, call.expression);
+  if (callee?.kind !== "function") {
+    return undefined;
+  }
+  const returned = returnedArray(analysis, callee.node);
+  return returned?.kind === "existing" && returned.ref.kind === "arrayParam"
+    ? call.arguments[callee.node.parameters.indexOf(returned.ref.node)]
+    : undefined;
+}
+
+/** What the argument that a function gives back stood for when the call started. */
+function passedView({ codegen, views }: FunctionScope, node: Node): ArrayView | undefined {
+  const call = isAwaitExpression(node) ? unwrap(node.expression) : node;
+  const argument = isCallExpression(call) ? returnedArgument(codegen.analysis, call) : undefined;
+  return argument && views.get(unwrap(argument));
+}
+
+/** Runs a call, and returns the array that it stands for. */
 function resultOf(scope: FunctionScope, node: Node, result: Expr): ArrayView | undefined {
   if (result === INVALID) {
     return undefined;
   }
-  if (result.code !== "") {
-    scope.lines.push(`${result.code};`);
+  const { code, type } = result;
+  const ref = resolveRef(scope.codegen.analysis, node);
+  if (type.kind === "pointer" && ref?.kind === "arrayPointer") {
+    return keepResult(scope, node, ref.node, code);
   }
-  return viewOf(scope, node, resolveRef(scope.codegen.analysis, node));
+  if (code !== "") {
+    scope.lines.push(`${code};`);
+  }
+  return passedView(scope, node) ?? viewOf(scope, node, ref);
 }
 
 /** Runs a call that creates or gives back an array, and returns that array. */
@@ -71,17 +98,43 @@ export function returnsArray({ codegen, unit }: FunctionScope): boolean {
   return unit !== undefined && returnedArray(codegen.analysis, unit.node) !== undefined;
 }
 
-/** Puts a new array where the caller wants it; one that exists already is known to the caller. */
-export function returnArray(scope: FunctionScope, node: Node): void {
+/** Stores a pointer in the variable for the result, and returns what the function then returns. */
+function returnPointer(
+  scope: FunctionScope,
+  node: Node,
+  result: ArrayParam,
+  array: ArrayView,
+): string {
+  const { temporaries, unit } = scope;
+  const declared = `${declare(pointerTo(headerOf(result.element)), result.code)} = NULL;`;
+  if (unit?.suspends !== true && !temporaries.includes(declared)) {
+    temporaries.push(declared);
+  }
+  setPointer(scope, node, result, pointerOf(array));
+  return unit?.suspends === true ? "" : result.code;
+}
+
+/**
+ * Puts a new array where the caller wants it, or returns a pointer; one that exists already is known
+ * to the caller.
+ */
+export function returnArray(scope: FunctionScope, node: Node): string {
   const target = unwrap(node);
   const array = isPromiseCall(scope.codegen.analysis, target)
     ? resultOf(scope, target, awaitCall(scope, target))
     : arrayView(scope, target);
-  const out = scope.unit?.out?.array;
-  if (out !== undefined && array !== undefined && array !== out) {
-    restart(scope, out);
-    appendArray(scope, node, out, array);
+  const { out, result } = scope.unit ?? {};
+  if (array === undefined) {
+    return "";
   }
+  if (result !== undefined) {
+    return returnPointer(scope, node, result, array);
+  }
+  if (out !== undefined && array !== out.array) {
+    restart(scope, node, out.array);
+    appendArray(scope, node, out.array, array);
+  }
+  return "";
 }
 
 /* ---- State ---- */
@@ -91,7 +144,7 @@ export function replaceArray(scope: FunctionScope, value: Expression, node: Arra
   const ref = resolveRef(scope.codegen.analysis, value);
   if (ref?.kind !== "array" || !contains(value, ref.node)) {
     const message =
-      "only a new array can replace the one of a state field; write a copy such as `[...xs]`";
+      "only a new array can replace the one of a state field; write a copy such as `[...xs]`, or set `memory.heap` in panio.config.ts";
     fail(scope, value, message);
     return;
   }

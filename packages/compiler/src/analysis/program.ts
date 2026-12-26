@@ -289,8 +289,8 @@ function buildRegistration(
 
 /* ---- Module-level statements ---- */
 
-/** Whether the declaration creates an array from values that only exist on the device. */
-function hasRuntimeElements(analysis: Analysis, { initializer }: VariableDeclaration): boolean {
+/** Whether the declaration creates an array that is not complete before the program starts. */
+function createsArray(analysis: Analysis, { initializer }: VariableDeclaration): boolean {
   const created = initializer && unwrap(initializer);
   return created !== undefined && isArrayNode(created) && !isConstantArray(analysis, created);
 }
@@ -306,7 +306,7 @@ function needsBootCode(analysis: Analysis, statement: Statement): boolean {
     !isVariableStatement(statement) ||
     statement.declarationList.declarations.some(
       (declaration) =>
-        !isStaticVariable(analysis, declaration) || hasRuntimeElements(analysis, declaration),
+        !isStaticVariable(analysis, declaration) || createsArray(analysis, declaration),
     )
   );
 }

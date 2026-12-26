@@ -36,6 +36,7 @@ export type {
   InitOptions,
   InitResult,
   McuBuildOptions,
+  MemoryConfig,
   MonitorOptions,
   PanioConfig,
   PanioEvent,

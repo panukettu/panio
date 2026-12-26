@@ -2,14 +2,16 @@ import type { Node } from "typescript/ast";
 
 import { checkLimits } from "./emit/limits.ts";
 import { emitProgram } from "./emit/program.ts";
-import { arrayOf } from "./lower/arrays.ts";
+import { arrayOf, createElements } from "./lower/arrays.ts";
 import { createScope } from "./lower/functions.ts";
 import { lowerHandlers } from "./lower/handlers.ts";
+import { inRegion } from "./lower/regions.ts";
 import { forgetValues, settle } from "./lower/sizes.ts";
 import { lowerStatement } from "./lower/statements.ts";
 import type {
   Codegen,
   DiagnosticCode,
+  FunctionScope,
   GeneratedProgram,
   Handler,
   ProgramModel,
@@ -17,7 +19,10 @@ import type {
 } from "./types.ts";
 
 /** What to compile, and the sizes that all passes share. */
-type Input = Pick<Codegen, "analysis" | "model" | "ownership" | "capacities" | "inferences">;
+type Input = Pick<
+  Codegen,
+  "analysis" | "model" | "ownership" | "capacities" | "elements" | "inferences"
+>;
 
 interface Problem {
   readonly node: Node;
@@ -49,6 +54,8 @@ function createCodegen(input: Input): Codegen {
     functions: new Map(),
     channels: new Map(),
     arrays: new Map(),
+    pointers: new Map(),
+    heapElements: new Map(),
     flows: [],
     texts: new Map(),
     flashReads: new Map(),
@@ -59,20 +66,28 @@ function createCodegen(input: Input): Codegen {
   };
 }
 
-/** Arrays in `program.state` exist even if no code uses them. */
-function lowerState(codegen: Codegen): void {
-  for (const field of codegen.model.state.values()) {
-    if (field.kind === "array") {
-      arrayOf(createScope(codegen), field.array);
+/** Arrays in `program.state` exist even if no code uses them. Those on the heap are created first. */
+function lowerState(scope: FunctionScope): void {
+  const { analysis, model, watched } = scope.codegen;
+  for (const field of model.state.values()) {
+    if (field.kind === "array" && analysis.heap?.arrays.has(field.array) !== true) {
+      arrayOf(createScope(scope.codegen), field.array);
+    } else if (field.kind === "array") {
+      const bit = watched.get(field.name);
+      createElements(scope, field.array);
+      scope.lines.push(...(bit === undefined ? [] : [`g_state.${field.cName}->watch = ${bit};`]));
     }
   }
 }
 
 function lowerBoot(codegen: Codegen): readonly string[] {
   const scope = createScope(codegen);
-  for (const statement of codegen.model.boot) {
-    lowerStatement(scope, statement);
-  }
+  inRegion(scope, "block", codegen.model.node, () => {
+    lowerState(scope);
+    for (const statement of codegen.model.boot) {
+      lowerStatement(scope, statement);
+    }
+  });
   return [...scope.temporaries, ...scope.lines];
 }
 
@@ -91,7 +106,6 @@ function runPass(input: Input): Pass {
   const problems: Problem[] = [];
   const analysis = { ...input.analysis, reporter: collectInto(problems) };
   const codegen = createCodegen({ ...input, analysis });
-  lowerState(codegen);
   const boot = lowerBoot(codegen);
   return { codegen, boot, handlers: lowerHandlers(codegen), problems };
 }

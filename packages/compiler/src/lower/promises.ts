@@ -37,13 +37,16 @@ export function isPromiseCall(analysis: Analysis, node: Node): node is CallExpre
   }
 }
 
+/** Whether the code of `node` waits for a promise, also for one that a `return` passes on. */
+export function canPause(analysis: Analysis, node: Node): boolean {
+  return (
+    containsAwait(node) ||
+    [node, ...ownDescendants(node)].map(unwrap).some((child) => isPromiseCall(analysis, child))
+  );
+}
+
 /** Whether a function can pause, and so needs a frame and a poll function. */
 export function canSuspend(analysis: Analysis, node: FunctionNode): boolean {
   const { body } = node;
-  return (
-    body !== undefined &&
-    returnsPromise(analysis, node) &&
-    (containsAwait(body) ||
-      [body, ...ownDescendants(body)].map(unwrap).some((child) => isPromiseCall(analysis, child)))
-  );
+  return body !== undefined && returnsPromise(analysis, node) && canPause(analysis, body);
 }
