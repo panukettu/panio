@@ -39,7 +39,7 @@ import { lowerAs, lowerCondition } from "./expressions.ts";
 import { lowerForOf } from "./for-of.ts";
 import { isPromiseCall } from "./promises.ts";
 import { lowerSwitch } from "./switch.ts";
-import { capture, coerce, fail, group, localName, ungroup } from "./values.ts";
+import { capture, coerce, fail, group, localName, ungroup, zeroOf } from "./values.ts";
 import { lowerVariable } from "./variables.ts";
 
 /* ---- Return ---- */
@@ -58,8 +58,14 @@ function returnedValue(scope: FunctionScope, node: Node): string {
   return lowerAs(scope, target, returns);
 }
 
+/** A `return` without a value stands for `return undefined`. */
+function emptyReturn({ unit }: FunctionScope): string {
+  const { returns = VOID } = unit ?? {};
+  return returns.kind === "void" ? "" : zeroOf(returns);
+}
+
 export function lowerReturnValue(scope: FunctionScope, node: Node | undefined): void {
-  const value = node === undefined ? "" : returnedValue(scope, node);
+  const value = node === undefined ? emptyReturn(scope) : returnedValue(scope, node);
   if (scope.unit?.suspends === true) {
     scope.lines.push(...(value === "" ? [] : [`f->ret = ${value};`]), "return PANIO_POLL_READY;");
   } else {

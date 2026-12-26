@@ -26,6 +26,7 @@ export const BOOL = scalar("bool");
 export const U8 = scalar("u8");
 export const U16 = scalar("u16");
 export const U32 = scalar("u32");
+export const WRAPPED_U32: ScalarType = { ...U32, mayWrap: true };
 export const I16 = scalar("i16");
 export const I32 = scalar("i32");
 export const POSITIVE_I32: ScalarType = { ...I32, isPositive: true };

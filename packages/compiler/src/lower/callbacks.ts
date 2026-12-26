@@ -12,7 +12,7 @@ import {
 import { type ArrayCall, isInlineCallback } from "../analysis/callbacks.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { returnsPromise } from "../analysis/usage.ts";
-import { BOOL, isNumeric, valueType } from "../ctypes.ts";
+import { isOptional, valueType } from "../ctypes.ts";
 import type {
   CallbackResult,
   CallbackTarget,
@@ -24,8 +24,19 @@ import { lowerEffect } from "./assignments.ts";
 import { lowerAs, lowerCondition } from "./expressions.ts";
 import { readOnce } from "./for-of.ts";
 import { unitOf } from "./functions.ts";
+import { evaluatedOnce } from "./optionals.ts";
+import { optionalTruth } from "./presence.ts";
 import { lowerStatement } from "./statements.ts";
-import { INVALID, capture, coerce, fail, group, localName } from "./values.ts";
+import {
+  INVALID,
+  capture,
+  coerce,
+  emptyOptional,
+  fail,
+  group,
+  localName,
+  ungroup,
+} from "./values.ts";
 import { defineFromValue, lowerPattern } from "./variables.ts";
 
 /** One call of a callback: its arguments, and where its result goes. */
@@ -82,6 +93,15 @@ export function callbackOf(
 
 /* ---- Results ---- */
 
+/** What the callback returns if it ends without a value: `undefined`, which is also not true. */
+function clearResult({ lines }: FunctionScope, result: CallbackResult): void {
+  if (result.kind === "test") {
+    lines.push(`${result.code} = false;`);
+  } else if (result.kind === "value" && isOptional(result.type)) {
+    lines.push(`${result.code} = ${emptyOptional(result.type)};`);
+  }
+}
+
 function storeResult(scope: FunctionScope, node: Node, result: CallbackResult): void {
   if (result.kind === "none") {
     lowerEffect(scope, node);
@@ -120,6 +140,7 @@ function defineParameter(scope: FunctionScope, node: ParameterDeclaration, value
 
 function runBlock(scope: FunctionScope, body: Block, result: CallbackResult): void {
   const label = localName(scope, "done");
+  clearResult(scope, result);
   scope.callbacks.push({ result, label });
   const { setup: lines } = capture(scope, () => {
     for (const statement of body.statements) {
@@ -143,9 +164,10 @@ function runNamed(scope: FunctionScope, { callback, node, args, result }: Callba
     scope.lines.push(isVoid ? `${value.code};` : `(void)${group(value.code)};`);
     return;
   }
-  const isNumber = result.kind === "test" && isNumeric(value.type);
-  const target = result.kind === "test" ? BOOL : result.type;
-  const code = isNumber ? `${value.code} != 0` : coerce(scope, node, value, target);
+  const code =
+    result.kind === "test"
+      ? ungroup(optionalTruth(scope, node, evaluatedOnce(scope, value)))
+      : coerce(scope, node, value, result.type);
   scope.lines.push(`${result.code} = ${code};`);
 }
 

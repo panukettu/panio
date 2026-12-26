@@ -49,13 +49,20 @@ function isArrayWatch<T>(watch: WatchCall<T>): watch is ArrayWatchCall<T> {
   return isArray(watch.value);
 }
 
+const MAX_ARRAY_LENGTH = 2 ** 32 - 1;
+
+function isElementKey(key: PropertyKey): boolean {
+  const index = typeof key === "string" ? Number(key) >>> 0 : MAX_ARRAY_LENGTH;
+  return index < MAX_ARRAY_LENGTH && String(index) === key;
+}
+
 /** Reports every write to an element. Methods that change nothing only set `length` to itself. */
 function reactiveArray(array: unknown[], onChange: () => void): unknown[] {
   return new Proxy(array, {
     set: (target, key, value) => {
       const { length } = target;
       const written = Reflect.set(target, key, value);
-      if (key !== "length" || value !== length) {
+      if (isElementKey(key) || (key === "length" && value !== length)) {
         onChange();
       }
       return written;
@@ -65,28 +72,29 @@ function reactiveArray(array: unknown[], onChange: () => void): unknown[] {
 
 /** Reports changes of fields, and of the arrays in them, by the name of the field. */
 function reactive<S extends object>(initialState: S, onChange: ChangeListener): S {
-  const arrays = new Map<PropertyKey, WrappedArray>();
-  const wrap = (target: S, key: PropertyKey, array: unknown[]): unknown[] => {
+  /** By the array itself and by its proxy. */
+  const arrays = new WeakMap<object, WrappedArray>();
+  const wrap = (target: S, array: unknown[]): WrappedArray => {
     const wrapped = reactiveArray(array, () => {
-      if (Reflect.get(target, key) === array) {
-        onChange(key);
+      for (const key of Reflect.ownKeys(target)) {
+        if (Reflect.get(target, key) === array) {
+          onChange(key);
+        }
       }
     });
-    arrays.set(key, { array, wrapped });
-    return wrapped;
+    const entry: WrappedArray = { array, wrapped };
+    arrays.set(array, entry).set(wrapped, entry);
+    return entry;
   };
   return new Proxy(initialState, {
     get: (target, key) => {
       const value: unknown = Reflect.get(target, key);
-      const known = arrays.get(key);
-      if (!isArray(value)) {
-        return value;
-      }
-      return known?.array === value ? known.wrapped : wrap(target, key, value);
+      return isArray(value) ? (arrays.get(value) ?? wrap(target, value)).wrapped : value;
     },
-    set: (target, key, value) => {
-      const changed = !Object.is(Reflect.get(target, key), value);
-      const written = Reflect.set(target, key, value);
+    set: (target, key, value: unknown) => {
+      const stored = isArray(value) ? (arrays.get(value)?.array ?? value) : value;
+      const changed = !Object.is(Reflect.get(target, key), stored);
+      const written = Reflect.set(target, key, stored);
       if (changed) {
         onChange(key);
       }

@@ -143,11 +143,21 @@ static int64_t panio_min_i64(int64_t a, int64_t b) { return a < b ? a : b; }
 /* @snippet panio_max_i64 */
 static int64_t panio_max_i64(int64_t a, int64_t b) { return a > b ? a : b; }
 
+/* @snippet panio_bool_f32 */
+/* NaN is false, like zero. */
+static bool panio_bool_f32(float value) { return value != 0.0f && value == value; }
+
 /* @snippet panio_min_f32 */
-static float panio_min_f32(float a, float b) { return a < b ? a : b; }
+static float panio_min_f32(float a, float b) {
+  if (a != a) return a;
+  return b != b || b < a ? b : a;
+}
 
 /* @snippet panio_max_f32 */
-static float panio_max_f32(float a, float b) { return a > b ? a : b; }
+static float panio_max_f32(float a, float b) {
+  if (a != a) return a;
+  return b != b || b > a ? b : a;
+}
 
 /* @snippet panio_clamp_i32 */
 static int32_t panio_clamp_i32(int32_t value, int32_t min, int32_t max) {

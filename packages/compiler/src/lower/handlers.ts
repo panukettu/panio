@@ -1,3 +1,4 @@
+import { isImmutable } from "../analysis/refs.ts";
 import { BOOL } from "../ctypes.ts";
 import type {
   ArrayInstance,
@@ -8,12 +9,13 @@ import type {
   Handler,
   Registration,
   StateField,
+  WatchRegistration,
 } from "../types.ts";
 import { arrayOf } from "./arrays.ts";
 import { connectArrays, headerPointer } from "./elements.ts";
 import { createScope, unitOf } from "./functions.ts";
 import { CHAR_TYPES } from "./radios.ts";
-import { uniqueName } from "./values.ts";
+import { fail, uniqueName } from "./values.ts";
 
 function eventName(origin: EventOrigin): string {
   const event = origin.kind === "write" ? `${origin.char.name}_write` : origin.event;
@@ -65,20 +67,44 @@ function argumentTypes(codegen: Codegen, registration: Registration): readonly C
   return registration.kind === "on" ? payloadTypes(registration.origin) : [];
 }
 
-function connectWatcher(codegen: Codegen, field: StateField, unit: FunctionUnit): void {
+function connectWatcher(
+  codegen: Codegen,
+  { field, node }: WatchRegistration,
+  { arrayParams }: FunctionUnit,
+): void {
   const array = watchedArray(codegen, field);
-  const [parameter] = unit.arrayParams.values();
-  if (array !== undefined && parameter !== undefined) {
-    connectArrays(createScope(codegen), array, parameter);
+  const [parameter] = arrayParams.values();
+  if (field.kind !== "array" || array === undefined || parameter === undefined) {
+    return;
+  }
+  const scope = createScope(codegen);
+  if (!parameter.isReadonly && isImmutable(codegen.analysis, field.array)) {
+    const message = `\`${field.name}\` is \`readonly\`, but the handler could change it; declare the parameter as \`readonly\``;
+    fail(scope, node, message);
+  }
+  connectArrays(scope, array, parameter);
+}
+
+/** Only calls in the source fill in default values. */
+function checkParameters(
+  { analysis }: Codegen,
+  { handler, node }: Registration,
+  args: readonly CType[],
+): void {
+  const extra = handler.parameters[args.length];
+  if (extra !== undefined) {
+    const message = `nothing passes \`${extra.name.getText()}\` to this handler; leave it out, or call the function from a handler without it`;
+    analysis.reporter.error(node, "UNSUPPORTED", message);
   }
 }
 
 function lowerHandler(codegen: Codegen, registration: Registration): Handler {
   const name = stemOf(codegen, registration);
-  const role = { name, args: argumentTypes(codegen, registration) };
-  const unit = unitOf(codegen, registration.handler, role);
+  const args = argumentTypes(codegen, registration);
+  checkParameters(codegen, registration, args);
+  const unit = unitOf(codegen, registration.handler, { name, args });
   if (registration.kind === "watch") {
-    connectWatcher(codegen, registration.field, unit);
+    connectWatcher(codegen, registration, unit);
   }
   return { registration, name, unit };
 }

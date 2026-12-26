@@ -229,6 +229,63 @@ describe("Program", () => {
     program.stop();
   });
 
+  test("a field keeps its array when it is assigned to itself", async () => {
+    const { board } = boot();
+    const raw = [3, 1, 2];
+    const program = new Program(board, { state: { xs: raw, ys: [0] } });
+    const { state } = program;
+    const seen: string[] = [];
+    program.watch("xs", (xs) => {
+      seen.push(`xs ${xs.join()}`);
+    });
+    program.watch("ys", (ys) => {
+      seen.push(`ys ${ys.join()}`);
+    });
+    const after = async (change: () => void): Promise<string[]> => {
+      change();
+      await program.waitIdle();
+      return seen.splice(0);
+    };
+    const alias = state.xs;
+
+    expect(await after(() => (state.xs = alias))).toEqual([]);
+    expect(await after(() => (state.xs = raw))).toEqual([]);
+    expect(await after(() => (state.xs = state.xs.sort()))).toEqual(["xs 1,2,3"]);
+    expect(await after(() => (state.xs = state.xs.reverse()))).toEqual(["xs 3,2,1"]);
+    expect(state.xs).toBe(alias);
+    expect(await after(() => (alias[0] = 9))).toEqual(["xs 9,2,1"]);
+    expect(raw).toEqual([9, 2, 1]);
+
+    expect(await after(() => (state.ys = state.xs))).toEqual(["ys 9,2,1"]);
+    expect(await after(() => (state.ys[1] = 8))).toEqual(["xs 9,8,1", "ys 9,8,1"]);
+    state.xs = [5];
+    state.xs = alias;
+    expect(state.xs).toBe(alias);
+    program.stop();
+  });
+
+  test("only elements and a new length change an array", async () => {
+    const { board } = boot();
+    const program = new Program(board, { state: { xs: [1, 2] } });
+    const { xs } = program.state;
+    let changes = 0;
+    program.watch("xs", () => {
+      changes += 1;
+    });
+    for (const key of ["-1", "1.5", "01", "4294967295", "label", Symbol("tag")]) {
+      Reflect.set(xs, key, 7);
+    }
+    xs.length = 2;
+    await program.waitIdle();
+    expect(changes).toBe(0);
+    xs.length = 1;
+    await program.waitIdle();
+    xs[0] = 1;
+    await program.waitIdle();
+    expect(changes).toBe(2);
+    program.stop();
+  });
+
   test("a watcher that changes its array runs again in the next cycle", async () => {
     const { board } = boot();
     const program = new Program(board, { state: { xs: [0] } });

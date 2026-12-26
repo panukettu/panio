@@ -300,7 +300,7 @@ function emitSource(codegen: Codegen, { prototypes, statics, code, used }: Sourc
     ...prototypes,
     "",
     ...rts.map((name) => `static panio_rt_t ${name};`),
-    ...defineTexts(codegen),
+    ...defineTexts(codegen, used),
     ...statics.map(defineObject),
     ...defineFlashReads(codegen, used),
     ...defineHeaderReads(codegen, used),
@@ -336,8 +336,9 @@ function wordsWithStatics(
   objects: readonly StaticObject[],
 ): ReadonlySet<string> {
   const words = new Set(code);
-  for (const object of objects.toReversed().filter(isReferenced(code))) {
-    for (const word of wordsOf([object.initializer ?? ""])) {
+  const isUsed = isReferenced(words);
+  for (const object of objects.toReversed()) {
+    for (const word of isUsed(object) ? wordsOf([object.initializer ?? ""]) : []) {
       words.add(word);
     }
   }

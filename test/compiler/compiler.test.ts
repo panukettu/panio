@@ -512,6 +512,62 @@ describe("Static Panio TS", () => {
       });`,
     },
     {
+      name: "constant position that is not an integer",
+      code: "LOSSY_NUMBER",
+      source: `const xs: u8[] = [1, 2];
+      program.every(ms(5), () => {
+        log(\`\${xs.at(1.5) ?? 0}\`); //!
+      });`,
+    },
+    {
+      name: "element added through a parameter",
+      code: "ARRAY_INDEX",
+      source: `const xs = [1, 2];
+      function add(all: number[], x: number): void {
+        const alias = all;
+        all[alias.length] = x; //!
+      }
+      program.every(ms(5), () => add(xs, 3));`,
+    },
+    {
+      name: "new array that is filled in part",
+      code: "UNSUPPORTED",
+      source: `const xs = new Array<number>(4).fill(7, 2); //!
+      program.every(ms(5), () => log(\`\${xs[0] ?? 0}\`));`,
+    },
+    {
+      name: "readonly name of an array passed where it could change",
+      code: "UNSUPPORTED",
+      source: `const xs = [1, 2];
+      const view: readonly number[] = xs;
+      const alias = view;
+      function clear(all: number[]): void { all[0] = 0; }
+      program.every(ms(5), () => {
+        clear(alias as number[]); //!
+      });`,
+    },
+    {
+      name: "watcher that could change a readonly array",
+      code: "UNSUPPORTED",
+      source: `const p = new Program(board, { state: { xs: [1, 2] as readonly number[] } });
+      function clear(all: number[]): void { all[0] = 0; }
+      p.watch("xs", clear as unknown as (xs: readonly number[]) => void); //!`,
+    },
+    {
+      name: "task with an array that nothing passes",
+      code: "UNSUPPORTED",
+      source: `async function blink(steps = [1, 2]): Promise<void> {
+        await sleep(ms(steps[0]!));
+      }
+      program.spawn(blink); //!`,
+    },
+    {
+      name: "array watcher with a second parameter",
+      code: "UNSUPPORTED",
+      source: `const p = new Program(board, { state: { xs: [1, 2] } });
+      p.watch("xs", (xs, prev = 4) => log(\`\${xs.length + prev}\`)); //!`,
+    },
+    {
       name: "found element that may be undefined in a template",
       code: "UNSUPPORTED",
       source: `const xs = [1, 2];
@@ -803,6 +859,20 @@ describe("Static Panio TS", () => {
       const xs: i32[] = [program.state.n, 2];
       xs[1] = 3;
       program.spawn1(async () => { xs[0] = 9; log(\`\${xs[0]!} \${xs[1]!}\`); });`;
+    const { diagnostics } = await compile("pico", { "main.ts": `${PRELUDE}${source}` });
+    expect(diagnostics).toEqual([]);
+  });
+
+  test("lets both cores run a function with an array in its frame", async () => {
+    const source = `const program = new Program(board);
+      async function sum(n: i32): Promise<i32> {
+        const xs = [n, 1];
+        await sleep(ms(1));
+        xs[0]! += 1;
+        return xs[0]! + xs[1]!;
+      }
+      program.spawn(async () => { log(\`\${await sum(1)}\`); });
+      program.spawn1(async () => { log(\`\${await sum(2)}\`); });`;
     const { diagnostics } = await compile("pico", { "main.ts": `${PRELUDE}${source}` });
     expect(diagnostics).toEqual([]);
   });
@@ -1224,6 +1294,24 @@ describe("generated C11", () => {
       program.every(ms(10), async () => advertise());
     `;
     await execute("beacon", "picow", { "main.ts": app }, RADIOS);
+  });
+
+  test("defines what the array behind a header needs, and nothing for unused arrays", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      const limits: f32[] = [NaN, Infinity];
+      const names: string[] = ["low", "high"];
+      const unused: readonly string[] = ["never"];
+      function show(limits: readonly number[], names: readonly string[]): void {
+        names.forEach((name, i) => log(\`\${name} \${limits[i] ?? 0} \`));
+      }
+      program.every(sec(1), () => {
+        show(limits, names);
+        log(\`\${unused.length}\`);
+      });
+    `;
+    const { stdout } = await execute("arrays", "pico2", { "main.ts": app });
+    expect(stdout).toStartWith("low NaN high Infinity 1");
   });
 
   /** Runs a module on Bun with @0xp/panio/std, in virtual time. */

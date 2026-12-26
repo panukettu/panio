@@ -230,6 +230,11 @@ function frameType(scope: FunctionScope, { cName, params, returns }: FunctionUni
   };
 }
 
+/** Whether the function can end without a `return`, and so with `undefined`. */
+function isOpen({ lines }: FunctionScope, { returns }: FunctionUnit): boolean {
+  return returns.kind !== "void" && lines.at(-1)?.startsWith("return ") !== true;
+}
+
 function lowerSuspending(scope: FunctionScope, unit: FunctionUnit): LoweredFunction {
   const frame = frameType(scope, unit);
   if (scope.suspensions.length > MAX_STATES) {
@@ -243,18 +248,17 @@ function lowerSuspending(scope: FunctionScope, unit: FunctionUnit): LoweredFunct
     "switch (f->state) {",
     "case 0:;",
     ...scope.lines,
+    ...(isOpen(scope, unit) ? [`f->ret = ${zeroOf(unit.returns)};`] : []),
     "}",
     "return PANIO_POLL_READY;",
   ];
   return { unit, body, frame };
 }
 
-function lowerPlain({ lines, temporaries }: FunctionScope, unit: FunctionUnit): LoweredFunction {
-  const { params, returns } = unit;
-  const isOpen = returns.kind !== "void" && lines.at(-1)?.startsWith("return ") !== true;
-  const unused = params.map(({ name }) => `(void)${name};`);
-  const end = isOpen ? [`return ${zeroOf(returns)};`] : [];
-  return { unit, body: [...unused, ...temporaries, ...lines, ...end] };
+function lowerPlain(scope: FunctionScope, unit: FunctionUnit): LoweredFunction {
+  const unused = unit.params.map(({ name }) => `(void)${name};`);
+  const end = isOpen(scope, unit) ? [`return ${zeroOf(unit.returns)};`] : [];
+  return { unit, body: [...unused, ...scope.temporaries, ...scope.lines, ...end] };
 }
 
 /**

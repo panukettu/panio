@@ -1,7 +1,9 @@
 import type { Node } from "typescript/ast";
 
 import {
+  I64,
   POSITIVE_I32,
+  WRAPPED_U32,
   intOf,
   intRange,
   isMaybe,
@@ -13,7 +15,7 @@ import {
   typeName,
 } from "../ctypes.ts";
 import type { CType, Codegen, Expr, Inference, ScalarType, TypeFact } from "../types.ts";
-import { commonNumber, mayBeNegative } from "./numbers.ts";
+import { commonNumber, mayBeNegative, mayWrap } from "./numbers.ts";
 import { allUnits, findUnit, saveUnit } from "./per-unit.ts";
 
 /** Something that holds a value, and what TypeScript knows about it. */
@@ -74,15 +76,23 @@ export function placeType(codegen: Codegen, source: PlaceSource): CType | undefi
   return isMaybe(fact) ? optionalWith(codegen.analysis.project.structs, inferred) : inferred;
 }
 
+/** Makes room for a total that its own values can outgrow: each round adds to a wrapped `u32`. */
+export function widenTotal(type: CType): void {
+  const values = numberIn(type)?.log?.values;
+  if (values?.some(mayWrap) === true) {
+    values.push({ code: "", type: I64 });
+  }
+}
+
 /* ---- Between passes ---- */
 
 /** Sizes only grow, so a pass in which none did is the last one. */
 function neededType({ declared, type, log: { values } }: Inference): ScalarType {
+  const all = [...values, { code: "", type }];
   const isDeclared = declared !== undefined && type.name === declared.name;
   if (isDeclared && values.every((value) => fits(value, declared))) {
-    return declared;
+    return all.some(mayWrap) ? WRAPPED_U32 : declared;
   }
-  const all = [...values, { code: "", type }];
   const needed = commonNumber(all);
   return needed.name === "i32" && !all.some(mayBeNegative) ? POSITIVE_I32 : needed;
 }
@@ -100,14 +110,17 @@ function followFlows({ flows }: Codegen): void {
   }
 }
 
+function isSameType(a: ScalarType, b: ScalarType): boolean {
+  return a.name === b.name && a.isPositive === b.isPositive && a.mayWrap === b.mayWrap;
+}
+
 /** Sizes every place for the values of this pass, and tells whether that changed nothing. */
 export function settle(codegen: Codegen): boolean {
   followFlows(codegen);
   let isStable = true;
   for (const inference of allUnits(codegen.inferences)) {
-    const { type } = inference;
     const next = neededType(inference);
-    isStable &&= next.name === type.name && next.isPositive === type.isPositive;
+    isStable &&= isSameType(next, inference.type);
     inference.type = next;
   }
   return isStable;

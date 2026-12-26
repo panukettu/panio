@@ -14,6 +14,7 @@ import {
   isPropertyAccessExpression,
 } from "typescript/ast";
 
+import { arrayCallAt } from "../analysis/callbacks.ts";
 import { evaluate } from "../analysis/constants.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { isOptionalChain, unwrap } from "../ast.ts";
@@ -65,14 +66,29 @@ export function optionalLocal(scope: FunctionScope, node: Node): Local | undefin
   return isOptional(local?.type) ? local : undefined;
 }
 
+/** Whether `reduce` collects a value that can be `undefined`. */
+function reducesToOptional({ codegen }: FunctionScope, node: Node): boolean {
+  const { project } = codegen.analysis;
+  const isReduce = arrayCallAt(project, node)?.method === "reduce";
+  return isReduce && isMaybe(project.facts.ofNode.get(node));
+}
+
 /** Whether a call returns a struct that says if there is a value. */
-function returnsWhole({ codegen: { analysis } }: FunctionScope, node: Node): boolean {
+function returnsWhole(scope: FunctionScope, node: Node): boolean {
+  const { analysis } = scope.codegen;
   const call = isAwaitExpression(node) ? unwrap(node.expression) : node;
   const callee = isCallExpression(call) ? resolveRef(analysis, call.expression) : undefined;
-  if (callee?.kind === "function") {
-    return isMaybe(analysis.project.facts.ofFunction.get(callee.node)?.returns);
+  switch (callee?.kind) {
+    case "function": {
+      return isMaybe(analysis.project.facts.ofFunction.get(callee.node)?.returns);
+    }
+    case "member": {
+      return callee.name === "tryRecv";
+    }
+    default: {
+      return reducesToOptional(scope, node);
+    }
   }
-  return callee?.kind === "member" && callee.name === "tryRecv";
 }
 
 /** Whether reading `node` needs a check first, judged without lowering it. */
@@ -121,11 +137,10 @@ function wholeValue(scope: FunctionScope, node: Node): OptionalExpr {
   const local = optionalLocal(scope, node);
   return isOptional(local?.type)
     ? optionalPart(local.code, local.type)
-    : evaluatedOnce(scope, node);
+    : evaluatedOnce(scope, lowerExpression(scope, node));
 }
 
-function evaluatedOnce(scope: FunctionScope, node: Node): OptionalExpr {
-  const whole = lowerExpression(scope, node);
+export function evaluatedOnce(scope: FunctionScope, whole: Expr): OptionalExpr {
   if (!isOptional(whole.type)) {
     return { value: whole };
   }

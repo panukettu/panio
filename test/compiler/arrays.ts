@@ -422,6 +422,123 @@ function callbacks(): void {
   log(`${known} ${[3, 1, 2].findIndex((value) => value === limit)}\n`);
 }
 
+/* ---- Callbacks that end without a value ---- */
+
+type Maybe = number | undefined;
+
+function above(value: number): Maybe {
+  if (value > 4) {
+    return value - 5;
+  }
+  return;
+}
+
+function largeOnly(kept: Maybe, value: number): Maybe {
+  return value > 150 ? value : kept;
+}
+
+function same(value: number): number {
+  return value;
+}
+
+function endings(limit: i32): void {
+  const found = pair.findIndex((x) => {
+    if (x < limit) {
+      return true;
+    }
+  });
+  const all = pair.every((x) => {
+    if (x > limit) {
+      return true;
+    }
+    return;
+  });
+  log(`${found} ${all} ${wide.find(() => limit > 0) !== undefined}\n`);
+  const last = bytes.reduce((_: Maybe, x) => {
+    if (x > 150) {
+      return x;
+    }
+  }, undefined as Maybe);
+  const most = pair.reduce(
+    (kept: Maybe, x) => (kept === undefined || x > kept ? x : kept),
+    undefined as Maybe,
+  );
+  log(`${last === undefined} ${most ?? 0} ${bytes.reduce(largeOnly, undefined as Maybe) ?? -1}\n`);
+  if (bytes.reduce(largeOnly, undefined as Maybe) === 200 && !pair.reduce(largeOnly, 0 as Maybe)) {
+    log(`${[5, 7].findIndex(above)} ${pair.some(above)}\n`);
+  }
+  limit > 1 ? pair.forEach(show) : limit > 0 ? log("one") : bytes.forEach(show);
+}
+
+function notNumbers(zero: f32): void {
+  const values: f32[] = [zero / zero, 3, zero];
+  const none = values[0]!;
+  log(`${values.findIndex((x) => x)} ${values.find(same) ?? -1} ${none ? 1 : 2} ${!values[0]}\n`);
+  log(`${Math.max(none, 3)} ${Math.max(3, none)} ${Math.min(none, 3)} ${Math.min(3, none, 1)}\n`);
+}
+
+/* ---- Calls: order, default values and sizes ---- */
+
+const tall: u32[] = [4_294_967_295, 1, 2];
+const whole = [1, 2];
+const split = [0.5];
+
+function replace(xs: number[], value: number): void {
+  xs[0] = value;
+}
+
+function grow(by = 0, xs = [1]): number {
+  xs[0]! += by + 1;
+  return xs[0]!;
+}
+
+function sizes(): void {
+  log(`${grow(grow())} ${grow(grow(grow(2)))}\n`);
+  log(`${tall.reduce((sum, x) => sum + x, 0)} ${tall.reduce(add, 0)}\n`);
+  log(`${tall.reduce((most, x) => Math.max(most, x), 0)}\n`);
+  replace(whole, 16_777_217);
+  replace(split, 0.25);
+  log(`${whole[0]!} ${split[0]!}\n`);
+}
+
+async function bump(xs: number[]): Promise<number> {
+  xs[0]! += 10;
+  return xs[0]!;
+}
+
+async function note(): Promise<void> {
+  log("noted ");
+}
+
+async function noteTwice(): Promise<void> {
+  await note();
+  return note();
+}
+
+async function firstOf(xs: readonly number[]): Promise<Maybe> {
+  await sleep(ms(1));
+  for (const x of xs) {
+    return x;
+  }
+}
+
+async function firstAbove(xs: readonly number[], limit: i32): Promise<Maybe> {
+  await sleep(ms(1));
+  if (xs[0]! > limit) {
+    return xs[0];
+  }
+  return;
+}
+
+async function awaited(): Promise<void> {
+  await noteTwice();
+  log(`${(await bump(whole)) + whole.reduce(add, 0)}\n`);
+  log(`${(await firstOf([7])) ?? -1} `);
+  log(`${(await firstOf([])) ?? -1} `);
+  log(`${(await firstAbove(pair, 0)) ?? -1} `);
+  log(`${(await firstAbove(pair, 9)) ?? -1}\n`);
+}
+
 /* ---- State ---- */
 
 program.watch("history", (history) => {
@@ -484,6 +601,12 @@ program.spawn(async () => {
   parameters();
   searches(1);
   callbacks();
+  endings(0);
+  endings(1);
+  endings(2);
+  notNumbers(0);
+  sizes();
+  await awaited();
   counts[0] = await paused("first");
   log(`${counts[0]!}\n`);
   await state();

@@ -16,7 +16,7 @@ import { type CallbackRun, callbackOf, runCallback } from "./callbacks.ts";
 import { saturate } from "./calls.ts";
 import { arrayView, integerIndex, lengthOf, readElement } from "./elements.ts";
 import { compareValues, lowerAs, lowerExpression } from "./expressions.ts";
-import { placeType } from "./sizes.ts";
+import { placeType, widenTotal } from "./sizes.ts";
 import { INVALID, coerce, fail, localName, temporary, ungroup, use, zeroOf } from "./values.ts";
 
 /** An array method with the array it works on. */
@@ -156,6 +156,7 @@ function reduce(scope: FunctionScope, method: MethodCall): Expr {
     const args = [value, ...callbackArguments(round)];
     runCallback(scope, { callback, node: call, args, result: { kind: "value", code, type } });
   });
+  widenTotal(type);
   return value;
 }
 
@@ -253,6 +254,7 @@ function find(scope: FunctionScope, method: MethodCall): OptionalExpr {
   const isFound = temporary(scope, "found", BOOL);
   scope.lines.push(`${element} = ${zeroOf(type)};`, `${isFound} = false;`);
   search(scope, method, { callback, end: true, element, found: () => [`${isFound} = true;`] });
+  scope.lines.push(`(void)${element};`);
   return { isPresent: isFound, value: { code: element, type } };
 }
 
@@ -284,8 +286,8 @@ function constantAt(scope: FunctionScope, array: ArrayView, position: number): O
 function at(scope: FunctionScope, { array, call }: MethodCall): OptionalExpr {
   const [argument = call] = call.arguments;
   const constant = evaluate(scope.codegen.analysis, argument);
-  if (typeof constant === "number") {
-    return constantAt(scope, array, Math.trunc(constant) || 0);
+  if (typeof constant === "number" && Number.isInteger(constant)) {
+    return constantAt(scope, array, constant);
   }
   const index = integerIndex(scope, argument);
   if (index === INVALID) {

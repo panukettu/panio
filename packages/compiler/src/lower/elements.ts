@@ -1,15 +1,15 @@
 import {
-  type CallExpression,
   type ElementAccessExpression,
   type Node,
   type ParameterDeclaration,
   SyntaxKind,
   isBinaryExpression,
+  isPropertyAccessExpression,
 } from "typescript/ast";
 
-import { arrayStorage } from "../analysis/arrays.ts";
+import { arraySource, arrayStorage } from "../analysis/arrays.ts";
 import { MAX_ELEMENTS, evaluate } from "../analysis/constants.ts";
-import { isImmutable, resolveRef } from "../analysis/refs.ts";
+import { isImmutable, namesReadonly, resolveRef } from "../analysis/refs.ts";
 import { descendants, isFunctionNode, outermost, unwrap } from "../ast.ts";
 import {
   I64,
@@ -31,7 +31,6 @@ import type {
   ArrayView,
   CType,
   Expr,
-  FunctionNode,
   FunctionScope,
   OptionalExpr,
   Ref,
@@ -275,11 +274,42 @@ function markChange({ codegen }: FunctionScope, view: ArrayView): string {
     : "";
 }
 
-function isWritable({ codegen }: FunctionScope, ref: Ref | undefined, view: ArrayView): boolean {
-  if (view.storage === "param") {
-    return !view.isReadonly;
+/** Whether nothing on the way to the array is `readonly`, which a cast does not change. */
+function isWritable({ codegen: { analysis } }: FunctionScope, node: Node, view: ArrayView) {
+  if (namesReadonly(analysis, node)) {
+    return false;
   }
-  return ref?.kind !== "array" || !isImmutable(codegen.analysis, ref.node);
+  const ref = resolveRef(analysis, node);
+  return view.storage === "param"
+    ? !view.isReadonly
+    : ref?.kind !== "array" || !isImmutable(analysis, ref.node);
+}
+
+/** Whether `node` is written as the length of the array that `array` names. */
+function isLengthOf({ codegen: { analysis } }: FunctionScope, node: Node, array: Node): boolean {
+  const target = unwrap(node);
+  const isLength = isPropertyAccessExpression(target) && target.name.text === "length";
+  const source = isLength ? arraySource(resolveRef(analysis, target.expression)) : undefined;
+  return source !== undefined && source === arraySource(resolveRef(analysis, array));
+}
+
+/** The array whose element an assignment changes, unless that is not possible. */
+function writtenArray(scope: FunctionScope, node: ElementAccessExpression): ArrayView | undefined {
+  const { expression, argumentExpression } = node;
+  const view = arrayView(scope, expression);
+  if (view === undefined) {
+    return undefined;
+  }
+  if (!isWritable(scope, expression, view)) {
+    fail(scope, node, "this array is `readonly` or has no name, so its elements cannot change");
+    return undefined;
+  }
+  if (view.storage === "param" && isLengthOf(scope, argumentExpression, expression)) {
+    const message = `this adds an element to \`${view.name}\`, like \`push\`, but the length of an array cannot change yet`;
+    scope.codegen.analysis.reporter.error(node, "ARRAY_INDEX", message);
+    return undefined;
+  }
+  return view;
 }
 
 /** `xs[i]` as the target of an assignment, whose index is evaluated first. */
@@ -287,13 +317,8 @@ export function elementTarget(
   scope: FunctionScope,
   node: ElementAccessExpression,
 ): ElementTarget | undefined {
-  const ref = resolveRef(scope.codegen.analysis, node.expression);
-  const view = viewOf(scope, node, ref);
+  const view = writtenArray(scope, node);
   if (view === undefined) {
-    return undefined;
-  }
-  if (!isWritable(scope, ref, view)) {
-    fail(scope, node, "this array is `readonly` or has no name, so its elements cannot change");
     return undefined;
   }
   const { index, isInside } = slotAt(scope, node, view, (code) => {
@@ -317,24 +342,16 @@ function elementOf(scope: FunctionScope, ref: Ref | undefined): CType | undefine
   return ref?.kind === "array" ? elementType(scope, ref.node) : undefined;
 }
 
-/** The types of the array arguments, which decide what copy of the function is called. */
-export function arrayArguments(
+/** The type of an array argument, which decides what copy of the function is called. */
+export function arrayArgument(
   scope: FunctionScope,
-  { arguments: values }: CallExpression,
-  { parameters }: FunctionNode,
-): readonly (CType | undefined)[] {
+  { name }: ParameterDeclaration,
+  value: Node,
+): CType | undefined {
   const { analysis } = scope.codegen;
-  return [...parameters].map((parameter, index) => {
-    const value = isArrayParameter(scope, parameter)
-      ? (values[index] ?? parameter.initializer)
-      : undefined;
-    const element = value && elementOf(scope, resolveRef(analysis, value));
-    return element && pointerTo(headerOf(element));
-  });
-}
-
-function isArrayParameter({ codegen }: FunctionScope, { name }: ParameterDeclaration): boolean {
-  return codegen.analysis.project.facts.ofNode.get(name)?.kind === "sequence";
+  const isArray = analysis.project.facts.ofNode.get(name)?.kind === "sequence";
+  const element = isArray ? elementOf(scope, resolveRef(analysis, value)) : undefined;
+  return element && pointerTo(headerOf(element));
 }
 
 /** A pointer to the header of an array whose storage has one. */
@@ -357,13 +374,12 @@ export function connectArrays(
 
 /** Passes an array to a function, which gets a pointer to the header. */
 export function passArray(scope: FunctionScope, node: Node, parameter: ArrayParam): string {
-  const ref = resolveRef(scope.codegen.analysis, node);
-  const view = viewOf(scope, node, ref);
+  const view = arrayView(scope, node);
   if (view === undefined) {
     return INVALID.code;
   }
-  if (!parameter.isReadonly && !isWritable(scope, ref, view)) {
-    const message = `\`${view.name}\` is \`readonly\`, but the function could change it; declare the parameter as \`readonly\``;
+  if (!parameter.isReadonly && !isWritable(scope, node, view)) {
+    const message = `\`${unwrap(node).getText()}\` is \`readonly\`, but the function could change it; declare the parameter as \`readonly\``;
     return fail(scope, node, message).code;
   }
   connectArrays(scope, view, parameter);

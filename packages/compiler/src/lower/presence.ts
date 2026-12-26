@@ -2,12 +2,12 @@ import type { BinaryExpression, Node } from "typescript/ast";
 
 import { resolveRef } from "../analysis/refs.ts";
 import { containsCall } from "../ast.ts";
-import { BOOL, isNumeric } from "../ctypes.ts";
+import { BOOL } from "../ctypes.ts";
 import type { Expr, FunctionScope, OptionalExpr } from "../types.ts";
-import { compareValues } from "./expressions.ts";
+import { compareValues, truthOf } from "./expressions.ts";
 import { mayBeMissing, optionalValue } from "./optionals.ts";
 import { checkOperandOrder } from "./order.ts";
-import { INVALID, coerce, fail, temporary } from "./values.ts";
+import { INVALID, fail, temporary } from "./values.ts";
 
 interface OptionalPair {
   readonly left: OptionalExpr;
@@ -102,12 +102,8 @@ export function lowerOptionalEquality(
 }
 
 /** A missing value is false, and so is a zero; a struct that exists is true. */
-export function lowerOptionalCondition(scope: FunctionScope, node: Node): string {
-  const optional = optionalValue(scope, node);
-  const { code, type } = optional.value;
-  if (type.kind === "struct") {
-    return optional.isPresent ?? "true";
-  }
-  const isTrue = isNumeric(type) ? `(${code} != 0)` : coerce(scope, node, optional.value, BOOL);
-  return whenPresent(optional, isTrue, false);
+export function optionalTruth(scope: FunctionScope, node: Node, optional: OptionalExpr): string {
+  return optional.value.type.kind === "struct"
+    ? (optional.isPresent ?? "true")
+    : whenPresent(optional, truthOf(scope, node, optional.value), false);
 }

@@ -132,14 +132,24 @@ interface Problem {
   readonly message: string;
 }
 
+/** What leaves elements out, or an unknown number of them in. */
+function gapIn(node: ArrayNode): Problem | undefined {
+  const elements = arrayElements(node);
+  if (!isArrayLiteralExpression(node)) {
+    const [, start] = elements;
+    const message = "`fill` has to set every element here; leave out its start and end";
+    return start && { node: start, code: "UNSUPPORTED", message };
+  }
+  const gap = elements.find((element) => isSpreadElement(element) || isOmittedExpression(element));
+  const message = "list every element; spread in arrays is not supported yet";
+  return gap && { node: gap, code: "UNSUPPORTED", message };
+}
+
 /** Why the elements an array starts with cannot be compiled. */
 function problemWith(scope: FunctionScope, node: ArrayNode): Problem | undefined {
-  const gap = arrayElements(node).find(
-    (element) => isSpreadElement(element) || isOmittedExpression(element),
-  );
+  const gap = gapIn(node);
   if (gap !== undefined) {
-    const message = "list every element; spread in arrays is not supported yet";
-    return { node: gap, code: "UNSUPPORTED", message };
+    return gap;
   }
   if (arrayLength(scope.codegen.analysis, node) === undefined) {
     const message = `the length must be a constant integer in 0..${MAX_ELEMENTS}`;

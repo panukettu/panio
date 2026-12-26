@@ -23,6 +23,7 @@ import { type NodeHandlers, handle, isOptionalChain, unwrap } from "../ast.ts";
 import {
   BOOL,
   STRING,
+  VOID,
   cIdentifier,
   isNumeric,
   isOptional,
@@ -34,6 +35,7 @@ import { canvasOf } from "../drivers/methods.ts";
 import { resolveBinding } from "../scope.ts";
 import type {
   CType,
+  Captured,
   Expr,
   FunctionScope,
   InstanceRef,
@@ -46,14 +48,15 @@ import { lowerCall, lowerResultCall } from "./calls.ts";
 import { paramLength } from "./elements.ts";
 import { lowerQuotient } from "./math.ts";
 import { COMPARISONS, NUMBER_OPERATORS, commonNumber, compareNumbers, toInt32 } from "./numbers.ts";
-import { lowerMaybe, lowerNullish, lowerPresent, mayBeMissing } from "./optionals.ts";
-import { checkOperandOrder } from "./order.ts";
 import {
-  isUndefined,
-  lowerOptionalCondition,
-  lowerOptionalEquality,
-  lowerPresence,
-} from "./presence.ts";
+  lowerMaybe,
+  lowerNullish,
+  lowerPresent,
+  mayBeMissing,
+  optionalValue,
+} from "./optionals.ts";
+import { checkOperandOrder } from "./order.ts";
+import { isUndefined, lowerOptionalEquality, lowerPresence, optionalTruth } from "./presence.ts";
 import { lowerRecord } from "./records.ts";
 import {
   INVALID,
@@ -66,6 +69,7 @@ import {
   group,
   plain,
   symbolName,
+  ungroup,
   use,
 } from "./values.ts";
 
@@ -345,6 +349,9 @@ function lowerConditional(scope: FunctionScope, node: ConditionalExpression): Ex
     return INVALID;
   }
   const type = commonType(left.value, right.value);
+  if (type.kind === "void" && right.value.type.kind === "void") {
+    return branch(scope, condition, left, right);
+  }
   const code = chooseCode(
     scope,
     type,
@@ -355,20 +362,36 @@ function lowerConditional(scope: FunctionScope, node: ConditionalExpression): Ex
   return { code, type };
 }
 
+/** `test ? f() : g()` where neither side has a value. */
+function branch(
+  scope: FunctionScope,
+  test: string,
+  whenTrue: Captured<Expr>,
+  whenFalse: Captured<Expr>,
+): Expr {
+  const [left, right] = [whenTrue, whenFalse].map(({ setup, value: { code } }) =>
+    code === "" ? setup : [...setup, `${code};`],
+  );
+  scope.lines.push(`if (${ungroup(test)}) {`, ...(left ?? []), "} else {", ...(right ?? []), "}");
+  return { code: "", type: VOID };
+}
+
 function commonType(left: Expr, right: Expr): CType {
   return isNumeric(left.type) && isNumeric(right.type) ? commonNumber([left, right]) : left.type;
 }
 
-/** Numbers are true when non-zero; other types must already be boolean. */
+/** Numbers are true unless they are zero or `NaN`; other types must already be boolean. */
+export function truthOf(scope: FunctionScope, node: Node, expr: Expr): string {
+  if (isScalar(expr.type, "f32")) {
+    return `${use(scope.codegen, "panio_bool_f32")}(${expr.code})`;
+  }
+  return isNumeric(expr.type) ? `(${expr.code} != 0)` : coerce(scope, node, expr, BOOL);
+}
+
 export function lowerCondition(scope: FunctionScope, node: Node): string {
-  if (mayBeMissing(scope, node)) {
-    return lowerOptionalCondition(scope, node);
-  }
-  const expr = lowerExpression(scope, node);
-  if (isNumeric(expr.type)) {
-    return `(${expr.code} != 0)`;
-  }
-  return coerce(scope, node, expr, BOOL);
+  return mayBeMissing(scope, node)
+    ? optionalTruth(scope, node, optionalValue(scope, node))
+    : truthOf(scope, node, lowerExpression(scope, node));
 }
 
 /* ---- Structs ---- */

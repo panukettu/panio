@@ -186,6 +186,8 @@ export interface ScalarType {
   readonly log?: ValueLog;
   /** Set for a signed type whose place never holds a negative number. */
   readonly isPositive?: boolean;
+  /** Set for a `u32` that a sum or a product can have wrapped to. */
+  readonly mayWrap?: boolean;
 }
 
 export interface PointerType {

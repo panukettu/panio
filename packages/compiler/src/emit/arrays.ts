@@ -48,10 +48,12 @@ export function usedArrays(
   );
 }
 
-export function defineTexts({ texts }: Codegen): readonly string[] {
-  return [...texts].map(
-    ([literal, name]) => `static const char ${name}[] PANIO_PROGMEM = ${stringLiteral(literal)};`,
-  );
+export function defineTexts({ texts }: Codegen, used: ReadonlySet<string>): readonly string[] {
+  return [...texts]
+    .filter(([, name]) => used.has(name))
+    .map(
+      ([literal, name]) => `static const char ${name}[] PANIO_PROGMEM = ${stringLiteral(literal)};`,
+    );
 }
 
 function defineRead(name: string, type: CType): readonly string[] {

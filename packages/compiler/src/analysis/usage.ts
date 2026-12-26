@@ -27,7 +27,14 @@ import type {
   Ref,
   Registration,
 } from "../types.ts";
-import { arrayHome, arraySource, isDefaultValue, isSharedSlot, recordArray } from "./arrays.ts";
+import {
+  arrayHome,
+  arraySource,
+  arrayStorage,
+  isDefaultValue,
+  isSharedSlot,
+  recordArray,
+} from "./arrays.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback } from "./callbacks.ts";
 import { isRadioDevice } from "./radios.ts";
 import { arrayOwner, bindingElementRef, resolveRef, rootOf } from "./refs.ts";
@@ -382,11 +389,13 @@ function checkArrayRecursion(
 
 /**
  * Two cores can read an array at the same time, but not while one of them changes it. The module body
- * is done before core 1 starts.
+ * is done before core 1 starts, and every task has a frame of its own.
  */
 function checkSharedArrays(analysis: Analysis, roots: readonly Root[]): void {
   const running = roots.filter(({ isBoot }) => isBoot !== true);
-  const uses = running.flatMap(arrayUses);
+  const uses = running
+    .flatMap(arrayUses)
+    .filter(({ array }) => arrayStorage(analysis, array) !== "frame");
   for (const [array, group] of Map.groupBy(uses, (use) => use.array)) {
     const isChanged = group.some(({ isWritten }) => isWritten) || isSharedSlot(analysis, array);
     const other = group.find(({ core }) => core === 1);

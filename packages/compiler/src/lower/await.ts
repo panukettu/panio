@@ -16,19 +16,18 @@ import type {
   Expr,
   FunctionNode,
   FunctionScope,
-  FunctionUnit,
   InstanceRef,
   MemberRef,
   MethodSpec,
   StructType,
 } from "../types.ts";
-import { calledUnit, lowerArguments, lowerUserCall } from "./calls.ts";
+import { type PreparedCall, callFunction, prepareCall } from "./calls.ts";
 import { channelOf } from "./channels.ts";
 import { deviceArgument, deviceSpec, lowerDeviceCall, methodArguments } from "./devices.ts";
 import { lowerAs } from "./expressions.ts";
 import { isAwaitFirst } from "./order.ts";
 import { isPromiseCall } from "./promises.ts";
-import { INVALID, fail, use } from "./values.ts";
+import { INVALID, fail, temporary, use } from "./values.ts";
 
 const DONE: Expr = { code: "", type: VOID };
 
@@ -71,11 +70,10 @@ function awaitSleep(scope: FunctionScope, call: CallExpression): Expr {
 function awaitFrame(
   scope: FunctionScope,
   call: CallExpression,
-  unit: FunctionUnit,
+  { unit, args }: PreparedCall,
   frame: StructType,
 ): Expr {
   const { cName, params, returns } = unit;
-  const args = lowerArguments(scope, call, unit);
   const child = childFrame(scope, cName, frame);
   const copies = params.map(({ name }, index) => `${child}.${name} = ${args[index] ?? "0"};`);
   scope.lines.push(...copies, `${child}.state = 0;`);
@@ -83,13 +81,24 @@ function awaitFrame(
   return { code: returns.kind === "void" ? "" : `${child}.ret`, type: valueType(returns) };
 }
 
-function awaitFunction(scope: FunctionScope, call: CallExpression, node: FunctionNode): Expr {
-  const unit = calledUnit(scope, call, node);
-  if (!unit.suspends) {
-    return lowerUserCall(scope, call, node);
+/** A function that never pauses still runs before the rest of the expression around its `await`. */
+function runNow(scope: FunctionScope, { code, type }: Expr): Expr {
+  if (type.kind === "void") {
+    scope.lines.push(`${code};`);
+    return DONE;
   }
-  const { frame } = scope.codegen.functions.get(unit) ?? {};
-  return frame === undefined ? INVALID : awaitFrame(scope, call, unit, frame);
+  const result = temporary(scope, "awaited", type);
+  scope.lines.push(`${result} = ${code};`, `(void)${result};`);
+  return { code: result, type };
+}
+
+function awaitFunction(scope: FunctionScope, call: CallExpression, node: FunctionNode): Expr {
+  const prepared = prepareCall(scope, call, node);
+  if (!prepared.unit.suspends) {
+    return runNow(scope, callFunction(prepared));
+  }
+  const { frame } = scope.codegen.functions.get(prepared.unit) ?? {};
+  return frame === undefined ? INVALID : awaitFrame(scope, call, prepared, frame);
 }
 
 function awaitOperation(

@@ -306,6 +306,26 @@ export function isImmutable(analysis: Analysis, node: ArrayNode): boolean {
   return !isNamed || sequenceOf(analysis, node)?.isReadonly === true;
 }
 
+function isReadonlyName({ project }: Analysis, name: Node | undefined): boolean {
+  const fact = name && project.facts.ofNode.get(name);
+  return fact?.kind === "sequence" && fact.isReadonly;
+}
+
+/** Whether a name between `node` and the array it stands for is declared readonly. */
+export function namesReadonly(analysis: Analysis, node: Node): boolean {
+  const target = unwrap(node);
+  const binding = isIdentifier(target) ? resolveBinding(analysis.project, target) : undefined;
+  if (binding?.kind !== "declaration") {
+    return false;
+  }
+  const { node: declaration } = binding;
+  const source = isVariableDeclaration(declaration) ? declaration.initializer : undefined;
+  return (
+    isReadonlyName(analysis, declaration.name) ||
+    (source !== undefined && namesReadonly(analysis, source))
+  );
+}
+
 /** The object a member belongs to, however deep it is nested. */
 export function rootOf(ref: Ref): Ref {
   let root = ref;

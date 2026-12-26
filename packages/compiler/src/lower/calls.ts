@@ -1,6 +1,7 @@
-import type { CallExpression, Node } from "typescript/ast";
+import type { CallExpression, Node, ParameterDeclaration } from "typescript/ast";
 
 import { arrayCallAt } from "../analysis/callbacks.ts";
+import { evaluate } from "../analysis/constants.ts";
 import { registrationMethod } from "../analysis/program.ts";
 import { boundChar } from "../analysis/radios.ts";
 import { resolveRef } from "../analysis/refs.ts";
@@ -11,6 +12,7 @@ import {
   I32,
   U16,
   U8,
+  VOID,
   intOf,
   intRange,
   isIntName,
@@ -21,6 +23,7 @@ import {
 } from "../ctypes.ts";
 import type {
   CType,
+  Captured,
   Expr,
   FunctionNode,
   FunctionScope,
@@ -34,7 +37,7 @@ import type {
 } from "../types.ts";
 import { channelOf, receivedType } from "./channels.ts";
 import { lowerCanvasCall, lowerDeviceCall } from "./devices.ts";
-import { arrayArguments, passArray } from "./elements.ts";
+import { arrayArgument, passArray } from "./elements.ts";
 import { lowerAs, lowerExpression } from "./expressions.ts";
 import { unitOf } from "./functions.ts";
 import { lowerMath } from "./math.ts";
@@ -44,7 +47,7 @@ import { checkOperandOrder } from "./order.ts";
 import { isPromiseCall } from "./promises.ts";
 import { lowerCharCall } from "./radios.ts";
 import { lowerLog } from "./text.ts";
-import { INVALID, cast, fail, floatLiteral, use } from "./values.ts";
+import { INVALID, capture, cast, coerce, fail, floatLiteral, temporary, use } from "./values.ts";
 
 type BuiltinCall = (scope: FunctionScope, node: CallExpression, args: readonly Node[]) => Expr;
 
@@ -199,39 +202,116 @@ export function lowerResultCall(
 
 /* ---- User functions ---- */
 
-export function lowerArguments(
+/** What a parameter gets: an argument, or else its default value. */
+interface Argument {
+  readonly parameter: ParameterDeclaration;
+  readonly node: Node | undefined;
+  /** Set for a plain number next to an array, which decides what copy of the function is called. */
+  readonly number?: Captured<Expr>;
+}
+
+/** The copy of a function for one call, and the C code of the arguments. */
+export interface PreparedCall {
+  readonly unit: FunctionUnit;
+  readonly args: readonly string[];
+}
+
+function argumentsOf(
   scope: FunctionScope,
   call: CallExpression,
-  { node, params, arrayParams }: FunctionUnit,
-): readonly string[] {
-  checkOperandOrder(scope, call, [...call.arguments]);
-  return params.map(({ type }, index) => {
-    const parameter = node.parameters[index];
-    const argument = call.arguments[index] ?? parameter?.initializer;
-    if (parameter === undefined || argument === undefined) {
-      return `(${spell(type)}){.some = false}`;
-    }
-    const array = arrayParams.get(parameter);
-    return array ? passArray(scope, argument, array) : lowerAs(scope, argument, type);
+  { parameters }: FunctionNode,
+): readonly Argument[] {
+  const { ofNode } = scope.codegen.analysis.project.facts;
+  const hasArray = parameters.some(({ name }) => ofNode.get(name)?.kind === "sequence");
+  return parameters.map((parameter, index) => {
+    const node = call.arguments[index] ?? parameter.initializer;
+    const isPlainNumber = ofNode.get(parameter.name)?.kind === "number";
+    return hasArray && isPlainNumber && node !== undefined
+      ? { parameter, node, number: capture(scope, () => lowerExpression(scope, node)) }
+      : { parameter, node };
   });
 }
 
-/** The copy of a function that takes the arrays of this call. */
-export function calledUnit(
+/** Integers share one copy; a fraction in it would turn the arrays of all its callers into `f32`. */
+function specializingType(
   scope: FunctionScope,
-  call: CallExpression,
-  node: FunctionNode,
-): FunctionUnit {
-  return unitOf(scope.codegen, node, { args: arrayArguments(scope, call, node) });
+  { parameter, node, number }: Argument,
+): CType | undefined {
+  if (number !== undefined) {
+    return isScalar(number.value.type, "f32") ? F32 : undefined;
+  }
+  return node && arrayArgument(scope, parameter, node);
 }
 
-export function lowerUserCall(
+/** Whether a missing argument stands for a value that the caller has to compute. */
+function computesDefault(
+  { codegen }: FunctionScope,
+  call: CallExpression,
+  { parameters }: FunctionNode,
+): boolean {
+  return parameters
+    .slice(call.arguments.length)
+    .some(
+      ({ initializer }) =>
+        initializer !== undefined && evaluate(codegen.analysis, initializer) === undefined,
+    );
+}
+
+function lowerArgument(
+  scope: FunctionScope,
+  { parameter, node, number }: Argument,
+  { arrayParams }: FunctionUnit,
+  type: CType,
+): string {
+  if (node === undefined) {
+    return `(${spell(type)}){.some = false}`;
+  }
+  const array = arrayParams.get(parameter);
+  if (array !== undefined) {
+    return passArray(scope, node, array);
+  }
+  if (number === undefined) {
+    return lowerAs(scope, node, type);
+  }
+  scope.lines.push(...number.setup);
+  return coerce(scope, node, number.value, type);
+}
+
+/** Evaluates an argument before the default values that follow it. */
+function storeArgument(
+  scope: FunctionScope,
+  { node }: Argument,
+  type: CType,
+  code: string,
+): string {
+  const isConstant = node === undefined || evaluate(scope.codegen.analysis, node) !== undefined;
+  if (isConstant || type.kind === "pointer") {
+    return code;
+  }
+  const name = temporary(scope, "argument", valueType(type));
+  scope.lines.push(`${name} = ${code};`);
+  return name;
+}
+
+export function prepareCall(
   scope: FunctionScope,
   call: CallExpression,
   node: FunctionNode,
-): Expr {
-  const unit = calledUnit(scope, call, node);
-  const args = lowerArguments(scope, call, unit);
+): PreparedCall {
+  checkOperandOrder(scope, call, [...call.arguments]);
+  const values = argumentsOf(scope, call, node);
+  const types = values.map((value) => specializingType(scope, value));
+  const unit = unitOf(scope.codegen, node, { args: types });
+  const isStored = computesDefault(scope, call, node);
+  const args = values.map((value, index) => {
+    const type = unit.params[index]?.type ?? VOID;
+    const code = lowerArgument(scope, value, unit, type);
+    return isStored ? storeArgument(scope, value, type, code) : code;
+  });
+  return { unit, args };
+}
+
+export function callFunction({ unit, args }: PreparedCall): Expr {
   return { code: `${unit.cName}(${args.join(", ")})`, type: valueType(unit.returns) };
 }
 
@@ -313,7 +393,7 @@ function rejectedCall(scope: FunctionScope, node: CallExpression): Expr | undefi
 function lowerCallee(scope: FunctionScope, node: CallExpression, callee: Ref): Expr | undefined {
   switch (callee.kind) {
     case "function": {
-      return lowerUserCall(scope, node, callee.node);
+      return callFunction(prepareCall(scope, node, callee.node));
     }
     case "member": {
       return lowerMemberCall(scope, node, callee);

@@ -1,6 +1,18 @@
 import { SyntaxKind } from "typescript/ast";
 
-import { BOOL, F32, I32, I33, I64, U32, intOf, intRange, isScalar, spell } from "../ctypes.ts";
+import {
+  BOOL,
+  F32,
+  I32,
+  I33,
+  I64,
+  U32,
+  WRAPPED_U32,
+  intOf,
+  intRange,
+  isScalar,
+  spell,
+} from "../ctypes.ts";
 import type { Codegen, Expr, OperandPair, ScalarType } from "../types.ts";
 import { cast, group, intLiteral, use } from "./values.ts";
 
@@ -34,6 +46,10 @@ export function mayBeNegative({ type, constant }: Expr): boolean {
   return name !== undefined && !isPositive && intRange(name)[0] < 0;
 }
 
+export function mayWrap({ type }: Expr): boolean {
+  return type.kind === "scalar" && type.mayWrap === true;
+}
+
 /** The smallest type for any of `values`; no 32-bit type holds both a `u32` and `-1`. */
 export function commonNumber(values: readonly Expr[]): ScalarType {
   if (values.some(isFloat)) {
@@ -46,14 +62,17 @@ export function commonNumber(values: readonly Expr[]): ScalarType {
   if (values.some(isWide) || (hasUnsigned && values.some(mayBeNegative))) {
     return I33;
   }
-  return hasUnsigned ? U32 : I32;
+  if (!hasUnsigned) {
+    return I32;
+  }
+  return values.some(mayWrap) ? WRAPPED_U32 : U32;
 }
 
 /** A difference with a `u32` can be negative even if neither side is. */
 function resultType(operator: ArithmeticOperator, { left, right }: OperandPair): ScalarType {
   const type = commonNumber([left, right]);
   if (type.name === "u32") {
-    return operator === "-" ? I33 : U32;
+    return operator === "-" ? I33 : WRAPPED_U32;
   }
   return type.name === "i33" ? I64 : type;
 }
