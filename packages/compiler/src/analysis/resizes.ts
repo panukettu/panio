@@ -8,7 +8,7 @@ import {
 
 import { descendants, isArrayPointer, isListed } from "../ast.ts";
 import type { Analysis, ArrayBindings, ArrayNode, ArraySource, Ref } from "../types.ts";
-import { type ArrayChange, arraySource, changeAt } from "./arrays.ts";
+import { type ArrayChange, arraySource, changeAt, isFusedFilter } from "./arrays.ts";
 import { evaluate } from "./constants.ts";
 import { registrationMethod } from "./program.ts";
 import { isReadonlySource, memberOf, namesReadonly, replacedArray, resolveRef } from "./refs.ts";
@@ -109,7 +109,7 @@ export function canBeSame(analysis: Analysis, a: ArraySource, b: ArraySource): b
 /** The array that `node` creates, if only the device knows how many elements it starts with. */
 function openArray(analysis: Analysis, node: Node): readonly ArrayNode[] {
   const ref = resolveRef(analysis, node);
-  const isCreated = ref?.kind === "array" && ref.node === node;
+  const isCreated = ref?.kind === "array" && ref.node === node && !isFusedFilter(analysis, node);
   return isCreated && (!isListed(ref.node) || isElided(analysis, ref.node)) ? [ref.node] : [];
 }
 

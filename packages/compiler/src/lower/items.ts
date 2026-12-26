@@ -15,6 +15,7 @@ import { namedText } from "./arrays.ts";
 import {
   arrayView,
   capacityOf,
+  headOf,
   lengthOf,
   markChange,
   placeAt,
@@ -22,7 +23,7 @@ import {
   pointerOf,
 } from "./elements.ts";
 import { lowerAs } from "./expressions.ts";
-import { heapCall, sharedValue, storeValue } from "./managed.ts";
+import { heapCall, releaseValue, sharedValue, storeValue } from "./managed.ts";
 import { coerce, localName, temporary, use } from "./values.ts";
 
 /** Elements of an array that are copied together. */
@@ -108,13 +109,24 @@ export function openGap(
 
 /** Gives back what elements hold that nothing gets. */
 export function discardElements(
-  { codegen }: FunctionScope,
+  scope: FunctionScope,
   array: ArrayView,
   { at, count }: Readonly<Record<"at" | "count", string>>,
 ): readonly string[] {
-  return isManaged(array.element)
-    ? [`${heapCall(codegen, "discard", array.element, [pointerOf(array), at, count])};`]
-    : [];
+  const { codegen } = scope;
+  if (!isManaged(array.element)) {
+    return [];
+  }
+  if (headOf(array) === undefined) {
+    return [`${heapCall(codegen, "discard", array.element, [pointerOf(array), at, count])};`];
+  }
+  const index = localName(scope, "index");
+  const place = placeAt(array, `${at} + ${index}`);
+  return [
+    `for (uint16_t ${index} = 0; ${index} < ${count}; ${index}++) {`,
+    `${releaseValue(codegen, array.element, place)};`,
+    "}",
+  ];
 }
 
 /* ---- Items ---- */

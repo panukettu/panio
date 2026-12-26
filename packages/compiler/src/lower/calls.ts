@@ -46,7 +46,14 @@ import type {
 import { restart, slotOf } from "./arrays.ts";
 import { channelOf, receivedType } from "./channels.ts";
 import { lowerCanvasCall, lowerDeviceCall } from "./devices.ts";
-import { arrayArgument, connectArrays, passArray, pointerOf, arrayView } from "./elements.ts";
+import {
+  arrayArgument,
+  arrayView,
+  connectArrays,
+  passArray,
+  pointerOf,
+  rewind,
+} from "./elements.ts";
 import { lowerAs, lowerExpression } from "./expressions.ts";
 import { unitOf } from "./functions.ts";
 import { ownValue } from "./managed.ts";
@@ -325,6 +332,15 @@ function storeArgument(
   return name;
 }
 
+/** Prepares the room for a result, whose length the function that fills it sets itself. */
+function prepareSlot(scope: FunctionScope, call: CallExpression, slot: ArrayView): void {
+  if (slot.storage === "frame" || (slot.storage === "param" && slot.isSlot)) {
+    restart(scope, call, slot);
+  } else {
+    scope.lines.push(...rewind(slot));
+  }
+}
+
 /** The room for the array that a call results in, if it is a new one. */
 function resultSlot(
   scope: FunctionScope,
@@ -333,8 +349,8 @@ function resultSlot(
 ): ArrayView | undefined {
   const isNew = returnedArray(scope.codegen.analysis, node)?.kind === "new";
   const slot = isNew ? slotOf(scope, call) : undefined;
-  if (slot?.storage === "frame" || (slot?.storage === "param" && slot.isSlot)) {
-    restart(scope, call, slot);
+  if (slot !== undefined) {
+    prepareSlot(scope, call, slot);
   }
   return slot;
 }

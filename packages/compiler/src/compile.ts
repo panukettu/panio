@@ -19,6 +19,7 @@ import { buildModel } from "./analysis/program.ts";
 import { checkReplacements } from "./analysis/replacements.ts";
 import { passedArrays, projectNodes, resizedArrays } from "./analysis/resizes.ts";
 import { checkReturns } from "./analysis/results.ts";
+import { ringArrays } from "./analysis/rings.ts";
 import { checkSubset } from "./analysis/subset.ts";
 import { buildsText, checkTexts } from "./analysis/texts.ts";
 import { analyzeUsage, bindArrays } from "./analysis/usage.ts";
@@ -158,7 +159,8 @@ function analyze(
   const ownership = analyzeUsage(analysis, model);
   checkReplacements(analysis, model);
   const sizes = isSettled() ? measureArrays(analysis, log, model) : undefined;
-  return sizes && { analysis, model, ownership, ...sizes };
+  const rings = ringArrays(analysis, ownership);
+  return sizes && { analysis, model, ownership, rings, ...sizes };
 }
 
 /** The last analysis, and what it reported. */

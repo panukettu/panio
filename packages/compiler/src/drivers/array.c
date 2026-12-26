@@ -23,6 +23,13 @@ static uint16_t panio_arr_grow(uint16_t *length, uint16_t capacity, uint16_t cou
   return at;
 }
 
+/* @snippet panio_ring_at */
+/* The slot of an element. An array has at most 32767 of them, so the sum fits. */
+static inline uint16_t panio_ring_at(uint16_t head, uint16_t index, uint16_t capacity) {
+  uint16_t slot = (uint16_t)(head + index);
+  return slot >= capacity ? (uint16_t)(slot - capacity) : slot;
+}
+
 /* @snippet panio_arr_mark */
 static void panio_arr_mark(uint8_t watch) {
   if (watch != PANIO_ARR_UNWATCHED) panio_rt_mark_dirty(panio_app_rt0(), watch);

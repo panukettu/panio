@@ -3,7 +3,7 @@ import { type CallExpression, type Expression, isSpreadElement } from "typescrip
 import { evaluate } from "../analysis/constants.ts";
 import { U16, valueType } from "../ctypes.ts";
 import type { ArrayView, Expr, FunctionScope, OptionalExpr } from "../types.ts";
-import { lengthOf, markChange, placeAt } from "./elements.ts";
+import { headOf, lengthOf, markChange, placeAt, rewind, ringSlot } from "./elements.ts";
 import { lowerAs } from "./expressions.ts";
 import { appendItem, growCall, markAdded, storedItems, discardElements } from "./items.ts";
 import { moveValue, sharedValue, statementVariable } from "./managed.ts";
@@ -90,13 +90,21 @@ export function pop(scope: FunctionScope, array: ArrayView): OptionalExpr {
   ]);
 }
 
+/** Closes the gap in front of the elements that are left. */
+function closeFront(array: ArrayView, length: string): string {
+  const head = headOf(array);
+  const first = placeAt(array, "0");
+  return head === undefined
+    ? `memmove(&${first}, &${placeAt(array, "1")}, ${length} * sizeof ${first})`
+    : `${head} = ${ringSlot(array, head, "1")}`;
+}
+
 export function shift(scope: FunctionScope, array: ArrayView): OptionalExpr {
   const { codegen } = scope;
-  const first = placeAt(array, "0");
   return remove(scope, array, (item, length) => [
-    moveValue(codegen, item, array.element, first),
+    moveValue(codegen, item, array.element, placeAt(array, "0")),
     `${length} -= 1`,
-    `memmove(&${first}, &${placeAt(array, "1")}, ${length} * sizeof ${first})`,
+    closeFront(array, length),
   ]);
 }
 
@@ -105,6 +113,6 @@ export function clear(scope: FunctionScope, array: ArrayView): void {
   const length = lengthOf(array);
   const mark = markChange(scope, array);
   const released = discardElements(scope, array, { at: "0", count: length });
-  const change = [...released, `${length} = 0;`, ...(mark === "" ? [] : [`${mark};`])];
-  scope.lines.push(`if (${length} > 0) {`, ...change, "}");
+  const emptied = [...released, `${length} = 0;`, ...rewind(array)];
+  scope.lines.push(`if (${length} > 0) {`, ...emptied, ...(mark === "" ? [] : [`${mark};`]), "}");
 }

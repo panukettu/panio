@@ -771,7 +771,7 @@ const PROGRAMS: readonly (readonly [name: string, source: string, room: number |
     `${UNBOUNDED}: default: log(\`x\`)`,
   ],
   ["map", every(`${five} const xs = ys.map((y) => y); log(\`\${xs.length}\`);`), 5],
-  ["filter", every(`${five} const xs = ys.filter((y) => y > 1); log(\`\${xs.length}\`);`), 5],
+  ["filter", every(`${five} const xs = ys.filter((y) => y > 1); log(xs.join());`), 5],
   ["the end of an array", every(`${five} const xs = ys.slice(-2); log(\`\${xs.length}\`);`), 2],
   ["the start of an array", every(`${five} const xs = ys.slice(0, 3); log(\`\${xs.length}\`);`), 3],
   [
@@ -825,10 +825,8 @@ const PROGRAMS: readonly (readonly [name: string, source: string, room: number |
   ],
   [
     "a result that lives on while another handler changes its source",
-    every(
-      "const xs = ys.filter((y) => y > 0); await sleep(ms(1)); log(`${xs.length}`);",
-      "async ",
-    ) + every(five),
+    every("const xs = ys.filter((y) => y > 0); await sleep(ms(1)); log(xs.join());", "async ") +
+      every(five),
     5,
   ],
   [

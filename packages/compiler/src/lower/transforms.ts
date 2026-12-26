@@ -1,7 +1,7 @@
 import type { CallExpression, Expression, Node } from "typescript/ast";
 
 import { arraySource } from "../analysis/arrays.ts";
-import type { ArrayCall } from "../analysis/callbacks.ts";
+import { type ArrayCall, isInlineCallback } from "../analysis/callbacks.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { canBeSame } from "../analysis/resizes.ts";
 import { isArrayPointer, unwrap } from "../ast.ts";
@@ -28,7 +28,6 @@ import {
   markAdded,
   markIf,
   openGap,
-  reserve,
   storeItem,
   storedItems,
   visitArray,
@@ -36,22 +35,19 @@ import {
   writeItems,
   discardElements,
 } from "./items.ts";
-import { type MethodCall, callbackArguments, eachElement, keptElement } from "./methods.ts";
+import {
+  type MethodCall,
+  callbackArguments,
+  eachElement,
+  keptElement,
+  methodCall,
+} from "./methods.ts";
 import { mayBeMissing, optionalValue } from "./optionals.ts";
 import { checkLateReads } from "./order.ts";
 import { isUndefined } from "./presence.ts";
+import { filter, map, slice } from "./rebuild.ts";
 import { placeType } from "./sizes.ts";
-import {
-  INVALID,
-  coerce,
-  fail,
-  localName,
-  matchedElement,
-  temporary,
-  use,
-  zeroOf,
-  holdsPointer,
-} from "./values.ts";
+import { INVALID, fail, localName, temporary, use } from "./values.ts";
 
 /** Emits what a method does that creates the array `out`. */
 type Transform = (scope: FunctionScope, method: MethodCall, out: ArrayView) => void;
@@ -101,7 +97,7 @@ function slotAtPosition(
 }
 
 /** The slots that `slice` and `fill` get, after the code of both positions has run. */
-function lowerRange(
+export function lowerRange(
   scope: FunctionScope,
   array: ArrayView,
   [first, last]: readonly Expression[],
@@ -116,73 +112,38 @@ function lowerRange(
 
 /* ---- New arrays ---- */
 
-/** The callback can take elements out of an array on the heap, for which the new one has zeros. */
-function clearMissing(scope: FunctionScope, { array, call }: MethodCall, out: ArrayView): void {
-  const isShrinking = array.storage === "param" && array.isHeap;
-  if (!isShrinking && !isManaged(out.element)) {
-    return;
-  }
-  const length = lengthOf(out);
-  if (holdsPointer(out.element)) {
-    const value = zeroOf(scope.codegen, out.element);
-    fillElements(scope, out, { node: call, isNew: true, value, start: "0", end: length });
-  } else {
-    const first = placeAt(out, "0");
-    scope.lines.push(`if (${length} > 0) memset(&${first}, 0, ${length} * sizeof ${first});`);
-  }
+/** A named callback gets the element itself, and can take it out of the array that holds it. */
+function heldElement(
+  scope: FunctionScope,
+  { call, array }: MethodCall,
+  callback: FunctionNode,
+): (source: Expr) => Expr {
+  const isNamed = !isInlineCallback(scope.codegen.analysis.project, callback);
+  return isNamed && isManaged(array.element) ? keptElement(scope, call, array) : (source) => source;
 }
 
-/** The new array has all its slots from the start, but no code can see it yet. */
-function map(scope: FunctionScope, method: MethodCall, out: ArrayView): void {
-  const { call, array } = method;
-  const { element: type } = out;
-  const callback = callbackOf(scope, method, 2);
-  if (callback === undefined) {
-    return;
+/** How many elements `xs.filter(f)` finds. */
+export function countMatches(scope: FunctionScope, node: CallExpression): Expr {
+  const method = methodCall(scope, node);
+  const callback = method && callbackOf(scope, method, 2);
+  if (method === undefined || callback === undefined) {
+    return INVALID;
   }
-  reserve(scope, call, out, lengthOf(array));
-  clearMissing(scope, method, out);
-  eachElement(scope, array, (round) => {
-    const result: CallbackResult = { kind: "value", code: placeAt(out, round.index), type };
-    runCallback(scope, { callback, node: call, args: callbackArguments(round), result });
-  });
-}
-
-/** Keeps the element while the callback runs, which can change it in the array. */
-function filter(scope: FunctionScope, method: MethodCall, out: ArrayView): void {
-  const { call, array } = method;
-  const callback = callbackOf(scope, method, 2);
-  if (callback === undefined) {
-    return;
-  }
+  const count = temporary(scope, "count", U16);
   const isMatch = temporary(scope, "match", BOOL);
-  const kept = keptElement(scope, call, array);
-  const result: CallbackResult = { kind: "test", code: isMatch };
-  eachElement(scope, array, ({ index, element: source }) => {
-    const element = kept(source);
-    runCallback(scope, {
-      callback,
-      node: call,
-      args: callbackArguments({ index, element }),
-      result,
-    });
-    scope.lines.push(`if (${isMatch}) {`);
-    const added = coerce(scope, call, matchedElement(scope, call, element), out.element);
-    appendItem(scope, call, out, { kind: "value", node: call, code: added });
-    scope.lines.push("}");
+  const held = heldElement(scope, method, callback);
+  scope.lines.push(`${count} = 0;`);
+  eachElement(scope, method.array, ({ index, element }) => {
+    const args = callbackArguments({ index, element: held(element) });
+    runCallback(scope, { callback, node, args, result: { kind: "test", code: isMatch } });
+    scope.lines.push(`if (${isMatch}) ${count}++;`);
   });
-}
-
-function slice(scope: FunctionScope, { call, array }: MethodCall, out: ArrayView): void {
-  const [start, end] = lowerRange(scope, array, [...call.arguments]);
-  const part = { array, start, count: `${end} - ${start}` };
-  scope.lines.push(`if (${start} < ${end}) {`);
-  appendItem(scope, call, out, { kind: "part", node: call, part });
-  scope.lines.push("}");
+  return { code: count, type: U16 };
 }
 
 /** All arguments are evaluated before the first element is copied. */
 function concat(scope: FunctionScope, { call, array }: MethodCall, out: ArrayView): void {
+  restart(scope, call, out);
   checkLateReads(scope, call, [...call.arguments]);
   const { analysis } = scope.codegen;
   const items: Item[] = [];
@@ -205,6 +166,7 @@ const TRANSFORMS: Readonly<Record<string, Transform>> = {
   slice,
   concat,
   splice: (scope, method, out) => {
+    restart(scope, method.call, out);
     splice(scope, method, out);
   },
 };
@@ -423,7 +385,6 @@ const CHANGES: Readonly<Record<string, Change>> = { fill, reverse, sort };
 function transform(scope: FunctionScope, method: MethodCall): ArrayView | undefined {
   const out = slotOf(scope, method.call);
   if (out !== undefined) {
-    restart(scope, method.call, out);
     TRANSFORMS[method.method]?.(scope, method, out);
   }
   return out;

@@ -1,7 +1,9 @@
 import {
+  type CallExpression,
   type Expression,
   type Node,
   SyntaxKind,
+  type VariableDeclaration,
   isArrayLiteralExpression,
   isArrowFunction,
   isBinaryExpression,
@@ -9,23 +11,30 @@ import {
   isElementAccessExpression,
   isExpressionStatement,
   isForStatement,
+  isIdentifier,
+  isObjectBindingPattern,
   isObjectLiteralExpression,
   isParameterDeclaration,
   isPropertyAccessExpression,
   isReturnStatement,
   isSpreadElement,
+  isVariableDeclaration,
 } from "typescript/ast";
 
 import {
   arrayElements,
+  descendants,
   enclosingFunction,
+  isConst,
   isFunctionNode,
   isListed,
+  isMemberName,
   outermost,
   unwrap,
   writtenTarget,
 } from "../ast.ts";
 import { canSuspend } from "../lower/promises.ts";
+import { resolveBinding } from "../scope.ts";
 import type {
   Analysis,
   ArrayNode,
@@ -124,9 +133,49 @@ export function arrayStorage(analysis: Analysis, node: ArrayNode): ArrayStorage 
   return home !== undefined && canSuspend(analysis, home) ? "frame" : "static";
 }
 
+/** Whether nothing but the length of the array that `node` stands for is read here. */
+function isMeasured(node: Node): boolean {
+  const array = outermost(node);
+  const { parent } = array;
+  const isLength =
+    isPropertyAccessExpression(parent) &&
+    parent.expression === array &&
+    parent.name.text === "length" &&
+    parent.questionDotToken === undefined;
+  return isLength && writtenTarget(outermost(parent).parent) !== parent;
+}
+
+/** Whether the function around a `const` only ever reads its length. */
+function isOnlyMeasured({ project }: Analysis, declaration: VariableDeclaration): boolean {
+  const { name } = declaration;
+  const home = ownerFunction(project, declaration);
+  if (home === undefined || !isIdentifier(name) || !isConst(declaration)) {
+    return false;
+  }
+  return descendants(home)
+    .filter(isIdentifier)
+    .filter((use) => use !== name && use.text === name.text && !isMemberName(use))
+    .filter((use) => {
+      const binding = resolveBinding(project, use);
+      return binding?.kind === "declaration" && binding.node === declaration;
+    })
+    .every((use) => isMeasured(use) && ownerFunction(project, use) === home);
+}
+
+/** Whether `node` is an `xs.filter(f)` that only needs to count, since nothing reads its elements. */
+export function isFusedFilter(analysis: Analysis, node: Node): node is CallExpression {
+  if (arrayCallAt(analysis.project, node)?.method !== "filter") {
+    return false;
+  }
+  const { parent } = outermost(node);
+  return isVariableDeclaration(parent)
+    ? isObjectBindingPattern(parent.name) || isOnlyMeasured(analysis, parent)
+    : isMeasured(node);
+}
+
 /** Whether an array has room of its own, instead of being a part or the result of something else. */
 export function hasOwnSlot(analysis: Analysis, node: ArrayNode): boolean {
-  return !isInlined(analysis, node) && !isElided(analysis, node);
+  return !isInlined(analysis, node) && !isElided(analysis, node) && !isFusedFilter(analysis, node);
 }
 
 /** Whether all runs of a function share the storage of this array. */
@@ -227,7 +276,7 @@ export function recordArray(
   const written = changeAt(analysis, node)?.receiver;
   const changed = written && arraySource(resolveRef(analysis, written));
   const source = isDiscarded(analysis, node) ? undefined : arraySource(resolveRef(analysis, node));
-  if (source !== undefined) {
+  if (source !== undefined && !isFusedFilter(analysis, source)) {
     uses.set(source, { node, isWritten: uses.get(source)?.isWritten === true });
   }
   if (changed !== undefined) {

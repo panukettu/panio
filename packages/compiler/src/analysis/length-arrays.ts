@@ -26,7 +26,7 @@ import type {
   LengthSteps,
   ResizeStep,
 } from "../types.ts";
-import { arrayHome, arraySource, assignedLength, isInlined } from "./arrays.ts";
+import { arrayHome, arraySource, assignedLength, isFusedFilter, isInlined } from "./arrays.ts";
 import { type ArrayCall, isInlineCallback } from "./callbacks.ts";
 import { arrayLength, evaluate } from "./constants.ts";
 import { sumOf } from "./length-steps.ts";
@@ -220,7 +220,7 @@ const METHODS: Readonly<Record<string, MethodSteps>> = {
 
 /** What a method does to its array, and to the one that it creates. */
 export function methodLengths(draft: Draft, { call, method, receiver }: ArrayCall): LengthSteps {
-  const on = termOf(draft, receiver);
+  const on = isFusedFilter(draft.analysis, call) ? undefined : termOf(draft, receiver);
   const steps = Object.hasOwn(METHODS, method) ? METHODS[method] : undefined;
   if (on === undefined || steps === undefined) {
     return [];

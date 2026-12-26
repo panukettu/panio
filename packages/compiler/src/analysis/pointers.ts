@@ -36,7 +36,7 @@ import type {
   SequenceFact,
   TypeFact,
 } from "../types.ts";
-import { arraySource, arrayStorage, isInlined, runsOnce } from "./arrays.ts";
+import { arraySource, arrayStorage, hasOwnSlot, runsOnce } from "./arrays.ts";
 import { isInlineCallback } from "./callbacks.ts";
 import { hasManagedElements, heldArrays, heldValues, isHeldRead } from "./held.ts";
 import { addAll } from "./length-steps.ts";
@@ -220,9 +220,9 @@ function pointerField(analysis: Analysis, node: Node): Node | undefined {
 function managedArrays(analysis: Analysis, nodes: readonly Node[]): readonly ArrayNode[] {
   return nodes.flatMap((node) => {
     const ref = resolveRef(analysis, node);
-    const isCreated = ref?.kind === "array" && ref.node === node && !isElided(analysis, ref.node);
+    const isCreated = ref?.kind === "array" && ref.node === node && hasOwnSlot(analysis, ref.node);
     const isLocal = isCreated && !runsOnce(ref.node) && hasManagedElements(analysis, ref.node);
-    return isLocal && !isInlined(analysis, ref.node) ? [ref.node] : [];
+    return isLocal ? [ref.node] : [];
   });
 }
 

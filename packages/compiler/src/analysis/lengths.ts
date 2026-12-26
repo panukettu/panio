@@ -62,7 +62,7 @@ import type {
   Registration,
   WhileStep,
 } from "../types.ts";
-import { arrayHome, arraySource, isDefaultValue } from "./arrays.ts";
+import { arrayHome, arraySource, isDefaultValue, isFusedFilter } from "./arrays.ts";
 import { type ArrayCall, arrayCallAt, isInlineCallback } from "./callbacks.ts";
 import { MAX_ELEMENTS, arrayLength, evaluate } from "./constants.ts";
 import {
@@ -129,8 +129,15 @@ function lengthTerm(draft: Draft, node: Node): LengthTerm | undefined {
     return array === undefined ? undefined : { array, steps: stepsOf(draft, target) };
   }
   const isLength = isPropertyAccessExpression(target) && target.name.text === "length";
-  const array = isLength ? termOf(draft, target.expression) : undefined;
+  const array = isLength ? measuredTerm(draft, target.expression) : undefined;
   return array === undefined ? undefined : { array, steps: childSteps(draft, target) };
+}
+
+/** The array that a `.length` is for, unless that is only a count. */
+function measuredTerm(draft: Draft, node: Node): ArrayTerm | undefined {
+  const source = arraySource(resolveRef(draft.analysis, node));
+  const isCount = source !== undefined && isFusedFilter(draft.analysis, source);
+  return isCount ? undefined : termOf(draft, node);
 }
 
 /* ---- Conditions ---- */

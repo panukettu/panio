@@ -1,7 +1,7 @@
 import type { Node } from "typescript/ast";
 
 import { dynamicField } from "../analysis/refs.ts";
-import { headerOf, pointerTo, spell } from "../ctypes.ts";
+import { U16, headerOf, pointerTo, spell } from "../ctypes.ts";
 import { arrayType, headerInitializer } from "../lower/arrays.ts";
 import { allUnits } from "../lower/per-unit.ts";
 import { stringLiteral } from "../lower/values.ts";
@@ -21,10 +21,26 @@ export function elementsObject(array: ArrayInstance): StaticObject {
   };
 }
 
-/** Other arrays belong to a task frame or to the state. */
+/** Other arrays belong to a task frame, to the state or to a pool. */
 function arrayObject(array: ArrayInstance): readonly StaticObject[] {
-  const { storage } = array;
-  return storage === "flash" || storage === "static" ? [elementsObject(array)] : [];
+  const { storage, pool } = array;
+  const isStatic = storage === "flash" || storage === "static";
+  return isStatic && pool === undefined ? [elementsObject(array)] : [];
+}
+
+/** The last part of `g_pool_0.arr_xs`. */
+function memberName({ code }: ArrayInstance): string {
+  return code.slice(code.lastIndexOf(".") + 1);
+}
+
+/** One room for all arrays of a pool, as large as the largest one. */
+function poolObjects(instances: readonly ArrayInstance[]): readonly StaticObject[] {
+  const pooled = instances.filter(({ pool }) => pool !== undefined);
+  return [...Map.groupBy(pooled, ({ pool = "" }) => pool)].map(([name, arrays]) => {
+    const fields = arrays.map((array) => ({ name: memberName(array), type: arrayType(array) }));
+    const label = `${arrays.map((array) => array.name).join(", ")} (arrays that share their room)`;
+    return { name, category: "arrays", type: { kind: "union", fields }, label };
+  });
 }
 
 function headerObject(array: ArrayInstance): readonly StaticObject[] {
@@ -42,9 +58,18 @@ function pointerObject({ name, code, element }: ArrayParam): StaticObject {
   return { name: code, category: "arrays", type, label: `${name} (pointer to an array)` };
 }
 
+function headObject({ head, name, storage }: ArrayInstance): readonly StaticObject[] {
+  const category = storage === "state" ? "state" : "arrays";
+  const label = `${name} (first slot in use)`;
+  return head === undefined ? [] : [{ name: head, category, type: U16, label }];
+}
+
 /** Headers come after the arrays that they point to. */
 function objectsOf(instances: readonly ArrayInstance[]): readonly StaticObject[] {
-  return [...instances.flatMap(arrayObject), ...instances.flatMap(headerObject)];
+  const own = [arrayObject, headObject, headerObject].flatMap((objects) =>
+    instances.flatMap(objects),
+  );
+  return [...poolObjects(instances), ...own];
 }
 
 /** Whether a state field points to the array, and so comes after it. */
@@ -75,7 +100,8 @@ export function usedArrays(
   used: ReadonlySet<string>,
 ): readonly ArrayInstance[] {
   return allUnits(arrays).filter(
-    ({ storage, code }) => (storage !== "flash" && storage !== "static") || used.has(code),
+    (array) =>
+      (array.storage !== "flash" && array.storage !== "static") || used.has(memberName(array)),
   );
 }
 

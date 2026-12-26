@@ -5,6 +5,7 @@ import { emitProgram } from "./emit/program.ts";
 import { arrayOf, createElements } from "./lower/arrays.ts";
 import { createScope } from "./lower/functions.ts";
 import { lowerHandlers } from "./lower/handlers.ts";
+import { poolArrays } from "./lower/pools.ts";
 import { inRegion } from "./lower/regions.ts";
 import { forgetValues, settle } from "./lower/sizes.ts";
 import { lowerStatement } from "./lower/statements.ts";
@@ -22,7 +23,7 @@ import type {
 /** What to compile, and the sizes that all passes share. */
 type Input = Pick<
   Codegen,
-  "analysis" | "model" | "ownership" | "capacities" | "elements" | "inferences"
+  "analysis" | "model" | "ownership" | "capacities" | "rings" | "pools" | "elements" | "inferences"
 >;
 
 interface Problem {
@@ -135,10 +136,21 @@ function runPasses(input: Input): Pass {
   return pass;
 }
 
+/** Arrays can only share their room once all sizes are known, which then takes one more pass. */
+function shareRooms(input: Input): Pass {
+  const pass = runPasses(input);
+  const pools = poolArrays(pass.codegen);
+  if (pools.size === 0) {
+    return pass;
+  }
+  forgetValues(pass.codegen);
+  return runPasses({ ...input, pools });
+}
+
 /** Turns an analyzed program into C. The result is only valid when nothing was reported. */
-export function generate(analyzed: Omit<Input, "inferences">): GeneratedProgram {
+export function generate(analyzed: Omit<Input, "inferences" | "pools">): GeneratedProgram {
   const { analysis, model } = analyzed;
-  const pass = runPasses({ ...analyzed, inferences: new Map() });
+  const pass = shareRooms({ ...analyzed, inferences: new Map(), pools: new Map() });
   const { codegen, handlers, boot, problems } = pass;
   const usage = checkLimits(codegen.analysis, model, handlers, codegen.symbols.size);
   const program = emitProgram(codegen, { handlers, boot, usage });

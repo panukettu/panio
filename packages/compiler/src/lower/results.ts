@@ -17,7 +17,7 @@ import type { Analysis, ArrayNode, ArrayParam, ArrayView, Expr, FunctionScope } 
 import { arrayOf, restart } from "./arrays.ts";
 import { awaitCall, lowerAwait } from "./await.ts";
 import { lowerCall } from "./calls.ts";
-import { arrayView, lengthOf, viewOf } from "./elements.ts";
+import { arrayView, lengthOf, rewind, viewOf } from "./elements.ts";
 import { appendArray, markIf } from "./items.ts";
 import { keepResult, setPointer } from "./pointers.ts";
 import { isPromiseCall } from "./promises.ts";
@@ -151,7 +151,7 @@ export function replaceArray(scope: FunctionScope, value: Expression, node: Arra
   const from = arrayView(scope, value);
   const to = arrayOf(scope, node, value);
   if (from !== undefined && to !== undefined) {
-    scope.lines.push(`${lengthOf(to)} = 0;`);
+    scope.lines.push(`${lengthOf(to)} = 0;`, ...rewind(to));
     appendArray(scope, value, to, from);
     markIf(scope, to);
   }

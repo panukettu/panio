@@ -612,7 +612,7 @@ describe("Static Panio TS", () => {
       code: "CROSS_CORE_ARRAY",
       source: `const xs = [1, 2];
       function count(): number {
-        return xs.filter((x) => x > 1).length; //!
+        return xs.filter((x) => x > 1)[0] ?? 0; //!
       }
       program.every(ms(5), () => log(\`\${count()}\`));
       program.spawn1(async () => { log(\`\${count()}\`); });`,
@@ -1854,7 +1854,8 @@ test("reports the room for arrays that grow, and keeps SRAM free for the stack o
     { name: "trail", element: "u8", length: 5, storage: "frame", bytes: 5 },
   ]);
   const headerBytes = 8;
-  expect(nano?.memory?.arraysBytes).toBe(132 + 3 + 2 * headerBytes);
+  const firstSlotBytes = 2;
+  expect(nano?.memory?.arraysBytes).toBe(132 + 3 + 2 * headerBytes + firstSlotBytes);
   expect(nano?.memory?.stateBytes).toBe(8 + headerBytes + 1);
   const stackOf = (result: CompileResult | undefined) =>
     result?.memory?.items.filter(({ category }) => category === "stack");
@@ -1865,7 +1866,7 @@ test("reports the room for arrays that grow, and keeps SRAM free for the stack o
 });
 
 /** The example at the top of the handoff for arrays. */
-test("fits a history and what a filter finds in it on an arduino-nano, without a heap", async () => {
+test("fits a history on an arduino-nano, and counts what a filter finds in it", async () => {
   const app = `import { board } from "@0xp/panio/board";
     import type { f32, u32 } from "@0xp/panio/hal";
     import { Program, log, now, sec } from "@0xp/panio/std";
@@ -1883,8 +1884,10 @@ test("fits a history and what a filter finds in it on an arduino-nano, without a
   expect(diagnostics).toEqual([]);
   expect(memory?.arrays).toEqual([
     { name: "history", element: "Reading", length: 33, storage: "static", bytes: 33 * 8 },
-    { name: "hot", element: "Reading", length: 32, storage: "static", bytes: 32 * 8 },
   ]);
+  const [headerBytes, firstSlotBytes] = [8, 2];
+  expect(memory?.arraysBytes).toBe(33 * 8 + headerBytes + firstSlotBytes);
+  expect(memory?.totalSramBytes).toBe(1035);
   expect(memory?.fits).toBe(true);
 });
 
@@ -1912,7 +1915,6 @@ test("gives every result that is an array room of its own", async () => {
   const found = memory?.arrays.map(({ name, length, storage }) => `${name} ${length} ${storage}`);
   expect(found?.toSorted()).toEqual([
     "all 3 static",
-    "all.filter() 3 static",
     "big() 3 static",
     "big() 3 static",
     "late 3 frame",
@@ -2340,7 +2342,7 @@ describe("generated C11", () => {
       const all: u8[] = [1, 2, 3];
       function local(): u8[] { const own: u8[] = []; own.push(1, 2, 3); return own; }
       function copied(isAll: boolean): u8[] { const own = [...all]; if (isAll) return own; return []; }
-      program.spawn(async () => { log("start "); const out: u8[] = ${code}; log(\`\${out.length}\`); });`;
+      program.spawn(async () => { log("start "); const out: u8[] = ${code}; log(out.join()); });`;
       const { stdout } = await execute("fault", "pico", { "main.ts": app }, [], (source) => {
         const room = /(?<=(?:arr_|v_)out, 0, |\bhdr_out\.length, |v_out_header\.length, )3(?=, )/gu;
         expect(source).toMatch(room);
@@ -2461,7 +2463,7 @@ describe("generated C11", () => {
     const program = body.includes("new Program") ? "" : "const program = new Program(board);";
     const files = { "main.ts": PRELUDE + program + body };
     const flags = [...SANITIZERS, ...defines];
-    const { stdout } = await execute(
+    const { dir, stdout, memory } = await execute(
       "array-heap",
       "pico",
       files,
@@ -2471,6 +2473,7 @@ describe("generated C11", () => {
       "test/compiler/malloc-heap.c",
     );
     expect(stdout).toBe(expected);
+    return { memory, source: await Bun.file(join(dir, "app.c")).text() };
   }
 
   test("builds a kept join without a formatting buffer in a tight heap", async () => {
@@ -2946,5 +2949,318 @@ describe("generated C11", () => {
     });
     const bytes = used.memory?.items.map((item) => item.bytes) ?? [];
     expect(used.memory?.totalSramBytes).toBe(bytes.reduce((sum, item) => sum + item, 0));
+  });
+
+  /* ---- Arrays without needless moves and copies ---- */
+
+  test("shifts a queue without moving its elements, whatever else uses it", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board, { state: { recent: [7, 8] as u8[] } });
+      const queue: i32[] = [1, 2, 3];
+      function turn(xs: i32): i32 {
+        const old = queue.shift() ?? 0;
+        if (queue.length < 3) queue.push(xs);
+        return old;
+      }
+      function startOver(i: i32): void {
+        const fresh: i32[] = [i, 5];
+        log(\`\${fresh.shift()!}\${fresh[0]!}\`);
+      }
+      program.watch("recent", () => log(\`<\${program.state.recent.join()}>\`));
+      program.spawn(async () => {
+        log(\`\${turn(4)} \${turn(5)} \`);
+        for (const x of queue) log(\`\${x},\`);
+        queue[1]! += 40;
+        log(\` \${queue[1]!} \${queue.at(-1) ?? 0} \${queue.indexOf(5)} \${queue.slice(1).join("+")} \`);
+        const last = queue.pop() ?? 0;
+        queue.push(...[last * 2].map((x) => x + 1));
+        log(\`\${queue.reverse().join()} \`);
+        log(\`\${queue.reduce((sum, x) => sum + x, 0)} \`);
+        queue.length = 0;
+        queue.push(6, 7);
+        log(\`\${turn(8)} \`);
+        log(\`\${queue.join()} \`);
+        log(\`\${queue.fill(9, 1).join()} \`);
+        for (let i = 0; i < 2; i++) startOver(i);
+        for (const x of [1, 2, 3]) {
+          if (program.state.recent.length > 2) program.state.recent.shift();
+          if (program.state.recent.length < 3) program.state.recent.push(x);
+          await sleep(ms(1));
+        }
+        program.state.recent = [4, 5, 6];
+      });`;
+    const { dir, stdout } = await execute("arrays", "pico", { "main.ts": app }, SANITIZERS);
+    expect(stdout).toBe(
+      "1 2 3,4,5, 44 5 2 44+5 11,44,3 58 6 7,8 7,9 0515<7,8,1><8,1,2><1,2,3><4,5,6>",
+    );
+    const source = await Bun.file(join(dir, "app.c")).text();
+    expect(source.match(/memmove/gu)).toBeNull();
+  });
+
+  test("gives back what a queue holds behind the end of its slots", async () => {
+    const { source } = await checkHeapApp(
+      `
+      const names: string[] = [];
+      const rows: i32[][] = [];
+      function add(n: i32): void {
+        if (names.length > 2) names.shift();
+        if (names.length < 3) names.push(\`n\${n}\`);
+        if (rows.length > 2) rows.shift();
+        if (rows.length < 3) rows.push([n, n]);
+      }
+      program.spawn(async () => {
+        for (let round = 0; round < 3; round++) {
+          for (let n = 0; n < 5; n++) add(n);
+          const last = rows.pop();
+          log(\`\${names.join()} \${rows[0]!.join()} \${last?.length ?? 0} \`);
+          names.length = 0;
+          rows.length = 0;
+        }
+      });`,
+      "n2,n3,n4 2,2 2 n2,n3,n4 2,2 2 n2,n3,n4 2,2 2 ",
+    );
+    expect(source.match(/static uint16_t head_\w+/gu)).toHaveLength(2);
+    expect(source.match(/memmove|panio_arr_discard/gu)).toBeNull();
+  });
+
+  test("counts what a filter finds without room for it", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board, { state: { n: 0 as u8 } });
+      const temps: i32[] = [31, 7, 40, 12];
+      const isHot = (x: i32): boolean => x > program.state.n;
+      function report(limit: i32): i32 {
+        const hot = temps.filter((x, i) => { if (i === 0) return false; return x > limit; });
+        const { length } = temps.filter((x) => x % 2 === 0);
+        if (hot.length > 1) log("many ");
+        return hot.length * 10 + length;
+      }
+      program.spawn(async () => {
+        program.state.n = 30;
+        const found = temps.filter(isHot);
+        await sleep(ms(1));
+        temps.push(50);
+        while (temps.filter((x) => x > 8).length > 2) temps.pop();
+        log(\`\${found.length} \${report(6)} \${report(20)} \${temps.map((x) => x * 2).filter((x) => x > 60).length}\`);
+      });`;
+    const { stdout, memory } = await execute("arrays", "pico", { "main.ts": app }, SANITIZERS);
+    expect(stdout).toBe("many 2 21 11 2");
+    expect(memory?.arrays.map(({ name }) => name)).toEqual(["temps", "temps.map()"]);
+  });
+
+  test("counts elements on the heap that the callback can take out of their array", async () => {
+    const { memory } = await checkHeapApp(
+      `
+      const names: string[] = ["a", "b"];
+      type Shape = { kind: "path"; path: i32[] } | { kind: "dot"; x: i32 };
+      function words(n: i32): string[] {
+        const made: string[] = [];
+        for (let i = 0; i < n; i++) made.push(\`w\${i}\`);
+        return made;
+      }
+      function takesOut(name: string): boolean {
+        names[0] = \`x\${names.length}\`;
+        names[1] = \`y\${names.length}\`;
+        return name !== "b" && name.length > 0;
+      }
+      program.spawn(async () => {
+        names[0] = \`n\${names.length}\`;
+        const rows = [[1], [2, 3], []];
+        const shapes: Shape[] = [{ kind: "path", path: [1, 2] }, { kind: "dot", x: 1 }];
+        const long = rows.filter((row) => row.length > 0);
+        log(\`\${names.filter(takesOut).length} \${words(3).filter((w) => w !== "w1").length} \`);
+        log(\`\${long.length} \${shapes.filter((s) => s.kind === "path" && s.path.length > 1).length}\`);
+        names.length = 0;
+      });`,
+      "2 2 2 1",
+    );
+    const found = memory?.arrays.filter(({ name }) => name.includes("filter") || name === "long");
+    expect(found).toEqual([]);
+  });
+
+  test("lets core 1 count strings and rows, for which a result would need the heap", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      const words: readonly string[] = ["a", "b", "a"];
+      const rows: readonly (readonly i32[])[] = [[1], [2, 3]];
+      program.spawn1(async () => {
+        const found = words.filter((word) => word === "a");
+        log(\`\${found.length} \${rows.filter((row) => row.length > 1).length}\`);
+      });
+      program.spawn(async () => {
+        const kept: string[] = [];
+        for (let i = 0; i < 3; i++) kept.push(\`k\${i}\`);
+        log(kept.join());
+      });`;
+    const { diagnostics } = await compile("pico", { "main.ts": app }, 1024);
+    expect(diagnostics).toEqual([]);
+  });
+
+  test("chains methods in the room of the last result", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board, { state: { recent: [0] as i32[] } });
+      const temps: i32[] = [5, 6, 7, 8, 9];
+      const late = temps.map((x) => x + 1).filter((x) => x % 2 === 0).slice(1);
+      const evens = (n: i32): i32[] => {
+        const made: i32[] = [];
+        for (let i = 0; i < 4; i++) made.push(i * n);
+        return made;
+      };
+      const large = (xs: readonly i32[]): i32[] => xs.map((x) => x * 2).filter((x) => x > 10);
+      const tail = (xs: readonly i32[]): i32[] => xs.map((x) => x * 3).slice(-2);
+      program.watch("recent", () => log(\`<\${program.state.recent.join()}>\`));
+      program.spawn(async () => {
+        temps.push(10);
+        const made = evens(2).map((x) => x + 1).reverse().filter((x) => x !== 3);
+        log(\`\${late.join()} \${made.join()} \`);
+        log(\`\${large(temps).join()} \`);
+        log(\`\${tail(temps).join()} \`);
+        while (made.length > 1) log(\`\${made.shift()!} \`);
+        program.state.recent = temps.slice(1, 9).filter((x) => x > 6).slice(1, 3);
+        await sleep(ms(1));
+        const texts = temps.slice(-2).map((x) => x > 9);
+        log(\`\${texts.join()}\`);
+      });`;
+    const { stdout, memory } = await execute("arrays", "pico", { "main.ts": app }, SANITIZERS);
+    expect(stdout).toBe("8,10 7,5,1 12,14,16,18,20 27,30 7 5 <8,9>false,true");
+    expect(memory?.arrays.map(({ name, length }) => `${name} ${length}`)).toEqual([
+      "recent 2",
+      "temps 6",
+      "late 5",
+      "made 4",
+      "large() 6",
+      "tail() 2",
+      "xs.map() 6",
+      "temps.slice().filter().slice() 5",
+      "temps.slice() 2",
+      "texts 2",
+    ]);
+  });
+
+  test("changes an array that nothing else uses instead of copying it", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      program.spawn(async () => {
+        let xs: i32[] = new Array(40).fill(1);
+        for (let i = 0; i < 40; i++) xs[i] = i;
+        xs = xs.filter((x) => x % 2 === 1).map((x) => x + 100);
+        xs = xs.map((x) => x - 1);
+        xs = xs.slice(2, -15);
+        log(xs.join());
+      });`;
+    const { stdout } = await executeOnHeap("array-heap", "pico", { "main.ts": app }, 256);
+    expect(stdout).toBe("104,106,108");
+  });
+
+  test("copies an array that others use, and keeps what elements hold", async () => {
+    await checkHeapApp(
+      `
+      const make = (n: i32): string[] => {
+        const made: string[] = [];
+        for (let i = 0; i < n; i++) made.push(\`w\${i}\`);
+        return made;
+      };
+      program.spawn(async () => {
+        let words = make(6);
+        let rows: i32[][] = [[1], [2, 3], [], [4, 5, 6]];
+        words = words.filter((_, i) => i % 2 === 1);
+        const shared = words;
+        words = words.map((word) => \`\${word}!\`);
+        log(\`\${words.join()} \${shared.join()} \`);
+        words = words.map((word) => word).slice(-2);
+        words[0] = \`\${words[1]!}?\`;
+        log(\`\${words.join()} \`);
+        words = words.slice(2, 1);
+        rows = rows.filter((row) => row.length !== 1).map((row) => row.map((x) => x + 1));
+        log(\`\${words.length} \${rows.map((row) => row.join("+")).join()} \`);
+        rows = rows.slice(1);
+        const chained = make(5).filter((word) => word !== "w1").map((word) => \`<\${word}>\`).slice(1);
+        log(\`\${rows.length} \${chained.join()} \`);
+        let sums: i32[] = [];
+        for (let i = 1; i < 5; i++) sums.push(i);
+        sums = sums.map((x, i) => x + (sums[i - 1] ?? 0));
+        log(\`\${sums.join()} \`);
+        sums = [2, 4].map((n) => sums.filter((x) => x > n)[0] ?? 0);
+        sums = sums.slice(sums.length - 1);
+        let jobs = [{ tags: ["a", "b"] }, { tags: [] }];
+        jobs = jobs.map((job) => ({ tags: job.tags.filter((tag) => tag !== "a") }));
+        jobs = jobs.filter((job) => job.tags.length > 0);
+        log(\`\${sums.join()} \${jobs.length} \${jobs[0]!.tags.join()}\`);
+      });`,
+      "w1!,w3!,w5! w1,w3,w5 w5!?,w5! 0 3+4,,5+6+7 2 <w2>,<w3>,<w4> 1,3,5,7 5 1 b",
+    );
+  });
+
+  test("tells the watchers of an array that changes in place", async () => {
+    await checkHeapApp(
+      `
+      const program = new Program(board, { state: { xs: [] as i32[] } });
+      const idle: i32[] = [];
+      program.watch("xs", (xs) => log(\`<\${xs.join()}>\`));
+      program.spawn(async () => {
+        const made: i32[] = [];
+        for (let i = 0; i < 6; i++) made.push(i);
+        program.state.xs = [...made];
+        await sleep(ms(1));
+        program.state.xs = program.state.xs.filter((x) => x > 1);
+        await sleep(ms(1));
+        program.state.xs = program.state.xs.slice(1, 3);
+        await sleep(ms(1));
+        program.state.xs = program.state.xs.map((x) => x * 10);
+        await sleep(ms(1));
+        program.state.xs = idle;
+      });`,
+      "<0,1,2,3,4,5><2,3,4,5><3,4><30,40><>",
+    );
+  });
+
+  test("lets functions that never run at the same time share the room for their arrays", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      function sum(n: i32): i32 {
+        const parts: i32[] = [n, n + 1, n + 2, n + 3];
+        parts[0]! += 10;
+        return parts.reduce((total, x) => total + x, 0);
+      }
+      function pick(n: i32): i32 {
+        const pair: i32[] = [n, n * 2];
+        pair[1]! += 1;
+        return pair[n % 2]!;
+      }
+      function around(n: i32): i32 {
+        const kept: i32[] = [n, n + 7, 9];
+        kept[2]! += sum(n);
+        return kept.map(pick).reduce((total, x) => total + x, 0) + kept[2]!;
+      }
+      function flags(n: i32): i32 {
+        const isOdd: boolean[] = [n % 2 === 1, n % 3 === 1];
+        isOdd[1] = !isOdd[1]!;
+        return isOdd[0]! === isOdd[1]! ? 1 : 0;
+      }
+      program.spawn(async () => {
+        for (let n = 0; n < 3; n++) log(\`\${sum(n)} \${pick(n)} \${around(n)} \${flags(n)} \`);
+      });`;
+    const { stdout, memory } = await execute("arrays", "pico", { "main.ts": app }, SANITIZERS);
+    expect(stdout).toBe("16 0 91 0 20 3 99 0 24 2 121 0 ");
+    const headerBytes = 12;
+    expect(memory?.arraysBytes).toBe(4 * 4 + 3 * 4 + 3 * 4 + headerBytes);
+    expect(memory?.arrays.map(({ name, bytes }) => `${name} ${bytes}`)).toEqual([
+      "parts 16",
+      "pair 8",
+      "kept 12",
+      "kept.map() 12",
+      "isOdd 2",
+    ]);
+  });
+
+  test("gives functions of different cores room of their own", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board);
+      function first(n: i32): i32 { const xs: i32[] = [n, n + 1]; xs[0]! += 1; return xs[n % 2]!; }
+      function second(n: i32): i32 { const ys: i32[] = [n, n + 2]; ys[0]! += 1; return ys[n % 2]!; }
+      program.every(ms(5), () => log(\`\${first(1)}\`));
+      program.spawn1(async () => { log(\`\${second(2)}\`); });`;
+    const { diagnostics, memory } = await compile("pico", { "main.ts": app });
+    expect(diagnostics).toEqual([]);
+    expect(memory?.arraysBytes).toBe(2 * 2 * 4);
   });
 });

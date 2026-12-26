@@ -15,7 +15,7 @@ import {
   isVariableDeclaration,
 } from "typescript/ast";
 
-import { arraySource } from "../analysis/arrays.ts";
+import { arraySource, isFusedFilter } from "../analysis/arrays.ts";
 import { bodyDescendants } from "../analysis/callbacks.ts";
 import { evaluate, isPure, isStaticVariable } from "../analysis/constants.ts";
 import {
@@ -28,7 +28,7 @@ import {
   resolveRef,
 } from "../analysis/refs.ts";
 import { contains, isArrayNode, unwrap } from "../ast.ts";
-import { declare, isManaged } from "../ctypes.ts";
+import { U16, declare, isManaged } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, Expr, FunctionScope, TypeFact } from "../types.ts";
 import { declareArray } from "./arrays.ts";
@@ -305,14 +305,33 @@ function runAlias(scope: FunctionScope, node: Node): void {
   }
 }
 
+/** A name for a new array, or for the number of its elements if that is all that is read. */
+function lowerNewArray(
+  scope: FunctionScope,
+  node: VariableDeclaration,
+  name: Identifier,
+  value: Node,
+): boolean {
+  const { analysis } = scope.codegen;
+  if (isFusedFilter(analysis, value)) {
+    defineLocal(scope, name, U16, lowerLength(scope, value).code);
+    return true;
+  }
+  if (!isArrayNode(value) || isOptionalArray(analysis, name)) {
+    return false;
+  }
+  declareArray(scope, node, value);
+  return true;
+}
+
 /** A variable that holds a value, or that only names an array or another object. */
 function lowerIdentifier(scope: FunctionScope, node: VariableDeclaration, name: Identifier): void {
   const { analysis } = scope.codegen;
   const { initializer } = node;
-  const created = initializer && unwrap(initializer);
-  if (created !== undefined && isArrayNode(created) && !isOptionalArray(analysis, name)) {
-    declareArray(scope, node, created);
-  } else if (initializer !== undefined && isAlias(analysis, node)) {
+  if (initializer !== undefined && lowerNewArray(scope, node, name, unwrap(initializer))) {
+    return;
+  }
+  if (initializer !== undefined && isAlias(analysis, node)) {
     runAlias(scope, initializer);
   } else if (!isStaticVariable(analysis, node)) {
     lowerNamed(scope, name, initializer);

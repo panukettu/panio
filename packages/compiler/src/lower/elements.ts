@@ -1,5 +1,6 @@
 import {
   type ElementAccessExpression,
+  type Identifier,
   type Node,
   type ParameterDeclaration,
   SyntaxKind,
@@ -8,10 +9,11 @@ import {
   isCallExpression,
   isConditionalExpression,
   isExpression,
+  isIdentifier,
   isPropertyAccessExpression,
 } from "typescript/ast";
 
-import { arraySource } from "../analysis/arrays.ts";
+import { arraySource, isFusedFilter } from "../analysis/arrays.ts";
 import { MAX_ELEMENTS, evaluate } from "../analysis/constants.ts";
 import { isHeldRead } from "../analysis/held.ts";
 import { isImmutable, namesReadonly, resolveRef } from "../analysis/refs.ts";
@@ -32,6 +34,7 @@ import {
   spell,
   valueType,
 } from "../ctypes.ts";
+import { resolveBinding } from "../scope.ts";
 import type {
   ArrayParam,
   ArrayView,
@@ -49,6 +52,7 @@ import { commonNumber, isWide } from "./numbers.ts";
 import { checkOperandOrder } from "./order.ts";
 import { chosenArray, currentArray, describePointer, findSlot, heldView } from "./pointers.ts";
 import { calledArray } from "./results.ts";
+import { countMatches } from "./transforms.ts";
 import { INVALID, cast, constantExpr, fail, group, temporary, use } from "./values.ts";
 
 /** A checked position in an array. */
@@ -148,9 +152,22 @@ export function maxLength(view: ArrayView): number {
   return view.storage === "param" ? MAX_ELEMENTS : view.capacity;
 }
 
+/** The number that a name for an array has instead of its elements. */
+function namedCount(scope: FunctionScope, node: Identifier): Expr {
+  const binding = resolveBinding(scope.codegen.analysis.project, node);
+  const count = binding?.kind === "declaration" ? scope.locals.get(binding.node) : undefined;
+  return count ?? INVALID;
+}
+
 /** The length of the array that `node` stands for, after its code has run. */
 export function lowerLength(scope: FunctionScope, node: Node): Expr {
-  const view = arrayView(scope, node);
+  const { analysis } = scope.codegen;
+  const target = unwrap(node);
+  const source = arraySource(resolveRef(analysis, target));
+  if (source !== undefined && isFusedFilter(analysis, source)) {
+    return isIdentifier(target) ? namedCount(scope, target) : countMatches(scope, source);
+  }
+  const view = arrayView(scope, target);
   if (view === undefined) {
     return INVALID;
   }
@@ -159,8 +176,26 @@ export function lowerLength(scope: FunctionScope, node: Node): Expr {
     : constantExpr(scope, view.length);
 }
 
+/** The variable with the slot of the first element, if that is not always the first slot. */
+export function headOf(view: ArrayView): string | undefined {
+  return view.storage === "param" ? undefined : view.head;
+}
+
+/** Puts the first element in the first slot again, for an array that is empty or starts over. */
+export function rewind(view: ArrayView): readonly string[] {
+  const head = headOf(view);
+  return head === undefined ? [] : [`${head} = 0;`];
+}
+
+/** The slot of a ring for an index, which goes around the end. */
+export function ringSlot(view: ArrayView, head: string, index: string): string {
+  return `panio_ring_at(${head}, ${index}, ${capacityOf(view)})`;
+}
+
 export function placeAt(view: ArrayView, index: string): string {
-  return `${view.code}${view.storage === "param" ? "->data" : ""}[${index}]`;
+  const head = headOf(view);
+  const slot = head === undefined ? index : ringSlot(view, head, index);
+  return `${view.code}${view.storage === "param" ? "->data" : ""}[${slot}]`;
 }
 
 /* ---- Reading ---- */

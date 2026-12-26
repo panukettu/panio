@@ -1028,6 +1028,10 @@ export interface ArrayInstance {
   readonly initializer?: string;
   /** C code of the header, for arrays that grow or are passed to functions. */
   readonly header?: string;
+  /** C code of the slot of the first element, for arrays that go around the end of their slots. */
+  readonly head?: string;
+  /** C name of the union that it is a member of, together with arrays of other functions. */
+  readonly pool?: string;
   /** Dirty bit of a watched state field. */
   readonly watchBit?: number;
 }
@@ -1109,6 +1113,10 @@ export interface Codegen {
   readonly ownership: OwnershipModel;
   /** Elements that fit in each array whose length can change. */
   readonly capacities: ReadonlyMap<ArrayNode, number>;
+  /** Arrays that go around the end of their slots instead of moving their elements. */
+  readonly rings: ReadonlySet<ArrayNode>;
+  /** The unions that arrays share, by the C name of each array. */
+  readonly pools: ReadonlyMap<string, string>;
   /** Fields that need compare-and-set writes, with their dirty bit. */
   readonly watched: ReadonlyMap<string, number>;
   readonly units: PerUnit<FunctionUnit>;

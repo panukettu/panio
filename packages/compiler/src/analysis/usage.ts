@@ -159,13 +159,34 @@ function recordChannel(analysis: Analysis, draft: UsageDraft, node: CallExpressi
   }
 }
 
-function referenceAt(analysis: Analysis, node: Node): Ref | undefined {
+/** What a name in the source stands for. */
+export function referenceAt(analysis: Analysis, node: Node): Ref | undefined {
   if (isBindingElement(node)) {
     return bindingElementRef(analysis, node);
   }
   return isIdentifier(node) || isPropertyAccessExpression(node)
     ? resolveRef(analysis, node)
     : undefined;
+}
+
+/** The functions that `node` names or contains, whatever it does with them. */
+function mentionedFunctions(analysis: Analysis, node: Node): readonly FunctionNode[] {
+  return bodyDescendants(analysis.project, node).flatMap((child: Node) => {
+    const ref = isFunctionNode(child) ? undefined : referenceAt(analysis, child);
+    const mentioned = ref?.kind === "function" ? ref.node : child;
+    return isFunctionNode(mentioned) ? [mentioned] : [];
+  });
+}
+
+/** All functions that can run while `node` does, also through others. */
+export function functionsWithin(analysis: Analysis, node: Node): ReadonlySet<FunctionNode> {
+  const found = new Set(mentionedFunctions(analysis, node));
+  for (const mentioned of found) {
+    for (const next of mentionedFunctions(analysis, mentioned)) {
+      found.add(next);
+    }
+  }
+  return found;
 }
 
 function emptyUsage(): UsageDraft {

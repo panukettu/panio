@@ -34,6 +34,7 @@ import {
   sequenceOf,
 } from "../analysis/refs.ts";
 import { isElided } from "../analysis/results.ts";
+import { nextMethod, reusedArray } from "../analysis/reuse.ts";
 import { arrayElements, isArrayNode, isConst, isListed, outermost, unwrap } from "../ast.ts";
 import {
   cIdentifier,
@@ -42,6 +43,7 @@ import {
   isScalar,
   pointerTo,
   spell,
+  typeName,
   valueType,
   isString,
 } from "../ctypes.ts";
@@ -62,7 +64,7 @@ import type {
   UnionShape,
   Variant,
 } from "../types.ts";
-import { lengthOf, placeAt } from "./elements.ts";
+import { lengthOf, placeAt, rewind } from "./elements.ts";
 import { lowerAs } from "./expressions.ts";
 import { appendItem, reserve, visitItem } from "./items.ts";
 import { putValue, sharedValue } from "./managed.ts";
@@ -79,7 +81,7 @@ import {
 } from "./pointers.ts";
 import { sizedElement } from "./sizes.ts";
 import { fieldList } from "./unions.ts";
-import { coerce, constantExpr, fail, localName, uniqueName } from "./values.ts";
+import { coerce, constantExpr, fail, localName, uniqueName, use } from "./values.ts";
 
 const UNKNOWN_ELEMENTS = "the elements need one type of a known size, e.g. `const xs: u8[] = ...`";
 
@@ -339,20 +341,54 @@ function headerPlace(
     : uniqueName(scope.codegen, storage === "state" ? "hdr_state" : "hdr", stem);
 }
 
+/** A ring also knows which slot has its first element. */
+function headPlace(
+  scope: FunctionScope,
+  node: ArrayNode,
+  { storage }: ArrayDraft,
+): string | undefined {
+  const { codegen } = scope;
+  if (!codegen.rings.has(node) || storage === "frame") {
+    return undefined;
+  }
+  use(codegen, "panio_ring_at");
+  const stem = stemOf(nameOf(scope, node));
+  return uniqueName(codegen, storage === "state" ? "head_state" : "head", stem);
+}
+
+/** The most elements that the array has, also before a method makes it of another one in its room. */
+function capacityFor(codegen: Codegen, node: ArrayNode): number {
+  const { analysis, capacities } = codegen;
+  const reused = reusedArray(analysis, node);
+  return Math.max(
+    arrayLength(analysis, node) ?? 0,
+    capacities.get(node) ?? 0,
+    reused === undefined ? 0 : capacityFor(codegen, reused),
+  );
+}
+
+/** Where an array is if it shares its room with others. */
+function pooledPlace({ pools }: Codegen, place: string): Pick<ArrayInstance, "code" | "pool"> {
+  const pool = pools.get(place);
+  return pool === undefined ? { code: place } : { code: `${pool}.${place}`, pool };
+}
+
 function createArray(scope: FunctionScope, node: ArrayNode, element: CType): ArrayInstance {
   const { codegen } = scope;
   const storage = storageOf(scope, node);
   const length = arrayLength(codegen.analysis, node) ?? 0;
-  const capacity = Math.max(length, codegen.capacities.get(node) ?? 0);
+  const capacity = capacityFor(codegen, node);
   const isGrowable = codegen.analysis.resized.has(node);
   const draft = { storage, element, length, capacity, isGrowable };
   const header = headerPlace(scope, node, draft);
+  const head = headPlace(scope, node, draft);
   const watchBit = codegen.watched.get(stateArray(codegen, node)?.name ?? "");
   return {
     ...draft,
+    ...pooledPlace(codegen, arrayPlace(scope, node, draft)),
     name: nameOf(scope, node),
-    code: arrayPlace(scope, node, draft),
     ...(header !== undefined && { header }),
+    ...(head !== undefined && { head }),
     ...(watchBit !== undefined && { watchBit }),
     ...(isReady(scope, node, storage) && { initializer: staticInitializer(scope, node, draft) }),
   };
@@ -525,12 +561,29 @@ export function handlerSlot(
 
 /* ---- Creation at run time ---- */
 
-/** The room for an array that `node` creates: its own, or what the caller has for the result. */
+/** The room for what a method makes of an array that has no name, which can then be there already. */
+function nextSlot(scope: FunctionScope, node: ArrayNode): ArrayView | undefined {
+  const next = nextMethod(scope.codegen.analysis, node);
+  const element = next && elementType(scope, node);
+  const made = next && elementType(scope, next);
+  if (!element || !made || typeName(element) !== typeName(made)) {
+    return undefined;
+  }
+  const slot = slotOf(scope, next);
+  return slot && { ...slot, element };
+}
+
+/** The room for an array that `node` creates: that of what becomes of it, or its own. */
 export function slotOf(
   scope: FunctionScope,
   node: ArrayNode,
   user: Node = node,
 ): ArrayView | undefined {
+  return nextSlot(scope, node) ?? ownSlot(scope, node, user);
+}
+
+/** The room of the array itself, or what the caller has for the result. */
+function ownSlot(scope: FunctionScope, node: ArrayNode, user: Node): ArrayView | undefined {
   const { analysis } = scope.codegen;
   if (isOnHeap(analysis, node)) {
     return heapArray(scope, node, user);
@@ -612,13 +665,10 @@ export function fillElements(
 function createListed(scope: FunctionScope, node: ArrayNode, array: ArrayView): void {
   const length = arrayLength(scope.codegen.analysis, node) ?? 0;
   const create = isArrayLiteralExpression(node) ? listElements : repeatElement;
+  restart(scope, node, array);
   if (array.storage !== "param") {
     create(scope, node, array);
-    restart(scope, node, array);
-    return;
-  }
-  restart(scope, node, array);
-  if (length > 0) {
+  } else if (length > 0) {
     reserve(scope, node, array, String(length));
     create(scope, node, array);
   }
@@ -649,7 +699,7 @@ export function restart({ codegen, lines }: FunctionScope, node: Node, array: Ar
   if (header !== undefined && storage === "frame") {
     lines.push(`${header} = (${headerOf(element).name})${headerInitializer(array)};`);
   } else if (isGrowable) {
-    lines.push(`${header}.length = ${length};`);
+    lines.push(`${header}.length = ${length};`, ...rewind(array));
   }
 }
 
