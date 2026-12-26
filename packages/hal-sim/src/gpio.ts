@@ -53,6 +53,7 @@ export class PinHal {
     this.pwm = {
       configure: ({ id }, { hz }) => this.#configurePwm(id, hz),
       setDuty: ({ id }, duty) => this.#setDuty(id, dutyFromRatio(duty)),
+      stop: ({ id }) => this.#stopPwm(id),
       setDutyU16: ({ id }, duty) => this.#setDuty(id, dutyFromU16(duty)),
     };
     this.adc = { read: async ({ id }) => pins.state(id).adcValue };
@@ -89,6 +90,12 @@ export class PinHal {
     this.#pins.update(id, { mode: "pwm", pull: "none", pwm: { hz, duty: 0, dutyU16: 0 } });
     this.#claimRgbLed(id);
     this.#reportPwm(id);
+  }
+
+  #stopPwm(id: number): void {
+    if (this.#pins.state(id).pwm !== undefined) {
+      this.#configureGpio(id, "output", "none");
+    }
   }
 
   #setDuty(id: number, duty: PwmDuty): void {

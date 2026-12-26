@@ -6,6 +6,9 @@ import type {
   BoardInfo,
   EnvironmentReading,
   JsonSimEvent,
+  MotionReading,
+  RtcTime,
+  PowerReading,
   SimEvent,
   SimProject,
   SimProjectOptions,
@@ -25,6 +28,18 @@ interface CommandFields {
   readonly setBme280: {
     readonly deviceId?: string;
     readonly reading: Partial<EnvironmentReading>;
+  };
+  readonly setMpu6050: { readonly deviceId: string; readonly reading: Partial<MotionReading> };
+  readonly setDs3231: {
+    readonly deviceId: string;
+    readonly time: RtcTime;
+    readonly timeLost?: boolean;
+  };
+  readonly setIna219: { readonly deviceId: string; readonly reading: PowerReading };
+  readonly setAds1115: {
+    readonly deviceId: string;
+    readonly channel: number;
+    readonly volts: number;
   };
   /** `busId` defaults to 0. `bytes` comes before `text`, which is sent as UTF-8. */
   readonly injectUartRx: {
@@ -211,11 +226,48 @@ function bleValueField(fields: Fields, name: string): BleValue {
   return value;
 }
 
-function readingField(fields: Fields, name: string): Partial<EnvironmentReading> {
+function objectField(fields: Fields, name: string): Fields {
   const value = fields[name];
   if (!isFields(value)) {
     throw new TypeError(`"${name}" must be an object`);
   }
+  return value;
+}
+
+function motionField(fields: Fields): Partial<MotionReading> {
+  const reading = objectField(fields, "reading");
+  const motion: Partial<Record<keyof MotionReading, number>> = {};
+  const keys = ["accelX", "accelY", "accelZ", "gyroX", "gyroY", "gyroZ", "temperatureC"] as const;
+  for (const key of keys) {
+    if (reading[key] !== undefined) {
+      motion[key] = numberField(reading, key);
+    }
+  }
+  return motion;
+}
+
+function timeField(fields: Fields): RtcTime {
+  const time = objectField(fields, "time");
+  return {
+    year: numberField(time, "year"),
+    month: numberField(time, "month"),
+    day: numberField(time, "day"),
+    hours: numberField(time, "hours"),
+    minutes: numberField(time, "minutes"),
+    seconds: numberField(time, "seconds"),
+  };
+}
+
+function powerField(fields: Fields): PowerReading {
+  const reading = objectField(fields, "reading");
+  return {
+    busVolts: numberField(reading, "busVolts"),
+    currentAmps: numberField(reading, "currentAmps"),
+  };
+}
+
+function readingField(fields: Fields, name: string): Partial<EnvironmentReading> {
+  const value = objectField(fields, name);
   return {
     ...(value["temperatureC"] !== undefined && {
       temperatureC: numberField(value, "temperatureC"),
@@ -247,6 +299,28 @@ const PARSERS: { readonly [Type in CommandType]: (fields: Fields) => SimCommand<
     type: "setBme280",
     ...(fields["deviceId"] !== undefined && { deviceId: stringField(fields, "deviceId") }),
     reading: readingField(fields, "reading"),
+  }),
+  setMpu6050: (fields) => ({
+    type: "setMpu6050",
+    deviceId: stringField(fields, "deviceId"),
+    reading: motionField(fields),
+  }),
+  setDs3231: (fields) => ({
+    type: "setDs3231",
+    deviceId: stringField(fields, "deviceId"),
+    time: timeField(fields),
+    ...(fields["timeLost"] !== undefined && { timeLost: booleanField(fields, "timeLost") }),
+  }),
+  setIna219: (fields) => ({
+    type: "setIna219",
+    deviceId: stringField(fields, "deviceId"),
+    reading: powerField(fields),
+  }),
+  setAds1115: (fields) => ({
+    type: "setAds1115",
+    deviceId: stringField(fields, "deviceId"),
+    channel: numberField(fields, "channel"),
+    volts: numberField(fields, "volts"),
   }),
   injectUartRx: (fields) => ({
     type: "injectUartRx",

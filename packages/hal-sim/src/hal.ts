@@ -50,8 +50,8 @@ export class VirtualHardware {
     const { emit } = this.events;
     this.pins = new PinBank(manifest, emit);
     this.strips = new NeoPixelStrips(this.pins, emit);
-    this.i2c = new I2cBuses(manifest, this.pins, emit, options);
-    this.spi = new SpiBuses(manifest, this.pins, emit, options);
+    this.i2c = new I2cBuses(manifest, this.pins, emit, options, this.clock.hal.nowMs);
+    this.spi = new SpiBuses(manifest, this.pins, emit, options, this.clock.hal.nowMs);
     this.uart = new UartPorts(manifest, this.pins, emit, this.clock.hal.nowMs);
     this.radios = createRadios(manifest, emit, this.clock.hal.nowMs, options.wifi);
     this.hal = this.#createHal();

@@ -150,8 +150,48 @@ export interface EnvironmentReading {
   readonly humidityPct: number;
 }
 
+export interface MotionReading {
+  readonly accelX: number;
+  readonly accelY: number;
+  readonly accelZ: number;
+  readonly gyroX: number;
+  readonly gyroY: number;
+  readonly gyroZ: number;
+  readonly temperatureC: number;
+}
+
+export interface RtcTime {
+  readonly year: number;
+  readonly month: number;
+  readonly day: number;
+  readonly hours: number;
+  readonly minutes: number;
+  readonly seconds: number;
+}
+
+export interface PowerReading {
+  readonly busVolts: number;
+  readonly currentAmps: number;
+}
+
+export type PeripheralState =
+  | ({ readonly kind: "mpu6050" } & MotionReading)
+  | ({ readonly kind: "ds3231"; readonly timeLost: boolean } & RtcTime)
+  | ({ readonly kind: "ina219" } & PowerReading)
+  | { readonly kind: "ads1115"; readonly voltages: readonly number[] }
+  | { readonly kind: "pca9685"; readonly duties: readonly number[]; readonly frequencyHz: number };
+
+export type PeripheralSnapshot = PeripheralState & { readonly deviceId: string };
+export type PeripheralChangeEvent = PeripheralSnapshot & { readonly type: "peripheral_change" };
+
+export interface VirtualI2cOptions {
+  readonly address?: number;
+}
+
 /** What an attached device sees of the simulated board. */
 export interface DeviceHost {
+  readonly nowMs: () => number;
+  readonly showPeripheral: (state: PeripheralState) => void;
   readonly readPin: (pinId: number) => boolean;
   readonly showFrame: (frame: DisplayFrame) => void;
   readonly showReading: (reading: EnvironmentReading) => void;
@@ -164,6 +204,7 @@ interface VirtualDevice {
   readonly frame?: () => DisplayFrame;
   /** Environment sensors only: what the sensor measures now. */
   readonly reading?: () => EnvironmentReading;
+  readonly state?: () => PeripheralState;
 }
 
 export interface VirtualI2cDevice extends VirtualDevice {
@@ -355,6 +396,7 @@ export type SimEventBody =
   | UartLogEvent
   | DeviceAttachedEvent
   | SensorChangeEvent
+  | PeripheralChangeEvent
   | ClockStateEvent
   | WifiStateEvent
   | WifiHttpEvent
@@ -419,6 +461,7 @@ export interface SimSnapshot {
   readonly displays: readonly DisplaySnapshot[];
   readonly neopixels: readonly NeoPixelSnapshot[];
   readonly sensors: readonly SensorSnapshot[];
+  readonly peripherals: readonly PeripheralSnapshot[];
   readonly uarts: readonly UartSnapshot[];
   readonly logs: readonly UartLogLine[];
   /** Radios are absent on boards without them. */

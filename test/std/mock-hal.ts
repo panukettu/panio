@@ -232,6 +232,10 @@ export class MockHal {
         setDuty: (pin, duty) => {
           this.pwmDuties.set(pin.id, duty);
         },
+        stop: (pin) => {
+          this.pwmFrequencies.delete(pin.id);
+          this.pwmDuties.delete(pin.id);
+        },
         setDutyU16: (pin, duty) => {
           this.pwmDuties.set(pin.id, duty / 0xffff);
         },

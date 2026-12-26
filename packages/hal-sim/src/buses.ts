@@ -51,10 +51,16 @@ export class I2cBuses {
   readonly #board: BoardManifest;
   readonly #hooks: UnmatchedHooks;
 
-  constructor(board: BoardManifest, pins: PinBank, emit: EmitEvent, hooks: UnmatchedHooks) {
+  constructor(
+    board: BoardManifest,
+    pins: PinBank,
+    emit: EmitEvent,
+    hooks: UnmatchedHooks,
+    nowMs: () => number,
+  ) {
     this.#board = board;
     this.#hooks = hooks;
-    this.devices = new AttachedDevices(pins, emit);
+    this.devices = new AttachedDevices(pins, emit, nowMs);
     this.hal = {
       configure: (_bus, { sda, scl }) => pins.claimForBus("i2c", "up", [sda, scl]),
       write: async ({ id }, address, data) => this.#transact(id, address, data, NO_BYTES),
@@ -107,11 +113,17 @@ export class SpiBuses {
   readonly #hooks: UnmatchedHooks;
   readonly #chipSelects = new Map<number, number | undefined>();
 
-  constructor(board: BoardManifest, pins: PinBank, emit: EmitEvent, hooks: UnmatchedHooks) {
+  constructor(
+    board: BoardManifest,
+    pins: PinBank,
+    emit: EmitEvent,
+    hooks: UnmatchedHooks,
+    nowMs: () => number,
+  ) {
     this.#board = board;
     this.#pins = pins;
     this.#hooks = hooks;
-    this.devices = new AttachedDevices(pins, emit);
+    this.devices = new AttachedDevices(pins, emit, nowMs);
     this.hal = {
       configure: ({ id }, { sck, mosi, miso, cs }) => {
         pins.claimForBus("spi", "none", [sck, mosi, miso, cs]);

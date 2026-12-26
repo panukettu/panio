@@ -1,5 +1,10 @@
 import { i2cDeviceId } from "./buses.ts";
+import { VirtualADS1115 } from "./devices/ads1115.ts";
 import { VirtualBME280 } from "./devices/bme280.ts";
+import { VirtualDS3231 } from "./devices/ds3231.ts";
+import { VirtualINA219 } from "./devices/ina219.ts";
+import { VirtualMPU6050 } from "./devices/mpu6050.ts";
+import { VirtualPCA9685 } from "./devices/pca9685.ts";
 import { VirtualSSD1306 } from "./devices/ssd1306.ts";
 import { VirtualST7789 } from "./devices/st7789.ts";
 import type {
@@ -20,6 +25,7 @@ const SSD1306_DEFAULT_HEIGHT = 64;
 
 const BME280_ADDRESSES: ReadonlySet<number> = new Set([0x76, 0x77]);
 const BME280_CHIP_ID = 0xd0;
+const ADS1115_ADDRESSES: ReadonlySet<number> = new Set([0x48, 0x49, 0x4a, 0x4b]);
 
 const ST7789_RESET = 0x01;
 const ST7789_COLUMNS = 0x2a;
@@ -35,6 +41,43 @@ function detectSt7789(request: UnmatchedSpi): VirtualSpiDevice | undefined {
   const [command] = data;
   const isFirst = data.length === 1 && (command === ST7789_RESET || command === ST7789_COLUMNS);
   return isFirst && dcPinId !== undefined ? new VirtualST7789({ dcPinId }) : undefined;
+}
+
+function detectMotionOrClock({ address, data }: UnmatchedI2c): VirtualI2cDevice | undefined {
+  const [reg] = data;
+  if (reg === 0x75 || reg === 0x6b) {
+    return new VirtualMPU6050({ address });
+  }
+  return address === 0x68 && reg !== undefined && reg <= 0x12
+    ? new VirtualDS3231({ address })
+    : undefined;
+}
+
+function isIna219(data: Uint8Array): boolean {
+  const [reg] = data;
+  return (reg === 0 && data.length === 3) || ((reg === 1 || reg === 2) && data.length === 1);
+}
+
+function detectPowerOrPwm({ address, data }: UnmatchedI2c): VirtualI2cDevice | undefined {
+  const [reg] = data;
+  if ((reg === 0 && data.length === 2) || reg === 0xfe) {
+    return new VirtualPCA9685({ address });
+  }
+  return isIna219(data) ? new VirtualINA219({ address }) : undefined;
+}
+
+function detectPeripheral(request: UnmatchedI2c): VirtualI2cDevice | undefined {
+  const { address, data } = request;
+  if (address === 0x68 || address === 0x69) {
+    return detectMotionOrClock(request);
+  }
+  if (address < 0x40 || address > 0x4f) {
+    return undefined;
+  }
+  if (ADS1115_ADDRESSES.has(address) && data[0] === 1 && data.length === 3) {
+    return new VirtualADS1115({ address });
+  }
+  return detectPowerOrPwm(request);
 }
 
 /** Recognizes the supported displays and sensors by the first bytes a driver sends them. */
@@ -53,7 +96,7 @@ export class AutoDevices implements UnmatchedHooks {
       this.#sensors.set(i2cDeviceId(busId, address), sensor);
       return sensor;
     }
-    return undefined;
+    return detectPeripheral(request);
   };
 
   /** Without `deviceId` the sensor that was attached first. Values left out stay as they are. */

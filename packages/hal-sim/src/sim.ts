@@ -4,10 +4,17 @@ import { getBoard, getPinById } from "#boards";
 
 import type { VirtualBle } from "./ble.ts";
 import { createBoard } from "./board.ts";
+import { VirtualADS1115 } from "./devices/ads1115.ts";
+import { VirtualDS3231 } from "./devices/ds3231.ts";
+import { VirtualINA219 } from "./devices/ina219.ts";
+import { VirtualMPU6050 } from "./devices/mpu6050.ts";
 import { VirtualHardware } from "./hal.ts";
 import type {
   BleCharRef,
   CoresOf,
+  MotionReading,
+  RtcTime,
+  PowerReading,
   PinPulse,
   PinRef,
   RadioRefs,
@@ -65,6 +72,7 @@ export class SimController {
       displays: [...i2c.devices.displays(), ...spi.devices.displays()],
       neopixels: strips.snapshot(),
       sensors: [...i2c.devices.sensors(), ...spi.devices.sensors()],
+      peripherals: i2c.devices.peripherals(),
       uarts: uart.snapshot(),
       logs: uart.lines(),
       ...(wifi && { wifi: wifi.snapshot() }),
@@ -114,6 +122,22 @@ export class SimController {
     const adcValue = asU16(value);
     pins.update(id, { adcValue });
     events.emit({ type: "adc_change", pinId: id, pinName: pins.name(id), value: adcValue });
+  }
+
+  setMpu6050(deviceId: string, change: Partial<MotionReading>): void {
+    this.#device(deviceId, VirtualMPU6050).setReading(change);
+  }
+
+  setDs3231(deviceId: string, time: RtcTime, timeLost = false): void {
+    this.#device(deviceId, VirtualDS3231).setTime(time, timeLost);
+  }
+
+  setIna219(deviceId: string, { busVolts, currentAmps }: PowerReading): void {
+    this.#device(deviceId, VirtualINA219).setPower(busVolts, currentAmps);
+  }
+
+  setAds1115(deviceId: string, channel: number, volts: number): void {
+    this.#device(deviceId, VirtualADS1115).setChannelVoltage(channel, volts);
   }
 
   injectUartRx(busId: number, bytes: Uint8Array): void {
@@ -186,6 +210,14 @@ export class SimController {
   /** Stops time and events for good. Pending `sleep`s and UART reads of the app never settle. */
   dispose(): void {
     this.#hardware.dispose();
+  }
+
+  #device<T extends VirtualI2cDevice>(id: string, model: new () => T): T {
+    const device = this.#hardware.i2c.devices.get(id);
+    if (!(device instanceof model)) {
+      throw new RangeError(`no ${model.name} is attached as ${id}`);
+    }
+    return device;
   }
 
   #wifi(): VirtualWifi {

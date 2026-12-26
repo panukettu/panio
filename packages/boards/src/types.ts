@@ -3,7 +3,25 @@ import type { BoardSpec, BusKind, BusSignal, HalFamily, PinCapability } from "@0
 export type SdkId = "avr-libc" | "pico-sdk" | "esp-idf";
 export type BoardPhase = 1 | 2;
 
+export interface PwmPin {
+  readonly group: string;
+  readonly channel?: string;
+  readonly exactFreq: boolean;
+}
+
+export interface LedcPool {
+  readonly maxTimers: number;
+  readonly maxChannels: number;
+}
+
+export interface BoardPwm {
+  /** Indexed by pin id. LEDC allocates channels and timers dynamically. */
+  readonly pins: Readonly<Record<number, PwmPin>>;
+  readonly ledc?: LedcPool;
+}
+
 export interface BoardManifest extends BoardSpec {
+  readonly pwm: BoardPwm;
   readonly phase: BoardPhase;
   readonly sdk: SdkId;
   /** Static SRAM reserved by the runtime and HAL before any user state. */
@@ -27,20 +45,22 @@ export interface PinLabel {
   readonly name: string;
 }
 
-export type PinFunction = Exclude<PinCapability, BusSignal<BusKind>>;
+export type PinFunction = Exclude<PinCapability, BusSignal<BusKind> | "pwm">;
 
-/** Single source for a board's pins: capabilities are derived from `functions` and `buses`. */
+/** Single source for a board's pins: capabilities are derived from `functions`, `pwm` and `buses`. */
 export interface PinLayout {
   readonly labels: readonly PinLabel[];
+  readonly pwm: BoardPwm;
   readonly functions: Readonly<Record<PinFunction, readonly number[]>>;
   readonly buses: BoardSpec["buses"];
 }
 
-export type PinMap = Pick<BoardSpec, "pins" | "buses">;
+export type PinMap = Pick<BoardManifest, "pins" | "buses" | "pwm">;
 
 export interface Esp32Chip {
   readonly labels: readonly PinLabel[];
   readonly adc: readonly number[];
   readonly led: number;
+  readonly ledcChannels: number;
   readonly busCounts: Readonly<Record<BusKind, number>>;
 }

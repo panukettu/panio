@@ -1,4 +1,7 @@
 import {
+  type EventEmitter,
+  type GpioPull,
+  type i32,
   type EventSource,
   type Hal,
   type Pin,
@@ -113,6 +116,76 @@ export class Button implements HalDevice {
     await hal.clock.sleep(ms(this.#options.longPressMs));
     if (generation === this.#generation) {
       await this.#emitters.longPress.emit();
+    }
+  }
+}
+
+export interface RotaryEncoderOptions {
+  readonly pull?: GpioPull;
+  readonly stepsPerDetent?: number;
+  readonly reversed?: boolean;
+}
+
+const TRANSITIONS = [0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0] as const;
+
+export class RotaryEncoder implements HalDevice {
+  readonly turn: EventSource<i32>;
+  readonly #turn: EventEmitter<i32>;
+  readonly #a: Pin<number, "gpio">;
+  readonly #b: Pin<number, "gpio">;
+  readonly #options: Required<RotaryEncoderOptions>;
+  #unsubscribeA: (() => void) | undefined;
+  #unsubscribeB: (() => void) | undefined;
+  #state = 0;
+  #steps = 0;
+  #position: i32 = 0;
+
+  constructor(a: Pin<number, "gpio">, b: Pin<number, "gpio">, options: RotaryEncoderOptions = {}) {
+    const { pull = "up", stepsPerDetent = 4, reversed = false } = options;
+    this.#a = a;
+    this.#b = b;
+    this.#options = { pull, stepsPerDetent, reversed };
+    this.#turn = createEventSource<i32>(`${a.name}.${b.name}.turn`);
+    this.turn = this.#turn.source;
+  }
+
+  attachHal({ gpio }: Hal): void {
+    gpio.configure(this.#a, "input", this.#options.pull);
+    gpio.configure(this.#b, "input", this.#options.pull);
+    this.#state = (Number(gpio.read(this.#a)) << 1) | Number(gpio.read(this.#b));
+    this.#steps = 0;
+    this.#unsubscribeA = gpio
+      .edge(this.#a, "both")
+      .subscribe(async (level) => this.#edge(2, level));
+    this.#unsubscribeB = gpio
+      .edge(this.#b, "both")
+      .subscribe(async (level) => this.#edge(1, level));
+  }
+
+  detachHal(): void {
+    this.#unsubscribeA?.();
+    this.#unsubscribeB?.();
+  }
+
+  position(): i32 {
+    return this.#position;
+  }
+
+  reset(): void {
+    this.#steps = 0;
+    this.#position = 0;
+  }
+
+  async #edge(mask: number, level: bool): Promise<void> {
+    const next = level ? this.#state | mask : this.#state & ~mask;
+    this.#steps += TRANSITIONS[(this.#state << 2) | next] ?? 0;
+    this.#state = next;
+    if (Math.abs(this.#steps) >= this.#options.stepsPerDetent) {
+      const direction = this.#steps > 0 ? 1 : -1;
+      const delta = this.#options.reversed ? -direction : direction;
+      this.#steps = 0;
+      this.#position += delta;
+      await this.#turn.emit(delta);
     }
   }
 }

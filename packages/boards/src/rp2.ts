@@ -1,7 +1,7 @@
 import { type BoardSpec, type BusPinMapping, hz } from "@0xp/panio/hal";
 
 import { definePins, labelPins, range } from "./layout.ts";
-import type { BoardManifest, PinLabel, PinMap } from "./types.ts";
+import type { BoardManifest, BoardPwm, PinLabel, PinMap } from "./types.ts";
 
 const HEADER_PINS = [...range(0, 22), ...range(26, 28)];
 const HEADER_LABELS = [...labelPins("GP", 0, 22), ...labelPins("GP", 26, 28)];
@@ -60,12 +60,27 @@ const RP2350_BUSES: BoardSpec["buses"] = {
   ],
 };
 
+function slices(ids: readonly number[]): BoardPwm {
+  return {
+    pins: Object.fromEntries(
+      ids.map((id) => [
+        id,
+        {
+          group: `slice${(id >> 1) & 7}`,
+          channel: (id & 1) === 0 ? "A" : "B",
+          exactFreq: true,
+        },
+      ]),
+    ),
+  };
+}
+
 function gpioLedPins(buses: BoardSpec["buses"]): PinMap {
   return definePins({
     labels: [...HEADER_LABELS, ONBOARD_LED],
+    pwm: slices([...HEADER_PINS, ONBOARD_LED.id]),
     functions: {
       gpio: [...HEADER_PINS, ONBOARD_LED.id],
-      pwm: [...HEADER_PINS, ONBOARD_LED.id],
       adc: [26, 27, 28],
       neopixel: HEADER_PINS,
       led: [ONBOARD_LED.id],
@@ -77,9 +92,9 @@ function gpioLedPins(buses: BoardSpec["buses"]): PinMap {
 function wirelessLedPins(buses: BoardSpec["buses"]): PinMap {
   return definePins({
     labels: [...HEADER_LABELS, WIRELESS_LED],
+    pwm: slices(HEADER_PINS),
     functions: {
       gpio: [...HEADER_PINS, WIRELESS_LED.id],
-      pwm: HEADER_PINS,
       adc: [26, 27, 28],
       neopixel: HEADER_PINS,
       led: [WIRELESS_LED.id],

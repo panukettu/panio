@@ -33,6 +33,10 @@ const HANDLERS: { readonly [Type in WorkerCommandType]: CommandHandler<Type> } =
   pulsePin: ({ sim }, { pin, high, durationMs }) => sim.pulsePin(pin, high, durationMs),
   setAdc: ({ sim }, { pin, value }) => sim.setAdc(pin, value),
   setBme280: ({ autoDevices }, { deviceId, reading }) => autoDevices.setBme280(deviceId, reading),
+  setMpu6050: ({ sim }, { deviceId, reading }) => sim.setMpu6050(deviceId, reading),
+  setDs3231: ({ sim }, { deviceId, time, timeLost }) => sim.setDs3231(deviceId, time, timeLost),
+  setIna219: ({ sim }, { deviceId, reading }) => sim.setIna219(deviceId, reading),
+  setAds1115: ({ sim }, { deviceId, channel, volts }) => sim.setAds1115(deviceId, channel, volts),
   injectUartRx: ({ sim }, { busId = 0, text = "", bytes = new TextEncoder().encode(text) }) =>
     sim.injectUartRx(busId, Uint8Array.from(bytes)),
   pause: ({ sim }) => sim.pause(),

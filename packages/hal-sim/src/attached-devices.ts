@@ -3,6 +3,7 @@ import type {
   AttachedDevice,
   DisplaySnapshot,
   EmitEvent,
+  PeripheralSnapshot,
   SensorSnapshot,
   VirtualI2cDevice,
   VirtualSpiDevice,
@@ -26,8 +27,10 @@ export class AttachedDevices<Device extends VirtualI2cDevice | VirtualSpiDevice>
   readonly #devices = new Map<string, Device>();
   readonly #pins: PinBank;
   readonly #emit: EmitEvent;
+  readonly #nowMs: () => number;
 
-  constructor(pins: PinBank, emit: EmitEvent) {
+  constructor(pins: PinBank, emit: EmitEvent, nowMs: () => number) {
+    this.#nowMs = nowMs;
     this.#pins = pins;
     this.#emit = emit;
   }
@@ -36,6 +39,8 @@ export class AttachedDevices<Device extends VirtualI2cDevice | VirtualSpiDevice>
     this.#devices.set(id, device);
     this.#emit({ type: "device_attached", deviceId: id, kind: device.kind });
     device.connect?.({
+      nowMs: this.#nowMs,
+      showPeripheral: (state) => this.#emit({ type: "peripheral_change", deviceId: id, ...state }),
       readPin: (pinId) => this.#pins.level(pinId),
       showFrame: (frame) => this.#emit({ type: "display_frame", deviceId: id, ...frame }),
       showReading: (reading) =>
@@ -49,6 +54,13 @@ export class AttachedDevices<Device extends VirtualI2cDevice | VirtualSpiDevice>
 
   displays(): readonly DisplaySnapshot[] {
     return this.#list().flatMap(displaySnapshot);
+  }
+
+  peripherals(): readonly PeripheralSnapshot[] {
+    return this.#list().flatMap(({ id, device }) => {
+      const state = device.state?.();
+      return state === undefined ? [] : [{ deviceId: id, ...state }];
+    });
   }
 
   sensors(): readonly SensorSnapshot[] {

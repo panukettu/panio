@@ -4,11 +4,23 @@ import { definePins, labelPins, range } from "./layout.ts";
 import type { BoardManifest, Esp32Chip, PinMap } from "./types.ts";
 
 /** The GPIO matrix routes every bus signal, LEDC PWM, and RMT to any pad. */
-function matrixPins({ labels, adc, led, busCounts }: Esp32Chip): PinMap {
+function matrixPins({ labels, adc, led, ledcChannels, busCounts }: Esp32Chip): PinMap {
   const ids = labels.map(({ id }) => id);
   return definePins({
     labels,
-    functions: { gpio: ids, pwm: ids, adc, neopixel: ids, led: [led] },
+    pwm: {
+      pins: Object.fromEntries(
+        ids.map((id) => [
+          id,
+          {
+            group: id === led ? "RMT" : "LEDC",
+            exactFreq: id !== led,
+          },
+        ]),
+      ),
+      ledc: { maxTimers: 4, maxChannels: ledcChannels },
+    },
+    functions: { gpio: ids, adc, neopixel: ids, led: [led] },
     buses: {
       i2c: range(0, busCounts.i2c - 1).map((id) => ({ id, pins: { i2c_sda: ids, i2c_scl: ids } })),
       spi: range(0, busCounts.spi - 1).map((id) => ({
@@ -53,6 +65,7 @@ export const ESP32_C3: BoardManifest = {
     // GPIO5 is on ADC2, which ESP-IDF rejects on the C3
     adc: range(0, 4),
     led: 8,
+    ledcChannels: 6,
     busCounts: { i2c: 1, spi: 1, uart: 2 },
   }),
   id: "esp32-c3",
@@ -71,6 +84,7 @@ export const ESP32_C5: BoardManifest = {
     labels: [...labelPins("GPIO", 0, 14), ...labelPins("GPIO", 23, 28)],
     adc: range(1, 6),
     led: 27,
+    ledcChannels: 6,
     busCounts: { i2c: 1, spi: 1, uart: 2 },
   }),
   id: "esp32-c5",
@@ -91,6 +105,7 @@ export const ESP32_C6: BoardManifest = {
     labels: [...labelPins("GPIO", 0, 13), ...labelPins("GPIO", 15, 23)],
     adc: range(0, 6),
     led: 8,
+    ledcChannels: 6,
     busCounts: { i2c: 1, spi: 1, uart: 2 },
   }),
   id: "esp32-c6",
@@ -110,6 +125,7 @@ export const ESP32_S3: BoardManifest = {
     labels: [...labelPins("GPIO", 0, 21), ...labelPins("GPIO", 38, 48)],
     adc: range(1, 20),
     led: 48,
+    ledcChannels: 8,
     busCounts: { i2c: 2, spi: 2, uart: 3 },
   }),
   id: "esp32-s3",

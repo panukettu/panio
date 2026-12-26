@@ -17,11 +17,12 @@ export function labelPins(
 
 function pinsByCapability({
   functions,
+  pwm,
   buses: { i2c, spi, uart },
 }: PinLayout): ReadonlyMap<PinCapability, readonly number[]> {
   return new Map<PinCapability, readonly number[]>([
     ["gpio", functions.gpio],
-    ["pwm", functions.pwm],
+    ["pwm", Object.keys(pwm.pins).map(Number)],
     ["adc", functions.adc],
     ["i2c_sda", i2c.flatMap(({ pins }) => pins.i2c_sda)],
     ["i2c_scl", i2c.flatMap(({ pins }) => pins.i2c_scl)],
@@ -43,5 +44,5 @@ export function definePins(layout: PinLayout): PinMap {
     name,
     capabilities: table.filter(([, ids]) => ids.includes(id)).map(([capability]) => capability),
   }));
-  return { pins, buses: layout.buses };
+  return { pins, buses: layout.buses, pwm: layout.pwm };
 }

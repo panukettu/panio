@@ -176,6 +176,7 @@ export interface PwmHal {
   readonly configure: (pin: Pin<number, "pwm">, frequency: Frequency) => void;
   /** `duty` is a 0..1 ratio. */
   readonly setDuty: (pin: Pin<number, "pwm">, duty: f32) => void;
+  readonly stop: (pin: Pin<number, "pwm">) => void;
   readonly setDutyU16: (pin: Pin<number, "pwm">, duty: u16) => void;
 }
 

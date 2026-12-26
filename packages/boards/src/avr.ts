@@ -17,9 +17,18 @@ export const ARDUINO_NANO: BoardManifest = {
   ...AVR_BASE,
   ...definePins({
     labels: [...labelPins("D", 0, 13), ...labelPins("A", 14, 21, 0)],
+    pwm: {
+      pins: {
+        3: { group: "T2", exactFreq: false },
+        5: { group: "T0", exactFreq: false },
+        6: { group: "T0", exactFreq: false },
+        9: { group: "T1", exactFreq: true },
+        10: { group: "T1", exactFreq: true },
+        11: { group: "T2", exactFreq: false },
+      },
+    },
     functions: {
       gpio: range(0, 19),
-      pwm: [3, 5, 6, 9, 10, 11],
       adc: range(14, 21),
       neopixel: [...range(0, 12), ...range(14, 19)],
       led: [13],
@@ -57,9 +66,19 @@ export const ARDUINO_MICRO: BoardManifest = {
       { id: 17, name: "SS" },
       ...labelPins("A", 18, 23, 0),
     ],
+    pwm: {
+      pins: {
+        3: { group: "T0", exactFreq: false },
+        5: { group: "T3", exactFreq: true },
+        6: { group: "T4", exactFreq: false },
+        9: { group: "T1", exactFreq: true },
+        10: { group: "T1", exactFreq: true },
+        11: { group: "T1", exactFreq: true },
+        13: { group: "T4", exactFreq: false },
+      },
+    },
     functions: {
       gpio: range(0, 23),
-      pwm: [3, 5, 6, 9, 10, 11, 13],
       adc: [4, 6, 8, 9, 10, 12, ...range(18, 23)],
       neopixel: [...range(0, 12), ...range(14, 23)],
       led: [13],
@@ -104,9 +123,17 @@ export const ARDUINO_UNO_V2: BoardManifest = {
       { id: 33, name: "MISO" },
       { id: 34, name: "SCK" },
     ],
+    pwm: {
+      pins: {
+        3: { group: "TCB1", exactFreq: false },
+        5: { group: "TCA0", exactFreq: true },
+        6: { group: "TCB0", exactFreq: false },
+        9: { group: "TCA0", exactFreq: true },
+        10: { group: "TCA0", exactFreq: true },
+      },
+    },
     functions: {
       gpio: [...range(0, 21), 25, 32, 33, 34],
-      pwm: [3, 5, 6, 9, 10],
       adc: range(14, 19),
       neopixel: [...range(0, 21), 32, 33, 34],
       led: [25],

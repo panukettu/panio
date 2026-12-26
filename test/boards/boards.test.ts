@@ -182,3 +182,43 @@ describe("hardware facts", () => {
     }
   });
 });
+
+describe("PWM resources", () => {
+  test.each(listBoards())("$id describes exactly its PWM pins", (board) => {
+    const ids = board.pins.filter((pin) => pin.capabilities.includes("pwm")).map(({ id }) => id);
+    expect(Object.keys(board.pwm.pins).map(Number)).toEqual(ids.toSorted((a, b) => a - b));
+  });
+
+  test.each([
+    ["arduino-nano", { 3: "T2", 5: "T0", 6: "T0", 9: "T1", 10: "T1", 11: "T2" }, [9, 10]],
+    [
+      "arduino-micro",
+      { 3: "T0", 5: "T3", 6: "T4", 9: "T1", 10: "T1", 11: "T1", 13: "T4" },
+      [5, 9, 10, 11],
+    ],
+    ["arduino-uno-v2", { 3: "TCB1", 5: "TCA0", 6: "TCB0", 9: "TCA0", 10: "TCA0" }, [5, 9, 10]],
+  ] as const)("%s identifies exact frequency outputs and shared timers", (id, groups, exact) => {
+    const pins = Object.entries(getBoard(id).pwm.pins);
+    expect(Object.fromEntries(pins.map(([id, pin]) => [id, pin.group]))).toEqual(groups);
+    expect(pins.filter(([, pin]) => pin.exactFreq).map(([id]) => Number(id))).toEqual([...exact]);
+  });
+
+  test.each(listBoards({ hal: "rp2" }))(
+    "$id exposes shared slices and repeated channels",
+    ({ pwm }) => {
+      expect(pwm.pins[0]).toEqual({ group: "slice0", channel: "A", exactFreq: true });
+      expect(pwm.pins[16]).toEqual(pwm.pins[0]);
+      expect(pwm.pins[1]).toEqual({ group: "slice0", channel: "B", exactFreq: true });
+      expect(pwm.pins[15]).toEqual({ group: "slice7", channel: "B", exactFreq: true });
+      expect(pwm.pins[64]).toBeUndefined();
+    },
+  );
+
+  test.each(listBoards({ hal: "esp32" }))("$id separates LEDC and RGB LED output", (board) => {
+    expect(board.pwm.ledc).toEqual({ maxTimers: 4, maxChannels: board.id === "esp32-s3" ? 8 : 6 });
+    for (const [id, pin] of Object.entries(board.pwm.pins)) {
+      const rgb = Number(id) === board.pinAliases["LED"];
+      expect(pin).toEqual({ group: rgb ? "RMT" : "LEDC", exactFreq: !rgb });
+    }
+  });
+});
