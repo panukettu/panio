@@ -6,7 +6,7 @@
 #include <string.h>
 
 #define ALIGN _Alignof(max_align_t)
-#define HERE "arrays.ts", 1234
+#define HERE PANIO_STR("arrays.ts"), 1234
 #define EXPECT_FAULT(call)                        \
   do {                                            \
     jmp_buf reset;                                \
@@ -20,6 +20,11 @@
     assert(mock.reset && mock.log.len > 0);       \
     assert(mock.log.len < sizeof mock.log.bytes); \
     mock.log.bytes[mock.log.len] = 0;             \
+  } while (0)
+#define EXPECT_FAULT_LOG(call, message)                         \
+  do {                                                          \
+    EXPECT_FAULT(call);                                         \
+    assert(strcmp((char *)mock.log.bytes, "panio: " message) == 0); \
   } while (0)
 
 static _Alignas(max_align_t) uint8_t region[128 * 1024];
@@ -41,9 +46,8 @@ static void init_and_alignment(void) {
   panio_heap_free(NULL);
   panio_heap_retain(NULL, HERE);
   assert(!panio_heap_dec(NULL) && !panio_heap_release(NULL) && panio_heap_rc(NULL) == 0);
-  EXPECT_FAULT(panio_heap_alloc(1, HERE));
-  assert(strcmp((char *)mock.log.bytes,
-                "panio: out of heap at arrays.ts:1234 (need 1B, used 0/0B, peak 0B)") == 0);
+  EXPECT_FAULT_LOG(panio_heap_alloc(1, HERE),
+                   "out of heap at arrays.ts:1234 (need 1B, used 0/0B, peak 0B)");
 
   panio_heap_init(region, sizeof region);
   size_t full = panio_heap_capacity();
@@ -97,15 +101,40 @@ static void reference_counts(void) {
   assert(!panio_heap_dec(p) && panio_heap_rc(p) == 1);
   *p = 42;
   assert(panio_heap_dec(p));
+  assert(!panio_heap_dec(p) && !panio_heap_release(p));
   assert(panio_heap_rc(p) == 0 && panio_heap_used() == 32 && *p == 42);
   panio_heap_free(p);
 
   p = panio_heap_alloc(32, HERE);
   for (unsigned i = 1; i < UINT16_MAX; ++i) panio_heap_retain(p, HERE);
-  EXPECT_FAULT(panio_heap_retain(p, HERE));
-  assert(strstr((char *)mock.log.bytes, "arrays.ts:1234"));
+  EXPECT_FAULT_LOG(panio_heap_retain(p, HERE), "heap refcount overflow at arrays.ts:1234");
   assert(panio_heap_rc(p) == UINT16_MAX);
   panio_heap_free(p);
+  check_empty();
+}
+
+static void double_free(void) {
+  panio_heap_init(region, 512);
+  uint8_t *a = panio_heap_alloc(32, HERE);
+  uint8_t *b = panio_heap_alloc(32, HERE);
+  uint8_t *guard = panio_heap_alloc(16, HERE);
+  assert(panio_heap_release(b) && !panio_heap_release(b));
+  panio_heap_free(b);
+  assert(panio_heap_used() == 48);
+  panio_heap_free(a);
+  panio_heap_free(b);
+  panio_heap_free(a);
+  assert(panio_heap_used() == 16);
+
+  size_t merged = (size_t)(guard - a) - (512 - panio_heap_capacity());
+  uint8_t *reused = panio_heap_alloc(merged, HERE);
+  assert(reused == a);
+  memset(reused, 0x5a, merged);
+  panio_heap_free(b);
+  assert(panio_heap_used() == merged + 16);
+  for (size_t i = 0; i < merged; ++i) assert(reused[i] == 0x5a);
+  panio_heap_free(reused);
+  panio_heap_free(guard);
   check_empty();
 }
 
@@ -123,13 +152,46 @@ static void array_growth(void) {
   data = panio_heap_grow_array(data, &cap, 100, sizeof *data, HERE);
   assert(cap == 100 && data[37] == 8);
   assert(panio_heap_next_cap(30000, 30001, HERE) == 32767);
-  EXPECT_FAULT(panio_heap_grow_array(data, &cap, 32768, 1, HERE));
-  assert(cap == 100 && strstr((char *)mock.log.bytes, "arrays.ts:1234"));
+  EXPECT_FAULT_LOG(panio_heap_grow_array(data, &cap, 32768, 1, HERE),
+                   "array length limit exceeded at arrays.ts:1234");
+  assert(cap == 100);
   EXPECT_FAULT(panio_heap_grow_array(data, &cap, 8192, 8, HERE));
   assert(cap == 100 && strstr((char *)mock.log.bytes, "need 65536B"));
   EXPECT_FAULT(panio_heap_grow_array(data, &cap, 8192, SIZE_MAX / 8192 + 1, HERE));
   assert(cap == 100 && data[37] == 8);
+
+  size_t used = panio_heap_used();
+  uint16_t empty_cap = 0;
+  assert(panio_heap_grow_array(data, &empty_cap, 5, 0, HERE) == data);
+  assert(empty_cap == 5 && panio_heap_used() == used && data[37] == 8);
   panio_heap_free(data);
+  check_empty();
+}
+
+static void array_growth_on_a_tight_heap(void) {
+  panio_heap_init(region, 512);
+  size_t capacity = panio_heap_capacity();
+  uint16_t cap = 0;
+  uint32_t *data = panio_heap_grow_array(NULL, &cap, 104, sizeof *data, HERE);
+  data[103] = 7;
+  assert(cap == 104 && 130 * sizeof *data > capacity);
+  assert(panio_heap_grow_array(data, &cap, 105, sizeof *data, HERE) == data);
+  assert(cap == capacity / sizeof *data && data[103] == 7);
+  EXPECT_FAULT(panio_heap_grow_array(data, &cap, cap + 1, sizeof *data, HERE));
+  assert(strstr((char *)mock.log.bytes, "out of heap at arrays.ts:1234 (need "));
+  assert(cap == capacity / sizeof *data && data[103] == 7);
+  panio_heap_free(data);
+
+  cap = 0;
+  data = panio_heap_grow_array(NULL, &cap, 52, sizeof *data, HERE);
+  data[51] = 8;
+  void *guard = panio_heap_alloc(16, HERE);
+  size_t free_bytes = capacity - 2 * (512 - capacity) - panio_heap_used();
+  assert(free_bytes >= 53 * sizeof *data && free_bytes < 65 * sizeof *data);
+  uint32_t *moved = panio_heap_grow_array(data, &cap, 53, sizeof *data, HERE);
+  assert(moved != data && cap == free_bytes / sizeof *data && moved[51] == 8);
+  panio_heap_free(moved);
+  panio_heap_free(guard);
   check_empty();
 }
 
@@ -214,7 +276,9 @@ int main(void) {
   init_and_alignment();
   resize_and_coalesce();
   reference_counts();
+  double_free();
   array_growth();
+  array_growth_on_a_tight_heap();
   exhausted();
   stress();
   puts("PASS heap");

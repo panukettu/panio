@@ -130,11 +130,17 @@ void panio_hal_uart_log(const char *msg);
 #include <avr/pgmspace.h>
 void panio_hal_uart_log_p(PGM_P msg);
 #define PANIO_LOG_LIT(s) panio_hal_uart_log_p(PSTR(s))
+#ifndef PANIO_STR
+#define PANIO_STR(s) PSTR(s)
+#endif
 #define PANIO_PROGMEM PROGMEM
 #define PANIO_READ_U8(p) pgm_read_byte(p)
 #define PANIO_READ_FLASH(to, from, size) memcpy_P(to, from, size)
 #else
 #define PANIO_LOG_LIT(s) panio_hal_uart_log(s)
+#ifndef PANIO_STR
+#define PANIO_STR(s) (s)
+#endif
 #define PANIO_PROGMEM
 #define PANIO_READ_U8(p) (*(const uint8_t *)(p))
 #define PANIO_READ_FLASH(to, from, size) memcpy(to, from, size)

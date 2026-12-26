@@ -12,6 +12,8 @@ const FLAGS = [
   "-fno-sanitize-recover=all",
   "-Wall",
   "-Wextra",
+  "-Wpedantic",
+  "-Wcast-align",
   "-Werror",
 ];
 const SOURCES = [

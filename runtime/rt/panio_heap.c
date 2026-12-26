@@ -8,13 +8,16 @@
 #define MIN_BLOCK (sizeof(block_t) + ROUND_MASK + 1)
 #define MAX_CAP 32767u
 
+/* Fields are copied to and from the caller's bytes, because aliasing those would be undefined. */
 typedef struct {
   _Alignas(max_align_t) size_t size;
   uint16_t rc;
 } block_t;
 
-static block_t *first;
-static uint8_t *end;
+/* Lets targets without unaligned access copy whole words. */
+#define ALIGNED(block) ((uint8_t *)__builtin_assume_aligned(block, _Alignof(block_t)))
+
+static uint8_t *first, *end;
 static size_t capacity, used, peak;
 
 size_t panio_heap_capacity(void) { return capacity; }
@@ -23,20 +26,29 @@ size_t panio_heap_peak(void) { return peak; }
 
 #if SIZE_MAX < UINT32_MAX
 typedef uint32_t request_t;
+#define FILE_CHARS 24
 #else
 typedef size_t request_t;
+#define FILE_CHARS 32
 #endif
 
-#define DECIMAL_CHARS(type) (3 * sizeof(type))
+#define DECIMAL_CHARS(type) (sizeof(type) * 5 / 2)
+#define FAULT_CHARS                                                               \
+  (sizeof "panio: out of heap at :65535 (need B, used /B, peak B)" + FILE_CHARS + \
+   DECIMAL_CHARS(request_t) + 3 * DECIMAL_CHARS(size_t))
+
+static const char out_of_heap[] PANIO_PROGMEM = "panio: out of heap at ";
+static const char rc_overflow[] PANIO_PROGMEM = "panio: heap refcount overflow at ";
+static const char length_limit[] PANIO_PROGMEM = "panio: array length limit exceeded at ";
 
 static char *decimal(char *out, request_t value) {
-  char digits[DECIMAL_CHARS(request_t)];
-  uint8_t count = 0;
+  ++out;
+  for (request_t rest = value; rest >= 10; rest /= 10) ++out;
+  char *digit = out;
   do {
-    digits[count++] = (char)('0' + value % 10);
+    *--digit = (char)('0' + value % 10);
     value /= 10;
   } while (value);
-  while (count) *out++ = digits[--count];
   return out;
 }
 
@@ -47,15 +59,14 @@ static char *text(char *out, const char *src) {
   return out;
 }
 
-static _Noreturn void fault(const char *file, uint16_t line, request_t bytes) {
-  static const char prefix[] PANIO_PROGMEM = "panio: out of heap at ";
-  static const char need[] PANIO_PROGMEM = " (need ";
+/* need is the requested bytes, or 0 when the fault is not about memory. */
+static _Noreturn void fault(const char *reason, const char *file, uint16_t line, request_t need) {
+  static const char requested[] PANIO_PROGMEM = " (need ";
   static const char usage[] PANIO_PROGMEM = "B, used ";
   static const char high[] PANIO_PROGMEM = "B, peak ";
-  enum { FILE_CHARS = 40 };
-  char buf[sizeof prefix + FILE_CHARS + sizeof ":65535/B)" + sizeof need + sizeof usage +
-           sizeof high + DECIMAL_CHARS(request_t) + 3 * DECIMAL_CHARS(size_t)];
-  char *out = text(buf, prefix);
+  static const char close[] PANIO_PROGMEM = "B)";
+  char buf[FAULT_CHARS];
+  char *out = text(buf, reason);
   if (file) {
     size_t len = 0;
     while (PANIO_READ_U8(file + len)) ++len;
@@ -64,19 +75,40 @@ static _Noreturn void fault(const char *file, uint16_t line, request_t bytes) {
   }
   *out++ = ':';
   out = decimal(out, line);
-  out = text(out, need);
-  out = decimal(out, bytes);
-  out = text(out, usage);
-  out = decimal(out, used);
-  *out++ = '/';
-  out = decimal(out, capacity);
-  out = text(out, high);
-  out = decimal(out, peak);
-  *out++ = 'B';
-  *out++ = ')';
+  if (need) {
+    out = decimal(text(out, requested), need);
+    out = decimal(text(out, usage), used);
+    *out++ = '/';
+    out = decimal(out, capacity);
+    out = decimal(text(out, high), peak);
+    out = text(out, close);
+  }
   *out = '\0';
   panio_hal_uart_log(buf);
   panio_hal_reset();
+}
+
+static size_t size_bits(const uint8_t *block) {
+  size_t size;
+  memcpy(&size, ALIGNED(block), sizeof size);
+  return size;
+}
+
+static void set_size(uint8_t *block, size_t size) { memcpy(ALIGNED(block), &size, sizeof size); }
+
+static void set_rc(uint8_t *block, uint16_t rc) {
+  memcpy(ALIGNED(block) + offsetof(block_t, rc), &rc, sizeof rc);
+}
+
+static uint8_t *block_of(const void *ptr) { return (uint8_t *)ptr - sizeof(block_t); }
+
+static bool is_free(const uint8_t *block) { return size_bits(block) & FREE_BIT; }
+
+static size_t payload(const uint8_t *block) { return size_bits(block) & ~FREE_BIT; }
+
+static uint8_t *next_block(uint8_t *block) {
+  uint8_t *next = block + sizeof(block_t) + payload(block);
+  return next == end ? NULL : next;
 }
 
 void panio_heap_init(void *region, size_t bytes) {
@@ -84,62 +116,61 @@ void panio_heap_init(void *region, size_t bytes) {
   capacity = used = peak = 0;
   size_t pad = -(uintptr_t)region & (_Alignof(max_align_t) - 1);
   if (bytes < pad + MIN_BLOCK) return;
-  first = (block_t *)((uint8_t *)region + pad);
+  first = (uint8_t *)region + pad;
   capacity = (bytes - pad - sizeof(block_t)) & ~ROUND_MASK;
-  first->size = capacity | FREE_BIT;
-  end = (uint8_t *)(first + 1) + capacity;
+  set_size(first, capacity | FREE_BIT);
+  end = first + sizeof(block_t) + capacity;
 }
 
-static block_t *header(void *ptr) { return (block_t *)ptr - 1; }
-
-static size_t payload(const block_t *block) { return block->size & ~FREE_BIT; }
-
-static block_t *next_block(block_t *block) {
-  uint8_t *next = (uint8_t *)(block + 1) + payload(block);
-  return next == end ? NULL : (block_t *)next;
-}
-
-static size_t combined_size(block_t *block) {
-  block_t *next = next_block(block);
+static size_t combined_size(uint8_t *block) {
+  uint8_t *next = next_block(block);
   size_t size = payload(block);
-  if (next && (next->size & FREE_BIT)) size += sizeof(block_t) + payload(next);
+  if (next && is_free(next)) size += sizeof(block_t) + payload(next);
   return size;
 }
 
 /* Called only after bytes is known to fit, so rounding cannot overflow. */
-static void *claim(block_t *block, size_t available, size_t bytes) {
+static void *claim(uint8_t *block, size_t available, size_t bytes) {
   size_t size = (bytes + ROUND_MASK) & ~ROUND_MASK;
+  uint8_t *data = block + sizeof(block_t);
   if (available - size >= MIN_BLOCK) {
-    block_t *tail = (block_t *)((uint8_t *)(block + 1) + size);
-    tail->size = (available - size - sizeof(block_t)) | FREE_BIT;
+    set_size(data + size, (available - size - sizeof(block_t)) | FREE_BIT);
   } else {
     size = available;
   }
-  block->size = size;
+  set_size(block, size);
   used += size;
   if (peak < used) peak = used;
-  return block + 1;
+  return data;
 }
 
 void *panio_heap_alloc(size_t bytes, const char *file, uint16_t line) {
   if (bytes == 0) return NULL;
-  for (block_t *block = first; block; block = next_block(block)) {
-    if ((block->size & FREE_BIT) && payload(block) >= bytes) {
-      block->rc = 1;
+  for (uint8_t *block = first; block; block = next_block(block)) {
+    if (is_free(block) && payload(block) >= bytes) {
+      set_rc(block, 1);
       return claim(block, payload(block), bytes);
     }
   }
-  fault(file, line, bytes);
+  fault(out_of_heap, file, line, bytes);
 }
 
 void panio_heap_free(void *ptr) {
   if (!ptr) return;
-  block_t *block = header(ptr);
-  used -= block->size;
-  block->size = combined_size(block) | FREE_BIT;
-  block_t *prev = NULL;
-  for (block_t *it = first; it != block; it = next_block(it)) prev = it;
-  if (prev && (prev->size & FREE_BIT)) prev->size += sizeof(block_t) + payload(block);
+  uint8_t *block = block_of(ptr);
+  if (is_free(block)) return;
+  uint8_t *prev = NULL;
+  uint8_t *it = first;
+  while (it != NULL && it != block) {
+    prev = it;
+    it = next_block(it);
+  }
+  if (!it) return;
+  used -= payload(block);
+  size_t size = combined_size(block);
+  set_size(block, size | FREE_BIT);
+  set_rc(block, 0);
+  if (prev && is_free(prev)) set_size(prev, size_bits(prev) + sizeof(block_t) + size);
 }
 
 void *panio_heap_realloc(void *ptr, size_t new_bytes, const char *file, uint16_t line) {
@@ -148,33 +179,39 @@ void *panio_heap_realloc(void *ptr, size_t new_bytes, const char *file, uint16_t
     panio_heap_free(ptr);
     return NULL;
   }
-  block_t *block = header(ptr);
+  uint8_t *block = block_of(ptr);
   size_t available = combined_size(block);
   if (new_bytes <= available) {
-    used -= block->size;
+    used -= payload(block);
     return claim(block, available, new_bytes);
   }
 
   void *moved = panio_heap_alloc(new_bytes, file, line);
-  memcpy(moved, ptr, block->size);
-  header(moved)->rc = block->rc;
+  memcpy(moved, ptr, payload(block));
+  set_rc(block_of(moved), panio_heap_rc(ptr));
   panio_heap_free(ptr);
   return moved;
 }
 
 uint16_t panio_heap_rc(const void *ptr) {
-  return ptr ? ((const block_t *)ptr - 1)->rc : 0;
+  if (!ptr) return 0;
+  uint16_t rc;
+  memcpy(&rc, ALIGNED(block_of(ptr)) + offsetof(block_t, rc), sizeof rc);
+  return rc;
 }
 
 void panio_heap_retain(void *ptr, const char *file, uint16_t line) {
   if (!ptr) return;
-  block_t *block = header(ptr);
-  if (block->rc == UINT16_MAX) fault(file, line, UINT16_MAX + 1UL);
-  ++block->rc;
+  uint16_t rc = panio_heap_rc(ptr);
+  if (rc == UINT16_MAX) fault(rc_overflow, file, line, 0);
+  set_rc(block_of(ptr), rc + 1);
 }
 
 bool panio_heap_dec(void *ptr) {
-  return ptr && --header(ptr)->rc == 0;
+  uint16_t rc = panio_heap_rc(ptr);
+  if (rc == 0) return false;
+  set_rc(block_of(ptr), rc - 1);
+  return rc == 1;
 }
 
 bool panio_heap_release(void *ptr) {
@@ -184,7 +221,7 @@ bool panio_heap_release(void *ptr) {
 }
 
 uint16_t panio_heap_next_cap(uint16_t current_cap, uint16_t needed, const char *file, uint16_t line) {
-  if (needed > MAX_CAP) fault(file, line, needed);
+  if (needed > MAX_CAP) fault(length_limit, file, line, 0);
   uint16_t step = current_cap / 4u;
   if (step < 4u) step = 4u;
   uint32_t grown = (uint32_t)current_cap + step;
@@ -193,15 +230,31 @@ uint16_t panio_heap_next_cap(uint16_t current_cap, uint16_t needed, const char *
   return (uint16_t)grown;
 }
 
+/* The largest size that panio_heap_realloc(ptr, ...) can return right now. */
+static size_t largest_fit(void *ptr) {
+  size_t fit = ptr ? combined_size(block_of(ptr)) : 0;
+  for (uint8_t *block = first; block; block = next_block(block)) {
+    if (is_free(block) && payload(block) > fit) fit = payload(block);
+  }
+  return fit;
+}
+
+static request_t array_bytes(uint16_t count, size_t elem_size) {
+#if SIZE_MAX >= UINT32_MAX
+  if (elem_size > SIZE_MAX / count) return SIZE_MAX;
+#endif
+  return (request_t)count * elem_size;
+}
+
 void *panio_heap_grow_array(void *data, uint16_t *cap_io, uint16_t needed, size_t elem_size,
                             const char *file, uint16_t line) {
   uint16_t cap = panio_heap_next_cap(*cap_io, needed, file, line);
-#if SIZE_MAX >= UINT32_MAX
-  if (elem_size > UINT32_MAX / cap) fault(file, line, UINT32_MAX);
-#endif
-  uint32_t bytes = (uint32_t)cap * (uint32_t)elem_size;
-  if (bytes > capacity) fault(file, line, bytes);
-  void *grown = panio_heap_realloc(data, (size_t)bytes, file, line);
+  if (elem_size) {
+    size_t max_fit = largest_fit(data) / elem_size;
+    if (max_fit < needed) fault(out_of_heap, file, line, array_bytes(needed, elem_size));
+    if (cap > max_fit) cap = (uint16_t)max_fit;
+    data = panio_heap_realloc(data, cap * elem_size, file, line);
+  }
   *cap_io = cap;
-  return grown;
+  return data;
 }
