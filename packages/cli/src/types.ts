@@ -7,19 +7,42 @@ import type {
   FlashOptions,
   FlasherClientOptions,
   MonitorOptions,
+  PackageInstaller,
   PanioEvent,
   SearchPaths,
+  TemplateId,
 } from "@0xp/panio";
 
 /* ---- Runtime ---- */
 
 export type TextWriter = (text: string) => void;
 
+export interface PromptChoice<T extends string = string> {
+  readonly value: T;
+  readonly label: string;
+  readonly hint?: string;
+}
+
+export interface PromptUi {
+  readonly text: (question: string, fallback: string) => Promise<string | undefined>;
+  readonly select: <T extends string>(
+    question: string,
+    choices: readonly PromptChoice<T>[],
+  ) => Promise<T | undefined>;
+  readonly multiSelect: <T extends string>(
+    question: string,
+    choices: readonly PromptChoice<T>[],
+    initial?: readonly T[],
+  ) => Promise<readonly T[] | undefined>;
+}
+
 export interface CliServices {
   /** Ends `monitor` and `dev`; other commands are abandoned. */
   readonly signal?: AbortSignal;
   readonly flasherOptions?: FlasherClientOptions;
   readonly search?: SearchPaths;
+  readonly prompt?: PromptUi;
+  readonly installPackages?: PackageInstaller | false;
 }
 
 /** Default: the current process. */
@@ -44,6 +67,7 @@ export type CommandName =
 
 export type FlagName =
   | "board"
+  | "template"
   | "port"
   | "baud"
   | "dir"
@@ -61,14 +85,17 @@ export interface FlagHelp {
 
 export interface CommandSpec {
   readonly summary: string;
-  /** Placeholder of the optional positional, which is always a board id. */
+  /** Placeholder of the optional positional. */
   readonly argument?: string;
   readonly flags: readonly FlagName[];
 }
 
 export interface CommandFlags {
-  readonly dir: string;
+  readonly dir?: string;
+  readonly name?: string;
   readonly board?: BoardId;
+  readonly boards?: readonly BoardId[];
+  readonly template?: TemplateId;
   readonly port?: string;
   readonly baud?: number;
   readonly forceBuild: boolean;
@@ -99,10 +126,21 @@ export interface CommandOptions extends FlashOptions, MonitorOptions {
   readonly install: boolean;
 }
 
+export interface ExitCodes {
+  readonly ok: number;
+  readonly failure: number;
+  readonly interrupted: number;
+}
+
 export interface CommandContext {
+  readonly cwd: string;
+  readonly json: boolean;
+  readonly flags: CommandFlags;
+  readonly runtime: CliRuntime;
   readonly options: CommandOptions;
   readonly output: Output;
   readonly onEvent: EventSink;
+  readonly createSink: (projectRoot: string) => EventSink;
 }
 
 export type CommandHandler = (context: CommandContext) => Promise<number>;

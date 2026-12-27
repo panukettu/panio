@@ -14,23 +14,35 @@ import { usage } from "./usage.ts";
 export type { CliRuntime } from "./types.ts";
 
 async function execute(
-  { command, flags: { dir, ...flags } }: CommandRequest,
+  { command, flags }: CommandRequest,
   output: Output,
   runtime: CliRuntime,
+  json: boolean,
 ): Promise<number> {
   const { cwd = process.cwd(), signal } = runtime;
-  const projectRoot = path.resolve(cwd, dir);
-  const view = { cwd, projectRoot, progress: createProgress() };
+  const projectRoot = path.resolve(cwd, flags.dir ?? ".");
+  const createSink = (root: string) =>
+    createEventSink(output, { cwd, projectRoot: root, progress: createProgress() }, signal);
   return runCommand(command, {
+    cwd,
+    json,
+    flags,
+    runtime,
     options: { ...flags, ...runtime, projectRoot },
     output,
-    onEvent: createEventSink(output, view, signal),
+    onEvent: createSink(projectRoot),
+    createSink,
   });
 }
 
-async function respond(request: CliRequest, output: Output, runtime: CliRuntime): Promise<number> {
+async function respond(
+  request: CliRequest,
+  output: Output,
+  runtime: CliRuntime,
+  json: boolean,
+): Promise<number> {
   if (request.kind === "command") {
-    return execute(request, output, runtime);
+    return execute(request, output, runtime, json);
   }
   if (request.kind === "version") {
     const { version } = pkg;
@@ -44,9 +56,10 @@ async function respond(request: CliRequest, output: Output, runtime: CliRuntime)
 
 /** Runs one command and returns its exit code: 1 when it failed, 2 when it was called wrongly. */
 export async function runCli(argv: readonly string[], runtime: CliRuntime = {}): Promise<number> {
-  const output = createOutput(argv.includes("--json"), runtime);
+  const json = argv.includes("--json");
+  const output = createOutput(json, runtime);
   try {
-    return await respond(parseCommandLine(argv), output, runtime);
+    return await respond(parseCommandLine(argv), output, runtime, json);
   } catch (error) {
     if (error instanceof UsageError) {
       output.fail({ code: "INVALID_ARGS", message: error.message });

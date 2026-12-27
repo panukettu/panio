@@ -8,9 +8,12 @@ import {
   type BoardId,
   type CoreDevHandle,
   type FlasherClientOptions,
+  type PackageInstallRequest,
   type PanioEvent,
   type ProgramReport,
   type SearchPaths,
+  TEMPLATE_IDS,
+  type TemplateId,
   build,
   check,
   describeBoard,
@@ -214,7 +217,7 @@ describe("initProject", () => {
       const root = await createProject();
       const { events, onEvent } = recorder();
       const result = await initProject({ projectRoot: root, board }, onEvent);
-      const names = ["panio.config.ts", "tsconfig.json", "src/main.ts"];
+      const names = ["package.json", "panio.config.ts", "tsconfig.json", "src/main.ts"];
       const files = names.map((name) => ({ path: path.join(root, name), created: true }));
       expect(result).toEqual({ board, files });
       expect(events).toEqual([
@@ -228,15 +231,94 @@ describe("initProject", () => {
     },
   );
 
+  test.each([...TEMPLATE_IDS])(
+    "template %s typechecks and passes check on pico",
+    async (template) => {
+      const root = await createProject();
+      await initProject({ projectRoot: root, board: "pico", template });
+      expect(typecheck(root)).toEqual({ exitCode: 0, stdout: "" });
+      const checked = await check({ projectRoot: root });
+      expect(checked).toMatchObject({
+        ok: true,
+        board: "pico",
+        diagnostics: [],
+        memory: { fits: true },
+      });
+    },
+  );
+
+  test("templates without large RGB565 framebuffers pass check across families", async () => {
+    const boards: readonly BoardId[] = [
+      "esp32-c3",
+      "arduino-nano",
+      "arduino-micro",
+      "arduino-uno-v2",
+    ];
+    const templates: readonly TemplateId[] = ["empty", "button", "ssd1306"];
+    for (const board of boards) {
+      for (const template of templates) {
+        const root = await createProject();
+        await initProject({ projectRoot: root, board, template });
+        expect(typecheck(root)).toEqual({ exitCode: 0, stdout: "" });
+        const checked = await check({ projectRoot: root });
+        expect(checked).toMatchObject({ ok: true, board, diagnostics: [], memory: { fits: true } });
+      }
+    }
+  });
+
+  test("initializes package.json and installs packages according to existing manifest", async () => {
+    const calls: PackageInstallRequest[] = [];
+    const installPackages = async (request: PackageInstallRequest) => {
+      calls.push(request);
+    };
+
+    const fresh = await createProject();
+    await initProject({
+      projectRoot: fresh,
+      name: "My Great Project",
+      board: "pico",
+      targets: ["pico", "esp32-c3"],
+      installPackages,
+    });
+    expect(await Bun.file(path.join(fresh, "package.json")).json()).toEqual({
+      name: "my-great-project",
+      private: true,
+      type: "module",
+    });
+    expect(await Bun.file(path.join(fresh, "panio.config.ts")).text()).toContain(
+      `targets: ["pico", "esp32-c3"]`,
+    );
+    expect(calls.at(-1)).toEqual({ projectRoot: fresh, command: ["bun", "add", "@0xp/panio"] });
+
+    const existingWithoutPanio = await createProject({
+      "package.json": JSON.stringify({ name: "custom", dependencies: {} }),
+    });
+    await initProject({ projectRoot: existingWithoutPanio, installPackages });
+    expect(calls.at(-1)).toEqual({
+      projectRoot: existingWithoutPanio,
+      command: ["bun", "add", "@0xp/panio"],
+    });
+
+    const existingWithPanio = await createProject({
+      "package.json": JSON.stringify({ name: "custom", dependencies: { "@0xp/panio": "^0.2.0" } }),
+    });
+    await initProject({ projectRoot: existingWithPanio, installPackages });
+    expect(calls.at(-1)).toEqual({
+      projectRoot: existingWithPanio,
+      command: ["bun", "install"],
+    });
+  });
+
   test("keeps existing files and the configured board", async () => {
     const source = "// mine\n";
     const root = await createProject({
+      "package.json": `{ "name": "mine" }`,
       "panio.config.json": `{ "board": "esp32-c3" }`,
       "src/main.ts": source,
     });
     const { board, files } = await initProject({ projectRoot: root, board: "pico" });
     expect(board).toBe("esp32-c3");
-    expect(files.map(({ created }) => created)).toEqual([false, true, false]);
+    expect(files.map(({ created }) => created)).toEqual([false, false, true, false]);
     expect(await Bun.file(path.join(root, "src/main.ts")).text()).toBe(source);
     expect(await Bun.file(path.join(root, "panio.config.ts")).exists()).toBe(false);
   });

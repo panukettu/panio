@@ -96,6 +96,7 @@ const FORMATTERS: EventFormatters<ReportEventMap> = {
   init_file: ({ path: file, created }, { cwd }) => [
     `${created ? "created" : "kept"} ${displayPath(cwd, file)}`,
   ],
+  init_install: ({ command }) => [`installing packages with ${command.join(" ")}`],
   board_dts_written: ({ path: file, board }, { cwd }) => [
     `generated ${displayPath(cwd, file)} for ${board}`,
   ],

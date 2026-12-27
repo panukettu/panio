@@ -69,8 +69,10 @@ beforeAll(async () => {
   }
   await Bun.write(path.join(workDir, "bin/panio-flasher"), "#!/bin/sh\n");
   await chmod(path.join(workDir, "bin/panio-flasher"), 0o755);
-  expect(await panio("init", "arduino-nano", "--dir", project)).toMatchObject({ code: 0 });
   await linkPanio(project);
+  expect(await panio("init", "--board", "arduino-nano", "--dir", project)).toMatchObject({
+    code: 0,
+  });
 }, 120_000);
 
 afterAll(async () => {

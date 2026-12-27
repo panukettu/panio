@@ -1,6 +1,13 @@
 import { type ParseArgsOptionsConfig, parseArgs } from "node:util";
 
-import { BOARD_IDS, type BoardId, isBoardId } from "@0xp/panio";
+import {
+  BOARD_IDS,
+  type BoardId,
+  TEMPLATE_IDS,
+  type TemplateId,
+  isBoardId,
+  isTemplateId,
+} from "@0xp/panio";
 
 import type {
   CliRequest,
@@ -12,7 +19,7 @@ import type {
 } from "./types.ts";
 
 export const COMMANDS: Readonly<Record<CommandName, CommandSpec>> = {
-  init: { summary: "Create a project", argument: "board", flags: ["dir"] },
+  init: { summary: "Create a project", argument: "name", flags: ["board", "template", "dir"] },
   boards: { summary: "List the boards, or show the pinout of one", argument: "id", flags: [] },
   ports: { summary: "List the connected ports, or those of one board", flags: ["board"] },
   check: { summary: "Report errors and the SRAM estimate", flags: ["board", "dir"] },
@@ -28,6 +35,10 @@ export const COMMANDS: Readonly<Record<CommandName, CommandSpec>> = {
 
 export const FLAGS: Readonly<Record<FlagName, FlagHelp>> = {
   board: { usage: "--board <id>", summary: "Board to use instead of the configured one" },
+  template: {
+    usage: "--template <id>",
+    summary: `Starter template (${TEMPLATE_IDS.join(", ")})`,
+  },
   port: { usage: "--port <port>", summary: "Port to use instead of the only match" },
   baud: { usage: "--baud <rate>", summary: "Baud rate to use instead of the configured one" },
   dir: { usage: "--dir <path>", summary: "Project directory instead of the current one" },
@@ -41,7 +52,8 @@ export const FLAGS: Readonly<Record<FlagName, FlagHelp>> = {
 export const GLOBAL_FLAGS: readonly FlagName[] = ["json", "help", "version"];
 
 const OPTIONS = {
-  board: { type: "string" },
+  board: { type: "string", multiple: true },
+  template: { type: "string" },
   port: { type: "string" },
   baud: { type: "string" },
   dir: { type: "string" },
@@ -93,11 +105,34 @@ function toBoardId(value: string): BoardId {
   return value;
 }
 
+function toTemplateId(value: string): TemplateId {
+  if (!isTemplateId(value)) {
+    throw new UsageError(`unknown template "${value}", expected one of ${TEMPLATE_IDS.join(", ")}`);
+  }
+  return value;
+}
+
 function toBaud(value: string): number {
   if (!POSITIVE_INTEGER.test(value)) {
     throw new UsageError(`--baud is "${value}", expected a positive integer`);
   }
   return Number(value);
+}
+
+function parseBoardList(values: readonly string[]): readonly BoardId[] {
+  const parts = values.flatMap((entry) => entry.split(",")).map((part) => part.trim());
+  return [...new Set(parts.map(toBoardId))];
+}
+
+function parseSingleBoard(values: readonly string[] | undefined): BoardId | undefined {
+  if (values === undefined || values.length === 0) {
+    return undefined;
+  }
+  if (values.length > 1) {
+    throw new UsageError("--board may only be specified once");
+  }
+  const [first] = values;
+  return first === undefined ? undefined : toBoardId(first);
 }
 
 function rejectUnused(command: CommandName, values: FlagValues, operands: readonly string[]): void {
@@ -113,13 +148,46 @@ function rejectUnused(command: CommandName, values: FlagValues, operands: readon
   }
 }
 
-function toFlags(values: FlagValues, operand: string | undefined): CommandFlags {
-  const { board = operand, port, baud, dir = ".", force = false, install = false } = values;
+function toInitFlags(
+  values: FlagValues,
+  operand: string | undefined,
+): Pick<CommandFlags, "board" | "boards" | "name"> {
+  const boards = values.board === undefined ? undefined : parseBoardList(values.board);
+  const [board] = boards ?? [];
   return {
-    dir,
+    ...(operand !== undefined && { name: operand }),
+    ...(board !== undefined && { board }),
+    ...(boards !== undefined && { boards }),
+  };
+}
+
+function toBoardFlags(
+  command: CommandName,
+  values: FlagValues,
+  operand: string | undefined,
+): Pick<CommandFlags, "board" | "boards" | "name"> {
+  if (command === "init") {
+    return toInitFlags(values, operand);
+  }
+  const board =
+    command === "boards" && operand !== undefined
+      ? toBoardId(operand)
+      : parseSingleBoard(values.board);
+  return board === undefined ? {} : { board };
+}
+
+function toFlags(
+  command: CommandName,
+  values: FlagValues,
+  operand: string | undefined,
+): CommandFlags {
+  const { template, port, baud, dir, force = false, install = false } = values;
+  return {
     forceBuild: force,
     install,
-    ...(board !== undefined && { board: toBoardId(board) }),
+    ...toBoardFlags(command, values, operand),
+    ...(dir !== undefined && { dir }),
+    ...(template !== undefined && { template: toTemplateId(template) }),
     ...(port !== undefined && { port }),
     ...(baud !== undefined && { baud: toBaud(baud) }),
   };
@@ -140,5 +208,5 @@ export function parseCommandLine(args: readonly string[]): CliRequest {
     return { kind: "help", command };
   }
   rejectUnused(command, values, operands);
-  return { kind: "command", command, flags: toFlags(values, operands[0]) };
+  return { kind: "command", command, flags: toFlags(command, values, operands[0]) };
 }

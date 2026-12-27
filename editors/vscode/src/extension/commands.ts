@@ -168,7 +168,7 @@ async function init(services: Services): Promise<void> {
   if (board === undefined) {
     return;
   }
-  const args = ["init", board, "--dir", root];
+  const args = ["init", "--board", board, "--dir", root];
   const result = await runOperation(services, { title: "Creating project", root, args });
   if (result.cancelled) {
     return;

@@ -21,8 +21,8 @@ program.every(ms(500), () => {
 Needs [Bun](https://bun.sh) 1.5+.
 
 ```sh
-bun add @0xp/panio
-bunx panio init pico
+bunx @0xp/panio init my-app
+cd my-app
 bunx panio doctor --install
 bunx panio dev
 ```
@@ -31,18 +31,18 @@ The optional [VS Code extension](editors/vscode/) checks on save and lets you se
 
 ## Commands
 
-| Command              | Does                                       |
-| -------------------- | ------------------------------------------ |
-| `panio init [board]` | Create a project                           |
-| `panio check`        | Type check and estimate SRAM               |
-| `panio build`        | Compile the firmware                       |
-| `panio flash`        | Build and flash                            |
-| `panio monitor`      | Stream the serial log                      |
-| `panio dev`          | Rebuild, flash and monitor on save         |
-| `panio boards [id]`  | List boards, or show a pinout              |
-| `panio ports`        | List serial ports and UF2 volumes          |
-| `panio doctor`       | Check toolchains or fetch with `--install` |
-| `panio-sim [dir]`    | Run on a virtual board in the browser      |
+| Command             | Does                                       |
+| ------------------- | ------------------------------------------ |
+| `panio init [name]` | Create a project (`--board`, `--template`) |
+| `panio check`       | Type check and estimate SRAM               |
+| `panio build`       | Compile the firmware                       |
+| `panio flash`       | Build and flash                            |
+| `panio monitor`     | Stream the serial log                      |
+| `panio dev`         | Rebuild, flash and monitor on save         |
+| `panio boards [id]` | List boards, or show a pinout              |
+| `panio ports`       | List serial ports and UF2 volumes          |
+| `panio doctor`      | Check toolchains or fetch with `--install` |
+| `panio-sim [dir]`   | Run on a virtual board in the browser      |
 
 ## Boards
 

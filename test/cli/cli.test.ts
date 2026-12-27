@@ -55,7 +55,7 @@ async function createDir(): Promise<string> {
 
 async function createProject(board: BoardId): Promise<string> {
   const cwd = await createDir();
-  expect(await run(["init", board], { cwd })).toMatchObject({ code: 0, stderr: "" });
+  expect(await run(["init", "--board", board], { cwd })).toMatchObject({ code: 0, stderr: "" });
   return cwd;
 }
 
@@ -152,8 +152,9 @@ describe("command line", () => {
     [["build", "--fast"], "Unknown option '--fast'"],
     [["build", "--port", "/dev/x"], `"build" does not accept --port`],
     [["check", "pico"], `"check" does not accept the argument "pico"`],
-    [["init", "pico", "extra"], `"init" does not accept the argument "extra"`],
-    [["init", "uno"], `unknown board "uno"`],
+    [["init", "my-app", "extra"], `"init" does not accept the argument "extra"`],
+    [["init", "--board", "uno"], `unknown board "uno"`],
+    [["init", "--template", "unknown"], `unknown template "unknown"`],
     [["boards", "uno"], `unknown board "uno"`],
     [["check", "--board", "uno"], `unknown board "uno"`],
     [["ports", "pico"], `"ports" does not accept the argument "pico"`],
@@ -280,6 +281,7 @@ describe("init and check", () => {
     expect(created).toEqual({
       code: 0,
       stdout: [
+        "created package.json",
         "created panio.config.ts",
         "created tsconfig.json",
         "created src/main.ts",
@@ -288,8 +290,10 @@ describe("init and check", () => {
       ].join("\n"),
       stderr: "",
     });
-    const kept = await run(["init", "esp32-c3"], { cwd });
-    expect(kept.stdout).toBe("kept panio.config.ts\nkept tsconfig.json\nkept src/main.ts\n");
+    const kept = await run(["init", "--board", "esp32-c3"], { cwd });
+    expect(kept.stdout).toBe(
+      "kept package.json\nkept panio.config.ts\nkept tsconfig.json\nkept src/main.ts\n",
+    );
 
     const checked = await run(["check"], { cwd });
     expect(checked).toMatchObject({ code: 0, stderr: "" });
@@ -314,6 +318,105 @@ describe("init and check", () => {
       { type: "diagnostics", diagnostics: [] },
       { type: "memory_report", board: "arduino-nano" },
     ]);
+  });
+
+  test("supports named project, multi-board flags, and --template", async () => {
+    const parent = await mkdtemp(path.join(workDir, "named-"));
+    const installed: string[][] = [];
+    const result = await run(
+      ["init", "mygreatproject", "--board", "pico,esp32-c3", "--template", "empty"],
+      {
+        cwd: parent,
+        installPackages: async ({ command }) => {
+          installed.push([...command]);
+        },
+      },
+    );
+    expect(result).toMatchObject({ code: 0, stderr: "" });
+    const root = path.join(parent, "mygreatproject");
+    expect(await Bun.file(path.join(root, "package.json")).json()).toMatchObject({
+      name: "mygreatproject",
+    });
+    expect(await Bun.file(path.join(root, "panio.config.ts")).text()).toContain(
+      `targets: ["pico", "esp32-c3"]`,
+    );
+    expect(await Bun.file(path.join(root, "src/main.ts")).text()).toContain(
+      `new Program(board, {})`,
+    );
+    expect(installed).toEqual([["bun", "add", "@0xp/panio"]]);
+  });
+
+  test("prompts interactively for missing name, boards, and template", async () => {
+    const parent = await mkdtemp(path.join(workDir, "interactive-"));
+    const asked: string[] = [];
+    const installed: string[][] = [];
+    const result = await run(["init"], {
+      cwd: parent,
+      installPackages: async ({ command }) => {
+        installed.push([...command]);
+      },
+      prompt: {
+        text: async (question) => {
+          asked.push(question);
+          return "smart-bot";
+        },
+        multiSelect: async (question, choices) => {
+          asked.push(question);
+          return choices
+            .filter(({ value }) => value === "pico" || value === "arduino-nano")
+            .map(({ value }) => value);
+        },
+        select: async (question, choices) => {
+          asked.push(question);
+          return choices.find(({ value }) => value === "ssd1306")?.value;
+        },
+      },
+    });
+    expect(result).toMatchObject({ code: 0, stderr: "" });
+    expect(asked).toEqual(["Project name?", "Boards?", "Template?"]);
+    const root = path.join(parent, "smart-bot");
+    expect(await Bun.file(path.join(root, "package.json")).json()).toMatchObject({
+      name: "smart-bot",
+    });
+    expect(await Bun.file(path.join(root, "panio.config.ts")).text()).toContain(
+      `targets: ["pico", "arduino-nano"]`,
+    );
+    expect(await Bun.file(path.join(root, "src/main.ts")).text()).toContain("SSD1306");
+    expect(installed).toEqual([["bun", "add", "@0xp/panio"]]);
+  });
+
+  test("skips project name prompt when package.json exists and skips template prompt when given", async () => {
+    const cwd = await mkdtemp(path.join(workDir, "existing-pkg-"));
+    await Bun.write(
+      path.join(cwd, "package.json"),
+      JSON.stringify({ name: "existing", dependencies: { "@0xp/panio": "^0.2.0" } }),
+    );
+    const asked: string[] = [];
+    const installed: string[][] = [];
+    const result = await run(["init", "--template", "button"], {
+      cwd,
+      installPackages: async ({ command }) => {
+        installed.push([...command]);
+      },
+      prompt: {
+        text: async (question) => {
+          asked.push(question);
+          return "unused";
+        },
+        multiSelect: async (question, choices) => {
+          asked.push(question);
+          return choices.filter(({ value }) => value === "esp32-c3").map(({ value }) => value);
+        },
+        select: async (question, choices) => {
+          asked.push(question);
+          return choices.find(({ value }) => value === "empty")?.value;
+        },
+      },
+    });
+    expect(result).toMatchObject({ code: 0, stderr: "" });
+    expect(asked).toEqual(["Boards?"]);
+    expect(await Bun.file(path.join(cwd, "src/main.ts")).text()).toContain("Button");
+    expect(installed).toEqual([["bun", "install"]]);
   });
 
   test("points at errors from the working directory", async () => {
@@ -664,10 +767,38 @@ describe("panio", () => {
     });
     expect(panio(cwd, "boards").stdout.trimEnd().split("\n")).toHaveLength(BOARD_IDS.length + 1);
     expect(panio(cwd, "boards", "uno")).toMatchObject({ code: 2, stdout: "" });
-    expect(panio(cwd, "init", "arduino-nano")).toMatchObject({ code: 0, stderr: "" });
+    expect(panio(cwd, "init", "--board", "arduino-nano")).toMatchObject({ code: 0, stderr: "" });
     const checked = panio(cwd, "check", "--json");
     expect(checked).toMatchObject({ code: 0, stderr: "" });
     expect(typesOf(checked.stdout)).toEqual(["diagnostics", "memory_report"]);
+  });
+
+  test("interactive init in a terminal selects boards with space and picks a template", async () => {
+    const cwd = await createDir();
+    let screen = "";
+    const decoder = new TextDecoder();
+    const waitFor = async (text: string) => {
+      while (!screen.includes(text)) await Bun.sleep(5);
+    };
+    const child = Bun.spawn([process.execPath, CLI, "init"], {
+      cwd,
+      terminal: {
+        data: (_, bytes) => void (screen += decoder.decode(bytes, { stream: true })),
+      },
+    });
+    await waitFor("Project name?");
+    child.terminal?.write(".\r");
+    await waitFor("Boards?");
+    child.terminal?.write("\x1b[B \r");
+    await waitFor("Template?");
+    child.terminal?.write("\x1b[B\x1b[B\r");
+    expect(await child.exited).toBe(0);
+    expect(await Bun.file(path.join(cwd, "package.json")).exists()).toBe(true);
+    expect(await Bun.file(path.join(cwd, "panio.config.ts")).text()).toContain(
+      `targets: ["pico", "${BOARD_IDS[1]}"]`,
+    );
+    expect(await Bun.file(path.join(cwd, "src/main.ts")).text()).toContain("Button");
+    expect(panio(cwd, "check")).toMatchObject({ code: 0, stderr: "" });
   });
 
   test("Ctrl-C in a terminal stops the monitor and leaves no flasher behind", async () => {

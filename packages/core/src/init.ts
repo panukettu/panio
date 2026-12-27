@@ -1,3 +1,4 @@
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 
 import { type BoardId, type BoardManifest, getBoard } from "#boards";
@@ -5,9 +6,19 @@ import { type BoardId, type BoardManifest, getBoard } from "#boards";
 import { DEFAULT_ENTRY, findConfig, loadConfig } from "./config.ts";
 import { discardEvent } from "./events.ts";
 import { writeBoardDts } from "./project.ts";
-import type { EventSink, InitFile, InitOptions, InitResult } from "./types.ts";
+import { DEFAULT_TEMPLATE, templateSource } from "./templates.ts";
+import type {
+  EventSink,
+  InitFile,
+  InitOptions,
+  InitResult,
+  PackageInstallRequest,
+  PackageInstaller,
+} from "./types.ts";
 
 const DEFAULT_BOARD: BoardId = "pico";
+const PACKAGE_NAME = "@0xp/panio";
+const DEPENDENCY_SECTIONS = ["dependencies", "devDependencies", "peerDependencies"] as const;
 const TSCONFIG = `{
   "extends": "@0xp/panio/tsconfig.base.json"
 }
@@ -19,41 +30,86 @@ interface ProjectPlan {
   readonly board: BoardId;
 }
 
-function configSource({ id }: BoardManifest): string {
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function sanitizePackageName(raw: string): string {
+  const cleaned = raw.trim().toLowerCase().replaceAll(/\s+/gu, "-");
+  return cleaned.length > 0 ? cleaned : "panio-app";
+}
+
+function packageJsonSource(name: string): string {
+  return `${JSON.stringify({ name: sanitizePackageName(name), private: true, type: "module" }, null, 2)}\n`;
+}
+
+function configSource({ id }: BoardManifest, targets: readonly BoardId[]): string {
+  const all = [...new Set([id, ...targets])];
+  const targetLine =
+    all.length > 1 ? `\n  targets: [${all.map((item) => `"${item}"`).join(", ")}],` : "";
   return `import { defineConfig } from "@0xp/panio";
 
 export default defineConfig({
-  board: "${id}",
+  board: "${id}",${targetLine}
 });
 `;
 }
 
-function mainSource({ name }: BoardManifest): string {
-  return `import { board } from "@0xp/panio/board";
-import { Program, log, ms } from "@0xp/panio/std/core";
-import { Led } from "@0xp/panio/std/led";
-
-const program = new Program(board, {
-  state: { ledOn: false },
-  devices: { led: new Led(board.pins.LED) },
-});
-
-log("Hello from ${name}");
-
-program.every(ms(500), () => {
-  program.state.ledOn = !program.state.ledOn;
-});
-
-program.watch("ledOn", (ledOn) => {
-  if (ledOn) {
-    program.devices.led.on();
-    log("led on");
-  } else {
-    program.devices.led.off();
-    log("led off");
+function hasPanioDependency(manifest: unknown): boolean {
+  if (!isRecord(manifest)) {
+    return false;
   }
-});
-`;
+  if (manifest["name"] === PACKAGE_NAME) {
+    return true;
+  }
+  return DEPENDENCY_SECTIONS.some((section) => {
+    const entries = manifest[section];
+    return isRecord(entries) && Object.hasOwn(entries, PACKAGE_NAME);
+  });
+}
+
+async function installCommand(root: string): Promise<readonly string[]> {
+  try {
+    const manifest: unknown = await Bun.file(path.join(root, "package.json")).json();
+    return hasPanioDependency(manifest) ? ["bun", "install"] : ["bun", "add", PACKAGE_NAME];
+  } catch {
+    return ["bun", "add", PACKAGE_NAME];
+  }
+}
+
+async function runBunInstall({ projectRoot, command }: PackageInstallRequest): Promise<void> {
+  const child = Bun.spawn([...command], {
+    cwd: projectRoot,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [exitCode, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  if (exitCode !== 0) {
+    const detail = (stderr.trim() || stdout.trim() || `exit code ${exitCode}`).slice(0, 400);
+    throw new Error(`${command.join(" ")} failed: ${detail}`);
+  }
+}
+
+async function ensureInstalled(
+  root: string,
+  installer: PackageInstaller | false | undefined,
+  onEvent: EventSink,
+): Promise<void> {
+  if (installer === false) {
+    return;
+  }
+  const installed = path.join(root, "node_modules", PACKAGE_NAME, "package.json");
+  if (installer === undefined && (await Bun.file(installed).exists())) {
+    return;
+  }
+  const command = await installCommand(root);
+  onEvent({ type: "init_install", command });
+  await (installer ?? runBunInstall)({ projectRoot: root, command });
 }
 
 async function scaffold(file: string, content: string, onEvent: EventSink): Promise<InitFile> {
@@ -65,7 +121,6 @@ async function scaffold(file: string, content: string, onEvent: EventSink): Prom
   return { path: file, created };
 }
 
-/** A new config is not loaded: `@0xp/panio` may not be installed in the project yet. */
 async function planProject(root: string, board: BoardId): Promise<ProjectPlan> {
   const configFile = await findConfig(root);
   if (configFile === undefined) {
@@ -75,18 +130,31 @@ async function planProject(root: string, board: BoardId): Promise<ProjectPlan> {
   return { configFile, entry, board: configured };
 }
 
-/** Creates the files a project needs and keeps the ones that exist. */
+/** Creates the files a project needs, installs `@0xp/panio`, and keeps existing files. */
 export async function initProject(
   options: InitOptions,
   onEvent: EventSink = discardEvent,
 ): Promise<InitResult> {
   const root = path.resolve(options.projectRoot);
+  await mkdir(root, { recursive: true });
+  const pkgName = options.name ?? path.basename(root);
+  const pkgFile = await scaffold(
+    path.join(root, "package.json"),
+    packageJsonSource(pkgName),
+    onEvent,
+  );
+  await ensureInstalled(root, options.installPackages, onEvent);
   const plan = await planProject(root, options.board ?? DEFAULT_BOARD);
   const board = getBoard(plan.board);
   const files = [
-    await scaffold(plan.configFile, configSource(board), onEvent),
+    pkgFile,
+    await scaffold(plan.configFile, configSource(board, options.targets ?? []), onEvent),
     await scaffold(path.join(root, "tsconfig.json"), TSCONFIG, onEvent),
-    await scaffold(path.join(root, plan.entry), mainSource(board), onEvent),
+    await scaffold(
+      path.join(root, plan.entry),
+      templateSource(options.template ?? DEFAULT_TEMPLATE, board),
+      onEvent,
+    ),
   ];
   await writeBoardDts(root, board, onEvent);
   return { board: board.id, files };

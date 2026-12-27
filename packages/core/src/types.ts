@@ -14,6 +14,7 @@ import type {
 } from "#flasher";
 
 import type { ResolvedPanioConfig } from "./define-config.ts";
+import type { TemplateId } from "./templates.ts";
 
 export type {
   MemoryConfig,
@@ -21,6 +22,7 @@ export type {
   ResolvedPanioConfig,
   SerialConfig,
 } from "./define-config.ts";
+export type { TemplateId, TemplateInfo } from "./templates.ts";
 
 /* ---- Failures ---- */
 
@@ -30,6 +32,7 @@ export type CoreErrorCode =
   | FlasherErrorCode
   | ConfigErrorCode
   | "COMPILE_FAILED"
+  | "INSTALL_FAILED"
   | "PORT_AMBIGUOUS"
   | "TOOLCHAIN_FAILED"
   | "TOOLCHAIN_MISSING";
@@ -59,6 +62,7 @@ export interface InitFile {
 
 export type PanioEvent =
   | ({ readonly type: "init_file" } & InitFile)
+  | { readonly type: "init_install"; readonly command: readonly string[] }
   | { readonly type: "board_dts_written"; readonly path: string; readonly board: BoardId }
   | { readonly type: "diagnostics"; readonly diagnostics: readonly Diagnostic[] }
   | { readonly type: "memory_report"; readonly board: BoardId; readonly report: MemoryReport }
@@ -114,10 +118,25 @@ export interface BuildManifest {
 
 /* ---- Operations ---- */
 
+export interface PackageInstallRequest {
+  readonly projectRoot: string;
+  readonly command: readonly string[];
+}
+
+export type PackageInstaller = (request: PackageInstallRequest) => Promise<void>;
+
 export interface InitOptions {
   readonly projectRoot: string;
+  /** Package name written to a new `package.json`. Default: directory name. */
+  readonly name?: string;
   /** Default: `"pico"`. An existing config keeps its own board. */
   readonly board?: BoardId;
+  /** Additional boards written to `targets` in a new `panio.config.ts`. */
+  readonly targets?: readonly BoardId[];
+  /** Starter code written to a new entry file. Default: `"blinker"`. */
+  readonly template?: TemplateId;
+  /** Default: runs `bun add @0xp/panio` or `bun install` unless `@0xp/panio` is already installed. */
+  readonly installPackages?: PackageInstaller | false;
 }
 
 export interface InitResult {

@@ -8,6 +8,7 @@ export { flash } from "./flash.ts";
 export { initProject } from "./init.ts";
 export { monitor } from "./monitor.ts";
 export { listPorts } from "./ports.ts";
+export { DEFAULT_TEMPLATE, TEMPLATES, TEMPLATE_IDS, isTemplateId } from "./templates.ts";
 export type {
   BuildOptions,
   BuildTarget,
@@ -38,11 +39,15 @@ export type {
   McuBuildOptions,
   MemoryConfig,
   MonitorOptions,
+  PackageInstallRequest,
+  PackageInstaller,
   PanioConfig,
   PanioEvent,
   ProjectOptions,
   ResolvedPanioConfig,
   SerialConfig,
+  TemplateId,
+  TemplateInfo,
 } from "./types.ts";
 
 /* `#cli` and the desktop app may import this package only. */

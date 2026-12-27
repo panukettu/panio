@@ -8,20 +8,26 @@ import {
   dev,
   doctor,
   flash,
-  initProject,
   listPorts,
   listProjectBoards,
   monitor,
 } from "@0xp/panio";
 
 import { formatBoard, formatBoardList } from "./boards.ts";
+import { runInitCommand } from "./init-flow.ts";
 import { formatPorts } from "./ports.ts";
-import type { CommandContext, CommandHandler, CommandName, Outcome } from "./types.ts";
+import type { CommandContext, CommandHandler, CommandName, ExitCodes, Outcome } from "./types.ts";
 
 export const EXIT_OK = 0;
 export const EXIT_FAILURE = 1;
 export const EXIT_USAGE = 2;
 export const EXIT_INTERRUPTED = 130;
+
+const INIT_EXIT_CODES: ExitCodes = {
+  ok: EXIT_OK,
+  failure: EXIT_FAILURE,
+  interrupted: EXIT_INTERRUPTED,
+};
 
 function exitCode({ ok }: Outcome): number {
   return ok ? EXIT_OK : EXIT_FAILURE;
@@ -84,10 +90,7 @@ async function runDoctor(context: CommandContext): Promise<number> {
 }
 
 const HANDLERS: Readonly<Record<CommandName, CommandHandler>> = {
-  init: async ({ options, onEvent }) => {
-    await initProject(options, onEvent);
-    return EXIT_OK;
-  },
+  init: async (context) => runInitCommand(context, INIT_EXIT_CODES),
   boards: async (context) => printBoards(context),
   ports: printPorts,
   check: async ({ options, onEvent }) => exitCode(await check(options, onEvent)),

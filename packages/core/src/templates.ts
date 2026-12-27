@@ -1,0 +1,270 @@
+import type { BoardManifest } from "#boards";
+
+export const TEMPLATE_IDS = ["empty", "blinker", "button", "ssd1306", "st7789"] as const;
+
+export type TemplateId = (typeof TEMPLATE_IDS)[number];
+
+export interface TemplateInfo {
+  readonly id: TemplateId;
+  readonly label: string;
+}
+
+interface I2cPins {
+  readonly sda: string;
+  readonly scl: string;
+}
+
+interface SpiDisplayPins {
+  readonly sck: string;
+  readonly mosi: string;
+  readonly cs: string;
+  readonly dc: string;
+}
+
+export const TEMPLATES: readonly TemplateInfo[] = [
+  { id: "empty", label: "empty" },
+  { id: "blinker", label: "blinker" },
+  { id: "button", label: "button blinker" },
+  { id: "ssd1306", label: "hello world ssd1306" },
+  { id: "st7789", label: "hello world st7789" },
+];
+
+export const DEFAULT_TEMPLATE: TemplateId = "blinker";
+
+export function isTemplateId(value: string): value is TemplateId {
+  return (TEMPLATE_IDS as readonly string[]).includes(value);
+}
+
+function pinName(board: BoardManifest, id: number): string {
+  const found = board.pins.find((pin) => pin.id === id);
+  if (found === undefined) {
+    throw new Error(`pin ${id} not found on ${board.id}`);
+  }
+  return found.name;
+}
+
+function reservedPins(board: BoardManifest): Set<number> {
+  const [uart0] = board.buses.uart;
+  const ids = [board.pinAliases["LED"], uart0?.pins.uart_tx[0], uart0?.pins.uart_rx[0]];
+  return new Set(ids.filter((id): id is number => id !== undefined));
+}
+
+function pickFrom(
+  candidates: readonly number[],
+  used: ReadonlySet<number>,
+  preferredAvoid: ReadonlySet<number>,
+): number {
+  const free = candidates.filter((id) => !used.has(id));
+  const picked = free.find((id) => !preferredAvoid.has(id)) ?? free[0];
+  if (picked === undefined) {
+    throw new Error("no free pin available for template");
+  }
+  return picked;
+}
+
+function pickGpioPin(board: BoardManifest, used: ReadonlySet<number>): string {
+  const gpios = board.pins.filter((pin) => pin.capabilities.includes("gpio")).map(({ id }) => id);
+  return pinName(board, pickFrom(gpios, used, reservedPins(board)));
+}
+
+function pickI2cPins(board: BoardManifest): I2cPins {
+  const [i2c0] = board.buses.i2c;
+  if (i2c0 === undefined) {
+    throw new Error(`${board.id} has no I2C bus`);
+  }
+  const avoid = reservedPins(board);
+  const used = new Set<number>();
+  const sdaId = pickFrom(i2c0.pins.i2c_sda, used, avoid);
+  used.add(sdaId);
+  const sclId = pickFrom(i2c0.pins.i2c_scl, used, avoid);
+  return { sda: pinName(board, sdaId), scl: pinName(board, sclId) };
+}
+
+function pickSpiPins(board: BoardManifest): SpiDisplayPins {
+  const [spi0] = board.buses.spi;
+  if (spi0 === undefined) {
+    throw new Error(`${board.id} has no SPI bus`);
+  }
+  const avoid = reservedPins(board);
+  const used = new Set<number>();
+  const sckId = pickFrom(spi0.pins.spi_sck, used, avoid);
+  used.add(sckId);
+  const mosiId = pickFrom(spi0.pins.spi_mosi, used, avoid);
+  used.add(mosiId);
+  const csId = pickFrom(spi0.pins.spi_cs, used, avoid);
+  used.add(csId);
+  return {
+    sck: pinName(board, sckId),
+    mosi: pinName(board, mosiId),
+    cs: pinName(board, csId),
+    dc: pickGpioPin(board, used),
+  };
+}
+
+function emptySource({ name }: BoardManifest): string {
+  return [
+    `import { board } from "@0xp/panio/board";`,
+    `import { Program, log } from "@0xp/panio/std/core";`,
+    ``,
+    `const program = new Program(board, {});`,
+    ``,
+    `log("Hello from ${name}");`,
+    ``,
+  ].join("\n");
+}
+
+function blinkerSource({ name }: BoardManifest): string {
+  return [
+    `import { board } from "@0xp/panio/board";`,
+    `import { Program, log, ms } from "@0xp/panio/std/core";`,
+    `import { Led } from "@0xp/panio/std/led";`,
+    ``,
+    `const program = new Program(board, {`,
+    `  state: { ledOn: false },`,
+    `  devices: { led: new Led(board.pins.LED) },`,
+    `});`,
+    ``,
+    `log("Hello from ${name}");`,
+    ``,
+    `program.every(ms(500), () => {`,
+    `  program.state.ledOn = !program.state.ledOn;`,
+    `});`,
+    ``,
+    `program.watch("ledOn", (ledOn) => {`,
+    `  if (ledOn) {`,
+    `    program.devices.led.on();`,
+    `    log("led on");`,
+    `  } else {`,
+    `    program.devices.led.off();`,
+    `    log("led off");`,
+    `  }`,
+    `});`,
+    ``,
+  ].join("\n");
+}
+
+const BUTTON_BODY = `program.on(program.devices.btn.press, () => {
+  program.state.blinking = !program.state.blinking;
+  if (!program.state.blinking) {
+    program.state.ledOn = false;
+    log("paused");
+  } else {
+    log("blinking");
+  }
+});
+
+program.every(ms(500), () => {
+  if (program.state.blinking) program.state.ledOn = !program.state.ledOn;
+});
+
+program.watch("ledOn", (ledOn) => {
+  if (ledOn) program.devices.led.on();
+  else program.devices.led.off();
+});
+`;
+
+function buttonSource(board: BoardManifest): string {
+  const led = board.pinAliases["LED"];
+  const btn = pickGpioPin(board, new Set(led === undefined ? [] : [led]));
+  return [
+    `import { board } from "@0xp/panio/board";`,
+    `import { Program, log, ms } from "@0xp/panio/std/core";`,
+    `import { Button } from "@0xp/panio/std/input";`,
+    `import { Led } from "@0xp/panio/std/led";`,
+    ``,
+    `const program = new Program(board, {`,
+    `  state: { blinking: true, ledOn: false },`,
+    `  devices: {`,
+    `    led: new Led(board.pins.LED),`,
+    `    btn: new Button(board.pins.${btn}, { pull: "up", debounceMs: 25 }),`,
+    `  },`,
+    `});`,
+    ``,
+    `log("Hello from ${board.name}");`,
+    ``,
+    BUTTON_BODY,
+  ].join("\n");
+}
+
+function ssd1306Source(board: BoardManifest): string {
+  const { sda, scl } = pickI2cPins(board);
+  return [
+    `import { board } from "@0xp/panio/board";`,
+    `import { Program, log } from "@0xp/panio/std/core";`,
+    `import { SSD1306 } from "@0xp/panio/std/drivers/ssd1306";`,
+    ``,
+    `const program = new Program(board, {`,
+    `  devices: {`,
+    `    oled: new SSD1306(board.i2c0, {`,
+    `      sda: board.pins.${sda},`,
+    `      scl: board.pins.${scl},`,
+    `      width: 128,`,
+    `      height: 64,`,
+    `    }),`,
+    `  },`,
+    `});`,
+    ``,
+    `program.spawn(async () => {`,
+    `  const { oled } = program.devices;`,
+    `  const ready = await oled.init();`,
+    `  if (!ready.ok) {`,
+    `    log("display init failed");`,
+    `    return;`,
+    `  }`,
+    `  oled.canvas.clear();`,
+    `  oled.canvas.text(8, 28, "Hello world!");`,
+    `  await oled.flush();`,
+    `  log("Hello from ${board.name}");`,
+    `});`,
+    ``,
+  ].join("\n");
+}
+
+function st7789Source(board: BoardManifest): string {
+  const { sck, mosi, cs, dc } = pickSpiPins(board);
+  return [
+    `import { board } from "@0xp/panio/board";`,
+    `import { Program, log } from "@0xp/panio/std/core";`,
+    `import { ST7789 } from "@0xp/panio/std/drivers/st7789";`,
+    `import { rgb565 } from "@0xp/panio/std/gfx";`,
+    ``,
+    `const program = new Program(board, {`,
+    `  devices: {`,
+    `    display: new ST7789(board.spi0, {`,
+    `      sck: board.pins.${sck},`,
+    `      mosi: board.pins.${mosi},`,
+    `      cs: board.pins.${cs},`,
+    `      dc: board.pins.${dc},`,
+    `      width: 240,`,
+    `      height: 240,`,
+    `    }),`,
+    `  },`,
+    `});`,
+    ``,
+    `program.spawn(async () => {`,
+    `  const { display } = program.devices;`,
+    `  const ready = await display.init();`,
+    `  if (!ready.ok) {`,
+    `    log("display init failed");`,
+    `    return;`,
+    `  }`,
+    `  display.canvas.clear(rgb565(0, 0, 0));`,
+    `  display.canvas.text(24, 112, "Hello world!", rgb565(255, 255, 255));`,
+    `  await display.flush();`,
+    `  log("Hello from ${board.name}");`,
+    `});`,
+    ``,
+  ].join("\n");
+}
+
+const GENERATORS: Readonly<Record<TemplateId, (board: BoardManifest) => string>> = {
+  empty: emptySource,
+  blinker: blinkerSource,
+  button: buttonSource,
+  ssd1306: ssd1306Source,
+  st7789: st7789Source,
+};
+
+export function templateSource(template: TemplateId, board: BoardManifest): string {
+  return GENERATORS[template](board);
+}
