@@ -10,13 +10,17 @@ interface Command {
   readonly artifact?: string;
   readonly port?: string | null;
   readonly baud?: number | null;
+  readonly flashBytes?: number;
   readonly verify?: boolean;
   readonly reconnect?: boolean;
 }
 
 const FIELDS: Record<string, { required: string[]; optional: string[] }> = {
   detect: { required: [], optional: ["board"] },
-  flash: { required: ["board", "protocol", "artifact"], optional: ["port", "baud", "verify"] },
+  flash: {
+    required: ["board", "protocol", "artifact"],
+    optional: ["port", "baud", "flashBytes", "verify"],
+  },
   monitor: { required: ["port"], optional: ["baud", "reconnect"] },
   reset: { required: ["protocol", "port"], optional: [] },
   version: { required: [], optional: [] },

@@ -62,6 +62,18 @@ pub struct EspChip {
     assumed_crystal: Option<u32>,
 }
 
+impl EspChip {
+    fn with_flash_bytes(self, bytes: Option<u32>) -> Result<Self, Error> {
+        let flash_bytes = bytes.unwrap_or(self.flash_bytes);
+        if !flash_bytes.is_power_of_two() || !(1 << 20..=128 << 20).contains(&flash_bytes) {
+            return Err(Error::Protocol(format!(
+                "flashBytes must be a power of two from 1 to 128 MiB, got {flash_bytes} bytes"
+            )));
+        }
+        Ok(Self { flash_bytes, ..self })
+    }
+}
+
 struct Watchdog {
     rtc_config: u32,
     rtc_protect: u32,
@@ -96,6 +108,8 @@ pub const ESP32_S3: EspChip = EspChip {
     force_download: Some(0x6000_812C),
     assumed_crystal: None,
 };
+
+pub const ESP32_S3_N16R8: EspChip = EspChip { flash_bytes: 16 << 20, ..ESP32_S3 };
 
 pub const ESP32_C3: EspChip = EspChip {
     name: "ESP32-C3",
@@ -135,10 +149,11 @@ pub const ESP32_C5: EspChip = EspChip {
 };
 
 pub fn flash(
-    chip: &EspChip,
+    chip: EspChip,
     request: &FlashRequest,
     reporter: &mut Reporter,
 ) -> Result<Flashed, Error> {
+    let chip = &chip.with_flash_bytes(request.flash_bytes)?;
     let image = load_image(chip, &request.artifact)?;
     let name = serial_port_of(request)?;
     let usb_jtag = detect::usb_id(&name) == Some(detect::ESP_USB_JTAG);
@@ -555,6 +570,7 @@ mod tests {
         slip: SlipDecoder,
         output: VecDeque<u8>,
         flash: Vec<u8>,
+        flash_bytes: u32,
         attached: bool,
         corrupt: bool,
     }
@@ -565,6 +581,7 @@ mod tests {
                 slip: SlipDecoder::default(),
                 output: b"boot:0x7 (DOWNLOAD)\r\nwaiting for download\r\n".to_vec().into(),
                 flash: vec![0; 0x4000],
+                flash_bytes: 0,
                 attached: false,
                 corrupt: false,
             }
@@ -589,7 +606,10 @@ mod tests {
                     self.attached = true;
                     self.reply(op, &[], 0);
                 }
-                SPI_SET_PARAMS => self.reply(op, &[], 0),
+                SPI_SET_PARAMS => {
+                    self.flash_bytes = word(&data[4..]);
+                    self.reply(op, &[], 0);
+                }
                 GET_SECURITY_INFO => self.reply(op, &words(&[0, 0, 0, 5, 0]), 0),
                 FLASH_BEGIN if self.attached => {
                     self.flash[..word(data) as usize].fill(ERASED);
@@ -641,11 +661,13 @@ mod tests {
     #[test]
     fn syncs_through_boot_noise_and_writes_a_verified_image() {
         let mut rom = Rom::new(FakeRom::new());
+        let chip = ESP32_C3.with_flash_bytes(Some(8 << 20)).unwrap();
         rom.sync().unwrap();
-        rom.expect_chip(&ESP32_C3).unwrap();
+        rom.expect_chip(&chip).unwrap();
         let reporter = &mut Reporter::new(|_| {});
-        rom.write_image(ESP32_C3.flash_bytes, &image(), reporter).unwrap();
+        rom.write_image(chip.flash_bytes, &image(), reporter).unwrap();
         rom.verify_image(&image(), reporter).unwrap();
+        assert_eq!(rom.link.flash_bytes, 8 << 20);
         assert_eq!(rom.link.flash[..image().len()], image());
     }
 

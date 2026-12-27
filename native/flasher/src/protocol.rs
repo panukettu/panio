@@ -17,12 +17,32 @@ pub enum Board {
     Pico2,
     #[serde(rename = "pico2w")]
     Pico2w,
+    #[serde(rename = "pico-lipo")]
+    PicoLipo,
+    #[serde(rename = "maker-pi-pico-mini-w")]
+    MakerPiPicoMiniW,
+    #[serde(rename = "feather-rp2040")]
+    FeatherRp2040,
+    #[serde(rename = "beetle-rp2350")]
+    BeetleRp2350,
+    #[serde(rename = "ws-rp2040-round")]
+    WsRp2040Round,
     #[serde(rename = "esp32-s3")]
     Esp32S3,
+    #[serde(rename = "xiao-esp32-s3")]
+    XiaoEsp32S3,
+    #[serde(rename = "esp32-s3-n16r8")]
+    Esp32S3N16R8,
     #[serde(rename = "esp32-c3")]
     Esp32C3,
+    #[serde(rename = "esp32-c3-supermini")]
+    Esp32C3Supermini,
+    #[serde(rename = "esp32-c3-oled")]
+    Esp32C3Oled,
     #[serde(rename = "esp32-c6")]
     Esp32C6,
+    #[serde(rename = "esp32-c6-supermini")]
+    Esp32C6Supermini,
     #[serde(rename = "esp32-c5")]
     Esp32C5,
     #[serde(rename = "arduino-nano")]
@@ -83,6 +103,8 @@ pub struct FlashRequest {
     pub port: Option<String>,
     #[serde(default)]
     pub baud: Option<u32>,
+    #[serde(default, rename = "flashBytes")]
+    pub flash_bytes: Option<u32>,
     #[serde(default = "enabled")]
     pub verify: bool,
 }

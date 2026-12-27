@@ -11,6 +11,8 @@ const VID_FTDI: u16 = 0x0403;
 const VID_SILABS: u16 = 0x10C4;
 const VID_WCH: u16 = 0x1A86;
 const VID_ARDUINO: u16 = 0x2341;
+const VID_ADAFRUIT: u16 = 0x239A;
+const VID_SEEED: u16 = 0x2886;
 const VID_ARDUINO_ORG: u16 = 0x2A03;
 const VID_RASPBERRY_PI: u16 = 0x2E8A;
 const VID_ESPRESSIF: u16 = 0x303A;
@@ -124,12 +126,30 @@ pub fn volume_chip(path: &Path) -> Option<Rp2Chip> {
 fn board_hints(vid: u16, pid: u16) -> &'static [Board] {
     use Board::*;
     match (vid, pid) {
-        (VID_RASPBERRY_PI, 0x0003 | 0x000A) => &[Pico, Picow],
-        (VID_RASPBERRY_PI, 0x0009 | 0x000F) => &[Pico2, Pico2w],
+        (VID_SEEED, 0x0056) => &[XiaoEsp32S3],
+        (VID_ADAFRUIT, 0x80F1) => &[FeatherRp2040],
+        (VID_RASPBERRY_PI, 0x0003 | 0x000A) => {
+            &[Pico, Picow, PicoLipo, MakerPiPicoMiniW, FeatherRp2040, WsRp2040Round]
+        }
+        (VID_RASPBERRY_PI, 0x0009 | 0x000F) => &[Pico2, Pico2w, BeetleRp2350],
         // Picoprobe and Debug Probe are programmers, not targets.
         (VID_RASPBERRY_PI, 0x0004 | 0x000C) => &[],
         (VID_RASPBERRY_PI, _) => &[Pico, Picow, Pico2, Pico2w],
+        ESP_USB_JTAG => &[
+            Esp32S3,
+            Esp32C3,
+            Esp32C6,
+            Esp32C5,
+            Esp32C3Supermini,
+            Esp32C3Oled,
+            Esp32C6Supermini,
+            XiaoEsp32S3,
+            Esp32S3N16R8,
+        ],
         (VID_ESPRESSIF, _) => &[Esp32S3, Esp32C3, Esp32C6, Esp32C5],
+        (VID_WCH, 0x55D3 | 0x7523) => {
+            &[Esp32S3, Esp32C3, Esp32C6, Esp32C5, ArduinoNano, Esp32S3N16R8]
+        }
         (VID_SILABS | VID_WCH | VID_FTDI, _) => &[Esp32S3, Esp32C3, Esp32C6, Esp32C5, ArduinoNano],
         (VID_ARDUINO | VID_ARDUINO_ORG, 0x0037 | 0x0237 | 0x8037 | 0x8237) => &[ArduinoMicro],
         MEDBG => &[ArduinoUnoV2],
@@ -207,4 +227,64 @@ fn children(directory: &Path) -> Vec<PathBuf> {
     fs::read_dir(directory)
         .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hints(vid: u16, pid: u16) -> Vec<String> {
+        board_hints(vid, pid).iter().map(Board::to_string).collect()
+    }
+
+    #[test]
+    fn board_specific_ids_give_a_single_hint() {
+        assert_eq!(hints(0x2886, 0x0056), ["xiao-esp32-s3"]);
+        assert_eq!(hints(0x239A, 0x80F1), ["feather-rp2040"]);
+        assert_eq!(hints(0x2341, 0x8037), ["arduino-micro"]);
+        assert_eq!(hints(0x03EB, 0x2145), ["arduino-uno-v2"]);
+    }
+
+    #[test]
+    fn shared_esp_ids_keep_existing_candidates_first() {
+        assert_eq!(
+            hints(0x303A, 0x1001),
+            [
+                "esp32-s3",
+                "esp32-c3",
+                "esp32-c6",
+                "esp32-c5",
+                "esp32-c3-supermini",
+                "esp32-c3-oled",
+                "esp32-c6-supermini",
+                "xiao-esp32-s3",
+                "esp32-s3-n16r8"
+            ]
+        );
+        for pid in [0x55D3, 0x7523] {
+            assert_eq!(
+                hints(0x1A86, pid),
+                ["esp32-s3", "esp32-c3", "esp32-c6", "esp32-c5", "arduino-nano", "esp32-s3-n16r8"]
+            );
+        }
+    }
+
+    #[test]
+    fn rp2_ids_distinguish_chip_families_and_exclude_debug_probes() {
+        for pid in [0x0003, 0x000A] {
+            assert_eq!(
+                hints(0x2E8A, pid),
+                [
+                    "pico",
+                    "picow",
+                    "pico-lipo",
+                    "maker-pi-pico-mini-w",
+                    "feather-rp2040",
+                    "ws-rp2040-round"
+                ]
+            );
+        }
+        assert_eq!(hints(0x2E8A, 0x000F), ["pico2", "pico2w", "beetle-rp2350"]);
+        assert!(hints(0x2E8A, 0x000C).is_empty());
+    }
 }

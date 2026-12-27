@@ -30,6 +30,7 @@ export interface FlashCommand {
   readonly artifact: string;
   readonly port?: string | null;
   readonly baud?: number | null;
+  readonly flashBytes?: number;
   readonly verify?: boolean;
 }
 

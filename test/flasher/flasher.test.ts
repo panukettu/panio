@@ -105,16 +105,16 @@ describe("version and detect", () => {
 });
 
 describe("flash", () => {
-  test.each<[BoardId, string, number | null]>([
-    ["esp32-c3", "espflash", 460_800],
-    ["arduino-micro", "avr109", 57_600],
-    ["arduino-nano", "stk500v1", null],
-    ["pico", "uf2-picoboot", null],
-  ])("%s defaults to %s at %p baud", async (board, protocol, baud) => {
+  test.each<[BoardId, string, number | null, number]>([
+    ["esp32-c3", "espflash", 460_800, 4 << 20],
+    ["esp32-s3", "espflash", 460_800, 8 << 20],
+    ["arduino-micro", "avr109", 57_600, 32_768],
+    ["arduino-nano", "stk500v1", null, 32_768],
+    ["pico", "uf2-picoboot", null, 2 << 20],
+  ])("%s sends %s, %p baud and %i flash bytes", async (board, protocol, baud, flashBytes) => {
     const progress: FlashProgressEvent[] = [];
-    const result = await client.flash({ board, artifact: "app.bin" }, (event) =>
-      progress.push(event),
-    );
+    const artifact = "app.bin";
+    const result = await client.flash({ board, artifact }, (event) => progress.push(event));
 
     expect(result).toEqual({
       ok: true,
@@ -127,7 +127,7 @@ describe("flash", () => {
       ["verify", 100],
     ]);
     expect(await sentCommands()).toEqual([
-      { cmd: "flash", board, protocol, artifact: "app.bin", port: null, baud, verify: true },
+      { cmd: "flash", board, protocol, artifact, port: null, baud, flashBytes, verify: true },
     ]);
   });
 

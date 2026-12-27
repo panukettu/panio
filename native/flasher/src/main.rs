@@ -111,7 +111,7 @@ fn parse_args(args: &[String]) -> Result<Command, Error> {
             "verify" | "reconnect" => (key, Value::Bool(true)),
             "no-verify" => ("verify", Value::Bool(false)),
             "no-reconnect" => ("reconnect", Value::Bool(false)),
-            _ => (key, flag_value(key, flags.next())?),
+            _ => flag_value(key, flags.next())?,
         };
         fields.insert(key.to_owned(), value);
     }
@@ -119,12 +119,15 @@ fn parse_args(args: &[String]) -> Result<Command, Error> {
         .map_err(|error| Error::Protocol(error.to_string()))
 }
 
-fn flag_value(key: &str, raw: Option<&String>) -> Result<Value, Error> {
+fn flag_value<'a>(key: &'a str, raw: Option<&String>) -> Result<(&'a str, Value), Error> {
     let raw = raw.ok_or_else(|| Error::Protocol(format!("--{key} needs a value")))?;
-    if key != "baud" {
-        return Ok(Value::from(raw.as_str()));
-    }
-    raw.parse::<u32>()
-        .map(Value::from)
-        .map_err(|_| Error::Protocol(format!("--baud expects a number, got {raw}")))
+    let field = match key {
+        "baud" => "baud",
+        "flash-bytes" => "flashBytes",
+        _ => return Ok((key, Value::from(raw.as_str()))),
+    };
+    let number = raw
+        .parse::<u32>()
+        .map_err(|_| Error::Protocol(format!("--{key} expects a number, got {raw}")))?;
+    Ok((field, Value::from(number)))
 }

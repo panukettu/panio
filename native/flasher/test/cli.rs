@@ -144,6 +144,7 @@ fn flash_nano(artifact: &Path, broken_bits: u8) -> (Output, Vec<u8>, String) {
     let (mut master, _slave, port) = pty();
     let mut command = Command::new(BINARY);
     command.args(["flash", "--board", "arduino-nano", "--protocol", "stk500v1"]);
+    command.args(["--flash-bytes", "32768"]);
     command.args(["--port", &port, "--baud", &PTY_BAUD.to_string(), "--artifact"]).arg(artifact);
     thread::scope(|scope| {
         let board = scope.spawn(|| bootloader(&mut master, broken_bits));
@@ -154,6 +155,110 @@ fn flash_nano(artifact: &Path, broken_bits: u8) -> (Output, Vec<u8>, String) {
 
 fn events(output: &Output) -> Vec<Value> {
     output.stdout.lines().map(|line| serde_json::from_str(&line.unwrap()).unwrap()).collect()
+}
+
+fn esp_image(name: &str, chip: u16, bytes: u64) -> PathBuf {
+    let path = scratch(name);
+    let mut image = fs::File::create(&path).unwrap();
+    let mut header = [0; 14];
+    header[0] = 0xE9;
+    header[12..].copy_from_slice(&chip.to_le_bytes());
+    image.write_all(&header).unwrap();
+    image.set_len(bytes).unwrap();
+    path
+}
+
+#[test]
+fn esp_variants_check_their_bootloader_and_default_capacity() {
+    let mut flasher = Flasher::spawn();
+    for (board, chip, capacity) in [
+        ("esp32-c3-supermini", 5, 4 << 20),
+        ("esp32-c3-oled", 5, 4 << 20),
+        ("esp32-c6-supermini", 13, 4 << 20),
+        ("xiao-esp32-s3", 9, 8 << 20),
+        ("esp32-s3-n16r8", 9, 16 << 20),
+    ] {
+        let artifact = esp_image("variant.bin", chip, capacity + 4);
+        let command = json!({
+            "cmd": "flash", "board": board, "protocol": "espflash", "artifact": artifact,
+            "port": "/dev/missing"
+        });
+        flasher.send(&command.to_string());
+        let error = flasher.event();
+        assert_eq!(error["code"], "INVALID_ARTIFACT", "{board}: {error}");
+        assert_eq!(
+            error["message"],
+            format!("image is {} bytes, flash holds {capacity}", capacity + 4)
+        );
+        flasher.expect_done(false);
+    }
+}
+
+#[test]
+fn rp_variants_check_the_uf2_family_for_their_chip() {
+    let mut flasher = Flasher::spawn();
+    let artifact = scratch("no-family.uf2");
+    let mut block = [0; 512];
+    block[..4].copy_from_slice(b"UF2\n");
+    block[4..8].copy_from_slice(&0x9E5D_5157_u32.to_le_bytes());
+    block[508..].copy_from_slice(&0x0AB1_6F30_u32.to_le_bytes());
+    fs::write(&artifact, block).unwrap();
+    for (board, chip) in [
+        ("pico-lipo", "Rp2040"),
+        ("maker-pi-pico-mini-w", "Rp2040"),
+        ("feather-rp2040", "Rp2040"),
+        ("beetle-rp2350", "Rp2350"),
+        ("ws-rp2040-round", "Rp2040"),
+    ] {
+        let command = json!({
+            "cmd": "flash", "board": board, "protocol": "uf2-picoboot", "artifact": artifact,
+            "port": "/dev/missing"
+        });
+        flasher.send(&command.to_string());
+        let error = flasher.event();
+        assert_eq!(error["code"], "INVALID_ARTIFACT", "{board}: {error}");
+        assert_eq!(error["message"], format!("UF2 image is not built for {chip}"));
+        flasher.expect_done(false);
+    }
+}
+
+#[test]
+fn flash_bytes_can_lower_or_raise_the_s3_image_limit() {
+    let small = esp_image("over-4m.bin", 9, (4 << 20) + 4);
+    let mut command = Command::new(BINARY);
+    command.args(["flash", "--board", "esp32-s3", "--protocol", "espflash"]);
+    command.args(["--port", "/dev/missing", "--flash-bytes", "4194304", "--artifact"]).arg(small);
+    let output = run(&mut command);
+    let error = &events(&output)[0];
+    assert_eq!(error["code"], "INVALID_ARTIFACT", "{error}");
+    assert_eq!(error["message"], "image is 4194308 bytes, flash holds 4194304");
+
+    let large = esp_image("over-8m.bin", 9, (8 << 20) + 4);
+    let mut flasher = Flasher::spawn();
+    let request = json!({
+        "cmd": "flash", "board": "esp32-s3", "protocol": "espflash", "artifact": large,
+        "flashBytes": 16 << 20, "port": "/dev/missing"
+    });
+    flasher.send(&request.to_string());
+    assert_eq!(flasher.event()["stage"], "reset");
+    assert_eq!(flasher.event()["code"], "PORT_NOT_FOUND");
+    flasher.expect_done(false);
+}
+
+#[test]
+fn rejects_invalid_esp_flash_sizes_before_reading_the_image() {
+    let mut flasher = Flasher::spawn();
+    for bytes in [0, 1 << 19, 3 << 20, 1_u32 << 31] {
+        let command = json!({
+            "cmd": "flash", "board": "esp32-s3", "protocol": "espflash", "artifact": "/missing",
+            "flashBytes": bytes
+        });
+        flasher.send(&command.to_string());
+        let error = flasher.event();
+        assert_eq!(error["code"], "PROTOCOL_ERROR", "{error}");
+        assert!(error["message"].as_str().unwrap().contains("power of two"), "{error}");
+        flasher.expect_done(false);
+    }
 }
 
 #[test]
@@ -256,6 +361,10 @@ fn answers_every_bad_command_and_stays_alive() {
         ("not json", "PROTOCOL_ERROR"),
         (r#"{"cmd":"explode"}"#, "PROTOCOL_ERROR"),
         (r#"{"cmd":"monitor","port":"/dev/null","speed":9600}"#, "PROTOCOL_ERROR"),
+        (
+            r#"{"cmd":"flash","board":"pico","protocol":"uf2-picoboot","artifact":"/x","flash_bytes":1}"#,
+            "PROTOCOL_ERROR",
+        ),
         (
             r#"{"cmd":"flash","board":"pico","protocol":"stk500v1","artifact":"/x"}"#,
             "PROTOCOL_ERROR",

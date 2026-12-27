@@ -47,7 +47,7 @@ export class FlasherClient {
     onProgress?: FlashProgressListener,
   ): Promise<FlasherResult<FlashCompleteEvent>> {
     const { board, artifact, port, baud, verify = true, protocol } = options;
-    const { flashProtocol, flashBaud } = getBoard(board);
+    const { flashProtocol, flashBaud, flashBytes } = getBoard(board);
     const request: FlasherRequest = {
       cmd: "flash",
       board,
@@ -55,6 +55,7 @@ export class FlasherClient {
       artifact,
       port: port ?? null,
       baud: baud ?? flashBaud ?? null,
+      flashBytes,
       verify,
     };
     return this.#request(request, "flash_complete", (event) => {

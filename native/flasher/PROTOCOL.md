@@ -7,7 +7,7 @@ One binary, two front ends with identical events on stdout (one JSON object per 
 
 ```sh
 panio-flasher detect  [--board <id>]
-panio-flasher flash   --board <id> --protocol <p> --artifact <path> [--port <p>] [--baud <n>] [--no-verify]
+panio-flasher flash   --board <id> --protocol <p> --artifact <path> [--port <p>] [--baud <n>] [--flash-bytes <n>] [--no-verify]
 panio-flasher monitor --port <p> [--baud <n>] [--no-reconnect]
 panio-flasher reset   --protocol <p> --port <p>
 panio-flasher version
@@ -15,12 +15,15 @@ panio-flasher version
 
 ## Commands
 
-Fields marked `?` may be omitted or, for `board`, `port` and `baud`, `null`. Unknown fields are rejected in every command that takes fields.
+Fields marked `?` may be omitted. Optional `board`, `port`, `baud` and `flashBytes` fields also accept `null`. Unknown fields are rejected in every command that takes fields.
 
 ```ts
 type Board =
-  | "pico" | "picow" | "pico2" | "pico2w"
-  | "esp32-s3" | "esp32-c3" | "esp32-c6" | "esp32-c5"
+  | "pico" | "picow" | "pico-lipo" | "maker-pi-pico-mini-w" | "feather-rp2040" | "ws-rp2040-round"
+  | "pico2" | "pico2w" | "beetle-rp2350"
+  | "esp32-s3" | "xiao-esp32-s3" | "esp32-s3-n16r8"
+  | "esp32-c3" | "esp32-c3-supermini" | "esp32-c3-oled"
+  | "esp32-c6" | "esp32-c6-supermini" | "esp32-c5"
   | "arduino-nano" | "arduino-micro" | "arduino-uno-v2";
 
 type Protocol = "uf2-picoboot" | "espflash" | "stk500v1" | "avr109" | "updi";
@@ -34,6 +37,7 @@ type Command =
       artifact: string;
       port?: string | null; // default: the only detected candidate
       baud?: number | null; // default: see "Flash protocols"
+      flashBytes?: number | null; // ESP flash capacity in bytes
       verify?: boolean; // default: true
     }
   | {
@@ -107,8 +111,8 @@ type Port = {
 
 | Protocol       | Boards                                   | Artifact         | Default baud        | `reset`                     |
 | -------------- | ---------------------------------------- | ---------------- | ------------------- | --------------------------- |
-| `uf2-picoboot` | `pico`, `picow`, `pico2`, `pico2w`       | `.uf2`           | ignored             | 1200-baud touch to BOOTSEL  |
-| `espflash`     | `esp32-s3`, `esp32-c3`, `-c6`, `-c5`     | merged `.bin`    | 460800              | RTS reset, runs firmware    |
+| `uf2-picoboot` | All RP2040 and RP2350 boards             | `.uf2`           | ignored             | 1200-baud touch to BOOTSEL  |
+| `espflash`     | All ESP32-S3, C3, C6 and C5 boards       | merged `.bin`    | 460800              | RTS reset, runs firmware    |
 | `stk500v1`     | `arduino-nano`                           | Intel HEX        | 115200, then 57600  | DTR reset, runs firmware    |
 | `avr109`       | `arduino-micro`                          | Intel HEX        | 57600               | 1200-baud touch to Caterina |
 | `updi`         | `arduino-uno-v2`                         | Intel HEX        | 115200 (jtag2updi)  | Programmer restarts target  |
@@ -117,3 +121,9 @@ type Port = {
 - **espflash**: speaks to the ROM bootloader directly. The artifact is a merged image written at offset 0 (bootloader, partition table, application) with the bootloader at `0x0`, or `0x2000` on ESP32-C5. Verify compares the flash MD5. `baud` is ignored over USB-Serial/JTAG.
 - **stk500v1 / avr109**: images may use 30720 bytes on Nano and 28672 on Micro. The Micro bootloader appears as a separate port; `flash_complete.port` is the port the command was given.
 - **updi**: on the on-board mEDBG port the target is programmed over the mEDBG's USB HID interface and `baud` is ignored. Any other port is treated as a jtag2updi adapter at 19200, 38400, 57600 or 115200 baud. Flashing erases the whole chip and never writes fuses.
+
+### ESP flash capacity
+
+`flashBytes` (`--flash-bytes` on the CLI) sets both the merged image size limit and the capacity sent to the ROM in `SPI_SET_PARAMS`. Supply a power of two in bytes from 1 MiB to 128 MiB inclusive. Invalid ESP capacities return `PROTOCOL_ERROR` before the flasher reads the image or opens a port. Other protocols ignore this field.
+
+If omitted or `null`, the capacity defaults to 16 MiB for `esp32-s3-n16r8`, 8 MiB for `esp32-s3` and `xiao-esp32-s3`, and 4 MiB for all ESP32-C3, C6 and C5 boards.

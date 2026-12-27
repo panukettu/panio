@@ -46,30 +46,30 @@ pub fn reset(request: &ResetRequest, reporter: &mut Reporter) -> Result<(), Erro
 }
 
 fn dispatch(request: &FlashRequest, reporter: &mut Reporter) -> Result<Flashed, Error> {
-    use espflash_backend::{ESP32_C3, ESP32_C5, ESP32_C6, ESP32_S3};
+    use espflash_backend::{ESP32_C3, ESP32_C5, ESP32_C6, ESP32_S3, ESP32_S3_N16R8};
+    use Board::*;
+    use FlashProtocol::*;
 
     match (request.protocol, request.board) {
-        (FlashProtocol::Uf2Picoboot, Board::Pico | Board::Picow) => {
-            uf2_picoboot::flash(Rp2Chip::Rp2040, request, reporter)
-        }
-        (FlashProtocol::Uf2Picoboot, Board::Pico2 | Board::Pico2w) => {
+        (
+            Uf2Picoboot,
+            Pico | Picow | PicoLipo | MakerPiPicoMiniW | FeatherRp2040 | WsRp2040Round,
+        ) => uf2_picoboot::flash(Rp2Chip::Rp2040, request, reporter),
+        (Uf2Picoboot, Pico2 | Pico2w | BeetleRp2350) => {
             uf2_picoboot::flash(Rp2Chip::Rp2350, request, reporter)
         }
-        (FlashProtocol::Espflash, Board::Esp32S3) => {
-            espflash_backend::flash(&ESP32_S3, request, reporter)
+        (Espflash, Esp32S3 | XiaoEsp32S3) => espflash_backend::flash(ESP32_S3, request, reporter),
+        (Espflash, Esp32S3N16R8) => espflash_backend::flash(ESP32_S3_N16R8, request, reporter),
+        (Espflash, Esp32C3 | Esp32C3Supermini | Esp32C3Oled) => {
+            espflash_backend::flash(ESP32_C3, request, reporter)
         }
-        (FlashProtocol::Espflash, Board::Esp32C3) => {
-            espflash_backend::flash(&ESP32_C3, request, reporter)
+        (Espflash, Esp32C6 | Esp32C6Supermini) => {
+            espflash_backend::flash(ESP32_C6, request, reporter)
         }
-        (FlashProtocol::Espflash, Board::Esp32C6) => {
-            espflash_backend::flash(&ESP32_C6, request, reporter)
-        }
-        (FlashProtocol::Espflash, Board::Esp32C5) => {
-            espflash_backend::flash(&ESP32_C5, request, reporter)
-        }
-        (FlashProtocol::Stk500v1, Board::ArduinoNano) => stk500v1::flash(request, reporter),
-        (FlashProtocol::Avr109, Board::ArduinoMicro) => avr109::flash(request, reporter),
-        (FlashProtocol::Updi, Board::ArduinoUnoV2) => updi::flash(request, reporter),
+        (Espflash, Esp32C5) => espflash_backend::flash(ESP32_C5, request, reporter),
+        (Stk500v1, ArduinoNano) => stk500v1::flash(request, reporter),
+        (Avr109, ArduinoMicro) => avr109::flash(request, reporter),
+        (Updi, ArduinoUnoV2) => updi::flash(request, reporter),
         (protocol, board) => {
             Err(Error::Protocol(format!("{board} cannot be flashed with {protocol}")))
         }
