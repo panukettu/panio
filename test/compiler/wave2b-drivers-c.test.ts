@@ -1,0 +1,327 @@
+import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+
+import { doctor } from "#builder";
+
+const root = join(import.meta.dir, "../..");
+const flags = [
+  "-std=c11",
+  "-Os",
+  "-Wall",
+  "-Wextra",
+  "-Werror",
+  "-Wpedantic",
+  "-Iruntime/include",
+  "-Iruntime/rt",
+  "-Ipackages/compiler/src/drivers",
+];
+const i2c = await Bun.file(join(root, "packages/compiler/src/drivers/i2c.c")).text();
+const harness = String.raw`
+#include <assert.h>
+#include <string.h>
+#include "panio_rt.h"
+enum {
+  PANIO_SYM_nack = 1,
+  PANIO_SYM_timeout,
+  PANIO_SYM_arbitration_lost,
+  PANIO_SYM_bus_error,
+  PANIO_SYM_invalid,
+  PANIO_SYM_failed,
+  PANIO_SYM_not_supported,
+  PANIO_SYM_rejected,
+  PANIO_SYM_wrong_chip_id,
+  PANIO_SYM_framing
+};
+${i2c.split("/* @snippet panio_i2c_word */")[0]}
+#include "ap33772s.c"
+#include "fusb302.c"
+#include "chargers.c"
+
+static const panio_ctx_t ctx = {.task_id = 5};
+static uint8_t address, reg[256], fifo[80], cursor, length, cc1, cc2;
+static uint8_t last[32], last_len, busy, polls;
+static uint32_t elapsed;
+static bool high, release_pin;
+static panio_err_t fault;
+
+void panio_rt_sleep_ms(panio_rt_t *rt, uint8_t id, uint32_t ms) {
+  (void)rt;
+  assert(id == 5 && ms > 0);
+  elapsed += ms;
+}
+void panio_hal_gpio_configure(uint8_t pin, panio_gpio_mode_t mode, panio_gpio_pull_t pull) {
+  assert(pin == 7 && pull == PANIO_GPIO_PULL_NONE);
+  release_pin = mode == PANIO_GPIO_INPUT;
+}
+void panio_hal_gpio_write(uint8_t pin, bool level) {
+  assert(pin == 7 && !release_pin);
+  high = level;
+}
+panio_err_t panio_hal_i2c_write_async(uint8_t bus, uint8_t addr, const uint8_t *tx, uint16_t n,
+                                      uint8_t task, panio_err_t *error) {
+  assert(bus == 0 && addr == address && task == 5 && n >= 2 && n <= sizeof last);
+  memcpy(last, tx, n);
+  last_len = (uint8_t)n;
+  reg[tx[0]] = tx[1];
+  *error = fault;
+  return PANIO_OK;
+}
+panio_err_t panio_hal_i2c_write_read_async(uint8_t bus, uint8_t addr, const uint8_t *tx, uint16_t n,
+                                           uint8_t *rx, uint16_t count, uint8_t task,
+                                           panio_err_t *error) {
+  assert(bus == 0 && addr == address && task == 5 && n == 1 && count > 0 && count <= 32);
+  if (busy) {
+    busy--;
+    return PANIO_ERR_BUSY;
+  }
+  *error = fault;
+  uint8_t r = tx[0];
+  assert(r + count <= sizeof reg);
+  if (addr == 0x75) assert(high && release_pin && elapsed >= 100);
+  if (addr == 0x22 && r == 0x43) {
+    assert(cursor + count <= length);
+    memcpy(rx, fifo + cursor, count);
+    cursor += count;
+    return PANIO_OK;
+  }
+  memcpy(rx, reg + r, count);
+  if (addr == 0x22 && r == 0x41) rx[0] = cursor == length ? 0x20 : 0;
+  if (addr == 0x22 && r == 0x40) rx[0] = (reg[2] & 4) ? cc1 : cc2;
+  if (addr == 0x52 && r == 0x33 && polls++ < 2) rx[0] = 0;
+  return PANIO_OK;
+}
+
+#define RUN(fn)                                                                                    \
+  do {                                                                                             \
+    unsigned limit = 4096;                                                                         \
+    while (panio_##fn(&dev, &op, &ctx) == PANIO_POLL_PENDING) assert(--limit);                     \
+  } while (0)
+
+static void ap_test(void) {
+  address = 0x52;
+  panio_ap33772s_t dev = {.address = 0x52};
+  panio_ap33772s_op_t op = {0};
+  reg[1] = 6;
+  reg[0x11] = 125;
+  reg[0x12] = 100;
+  reg[0x13] = 38;
+  busy = 2;
+  RUN(ap33772s_read_status);
+  assert(op.result.ok && op.result.value.status.voltageMv == 10000 &&
+         op.result.value.status.currentMa == 2400);
+  assert(op.result.value.status.ready && op.result.value.status.newPdo &&
+         op.result.value.status.tempC == 38);
+  reg[0x21] = 0x80;
+  reg[0x39] = 0xc0;
+  op = (panio_ap33772s_op_t){0};
+  RUN(ap33772s_read_pdo_count);
+  assert(op.result.ok && op.result.value.count == 2);
+  reg[0x33] = 1;
+  op = (panio_ap33772s_op_t){.pdo_index = 2, .current_index = 7};
+  RUN(ap33772s_request_fixed);
+  assert(op.result.ok && polls == 3 && last_len == 3 && last[0] == 0x31 && !last[1] &&
+         last[2] == 0x27);
+  op = (panio_ap33772s_op_t){.pdo_index = 3, .current_index = 15, .voltage_mv = 8400};
+  RUN(ap33772s_request_pps);
+  assert(op.result.ok && last[1] == 84 && last[2] == 0x3f);
+  op = (panio_ap33772s_op_t){.pdo_index = 14};
+  RUN(ap33772s_request_fixed);
+  assert(!op.result.ok && op.result.error == PANIO_SYM_invalid);
+  op = (panio_ap33772s_op_t){.pdo_index = 1};
+  reg[0x33] = 4;
+  RUN(ap33772s_request_fixed);
+  assert(op.result.error == PANIO_SYM_not_supported);
+}
+
+static void receive(const uint8_t *data, uint8_t len) {
+  memcpy(fifo, data, len);
+  length = len;
+  cursor = 0;
+}
+
+static void phy_test(void) {
+  address = 0x22;
+  panio_fusb302_t dev = {.address = 0x22};
+  panio_fusb302_op_t op = {0};
+  reg[1] = 0x91;
+  RUN(fusb302_init);
+  assert(op.result.ok && reg[12] == 1 && reg[11] == 15 && (reg[3] & 4) && (reg[9] & 1));
+  cc1 = 1;
+  cc2 = 3;
+  op = (panio_fusb302_op_t){0};
+  RUN(fusb302_detect_cc);
+  assert(op.result.ok && op.result.value.cc == 2 && reg[2] == 0x0b && (reg[3] & 7) == 6);
+  const uint8_t caps[] = {0xe0, 0x61, 0x01, 0, 0,    0,    0,    0xe0, 0x61, 0x31, 0x2c, 0x91, 1,
+                          0,    0,    0,    0, 0xc0, 0xc8, 0xd0, 2,    0,    1,    2,    3,    4};
+  receive(caps, sizeof caps);
+  op = (panio_fusb302_op_t){0};
+  RUN(fusb302_read_capabilities);
+  assert(op.result.ok && op.result.value.capabilities.count == 2 && cursor == length);
+  assert(op.result.value.capabilities.pdos[0].voltageMv == 5000 &&
+         op.result.value.capabilities.pdos[0].currentMa == 3000);
+  assert(op.result.value.capabilities.pdos[1].index == 3 &&
+         op.result.value.capabilities.pdos[1].voltageMv == 9000);
+  const uint8_t accept[] = {0xe0, 0x63, 1, 1, 2, 3, 4, 0xe0, 0x66, 3, 1, 2, 3, 4};
+  receive(accept, sizeof accept);
+  op = (panio_fusb302_op_t){.index = 3, .max_current_ma = 1500};
+  RUN(fusb302_request_pdo);
+  const uint8_t request[] = {0x43, 0x12, 0x12, 0x12, 0x13, 0x86, 0x42, 0x10,
+                             0x96, 0x58, 0x02, 0x30, 0xff, 0x14, 0xfe, 0xa1};
+  assert(op.result.ok && cursor == length && last_len == sizeof request &&
+         !memcmp(last, request, sizeof request));
+  receive(accept, 7);
+  op = (panio_fusb302_op_t){.index = 1, .max_current_ma = 500};
+  RUN(fusb302_request_pdo);
+  assert(!op.result.ok && op.result.error == PANIO_SYM_timeout);
+}
+
+static void phy_frames(void) {
+  address = 0x22;
+  panio_fusb302_t dev = {.address = 0x22};
+  panio_fusb302_op_t op = {0};
+  uint8_t caps[35] = {0xe0, 0x61, 0x71};
+  for (unsigned i = 3; i < 31; i += 4) {
+    caps[i] = 0x2c;
+    caps[i + 1] = 0x91;
+    caps[i + 2] = 1;
+  }
+  receive(caps, sizeof caps);
+  RUN(fusb302_read_capabilities);
+  assert(op.result.ok && op.result.value.capabilities.count == 7 && cursor == 35);
+  assert(op.result.value.capabilities.pdos[6].currentMa == 3000);
+  caps[0] = 0;
+  receive(caps, sizeof caps);
+  op = (panio_fusb302_op_t){0};
+  RUN(fusb302_read_capabilities);
+  assert(!op.result.ok && op.result.error == PANIO_SYM_framing && cursor == 35);
+  const uint8_t reject[] = {0xe0, 0x64, 1, 1, 2, 3, 4};
+  receive(reject, sizeof reject);
+  op = (panio_fusb302_op_t){.index = 1, .max_current_ma = 500};
+  RUN(fusb302_request_pdo);
+  assert(!op.result.ok && op.result.error == PANIO_SYM_rejected);
+}
+
+static void charger_test(void) {
+  address = 0x75;
+  panio_ip236x_t dev = {.address = 0x75, .int_pin = 7, .chip = PANIO_IP2368};
+  panio_ip236x_op_t op = {0};
+  elapsed = 0;
+  reg[0x31] = 0x20;
+  reg[0x32] = 0x40;
+  reg[0x50] = 0x39;
+  reg[0x51] = 0x30;
+  reg[0x52] = 0x20;
+  reg[0x53] = 0x4e;
+  reg[0x6e] = 0x33;
+  reg[0x6f] = 7;
+  reg[0x70] = 0x19;
+  reg[0x71] = 0xfc;
+  RUN(ip236x_read);
+  assert(op.result.ok && op.result.value.charging && op.result.value.fastCharge);
+  assert(!op.result.value.discharging && op.result.value.batteryMv == 12345 &&
+         op.result.value.busMv == 20000);
+  assert(op.result.value.batteryMa == 1843 && op.result.value.busMa == -999);
+  const uint8_t chips[] = {PANIO_IP2366, PANIO_IP2363, PANIO_IP2369};
+  for (size_t i = 0; i < sizeof chips; i++) {
+    dev.chip = chips[i];
+    dev.int_pin = PANIO_PIN_NONE;
+    op = (panio_ip236x_op_t){0};
+    reg[0x31] = 0x48;
+    reg[0x32] = 0;
+    RUN(ip236x_read);
+    assert(op.result.ok && op.result.value.discharging == (dev.chip != PANIO_IP2363));
+    assert(op.result.value.fastCharge == (dev.chip == PANIO_IP2369));
+  }
+}
+
+static void sw_test(void) {
+  address = 0x3c;
+  panio_sw2303_t dev = {.address = 0x3c};
+  panio_sw2303_op_t op = {0};
+  reg[1] = 7;
+  reg[3] = 0xdc;
+  reg[4] = 0xf5;
+  reg[5] = 0x91;
+  reg[6] = 0xf1;
+  RUN(sw2303_read);
+  assert(op.result.ok && op.result.value.busMv == 9000 && op.result.value.busMa == 1002);
+  assert(op.result.value.protocol == 7 && op.result.value.online);
+  fault = PANIO_ERR_NACK;
+  op = (panio_sw2303_op_t){0};
+  RUN(sw2303_read);
+  assert(!op.result.ok && op.result.error == PANIO_SYM_nack);
+}
+int main(void) {
+  ap_test();
+  phy_test();
+  phy_frames();
+  charger_test();
+  sw_test();
+  return 0;
+}
+`;
+
+function run(cmd: string[], source = "") {
+  const { exitCode, stdout, stderr } = Bun.spawnSync(cmd, {
+    cwd: root,
+    stdin: Buffer.from(source),
+  });
+  expect({ exitCode, stderr: stderr.toString() }).toEqual({ exitCode: 0, stderr: "" });
+  return stdout.toString();
+}
+test("USB-PD and charger transactions on the C11 HAL under ASan/UBSan", async () => {
+  const dir = await mkdtemp(join(root, ".wave2b-"));
+  try {
+    const path = join(dir, "drivers");
+    run(
+      [
+        "cc",
+        ...flags,
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all",
+        "-x",
+        "c",
+        "-",
+        "-o",
+        path,
+      ],
+      harness,
+    );
+    run([path]);
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+});
+
+const { toolchains } = await doctor({ boards: ["arduino-nano"] });
+const avr = toolchains[0]?.installed?.root;
+test.skipIf(!avr)("ATmega328P USB-PD and charger SRAM budgets", async () => {
+  const dir = await mkdtemp(join(root, ".wave2b-"));
+  try {
+    const tool = join(avr ?? "", "bin", "avr-");
+    const path = join(dir, "drivers.o");
+    const names = ["ap33772s", "fusb302", "ip236x", "sw2303"];
+    const symbols = names.flatMap((name) => [name, `${name}_op`]);
+    const sizes = symbols.map((name) => `panio_${name}_t size_${name};`).join("\n");
+    expect(run([`${tool}gcc`, "-dumpversion"]).trim()).toBe("7.3.0");
+    run(
+      [`${tool}gcc`, "-mmcu=atmega328p", ...flags, "-x", "c", "-", "-c", "-o", path],
+      harness + sizes,
+    );
+    const output = run([`${tool}nm`, "-S", "-t", "d", path]);
+    const measured = Object.fromEntries(
+      [...output.matchAll(/(\d+) [BC] size_(\w+)$/gmu)].map(([, bytes, name]) => [
+        name,
+        Number(bytes),
+      ]),
+    );
+    expect(Object.keys(measured).toSorted()).toEqual(symbols.toSorted());
+    for (const name of names) {
+      expect(measured[name] + measured[`${name}_op`]).toBeLessThanOrEqual(128);
+    }
+    console.log("ATmega328P SRAM (bytes)", measured);
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+});
