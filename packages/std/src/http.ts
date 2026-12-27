@@ -31,7 +31,7 @@ export type {
 export type { HttpServerOptions, ResponseInit, RouteContext } from "./types.ts";
 
 function withContentType(contentType: string, init?: ResponseInit): ResponseInit {
-  return { ...init, headers: { "content-type": contentType, ...init?.headers } };
+  return { ...init, headers: { "content-type": contentType, ...lowercase(init?.headers) } };
 }
 
 /** Of names that differ in case only, the last one wins. */
@@ -62,6 +62,9 @@ export class Response implements ServerReply {
 
   static json(data: object | string | number | boolean | null, init?: ResponseInit): Response {
     const body = JSON.stringify(data);
+    if (body === undefined) {
+      throw new TypeError("Response body cannot be serialized as JSON");
+    }
     return new Response(body, withContentType("application/json", init));
   }
 
@@ -80,6 +83,17 @@ export class Response implements ServerReply {
   }
 }
 
+function requireInteger(
+  field: keyof HttpServerOptions,
+  value: number,
+  min: number,
+  max: number,
+): void {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new RangeError(`${field} must be an integer from ${min} to ${max}`);
+  }
+}
+
 /** Serves the route files under `api.path` over a Wi-Fi station link or access point. */
 export class HttpServer implements HalDevice {
   readonly radio: WifiRef;
@@ -88,6 +102,10 @@ export class HttpServer implements HalDevice {
 
   constructor(radio: WifiRef, options: HttpServerOptions = {}) {
     const { port = 80, maxConnections = 4, rxBufferSize = 2048, txBufferSize = 1024 } = options;
+    requireInteger("port", port, 0, 65_535);
+    requireInteger("maxConnections", maxConnections, 1, 8);
+    requireInteger("rxBufferSize", rxBufferSize, 256, 65_535);
+    requireInteger("txBufferSize", txBufferSize, 256, 65_535);
     this.radio = radio;
     this.#config = { port, maxConnections, rxBufferSize, txBufferSize };
   }

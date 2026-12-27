@@ -45,7 +45,12 @@ function isWithin(value: number, min: number, max: number): boolean {
 /** The limits of `panio_hal_wifi_start_ap_async`, where channel 0 stands for the default. */
 function isValidAp(ssid: string, password: string, channel: number): boolean {
   const isPasswordValid = password === "" || isWithin(byteLength(password), 8, 63);
-  return isPasswordValid && isWithin(byteLength(ssid), 1, 32) && isWithin(channel, 0, 13);
+  return (
+    isPasswordValid &&
+    isWithin(byteLength(ssid), 1, 32) &&
+    Number.isInteger(channel) &&
+    isWithin(channel, 0, 13)
+  );
 }
 
 async function fetchReal({ method, url, body, contentType }: HttpRequest): Promise<WifiReply> {
@@ -85,7 +90,7 @@ export class VirtualWifi {
   #ssid: string | undefined;
   /** Set while the access point is active. */
   #ap: WifiAccessPoint | undefined;
-  /** A `connect` or a request is running. */
+  /** A join, access point start or request is running. */
   #busy = false;
 
   constructor(emit: EmitEvent, nowMs: () => number, options: VirtualWifiOptions = {}) {
@@ -182,16 +187,24 @@ export class VirtualWifi {
   }
 
   /** Replaces a running access point. */
-  #startAp(ssid: string, password: string, channel: number): Result<WifiAccessPoint, WifiError> {
+  async #startAp(
+    ssid: string,
+    password: string,
+    channel: number,
+  ): Promise<Result<WifiAccessPoint, WifiError>> {
     if (this.#busy) {
       return err("busy");
     }
     if (!isValidAp(ssid, password, channel)) {
       return err("io_error");
     }
-    this.#ap = { ssid, ip: AP_IP, channel: asU8(channel === 0 ? 1 : channel) };
+    this.#busy = true;
+    await Promise.resolve();
+    this.#busy = false;
+    const ap = { ssid, ip: AP_IP, channel: asU8(channel === 0 ? 1 : channel) };
+    this.#ap = ap;
     this.#report();
-    return ok(this.#ap);
+    return ok(ap);
   }
 
   #stopAp(): void {

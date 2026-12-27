@@ -10,7 +10,6 @@ import type {
 } from "./types.ts";
 
 const IGNORED = /(?:^|\/)_|\.(?:d|test|spec)\.ts$/u;
-const DEFAULT_NAME = /(?:^|\/)(?:route|index)$/u;
 const PARAM = /^\[(?<name>[\p{ID_Start}$_][\p{ID_Continue}$]*)\]$/u;
 
 function isRouteFile(file: string): boolean {
@@ -21,8 +20,13 @@ function issue(code: RouteIssueCode, file: string, message: string): RouteIssue 
   return { code, file, message };
 }
 
-function splitPath(path: string): readonly string[] {
-  return path === "" || path === "/" ? [] : path.replace(/^\//u, "").split("/");
+function routeNames(file: string): readonly string[] {
+  const names = file.replace(/\.ts$/u, "").split("/");
+  const last = names.at(-1);
+  if (last === "route" || last === "index") {
+    names.pop();
+  }
+  return names;
 }
 
 function parseStatic(text: string): RouteSegment {
@@ -34,7 +38,11 @@ function parseSegment(text: string): RouteSegment | undefined {
   if (name !== undefined) {
     return { kind: "param", name };
   }
-  return /[[\]]/u.test(text) ? undefined : parseStatic(text);
+  return text === "" || /[[\]]/u.test(text) ? undefined : parseStatic(text);
+}
+
+function mapKey(segments: readonly RouteSegment[]): string {
+  return segments.map((one) => (one.kind === "static" ? `s:${one.text}` : "p:")).join("\0");
 }
 
 function keyOf(segments: readonly RouteSegment[]): string {
@@ -50,15 +58,18 @@ function repeatedParam(segments: readonly RouteSegment[]): string | undefined {
   return names.find((name, index) => names.indexOf(name) !== index);
 }
 
-function parseRoute(file: string, prefix: string): Result<ApiRoute, RouteIssue> {
-  const names = splitPath(file.replace(/\.ts$/u, "").replace(DEFAULT_NAME, ""));
+function parseRoute(file: string, prefix: readonly string[]): Result<ApiRoute, RouteIssue> {
+  const names = routeNames(file);
   const parsed = names.map(parseSegment);
-  const invalid = names.find((_, index) => parsed[index] === undefined);
+  const invalid = prefix.includes("") ? "" : names.find((_, index) => parsed[index] === undefined);
   if (invalid !== undefined) {
-    const message = `\`${invalid}\` is no route segment; a parameter is a whole name like \`[id]\``;
+    const message =
+      invalid === ""
+        ? "a route cannot contain an empty segment"
+        : `\`${invalid}\` is no route segment. A parameter is a whole name like \`[id]\``;
     return err(issue("invalid_segment", file, message));
   }
-  const segments = [...splitPath(prefix).map(parseStatic), ...parsed.flatMap((one) => one ?? [])];
+  const segments = [...prefix.map(parseStatic), ...parsed.flatMap((one) => one ?? [])];
   const repeated = repeatedParam(segments);
   if (repeated !== undefined) {
     const message = `the parameter \`${repeated}\` occurs more than once`;
@@ -73,7 +84,7 @@ function paramConflict(
   names: ReadonlyMap<string, string>,
 ): RouteIssue | undefined {
   for (const [index, segment] of segments.entries()) {
-    const known = names.get(keyOf(segments.slice(0, index + 1)));
+    const known = names.get(mapKey(segments.slice(0, index + 1)));
     if (segment.kind === "param" && known !== undefined && known !== segment.name) {
       const message = `\`[${segment.name}]\` is \`[${known}]\` in another route at the same level`;
       return issue("param_conflict", file, message);
@@ -83,10 +94,10 @@ function paramConflict(
 }
 
 function duplicateOf(
-  { file, key }: ApiRoute,
+  { file, segments }: ApiRoute,
   routes: ReadonlyMap<string, ApiRoute>,
 ): RouteIssue | undefined {
-  const other = routes.get(key);
+  const other = routes.get(mapKey(segments));
   return other && issue("duplicate_route", file, `\`${other.file}\` already serves ${other.path}`);
 }
 
@@ -112,6 +123,13 @@ function compareRoutes({ segments: a }: ApiRoute, { segments: b }: ApiRoute): nu
   return a.length - b.length;
 }
 
+function routeFiles(files: readonly string[]): readonly string[] {
+  return files
+    .map((file) => file.replaceAll("\\", "/"))
+    .filter(isRouteFile)
+    .toSorted(compareText);
+}
+
 /**
  * Turns the files under `api.path`, relative to it, into routes below `prefix`. Of files that
  * conflict, the first by name keeps its route.
@@ -120,8 +138,9 @@ export function createRouteTable(files: readonly string[], prefix: string): Rout
   const issues: RouteIssue[] = [];
   const routes = new Map<string, ApiRoute>();
   const params = new Map<string, string>();
-  for (const file of files.filter(isRouteFile).toSorted(compareText)) {
-    const parsed = parseRoute(file, prefix);
+  const root = prefix === "" ? [] : prefix.replace(/^\//u, "").split("/");
+  for (const file of routeFiles(files)) {
+    const parsed = parseRoute(file, root);
     const found = parsed.ok
       ? (duplicateOf(parsed.value, routes) ?? paramConflict(parsed.value, params))
       : parsed.error;
@@ -139,10 +158,10 @@ function addRoute(
   routes: Map<string, ApiRoute>,
   params: Map<string, string>,
 ): void {
-  routes.set(route.key, route);
+  routes.set(mapKey(route.segments), route);
   for (const [index, segment] of route.segments.entries()) {
     if (segment.kind === "param") {
-      params.set(keyOf(route.segments.slice(0, index + 1)), segment.name);
+      params.set(mapKey(route.segments.slice(0, index + 1)), segment.name);
     }
   }
 }
@@ -174,7 +193,11 @@ function matchSegments(
 
 /** Finds the route of a request path, whose query is ignored. Parameters are percent-decoded. */
 export function matchRoute(routes: readonly ApiRoute[], url: string): RouteMatch | undefined {
-  const texts = splitPath(url.replace(/[?#].*$/su, "")).map(decode);
+  if (!url.startsWith("/")) {
+    return undefined;
+  }
+  const path = url.replace(/[?#].*$/su, "");
+  const texts = path === "/" ? [] : path.slice(1).split("/").map(decode);
   for (const route of routes) {
     const params = matchSegments(route.segments, texts);
     if (params !== undefined) {

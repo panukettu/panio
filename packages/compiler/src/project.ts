@@ -49,30 +49,30 @@ async function resolveImport(
   specifier: StringLiteral,
 ): Promise<string | undefined> {
   const { program, reporter } = loader;
-  const resolved = await program.getResolvedModuleFromModuleSpecifier(specifier);
-  const isOwn = specifier.text.startsWith(".");
-  if (!isOwn) {
+  if (!specifier.text.startsWith(".")) {
     const message = `\`${specifier.text}\` cannot be compiled; import from @0xp/panio/* or project files`;
     reporter.error(specifier, "MODULE_NOT_FOUND", message);
+    return undefined;
   }
-  return isOwn ? resolved?.resolvedFileName : undefined;
+  const resolved = await program.getResolvedModuleFromModuleSpecifier(specifier);
+  return resolved === undefined ? undefined : loadModule(loader, resolved.resolvedFileName);
 }
 
-async function loadModule(loader: Loader, fileName: string): Promise<void> {
+async function loadModule(loader: Loader, fileName: string): Promise<string | undefined> {
   const file = await loader.program.getSourceFile(fileName);
-  if (file === undefined || loader.visited.has(fileName)) {
-    return;
+  if (file === undefined || loader.visited.has(file.fileName)) {
+    return file?.fileName;
   }
-  loader.visited.add(fileName);
+  loader.visited.add(file.fileName);
   const imports = new Map<string, string>();
   for (const specifier of specifiersOf(file).filter(({ text }) => !isPanioModule(text))) {
     const target = await resolveImport(loader, specifier);
     if (target !== undefined) {
       imports.set(specifier.text, target);
-      await loadModule(loader, target);
     }
   }
-  loader.modules.set(fileName, { path: fileName, file, imports });
+  loader.modules.set(file.fileName, { path: file.fileName, file, imports });
+  return file.fileName;
 }
 
 /** Loads the entry module and everything it imports. */
@@ -82,13 +82,13 @@ export async function loadProject(
   reporter: Reporter,
 ): Promise<Project> {
   const loader: Loader = { program, reporter, visited: new Set(), modules: new Map() };
-  const entryPath = path.join(projectRoot, entry);
-  await loadModule(loader, entryPath);
+  const requested = path.resolve(projectRoot, entry);
+  const entryPath = (await loadModule(loader, requested)) ?? requested;
   const structs = new Map();
   const facts = await collectFacts(checker, loader.modules.values(), structs, STRING);
   return {
     board,
-    root: projectRoot,
+    root: path.resolve(projectRoot),
     entry: entryPath,
     modules: loader.modules,
     facts,

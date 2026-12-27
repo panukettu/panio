@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 
 import { API, ModuleKind, ModuleResolutionKind, ScriptTarget } from "typescript/async";
 import { createFileSystemLayer } from "typescript/fs";
@@ -2051,6 +2051,42 @@ describe("Static Panio TS", () => {
       hal: 12_288 + 49_152 + 32_768,
       features: undefined,
     });
+  });
+
+  test("compiles a relative project root with a cycle back to the entry once", async () => {
+    const { diagnostics, report, output } = await compileProject({
+      board: getBoard("pico"),
+      projectRoot: relative(process.cwd(), PROJECT),
+      entry: "src/main.ts",
+      virtualFiles: {
+        "src/main.ts": `${PRELUDE}
+          import { period } from "./period.ts";
+          export const delay = 250;
+          const program = new Program(board);
+          program.every(ms(period), () => log("tick"));`,
+        "src/period.ts": `export { delay as period } from "./main.ts";`,
+      },
+    });
+    expect(diagnostics).toEqual([]);
+    expect(report?.timers).toBe(1);
+    expect(output?.source).toContain("250");
+  });
+
+  test.each([
+    ['export * from "@0xp/panio/hal";', 'export { period } from "./period.ts";'],
+    ['export * from "@0xp/panio/hal";', "const delay = 250; export { delay as period };"],
+    ['export type * from "@0xp/panio/hal";', 'export * from "./period.ts";'],
+  ])("resolves the value export after %s %s", async (first, second) => {
+    const { diagnostics, output } = await compile("pico", {
+      "main.ts": `${PRELUDE}
+        import { period } from "./api.ts";
+        const program = new Program(board);
+        program.every(ms(period), () => log("tick"));`,
+      "api.ts": `${first}\n${second}\n`,
+      "period.ts": "export const period = 250;\n",
+    });
+    expect(diagnostics).toEqual([]);
+    expect(output?.source).toContain("250");
   });
 
   test("finds names behind modules that re-export each other", async () => {

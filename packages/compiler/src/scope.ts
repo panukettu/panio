@@ -1,5 +1,6 @@
 import {
   type BindingName,
+  type ExportDeclaration,
   type Identifier,
   type ImportDeclaration,
   type ImportSpecifier,
@@ -172,14 +173,26 @@ function resolveImport(
   return resolveSpecifier(project, module, declaration.moduleSpecifier, text, visited);
 }
 
+function* orderedExports({ file }: Module): Iterable<ExportDeclaration> {
+  const wildcards: ExportDeclaration[] = [];
+  for (const statement of file.statements.filter(isExportDeclaration)) {
+    if (statement.exportClause === undefined) {
+      wildcards.push(statement);
+    } else {
+      yield statement;
+    }
+  }
+  yield* wildcards;
+}
+
 function findReExport(
   project: Project,
   module: Module,
-  statement: Statement,
+  statement: ExportDeclaration,
   name: string,
   visited: Set<string>,
 ): Binding | undefined {
-  if (!isExportDeclaration(statement)) {
+  if (statement.isTypeOnly) {
     return undefined;
   }
   const { exportClause, moduleSpecifier } = statement;
@@ -187,7 +200,9 @@ function findReExport(
     return resolveSpecifier(project, module, moduleSpecifier, name, visited);
   }
   const element = isNamedExports(exportClause)
-    ? exportClause.elements.find((candidate) => candidate.name.text === name)
+    ? exportClause.elements.find(
+        (candidate) => !candidate.isTypeOnly && candidate.name.text === name,
+      )
     : undefined;
   if (element === undefined) {
     return undefined;
@@ -222,7 +237,7 @@ export function findExport(
   if (local !== undefined && isExported(local)) {
     return resolveDeclaration(project, module, local, visited);
   }
-  for (const statement of module.file.statements) {
+  for (const statement of orderedExports(module)) {
     const found = findReExport(project, module, statement, name, visited);
     if (found !== undefined) {
       return found;

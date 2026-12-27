@@ -187,6 +187,7 @@ async function halSources(
         ...HAL_DEFINES,
         ...runtimeIncludes(runtimeDir, context.features),
         `-I${path.join(runtimeDir, "hal-esp32")}`,
+        ...(context.features.wifi ? [`-I${path.join(runtimeDir, "net")}`] : []),
         ...system.map((directory) => `-isystem${directory}`),
       ],
     },

@@ -31,7 +31,7 @@
     "entry": {
       "type": "string",
       "description": "Entry module under src/",
-      "pattern": "^src/.+\\.ts$",
+      "pattern": "^src(?:/+(?!\\.{1,2}/)[^/\\\\]+)*/+[^/\\\\]+\\.ts$",
       "default": "src/main.ts"
     },
     "serial": {
@@ -65,19 +65,19 @@
         "path": {
           "type": "string",
           "description": "Directory of the route modules, under src/",
-          "pattern": "^src/.+$",
+          "pattern": "^src(?:/+(?!\\.{1,2}(?:/|$))[^/\\\\]+)+/*$",
           "default": "src/api"
         },
         "static": {
           "type": "string",
           "description": "Directory of the static files, under src/",
-          "pattern": "^src/.+$",
+          "pattern": "^src(?:/+(?!\\.{1,2}(?:/|$))[^/\\\\]+)+/*$",
           "default": "src/public"
         },
         "prefix": {
           "type": "string",
           "description": "URL path that the routes start with, or an empty string",
-          "pattern": "^(/[A-Za-z0-9_.~-]+)*$",
+          "pattern": "^(?:/(?!\\.{1,2}(?:/|$))[A-Za-z0-9_.~-]+)*$",
           "default": "/api"
         }
       }

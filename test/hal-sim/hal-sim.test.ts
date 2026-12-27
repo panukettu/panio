@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 
 import {
   type BoardHandle,
@@ -29,7 +29,7 @@ import { Button } from "@0xp/panio/std/input";
 import { Led, NeoPixel } from "@0xp/panio/std/led";
 import { Wifi, type WifiOptions } from "@0xp/panio/std/wifi";
 
-import { BOARDS, BOARD_IDS } from "#boards";
+import * as boards from "#boards";
 
 type EventOf<T extends SimEvent["type"]> = Extract<SimEvent, { type: T }>;
 
@@ -299,6 +299,15 @@ describe("LEDs", () => {
     ]);
   });
 
+  test("GPIO drives the RGB pin even when LED aliases a different pin", () => {
+    using manifest = spyOn(boards, "getBoard");
+    manifest.mockReturnValueOnce({ ...boards.BOARDS["esp32-c3"], pinAliases: { LED: 9 } });
+    const { board, sim } = createSimBoard("esp32-c3");
+    board.hal.gpio.configure(sim.pin("LED"), "output");
+    board.hal.gpio.configure(sim.pin("GPIO8"), "output");
+    expect(sim.snapshot().neopixels).toMatchObject([{ pinId: 8 }]);
+  });
+
   test("GPIO and PWM drive the ESP32 on-board RGB LED until its pin is released", async () => {
     const { board, sim } = createSimBoard("esp32-s3");
     const { gpio, neopixel } = board.hal;
@@ -381,9 +390,9 @@ describe("GPIO and ADC", () => {
   });
 
   test("every pin and alias of every board resolves, and ADC pins read the injected value", async () => {
-    for (const id of BOARD_IDS) {
+    for (const id of boards.BOARD_IDS) {
       const { board, sim } = createSimBoard(id);
-      const { pins, pinAliases, buses } = BOARDS[id];
+      const { pins, pinAliases, buses } = boards.BOARDS[id];
       expect(sim.snapshot().pins.map((pin) => pin.id)).toEqual(pins.map((pin) => pin.id));
       for (const { name, id: pinId, capabilities } of pins) {
         const pin = sim.pin(name);
@@ -568,6 +577,36 @@ describe("Wi-Fi", () => {
     expect(await wifi.httpGet(API)).toEqual(err("buffer_overflow"));
     sim.setWifiRoute("GET", API, { status: 200, body: "aä€" });
     expect(await wifi.httpGet(API)).toEqual(ok({ status: 200, body: "aä€", length: 6 }));
+  });
+
+  test("rejects fractional access point channels", async () => {
+    const { wifi } = join();
+    expect(await wifi.startAp("test", "", { channel: 1.5 })).toEqual(err("io_error"));
+    expect(wifi.isApActive()).toBe(false);
+  });
+
+  test("starting an access point occupies the radio until it completes", async () => {
+    const { wifi } = join();
+    const pending = [wifi.startAp("first"), wifi.startAp("other"), wifi.connect("home")];
+    expect(await Promise.all(pending)).toEqual([
+      ok({ ssid: "first", ip: "192.168.4.1", channel: 1 }),
+      err("busy"),
+      err("busy"),
+    ]);
+    expect(await wifi.connect("home")).toMatchObject({ ok: true });
+  });
+
+  test("returns the access point even when an observer immediately stops it", async () => {
+    const { sim, wifi } = join();
+    sim.subscribe((event) => {
+      if (event.type === "wifi_state" && event.ap) {
+        void wifi.stopAp();
+      }
+    });
+    expect(await wifi.startAp("test", "", { channel: 13 })).toEqual(
+      ok({ ssid: "test", ip: "192.168.4.1", channel: 13 }),
+    );
+    expect(wifi.isApActive()).toBe(false);
   });
 
   test("does one thing at a time", async () => {

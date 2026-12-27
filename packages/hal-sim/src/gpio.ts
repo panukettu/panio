@@ -43,7 +43,7 @@ export class PinHal {
     this.#pins = pins;
     this.#strips = strips;
     this.#emit = emit;
-    this.#rgbLedPinId = board.hal === "esp32" ? board.pinAliases["LED"] : undefined;
+    this.#rgbLedPinId = board.rgbLedPin;
     this.gpio = {
       configure: ({ id }, mode, pull = "none") => this.#configureGpio(id, mode, pull),
       read: ({ id }) => pins.level(id),

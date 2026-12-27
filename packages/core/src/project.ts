@@ -63,7 +63,7 @@ export function emitAnalysis(
 /** Hash of the config and everything in `src/`. */
 export async function fingerprint(projectRoot: string): Promise<string> {
   const scans = SOURCE_PATTERNS.map(async (pattern) =>
-    Array.fromAsync(new Bun.Glob(pattern).scan({ cwd: projectRoot })),
+    Array.fromAsync(new Bun.Glob(pattern).scan({ cwd: projectRoot, dot: true })),
   );
   const groups = await Promise.all(scans);
   const names = groups.flat().toSorted((a, b) => a.localeCompare(b));

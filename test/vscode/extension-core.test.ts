@@ -265,4 +265,28 @@ describe("config", () => {
   test("has a schema with every board", () => {
     expect(schema.definitions.board.enum.toSorted()).toEqual(BOARD_IDS.toSorted());
   });
+
+  test("the schema restricts entry modules and API directories to paths under src/", () => {
+    const { entry, api } = schema.properties;
+    const { path, static: assets } = api.properties;
+    for (const field of [entry, path, assets]) {
+      const pattern = new RegExp(field.pattern, "u");
+      for (const invalid of ["app.ts", "src/a/../b.ts", "src/./b.ts", "src/a\\b.ts"]) {
+        expect(invalid).not.toMatch(pattern);
+      }
+      expect(field.default).toMatch(pattern);
+    }
+    expect("src/lib/.ts").not.toMatch(new RegExp(entry.pattern, "u"));
+    expect("src/lib/main.ts").toMatch(new RegExp(entry.pattern, "u"));
+    expect("src//www/.well-known/").toMatch(new RegExp(assets.pattern, "u"));
+  });
+
+  test("the schema allows dots within API prefix segments", () => {
+    const prefix = new RegExp(schema.properties.api.properties.prefix.pattern, "u");
+    for (const invalid of ["/.", "/api/../v1", "/api/.", "/api/", "/a\\b"]) {
+      expect(invalid).not.toMatch(prefix);
+    }
+    expect("").toMatch(prefix);
+    expect("/.well-known/v1.0").toMatch(prefix);
+  });
 });

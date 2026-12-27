@@ -12,6 +12,7 @@ const CONFIG_FILES = ["panio.config.ts", "panio.config.json"] as const;
 const DEFAULT_BAUD = 115_200;
 const DEFAULT_API: ResolvedApiConfig = { path: "src/api", static: "src/public", prefix: "/api" };
 const URL_PREFIX = /^(?:\/[\w.~-]+)*$/u;
+const DOT_SEGMENT = /\/\.{1,2}(?:\/|$)/u;
 
 export const DEFAULT_ENTRY = "src/main.ts";
 
@@ -60,13 +61,21 @@ function toTargets(value: unknown): readonly BoardId[] {
   return value.map((target, index) => toBoardId(target, `targets[${index}]`));
 }
 
+function isSourcePath(text: unknown): text is string {
+  return (
+    typeof text === "string" &&
+    text.startsWith("src/") &&
+    !text.includes("\\") &&
+    !DOT_SEGMENT.test(text)
+  );
+}
+
 /** Everything that watches or typechecks a project looks for its sources in `src/`. */
-function toEntry(value: unknown): string {
-  const entry = typeof value === "string" ? path.posix.normalize(value) : "";
-  if (!entry.startsWith("src/") || !entry.endsWith(".ts")) {
+function toEntry(value: unknown = DEFAULT_ENTRY): string {
+  if (!isSourcePath(value) || !/[^/]\.ts$/u.test(value)) {
     throw new TypeError(`"entry" is ${JSON.stringify(value)}, expected a .ts file under src/`);
   }
-  return entry;
+  return path.posix.normalize(value);
 }
 
 function toPositive(value: unknown, field: string): number {
@@ -92,33 +101,38 @@ function toMemory(value: unknown): MemoryConfig {
 }
 
 function toSourceDirectory(value: unknown, field: string): string {
-  const text = typeof value === "string" ? value : "";
-  // Unlike `normalize`, this also drops a trailing slash
-  const directory = path.posix.join(text, ".");
-  if (!directory.startsWith("src/") || text.split("/").includes("..")) {
+  const directory = isSourcePath(value) ? path.posix.join(value, ".") : "";
+  if (!directory.startsWith("src/")) {
     throw new TypeError(`"${field}" is ${JSON.stringify(value)}, expected a directory under src/`);
   }
   return directory;
 }
 
 function toPrefix(value: unknown): string {
-  if (typeof value !== "string" || !URL_PREFIX.test(value)) {
+  if (typeof value !== "string" || !URL_PREFIX.test(value) || DOT_SEGMENT.test(value)) {
     const expected = `"" or a path like "/api" without a trailing slash`;
     throw new TypeError(`"api.prefix" is ${JSON.stringify(value)}, expected ${expected}`);
   }
   return value;
 }
 
-function toApi(value: unknown): ResolvedApiConfig {
+function toApi(value: unknown = {}): ResolvedApiConfig {
   if (!isFields(value)) {
     throw new TypeError(`"api" must be an object`);
   }
-  const routes = toSourceDirectory(value["path"] ?? DEFAULT_API.path, "api.path");
-  const files = toSourceDirectory(value["static"] ?? DEFAULT_API.static, "api.static");
-  if (`${routes}/`.startsWith(`${files}/`) || `${files}/`.startsWith(`${routes}/`)) {
+  const {
+    path: routePath = DEFAULT_API.path,
+    static: staticPath = DEFAULT_API.static,
+    prefix = DEFAULT_API.prefix,
+  } = value;
+  const routes = toSourceDirectory(routePath, "api.path");
+  const files = toSourceDirectory(staticPath, "api.static");
+  const routeRoot = `${routes.toLowerCase()}/`;
+  const staticRoot = `${files.toLowerCase()}/`;
+  if (routeRoot.startsWith(staticRoot) || staticRoot.startsWith(routeRoot)) {
     throw new TypeError(`"api.path" and "api.static" overlap: ${routes} and ${files}`);
   }
-  return { path: routes, static: files, prefix: toPrefix(value["prefix"] ?? DEFAULT_API.prefix) };
+  return { path: routes, static: files, prefix: toPrefix(prefix) };
 }
 
 function resolveConfig(value: unknown): ResolvedPanioConfig {
@@ -129,10 +143,10 @@ function resolveConfig(value: unknown): ResolvedPanioConfig {
   const { memory } = value;
   return {
     board,
-    entry: toEntry(value["entry"] ?? DEFAULT_ENTRY),
+    entry: toEntry(value["entry"]),
     serial: toSerial(value["serial"] ?? {}),
     ...(memory !== undefined && { memory: toMemory(memory) }),
-    api: toApi(value["api"] ?? {}),
+    api: toApi(value["api"]),
     targets: [...new Set([board, ...toTargets(value["targets"] ?? [])])],
   };
 }

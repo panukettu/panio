@@ -227,6 +227,35 @@ describe("routes", () => {
     expect(paths([...ignored, "my_user.ts"])).toEqual({ "my_user.ts": "/api/my_user" });
   });
 
+  test("normalizes Windows paths before ignoring files and parsing parameters", () => {
+    expect(paths(["user\\_private\\list.ts", "user\\[id]\\index.ts"])).toEqual({
+      "user/[id]/index.ts": "/api/user/:id",
+    });
+  });
+
+  test.each([
+    [".ts", ""],
+    ["foo/.ts", "/api"],
+    ["foo//bar.ts", "/api"],
+    ["foo.ts", "/api/"],
+    ["foo.ts", "/"],
+    ["foo.ts", "/api//v1"],
+  ])("rejects empty segments in %s under %s", (file, prefix) => {
+    const { routes, issues } = createRouteTable([file], prefix);
+    expect(routes).toEqual([]);
+    expect(issues).toMatchObject([{ code: "invalid_segment", file }]);
+  });
+
+  test("keeps literal :param paths separate from parameter paths", () => {
+    const files = [":param.ts", "[id].ts", ":param/[a].ts", "[id]/[b].ts"];
+    const { routes, issues } = createRouteTable(files, "");
+    expect(issues).toEqual([]);
+    expect(matchRoute(routes, "/:param")?.route.file).toBe(":param.ts");
+    expect(matchRoute(routes, "/7")?.params).toEqual({ id: "7" });
+    expect(matchRoute(routes, "/:param/x")?.params).toEqual({ a: "x" });
+    expect(matchRoute(routes, "/7/x")?.params).toEqual({ id: "7", b: "x" });
+  });
+
   test("names dynamic segments and erases the names in the key", () => {
     const { routes } = createRouteTable(["user/[id]/log/[$day].ts"], "/v1/api");
     expect(routes).toEqual([
@@ -300,10 +329,15 @@ describe("routes", () => {
     expect(match?.params).toEqual(params);
   });
 
-  test.each(["/", "/user", "/api/other", "/api/user/", "/api/user/7/8", "/api/led/%E0"])(
-    "has no route for %s",
-    (url) => {
-      expect(matchRoute(createRouteTable(files, "/api").routes, url)).toBeUndefined();
-    },
-  );
+  test.each([
+    "/",
+    "/user",
+    "api/user",
+    "/api/other",
+    "/api/user/",
+    "/api/user/7/8",
+    "/api/led/%E0",
+  ])("has no route for %s", (url) => {
+    expect(matchRoute(createRouteTable(files, "/api").routes, url)).toBeUndefined();
+  });
 });

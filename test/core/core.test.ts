@@ -26,6 +26,8 @@ import {
   monitor,
 } from "@0xp/panio";
 
+import { buildFirmware } from "#builder";
+
 import { linkPanio } from "../link-panio.ts";
 import { RADIO_APP } from "../radio-app.ts";
 
@@ -186,11 +188,36 @@ describe("loadConfig", () => {
     const root = await createProject({
       "panio.config.ts": configFor(
         "picow",
-        `api: { path: "src/./routes/", static: "src//www/site", prefix: "" }`,
+        `api: { path: "src/routes/", static: "src//www/site", prefix: "" }`,
       ),
     });
     const { api } = await loadConfig(root);
     expect(api).toEqual({ path: "src/routes", static: "src/www/site", prefix: "" });
+  });
+
+  test.each([
+    { entry: "./src/main.ts" },
+    { entry: "src/lib/../main.ts" },
+    { entry: "src/lib/./main.ts" },
+    { entry: "src/lib\\main.ts" },
+    { entry: "src/lib/.ts" },
+    { api: null },
+    { api: { path: null } },
+    { api: { static: null } },
+    { api: { prefix: null } },
+    { api: { path: "./src/routes" } },
+    { api: { path: "src/./routes" } },
+    { api: { path: "src/routes\\other" } },
+    { api: { static: "src/www\\other" } },
+    { api: { prefix: "/v1/./api" } },
+    { api: { prefix: "/api/.." } },
+    { api: { static: "src/API" } },
+    { api: { path: "src/Public/routes" } },
+  ])("rejects invalid project paths and API values %j", async (fields) => {
+    const root = await createProject({
+      "panio.config.json": JSON.stringify({ board: "pico", ...fields }),
+    });
+    await expect(loadConfig(root)).rejects.toMatchObject({ code: "CONFIG_INVALID" });
   });
 
   test.each([
@@ -486,6 +513,43 @@ test("listPorts filters by board and reports a missing flasher", async () => {
 /* ---- build ---- */
 
 describe("build", () => {
+  testOn("esp32-c3")(
+    "ESP32 HTTP sources can include the shared network headers",
+    async () => {
+      const root = await createProject({
+        "app.c": "int http_port(void);\nvoid app_main(void) { (void)http_port(); }\n",
+        "runtime/http/panio_http.c":
+          '#include "panio_net_lwip.h"\nint http_port(void) { return NET_PORT; }\n',
+        "runtime/net/panio_net_lwip.h": "#define NET_PORT 80\n",
+      });
+      const result = await buildFirmware({
+        board: "esp32-c3",
+        features: { http: true },
+        runtimeDir: path.join(root, "runtime"),
+        appSource: path.join(root, "app.c"),
+        outDir: path.join(root, "build"),
+      });
+      expect(result.artifactFormat).toBe("bin");
+    },
+    60_000,
+  );
+
+  test("edits under .well-known change the firmware fingerprint", async () => {
+    const asset = "src/public/.well-known/service";
+    const projectRoot = await createProject({
+      "panio.config.ts": configFor("picow"),
+      "src/main.ts": slice("GP15"),
+      [asset]: "one",
+    });
+    const options = { projectRoot, target: "host", hostHalSources: [MOCK_HAL] } as const;
+    const manifest = Bun.file(path.join(projectRoot, "build/picow/manifest.json"));
+    expect(await build(options)).toMatchObject({ ok: true });
+    const before = await manifest.json();
+    await write(projectRoot, { [asset]: "two" });
+    expect(await build(options)).toMatchObject({ ok: true });
+    expect((await manifest.json()).fingerprint).not.toBe(before.fingerprint);
+  }, 30_000);
+
   testOn("arduino-nano")(
     "arduino-nano meets the footprint and rebuild targets",
     async () => {

@@ -1135,6 +1135,21 @@ describe("HttpServer", () => {
     return { mock, program, server };
   }
 
+  test.each([
+    ["port", 0, 65_535],
+    ["maxConnections", 1, 8],
+    ["rxBufferSize", 256, 65_535],
+    ["txBufferSize", 256, 65_535],
+  ] as const)("requires %s to be an integer from %i to %i", (field, min, max) => {
+    const { board } = boot();
+    for (const value of [min - 1, min + 0.5, max + 1, Number.NaN]) {
+      expect(() => new HttpServer(board.wifi, { [field]: value })).toThrow(RangeError);
+    }
+    for (const value of [min, max]) {
+      expect(() => new HttpServer(board.wifi, { [field]: value })).not.toThrow();
+    }
+  });
+
   test("starts once with its defaults, and stops", async () => {
     const { mock, program, server } = attach();
     expect([server.isRunning(), server.port()]).toEqual([false, 0]);
@@ -1189,6 +1204,15 @@ describe("Response", () => {
       [202, { "content-type": "application/json" }, `{"on":true,"level":3}`],
       [200, { "content-type": "application/problem+json" }, `"hi"`],
     ]);
+  });
+
+  test("the last caller header wins regardless of the default content type", () => {
+    const headers = { "Content-Type": "first", "content-type": "last" };
+    expect(Response.text("ok", { headers }).headers).toEqual({ "content-type": "last" });
+  });
+
+  test("rejects a JSON response whose value serializes to undefined", () => {
+    expect(() => Response.json({ toJSON: () => undefined })).toThrow(TypeError);
   });
 
   test("redirects with 302 by default", () => {
