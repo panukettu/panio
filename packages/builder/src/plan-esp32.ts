@@ -1,6 +1,6 @@
 import path from "node:path";
 
-import { type BoardId, getBoard } from "#boards";
+import { type BoardManifest, getBoard } from "#boards";
 
 import { requirePackage } from "./cache.ts";
 import { parseElf32 } from "./elf.ts";
@@ -156,8 +156,10 @@ function componentSets({ wifi = false, ble = false }: BuildFeatures): readonly C
   return [WIRED, ...(wifi || ble ? [RADIO] : []), ...(wifi ? [WIFI] : []), ...(ble ? [BLE] : [])];
 }
 
-function isEsp32Board(board: string): board is Esp32BoardId {
-  return board.startsWith("esp32-");
+function isEsp32Board(
+  manifest: BoardManifest,
+): manifest is BoardManifest & { readonly id: Esp32BoardId } {
+  return manifest.hal === "esp32";
 }
 
 async function readFlags({ chipDir }: Esp32Context, name: string): Promise<string[]> {
@@ -253,13 +255,16 @@ async function mergedImage(context: Esp32Context, application: Elf32): Promise<U
   });
 }
 
-function createContext(board: BoardId, sdk: string, features: BuildFeatures): Esp32Context {
-  if (!isEsp32Board(board)) {
-    throw new Error(`${board} is not an ESP32 board`);
+function createContext(
+  manifest: BoardManifest,
+  sdk: string,
+  features: BuildFeatures,
+): Esp32Context {
+  if (!isEsp32Board(manifest)) {
+    throw new Error(`${manifest.id} is not an ESP32 board`);
   }
-  const manifest = getBoard(board);
   const { cpu, defines } = boardFlags(manifest, features);
-  const { flashBytes, mcu } = manifest;
+  const { id: board, flashBytes, mcu } = manifest;
   const components = componentSets(features);
   return { board, flashBytes, chipDir: path.join(sdk, mcu), cpu, defines, components, features };
 }
@@ -271,13 +276,14 @@ export async function planEsp32({
   search,
 }: PlanContext): Promise<BuildPlan> {
   const features = normalizeFeatures(requested);
-  const { toolPrefix, version, id } = TOOLCHAINS[getBoard(board).toolchain];
+  const manifest = getBoard(board);
+  const { toolPrefix, version, id } = TOOLCHAINS[manifest.toolchain];
   const [toolchain, sdk, { inputs, sources }] = await Promise.all([
     requirePackage(id, search),
     requirePackage("esp-idf", search),
     halFiles(runtimeDir, "esp32", features),
   ]);
-  const context = createContext(board, sdk, features);
+  const context = createContext(manifest, sdk, features);
   const shared = [...COMMON_FLAGS, ...context.cpu, ...context.defines];
   return {
     compiler: path.join(toolchain, "bin", `${toolPrefix}gcc`),

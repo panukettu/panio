@@ -29,9 +29,33 @@ import type {
 
 import type { RunnerListener } from "./worker-protocol.ts";
 
-type DualCoreBoardId = "pico" | "picow" | "pico2" | "pico2w" | "esp32-s3";
+type DualCoreBoardId =
+  | "pico"
+  | "picow"
+  | "pico2"
+  | "pico2w"
+  | "pico-lipo"
+  | "maker-pi-pico-mini-w"
+  | "feather-rp2040"
+  | "beetle-rp2350"
+  | "ws-rp2040-round"
+  | "esp32-s3"
+  | "xiao-esp32-s3"
+  | "esp32-s3-n16r8";
 
-type RadioBoardId = "picow" | "pico2w" | "esp32-s3" | "esp32-c3" | "esp32-c6" | "esp32-c5";
+type RadioBoardId =
+  | "picow"
+  | "pico2w"
+  | "maker-pi-pico-mini-w"
+  | "esp32-s3"
+  | "xiao-esp32-s3"
+  | "esp32-s3-n16r8"
+  | "esp32-c3"
+  | "esp32-c3-supermini"
+  | "esp32-c3-oled"
+  | "esp32-c6"
+  | "esp32-c6-supermini"
+  | "esp32-c5";
 
 export type CoresOf<Id extends BoardId> = Id extends DualCoreBoardId ? 2 : 1;
 

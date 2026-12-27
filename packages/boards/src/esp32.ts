@@ -4,17 +4,18 @@ import { definePins, labelPins, range } from "./layout.ts";
 import type { BoardManifest, Esp32Chip, PinMap } from "./types.ts";
 
 /** The GPIO matrix routes every bus signal, LEDC PWM, and RMT to any pad. */
-function matrixPins({ labels, adc, led, ledcChannels, busCounts }: Esp32Chip): PinMap {
+export function matrixPins(chip: Esp32Chip): PinMap & Pick<BoardManifest, "rgbLedPin"> {
+  const { labels, adc, led, rgbLedPin, ledcChannels, busCounts } = chip;
   const ids = labels.map(({ id }) => id);
-  return definePins({
+  const pins = definePins({
     labels,
     pwm: {
       pins: Object.fromEntries(
         ids.map((id) => [
           id,
           {
-            group: id === led ? "RMT" : "LEDC",
-            exactFreq: id !== led,
+            group: id === rgbLedPin ? "RMT" : "LEDC",
+            exactFreq: id !== rgbLedPin,
           },
         ]),
       ),
@@ -33,9 +34,10 @@ function matrixPins({ labels, adc, led, ledcChannels, busCounts }: Esp32Chip): P
       })),
     },
   });
+  return rgbLedPin === undefined ? pins : { ...pins, rgbLedPin };
 }
 
-const ESP32_BASE = {
+export const ESP32_BASE = {
   hal: "esp32",
   sdk: "esp-idf",
   flashProtocol: "espflash",
@@ -50,7 +52,7 @@ const ESP32_BASE = {
   ],
 } as const;
 
-const RISCV_BASE = {
+export const RISCV_BASE = {
   ...ESP32_BASE,
   arch: "riscv32",
   toolchain: "riscv32-esp-elf-gcc",
@@ -65,6 +67,7 @@ export const ESP32_C3: BoardManifest = {
     // GPIO5 is on ADC2, which ESP-IDF rejects on the C3
     adc: range(0, 4),
     led: 8,
+    rgbLedPin: 8,
     ledcChannels: 6,
     busCounts: { i2c: 1, spi: 1, uart: 2 },
   }),
@@ -76,7 +79,6 @@ export const ESP32_C3: BoardManifest = {
   sramBytes: 409_600,
   wireless: ["wifi", "ble"],
   pinAliases: { LED: 8 },
-  rgbLedPin: 8,
 };
 
 export const ESP32_C5: BoardManifest = {
@@ -85,6 +87,7 @@ export const ESP32_C5: BoardManifest = {
     labels: [...labelPins("GPIO", 0, 14), ...labelPins("GPIO", 23, 28)],
     adc: range(1, 6),
     led: 27,
+    rgbLedPin: 27,
     ledcChannels: 6,
     busCounts: { i2c: 1, spi: 1, uart: 2 },
   }),
@@ -98,7 +101,6 @@ export const ESP32_C5: BoardManifest = {
   usb: [...ESP32_BASE.usb, { vid: 0x1a_86, pid: 0x55_d4 }],
   wireless: ["wifi", "ble", "zigbee", "thread"],
   pinAliases: { LED: 27 },
-  rgbLedPin: 27,
 };
 
 export const ESP32_C6: BoardManifest = {
@@ -107,6 +109,7 @@ export const ESP32_C6: BoardManifest = {
     labels: [...labelPins("GPIO", 0, 13), ...labelPins("GPIO", 15, 23)],
     adc: range(0, 6),
     led: 8,
+    rgbLedPin: 8,
     ledcChannels: 6,
     busCounts: { i2c: 1, spi: 1, uart: 2 },
   }),
@@ -118,7 +121,6 @@ export const ESP32_C6: BoardManifest = {
   sramBytes: 524_288,
   wireless: ["wifi", "ble", "zigbee", "thread"],
   pinAliases: { LED: 8 },
-  rgbLedPin: 8,
 };
 
 export const ESP32_S3: BoardManifest = {
@@ -128,6 +130,7 @@ export const ESP32_S3: BoardManifest = {
     labels: [...labelPins("GPIO", 0, 21), ...labelPins("GPIO", 38, 48)],
     adc: range(1, 20),
     led: 48,
+    rgbLedPin: 48,
     ledcChannels: 8,
     busCounts: { i2c: 2, spi: 2, uart: 3 },
   }),
@@ -144,5 +147,4 @@ export const ESP32_S3: BoardManifest = {
   toolchain: "xtensa-esp32s3-elf-gcc",
   wireless: ["wifi", "ble"],
   pinAliases: { LED: 48 },
-  rgbLedPin: 48,
 };

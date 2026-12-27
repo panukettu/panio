@@ -242,7 +242,16 @@ export interface MemoryChunk {
 
 export type Uf2Family = "rp2040" | "rp2350-arm-s";
 
-export type Esp32BoardId = Extract<BoardId, `esp32-${string}`>;
+export type Esp32BoardId =
+  | "esp32-c3"
+  | "esp32-c3-supermini"
+  | "esp32-c3-oled"
+  | "esp32-c5"
+  | "esp32-c6"
+  | "esp32-c6-supermini"
+  | "esp32-s3"
+  | "esp32-s3-n16r8"
+  | "xiao-esp32-s3";
 
 export interface EspImageOptions {
   readonly board: Esp32BoardId;

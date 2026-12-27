@@ -18,7 +18,17 @@
         "esp32-c6",
         "esp32-c5",
         "arduino-micro",
-        "arduino-uno-v2"
+        "arduino-uno-v2",
+        "esp32-c3-supermini",
+        "esp32-c3-oled",
+        "esp32-c6-supermini",
+        "xiao-esp32-s3",
+        "esp32-s3-n16r8",
+        "pico-lipo",
+        "maker-pi-pico-mini-w",
+        "feather-rp2040",
+        "beetle-rp2350",
+        "ws-rp2040-round"
       ]
     }
   },

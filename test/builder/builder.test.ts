@@ -25,7 +25,25 @@ import {
 
 const ROOT = path.join(import.meta.dir, "../..");
 const MOCK_HAL = path.join(ROOT, "test/runtime/mock_hal.c");
-const ESP32_BOARDS: Esp32BoardId[] = ["esp32-c3", "esp32-s3", "esp32-c6", "esp32-c5"];
+
+interface EspImageCase {
+  readonly board: Esp32BoardId;
+  readonly chipId: number;
+  readonly flashHeader: number;
+  readonly bootloaderOffset: number;
+}
+
+const ESP32_IMAGES: readonly EspImageCase[] = [
+  { board: "esp32-c3", chipId: 5, flashHeader: 0x2f, bootloaderOffset: 0 },
+  { board: "esp32-c3-supermini", chipId: 5, flashHeader: 0x2f, bootloaderOffset: 0 },
+  { board: "esp32-c3-oled", chipId: 5, flashHeader: 0x2f, bootloaderOffset: 0 },
+  { board: "esp32-s3", chipId: 9, flashHeader: 0x3f, bootloaderOffset: 0 },
+  { board: "xiao-esp32-s3", chipId: 9, flashHeader: 0x3f, bootloaderOffset: 0 },
+  { board: "esp32-s3-n16r8", chipId: 9, flashHeader: 0x4f, bootloaderOffset: 0 },
+  { board: "esp32-c6", chipId: 13, flashHeader: 0x20, bootloaderOffset: 0 },
+  { board: "esp32-c6-supermini", chipId: 13, flashHeader: 0x20, bootloaderOffset: 0 },
+  { board: "esp32-c5", chipId: 23, flashHeader: 0x2f, bootloaderOffset: 0x2000 },
+];
 
 let workDir: string;
 const savedCacheDir = process.env["PANIO_CACHE_DIR"];
@@ -188,13 +206,59 @@ const readiness = await doctor();
 const readyBoards = readiness.boards.filter(({ ready }) => ready).map(({ board }) => board);
 const FORMATS = { avr: "hex", rp2: "uf2", esp32: "bin" } as const;
 
+function expectFactoryPartition(image: Buffer, flashBytes: number) {
+  const factory = 0x8000 + 2 * 32;
+  expect(image.readUInt32LE(factory + 4)).toBe(0x1_0000);
+  expect(image.readUInt32LE(factory + 8)).toBe(flashBytes - 0x1_0000);
+}
+
+async function expectFirmwareLayout(board: BoardId, result: BuildResult) {
+  const { hal, flashBytes } = getBoard(board);
+  if (hal === "rp2") {
+    const region = path.join(path.dirname(result.elfPath), "linker", "pico_flash_region.ld");
+    expect(await Bun.file(region).text()).toBe(
+      `FLASH(rx) : ORIGIN = 0x10000000, LENGTH = ${flashBytes}\n`,
+    );
+  }
+  const expected = ESP32_IMAGES.find((item) => item.board === board);
+  if (expected) {
+    const image = Buffer.from(await Bun.file(result.artifactPath).bytes());
+    for (const offset of [expected.bootloaderOffset, 0x1_0000]) {
+      expect(image[offset + 3]).toBe(expected.flashHeader);
+      expect(image.readUInt16LE(offset + 12)).toBe(expected.chipId);
+    }
+    expectFactoryPartition(image, flashBytes);
+  }
+}
+
+async function firmwareOptions(board: BoardId) {
+  const { pinAliases, flashBytes, hal } = getBoard(board);
+  const appSource = path.join(workDir, `${board}.c`);
+  const options = { board, appSource, outDir: path.join(workDir, board) };
+  const size =
+    hal === "rp2" ? `_Static_assert(PICO_FLASH_SIZE_BYTES == ${flashBytes}, "flash size");\n` : "";
+  await Bun.write(appSource, size + firmwareApp(pinAliases["LED"] ?? 0));
+  if (hal !== "rp2") {
+    return options;
+  }
+  const runtimeDir = path.join(workDir, `runtime-${board}`);
+  await cp(path.join(ROOT, "runtime"), runtimeDir, { recursive: true });
+  const feather =
+    board === "feather-rp2040"
+      ? "#ifndef ADAFRUIT_FEATHER_RP2040\n#error wrong board header\n#endif\n"
+      : "";
+  await Bun.write(
+    path.join(runtimeDir, "hal-rp2/board_check.c"),
+    `#include "pico.h"\n${size}${feather}`,
+  );
+  return { ...options, runtimeDir };
+}
+
 test.skipIf(readyBoards.length === 0).each(readyBoards)(
   "%s firmware builds, then rebuilds incrementally",
   async (board) => {
-    const { pinAliases, hal, flashBytes, sramBytes } = getBoard(board);
-    const appSource = path.join(workDir, `${board}.c`);
-    await Bun.write(appSource, firmwareApp(pinAliases["LED"] ?? 0));
-    const options = { board, appSource, outDir: path.join(workDir, board) };
+    const { hal, flashBytes, sramBytes } = getBoard(board);
+    const options = await firmwareOptions(board);
     const cold = await buildFirmware(options);
     const warm = await buildFirmware(options);
     console.log(
@@ -203,6 +267,7 @@ test.skipIf(readyBoards.length === 0).each(readyBoards)(
     );
     expect([cold.halCacheHit, warm.halCacheHit]).toEqual([false, true]);
     await expectNoHeap(warm);
+    await expectFirmwareLayout(board, warm);
     expect(warm.artifactFormat).toBe(FORMATS[hal]);
     expect(Bun.file(warm.artifactPath).size).toBeGreaterThan(0);
     expect(warm.flashBytes).toBeLessThan(board === "arduino-nano" ? 8192 : flashBytes);
@@ -221,15 +286,15 @@ const RADIO_MODES: Record<"wifi" | "ble" | "both", BuildFeatures> = {
 };
 
 /** Flash and SRAM of `radioApp` without radios, measured before the HALs had any. */
-const WIRED_BYTES: Partial<Record<BoardId, [flash: number, sram: number]>> = {
-  "esp32-c3": [209_072, 62_176],
-  "esp32-s3": [232_683, 80_607],
-  "esp32-c6": [184_600, 61_862],
-  "esp32-c5": [215_452, 65_506],
-  picow: [264_272, 11_148],
-  pico2w: [263_696, 10_760],
+const WIRED_BYTES: Record<string, [flash: number, sram: number]> = {
+  esp32c3: [209_072, 62_176],
+  esp32s3: [232_683, 80_607],
+  esp32c6: [184_600, 61_862],
+  esp32c5: [215_452, 65_506],
+  rp2040: [264_272, 11_148],
+  rp2350: [263_696, 10_760],
 };
-const RADIO_BOARDS = BOARD_IDS.filter((id) => WIRED_BYTES[id] !== undefined);
+const RADIO_BOARDS = BOARD_IDS.filter((id) => getBoard(id).wireless.length > 0);
 const readyRadioBoards = readyBoards.filter((id) => RADIO_BOARDS.includes(id));
 
 /** Reaches every radio function of the HAL, so that the linker has to resolve all of them. */
@@ -330,7 +395,7 @@ test.skipIf(readyRadioBoards.length === 0).each(readyRadioBoards)(
     const ble = await build("ble", RADIO_MODES.ble);
     const both = await build("both", RADIO_MODES.both);
 
-    const [flash = 0, sram = 0] = WIRED_BYTES[board] ?? [];
+    const [flash = 0, sram = 0] = WIRED_BYTES[getBoard(board).mcu] ?? [];
     expect(wired.flashBytes).toBeLessThan(flash + 1024);
     expect(wired.sramBytes).toBeLessThan(sram + 256);
     expect(off.halArchive).toBe(wired.halArchive);
@@ -408,7 +473,7 @@ test.each(BOARD_IDS.filter((id) => !RADIO_BOARDS.includes(id)))(
 test("the web server is compiled only when asked for", async () => {
   const runtimeDir = path.join(workDir, "server-runtime");
   await cp(path.join(ROOT, "runtime"), runtimeDir, { recursive: true });
-  await Bun.write(path.join(runtimeDir, "http/panio_http.h"), "#define SERVER 7\n");
+  await appendFile(path.join(runtimeDir, "http/panio_http.h"), "#define SERVER 7\n");
   await Bun.write(path.join(runtimeDir, "http/panio_http.c"), "int panio_http;\n");
   await Bun.write(path.join(runtimeDir, "http/panio_ws.c"), "int panio_ws;\n");
   const outDir = path.join(workDir, "server-host");
@@ -629,25 +694,24 @@ test("Intel HEX records carry valid checksums and reproduce flash across 64 KB",
 /* ---- ESP32 images ---- */
 
 describe("ESP32 images", () => {
-  test.each([
-    ["esp32-c3", 0],
-    ["esp32-s3", 0],
-    ["esp32-c6", 0],
-    ["esp32-c5", 0x2000],
-  ] as const)("%s merged image has its bootloader at %i", (board, bootloaderOffset) => {
-    const { flashBytes } = getBoard(board);
-    const bootloader = pattern("bootloader", 5000);
-    const partitionTable = buildPartitionTable(flashBytes);
-    const application = pattern("application", 3000);
-    const merged = packEsp32MergedImage({ board, bootloader, partitionTable, application });
+  test.each(ESP32_IMAGES)(
+    "$board places its bootloader and factory partition",
+    ({ board, bootloaderOffset }) => {
+      const { flashBytes } = getBoard(board);
+      const bootloader = pattern("bootloader", 5000);
+      const partitionTable = buildPartitionTable(flashBytes);
+      const application = pattern("application", 3000);
+      const merged = packEsp32MergedImage({ board, bootloader, partitionTable, application });
 
-    const expected = Buffer.alloc(0x1_0000 + 3000, 0xff);
-    expected.set(bootloader, bootloaderOffset);
-    expected.set(partitionTable, 0x8000);
-    expected.set(application, 0x1_0000);
-    expect(Buffer.from(merged).equals(expected)).toBe(true);
-    expect(partitionTable.subarray(0, 2)).toEqual(Uint8Array.of(0xaa, 0x50));
-  });
+      const expected = Buffer.alloc(0x1_0000 + 3000, 0xff);
+      expected.set(bootloader, bootloaderOffset);
+      expected.set(partitionTable, 0x8000);
+      expected.set(application, 0x1_0000);
+      expect(Buffer.from(merged).equals(expected)).toBe(true);
+      expectFactoryPartition(Buffer.from(merged), flashBytes);
+      expect(partitionTable.subarray(0, 2)).toEqual(Uint8Array.of(0xaa, 0x50));
+    },
+  );
 
   test("a bootloader that reaches the partition table is rejected", () => {
     const input = { partitionTable: new Uint8Array(), application: new Uint8Array() };
@@ -657,44 +721,53 @@ describe("ESP32 images", () => {
     );
   });
 
-  test.each(ESP32_BOARDS)("%s application image maps flash segments in place", (board) => {
-    const elf = makeElf(EM_RISCV, [
-      {
-        name: ".dram0.data",
-        address: 0x4080_0000,
-        load: 0x4080_0000,
-        bytes: 1002,
-        flags: WRITE_ALLOC,
-      },
-      { name: ".flash.text", address: 0x4200_0020, load: 0x4200_0020, bytes: 5000, flags: ALLOC },
-      { name: ".flash.appdesc", address: 0x4201_0020, load: 0x4201_0020, bytes: 256, flags: ALLOC },
-    ]);
-    const flashBytes = getBoard(board).flashBytes;
-    const image = Buffer.from(elfToEspImage(parseElf32(elf), { board, flashBytes }));
-    const chipIds = { "esp32-c3": 5, "esp32-s3": 9, "esp32-c6": 13, "esp32-c5": 23 };
-    expect(image[0]).toBe(0xe9);
-    expect(image.readUInt16LE(12)).toBe(chipIds[board]);
+  test.each(ESP32_IMAGES)(
+    "$board application image maps flash segments in place",
+    ({ board, chipId, flashHeader }) => {
+      const elf = makeElf(EM_RISCV, [
+        {
+          name: ".dram0.data",
+          address: 0x4080_0000,
+          load: 0x4080_0000,
+          bytes: 1002,
+          flags: WRITE_ALLOC,
+        },
+        { name: ".flash.text", address: 0x4200_0020, load: 0x4200_0020, bytes: 5000, flags: ALLOC },
+        {
+          name: ".flash.appdesc",
+          address: 0x4201_0020,
+          load: 0x4201_0020,
+          bytes: 256,
+          flags: ALLOC,
+        },
+      ]);
+      const flashBytes = getBoard(board).flashBytes;
+      const image = Buffer.from(elfToEspImage(parseElf32(elf), { board, flashBytes }));
+      expect(image[0]).toBe(0xe9);
+      expect(image[3]).toBe(flashHeader);
+      expect(image.readUInt16LE(12)).toBe(chipId);
 
-    const loaded = new Map<number, Buffer>();
-    let offset = 24;
-    let checksum = 0xef;
-    for (let i = 0; i < (image[1] ?? 0); i += 1) {
-      const address = image.readUInt32LE(offset);
-      const data = image.subarray(offset + 8, offset + 8 + image.readUInt32LE(offset + 4));
-      if (address >= 0x4200_0000) expect((offset + 8) % 0x1_0000).toBe(address % 0x1_0000);
-      if (address !== 0) loaded.set(address, data);
-      for (const byte of data) checksum ^= byte;
-      offset += 8 + data.byteLength;
-    }
-    expect([...loaded.keys()].find((address) => address >= 0x4200_0000)).toBe(0x4201_0020);
-    expect(loaded.get(0x4200_0020)?.subarray(0, 5000)).toEqual(
-      Buffer.from(pattern(".flash.text", 5000)),
-    );
-    expect(image.at(-33)).toBe(checksum);
-    expect(image.subarray(-32)).toEqual(
-      createHash("sha256").update(image.subarray(0, -32)).digest(),
-    );
-  });
+      const loaded = new Map<number, Buffer>();
+      let offset = 24;
+      let checksum = 0xef;
+      for (let i = 0; i < (image[1] ?? 0); i += 1) {
+        const address = image.readUInt32LE(offset);
+        const data = image.subarray(offset + 8, offset + 8 + image.readUInt32LE(offset + 4));
+        if (address >= 0x4200_0000) expect((offset + 8) % 0x1_0000).toBe(address % 0x1_0000);
+        if (address !== 0) loaded.set(address, data);
+        for (const byte of data) checksum ^= byte;
+        offset += 8 + data.byteLength;
+      }
+      expect([...loaded.keys()].find((address) => address >= 0x4200_0000)).toBe(0x4201_0020);
+      expect(loaded.get(0x4200_0020)?.subarray(0, 5000)).toEqual(
+        Buffer.from(pattern(".flash.text", 5000)),
+      );
+      expect(image.at(-33)).toBe(checksum);
+      expect(image.subarray(-32)).toEqual(
+        createHash("sha256").update(image.subarray(0, -32)).digest(),
+      );
+    },
+  );
 });
 
 /* ---- Flags & doctor ---- */
@@ -719,6 +792,22 @@ const BOARD_FLAGS: Record<BoardId, { defines: string[]; cpu: string }> = {
   picow: { defines: ["-DPANIO_CORES=2", "-DPANIO_BOARD_CYW43=1"], cpu: "-mcpu=cortex-m0plus" },
   pico2: { defines: ["-DPANIO_CORES=2"], cpu: "-mcpu=cortex-m33" },
   pico2w: { defines: ["-DPANIO_CORES=2", "-DPANIO_BOARD_CYW43=1"], cpu: "-mcpu=cortex-m33" },
+  "pico-lipo": { defines: ["-DPANIO_CORES=2"], cpu: "-mcpu=cortex-m0plus" },
+  "maker-pi-pico-mini-w": {
+    defines: ["-DPANIO_CORES=2", "-DPANIO_BOARD_CYW43=1"],
+    cpu: "-mcpu=cortex-m0plus",
+  },
+  "feather-rp2040": { defines: ["-DPANIO_CORES=2"], cpu: "-mcpu=cortex-m0plus" },
+  "beetle-rp2350": { defines: ["-DPANIO_CORES=2"], cpu: "-mcpu=cortex-m33" },
+  "ws-rp2040-round": { defines: ["-DPANIO_CORES=2"], cpu: "-mcpu=cortex-m0plus" },
+  "esp32-c3-supermini": { defines: ["-DPANIO_CORES=1"], cpu: "-march=rv32imc_zicsr_zifencei" },
+  "esp32-c3-oled": { defines: ["-DPANIO_CORES=1"], cpu: "-march=rv32imc_zicsr_zifencei" },
+  "esp32-c6-supermini": { defines: ["-DPANIO_CORES=1"], cpu: "-march=rv32imac_zicsr_zifencei" },
+  "xiao-esp32-s3": { defines: ["-DPANIO_CORES=2"], cpu: "-mlongcalls" },
+  "esp32-s3-n16r8": {
+    defines: ["-DPANIO_CORES=2", "-DPANIO_ESP32_RGB_LED_PIN=48"],
+    cpu: "-mlongcalls",
+  },
   "esp32-s3": {
     defines: ["-DPANIO_CORES=2", "-DPANIO_ESP32_RGB_LED_PIN=48"],
     cpu: "-mlongcalls",

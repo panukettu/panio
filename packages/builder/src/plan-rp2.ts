@@ -198,8 +198,8 @@ interface Rp2Context {
 }
 
 /** SDK board headers spell the wireless boards `pico_w` and `pico2_w`. */
-function sdkBoardName({ id }: BoardManifest): string {
-  return id.endsWith("w") ? `${id.slice(0, -1)}_w` : id;
+function sdkBoardName({ id, sdkBoard }: BoardManifest): string {
+  return sdkBoard ?? (id.endsWith("w") ? `${id.slice(0, -1)}_w` : id);
 }
 
 function wirelessDefines({ wifi = false, ble = false }: BuildFeatures): readonly string[] {
@@ -419,12 +419,13 @@ export async function planRp2({
   const { cpu, defines } = boardFlags(manifest, features);
   const chip = manifest.mcu === "rp2040" ? "rp2040" : "rp2350";
   const compiler = path.join(toolchain, "bin", `${toolPrefix}gcc`);
-  const flags = [...cpu, ...defines, ...sdkFlags(manifest, features)];
+  const shared = [...cpu, ...defines, `-DPICO_FLASH_SIZE_BYTES=${manifest.flashBytes}`];
+  const flags = [...shared, ...sdkFlags(manifest, features)];
   const context: Rp2Context = { sdk, compiler, chip, board: manifest, features, flags };
   return {
     compiler,
     archiver: path.join(toolchain, "bin", `${toolPrefix}gcc-ar`),
-    appFlags: [...COMMON_FLAGS, ...cpu, ...defines, ...runtimeIncludes(runtimeDir, features)],
+    appFlags: [...COMMON_FLAGS, ...shared, ...runtimeIncludes(runtimeDir, features)],
     hashedFiles: inputs,
     hashedText: [version, toolchain, sdk, ...COMMON_FLAGS, ...flags, ...sdkFiles(context)],
     halSources: async (workDir) => rp2Sources(context, runtimeDir, workDir),

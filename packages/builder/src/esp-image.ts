@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 
+import { getBoard } from "#boards";
+
 import type {
   Bytes,
   Elf32,
@@ -38,12 +40,24 @@ interface EspChip {
   readonly bootloaderOffset: number;
 }
 
-const CHIPS: Readonly<Record<Esp32BoardId, EspChip>> = {
-  "esp32-c3": { id: 5, freq80m: 0xf, bootloaderOffset: 0 },
-  "esp32-s3": { id: 9, freq80m: 0xf, bootloaderOffset: 0 },
-  "esp32-c6": { id: 13, freq80m: 0, bootloaderOffset: 0 },
-  "esp32-c5": { id: 23, freq80m: 0xf, bootloaderOffset: 0x20_00 },
-};
+const CHIPS = {
+  esp32c3: { id: 5, freq80m: 0xf, bootloaderOffset: 0 },
+  esp32s3: { id: 9, freq80m: 0xf, bootloaderOffset: 0 },
+  esp32c6: { id: 13, freq80m: 0, bootloaderOffset: 0 },
+  esp32c5: { id: 23, freq80m: 0xf, bootloaderOffset: 0x20_00 },
+} as const satisfies Record<string, EspChip>;
+
+function isEsp32Mcu(mcu: string): mcu is keyof typeof CHIPS {
+  return Object.hasOwn(CHIPS, mcu);
+}
+
+function chipFor(board: Esp32BoardId): EspChip {
+  const { mcu } = getBoard(board);
+  if (!isEsp32Mcu(mcu)) {
+    throw new Error(`Unsupported ESP32 MCU ${mcu}`);
+  }
+  return CHIPS[mcu];
+}
 
 function isFlashMapped(address: number): boolean {
   return FLASH_WINDOWS.some(([first, end]) => address >= first && address < end);
@@ -130,7 +144,7 @@ class ImageWriter {
 }
 
 function imageHeader(elf: Elf32, segmentCount: number, options: EspImageOptions): Bytes {
-  const { id, freq80m } = CHIPS[options.board];
+  const { id, freq80m } = chipFor(options.board);
   const view = new DataView(new ArrayBuffer(HEADER_BYTES));
   view.setUint8(0, IMAGE_MAGIC);
   view.setUint8(1, segmentCount);
@@ -221,7 +235,7 @@ export function buildPartitionTable(flashBytes: number): Bytes {
 /** One image for flash offset 0, as `native/flasher` writes it. */
 export function packEsp32MergedImage(input: MergedImageInput): Bytes {
   const { bootloader, partitionTable, application } = input;
-  const { bootloaderOffset } = CHIPS[input.board];
+  const { bootloaderOffset } = chipFor(input.board);
   if (bootloaderOffset + bootloader.byteLength > PARTITION_TABLE_OFFSET) {
     throw new Error(`the ${input.board} bootloader overlaps the partition table`);
   }

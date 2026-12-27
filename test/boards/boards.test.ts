@@ -14,20 +14,6 @@ import {
   listBoards,
 } from "#boards";
 
-const ALL_IDS: BoardId[] = [
-  "arduino-micro",
-  "arduino-nano",
-  "arduino-uno-v2",
-  "esp32-c3",
-  "esp32-c5",
-  "esp32-c6",
-  "esp32-s3",
-  "pico",
-  "pico2",
-  "pico2w",
-  "picow",
-];
-
 interface BusRoute {
   readonly route: string;
   readonly signal: string;
@@ -53,27 +39,42 @@ function capabilitiesOf(id: BoardId, pinName: string): readonly string[] | undef
 }
 
 describe("registry", () => {
-  test("holds all 11 boards keyed by their own id", () => {
-    expect([...BOARD_IDS].toSorted()).toEqual(ALL_IDS);
+  test("holds all 21 native flasher boards keyed by their own id", async () => {
+    const protocol = await Bun.file(
+      new URL("../../native/flasher/src/protocol.rs", import.meta.url),
+    ).text();
+    const boardEnum = protocol.split("pub enum Board {")[1]?.split("}")[0] ?? "";
+    const ids = boardEnum.match(/(?<=serde\(rename = ")[^"]+(?="\))/gu) ?? [];
+    expect(ids.toSorted()).toEqual(BOARD_IDS.toSorted());
     for (const id of BOARD_IDS) {
       expect(getBoard(id).id).toBe(id);
     }
   });
 
   test("filters by phase, hal, and core count", () => {
-    expect(listBoards()).toHaveLength(11);
+    expect(listBoards()).toHaveLength(21);
     expect(sortedIds(listBoards({ phase: 1 }))).toEqual(["arduino-nano", "esp32-c3", "pico"]);
     expect(sortedIds(listBoards({ dualCore: true }))).toEqual([
+      "beetle-rp2350",
       "esp32-s3",
+      "esp32-s3-n16r8",
+      "feather-rp2040",
+      "maker-pi-pico-mini-w",
       "pico",
+      "pico-lipo",
       "pico2",
       "pico2w",
       "picow",
+      "ws-rp2040-round",
+      "xiao-esp32-s3",
     ]);
     expect(sortedIds(listBoards({ hal: "esp32", dualCore: false }))).toEqual([
       "esp32-c3",
+      "esp32-c3-oled",
+      "esp32-c3-supermini",
       "esp32-c5",
       "esp32-c6",
+      "esp32-c6-supermini",
     ]);
   });
 
@@ -138,11 +139,17 @@ describe("hardware facts", () => {
     );
     expect(reserved.toSorted((a, b) => a.id.localeCompare(b.id))).toEqual([
       { id: "esp32-c3", wifi: 65_536, ble: 49_152 },
+      { id: "esp32-c3-oled", wifi: 65_536, ble: 49_152 },
+      { id: "esp32-c3-supermini", wifi: 65_536, ble: 49_152 },
       { id: "esp32-c5", wifi: 65_536, ble: 49_152 },
       { id: "esp32-c6", wifi: 65_536, ble: 49_152 },
+      { id: "esp32-c6-supermini", wifi: 65_536, ble: 49_152 },
       { id: "esp32-s3", wifi: 65_536, ble: 49_152 },
+      { id: "esp32-s3-n16r8", wifi: 65_536, ble: 49_152 },
+      { id: "maker-pi-pico-mini-w", wifi: 49_152, ble: 32_768 },
       { id: "pico2w", wifi: 49_152, ble: 32_768 },
       { id: "picow", wifi: 49_152, ble: 32_768 },
+      { id: "xiao-esp32-s3", wifi: 65_536, ble: 49_152 },
     ]);
   });
 
@@ -172,7 +179,7 @@ describe("hardware facts", () => {
         capabilities: ["gpio", "pwm", "led"],
       });
     }
-    for (const id of ["picow", "pico2w"] as const) {
+    for (const id of ["picow", "pico2w", "maker-pi-pico-mini-w"] as const) {
       expect(getPinByName(getBoard(id), "LED")).toEqual({
         id: 64,
         name: "WL_LED",
@@ -181,6 +188,86 @@ describe("hardware facts", () => {
       expect(getPinById(getBoard(id), 25)).toBeUndefined();
     }
   });
+});
+
+describe("ESP32 variants", () => {
+  test("N16R8 reports separate PSRAM without changing the S3 SRAM or pins", () => {
+    const board = getBoard("esp32-s3-n16r8");
+    expect(board.psramBytes).toBe(8_388_608);
+    expect(board.sramBytes).toBe(524_288);
+    expect(board.pins).toEqual(getBoard("esp32-s3").pins);
+    expect(board.rgbLedPin).toBe(48);
+  });
+
+  test.each([
+    ["esp32-c3-supermini", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 21], 8],
+    ["esp32-c3-oled", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 21], 8],
+    [
+      "esp32-c6-supermini",
+      [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
+      15,
+    ],
+    ["xiao-esp32-s3", [1, 2, 3, 4, 5, 6, 7, 8, 9, 21, 43, 44], 21],
+  ] as const)("%s exposes its GPIOs and a plain LED", (id, pins, led) => {
+    const board = getBoard(id);
+    expect(board.pins.map((pin) => pin.id)).toEqual([...pins]);
+    expect(getPinByName(board, "LED")?.id).toBe(led);
+    expect(board.rgbLedPin).toBeUndefined();
+  });
+
+  test("the C3 OLED aliases its display bus as the default I2C bus", () => {
+    const board = getBoard("esp32-c3-oled");
+    expect(getPinByName(board, "OLED_SDA")).toEqual(getPinByName(board, "SDA"));
+    expect(getPinByName(board, "OLED_SCL")).toEqual(getPinByName(board, "SCL"));
+    expect(board.pinAliases).toMatchObject({ SDA: 5, SCL: 6 });
+  });
+});
+
+describe("RP2 variants", () => {
+  test.each([
+    ["pico-lipo", "pimoroni_picolipo_16mb", 16_777_216],
+    ["maker-pi-pico-mini-w", "pico_w", 2_097_152],
+    ["feather-rp2040", "adafruit_feather_rp2040", 8_388_608],
+    ["beetle-rp2350", "pico2", 2_097_152],
+    ["ws-rp2040-round", "waveshare_rp2040_lcd_1.28", 2_097_152],
+  ] as const)("%s uses the matching SDK header and flash capacity", (id, sdkBoard, flashBytes) => {
+    expect(getBoard(id)).toMatchObject({ sdkBoard, flashBytes });
+  });
+
+  test("RP2 USB identities distinguish RP2350 CDC and Pico LiPo devices", () => {
+    expect(getBoard("beetle-rp2350").usb).toEqual(getBoard("pico2").usb);
+    expect(getBoard("pico-lipo").usb).toEqual([
+      ...getBoard("pico").usb,
+      { vid: 0x2e8a, pid: 0x1002 },
+      { vid: 0x2e8a, pid: 0x1003 },
+    ]);
+  });
+
+  test.each(["pico-lipo", "ws-rp2040-round"] as const)("%s exposes GP0 through GP29", (id) => {
+    expect(getBoard(id).pins.map((pin) => pin.name)).toEqual(
+      Array.from({ length: 30 }, (_, pin) => `GP${pin}`),
+    );
+    expect(capabilitiesOf(id, "GP29")).toContain("adc");
+  });
+});
+
+test.each([
+  [
+    "feather-rp2040",
+    "pico",
+    [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 16, 18, 19, 20, 24, 25, 26, 27, 28, 29],
+  ],
+  ["beetle-rp2350", "pico2", [0, 1, 4, 5, 8, 9, 16, 18, 19, 25, 26, 27]],
+] as const)("%s limits PWM, ADC and bus routes to its exposed pins", (id, base, exposed) => {
+  const board = getBoard(id);
+  const ids: readonly number[] = exposed;
+  expect(board.pins.map((pin) => pin.id)).toEqual([...ids]);
+  expect(Object.keys(board.pwm.pins).map(Number)).toEqual([...ids]);
+  const analog = board.pins.filter((pin) => pin.capabilities.includes("adc"));
+  expect(analog.map((pin) => pin.id)).toEqual(ids.filter((pin) => pin >= 26));
+  expect(busRoutes(board)).toEqual(
+    busRoutes(getBoard(base)).filter(({ pinId }) => ids.includes(pinId)),
+  );
 });
 
 describe("PWM resources", () => {
@@ -220,15 +307,15 @@ describe("PWM resources", () => {
       expect(pwm.pins[0]).toEqual({ group: "slice0", channel: "A", exactFreq: true });
       expect(pwm.pins[16]).toEqual(pwm.pins[0]);
       expect(pwm.pins[1]).toEqual({ group: "slice0", channel: "B", exactFreq: true });
-      expect(pwm.pins[15]).toEqual({ group: "slice7", channel: "B", exactFreq: true });
+      expect(pwm.pins[27]).toEqual({ group: "slice5", channel: "B", exactFreq: true });
       expect(pwm.pins[64]).toBeUndefined();
     },
   );
 
   test.each(listBoards({ hal: "esp32" }))("$id separates LEDC and RGB LED output", (board) => {
-    expect(board.pwm.ledc).toEqual({ maxTimers: 4, maxChannels: board.id === "esp32-s3" ? 8 : 6 });
+    expect(board.pwm.ledc).toEqual({ maxTimers: 4, maxChannels: board.mcu === "esp32s3" ? 8 : 6 });
     for (const [id, pin] of Object.entries(board.pwm.pins)) {
-      const rgb = Number(id) === board.pinAliases["LED"];
+      const rgb = Number(id) === board.rgbLedPin;
       expect(pin).toEqual({ group: rgb ? "RMT" : "LEDC", exactFreq: !rgb });
     }
   });

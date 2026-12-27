@@ -60,7 +60,7 @@ const RP2350_BUSES: BoardSpec["buses"] = {
   ],
 };
 
-function slices(ids: readonly number[]): BoardPwm {
+export function slices(ids: readonly number[]): BoardPwm {
   return {
     pins: Object.fromEntries(
       ids.map((id) => [

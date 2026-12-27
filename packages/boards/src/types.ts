@@ -32,6 +32,8 @@ export interface BoardManifest extends BoardSpec {
   readonly pwm: BoardPwm;
   readonly phase: BoardPhase;
   readonly sdk: SdkId;
+  /** External RAM fitted to the board, separate from the SRAM budget. */
+  readonly psramBytes?: number;
   /** Static SRAM reserved by the runtime and HAL before any user state. */
   readonly halOverheadBytes: number;
   /** Estimated extra SRAM of each radio stack, taken only when the app uses it. */
@@ -75,6 +77,7 @@ export interface Esp32Chip {
   readonly labels: readonly PinLabel[];
   readonly adc: readonly number[];
   readonly led: number;
+  readonly rgbLedPin?: number;
   readonly ledcChannels: number;
   readonly busCounts: Readonly<Record<BusKind, number>>;
 }
