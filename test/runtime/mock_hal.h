@@ -26,6 +26,11 @@ typedef struct {
   int8_t rssi;
   /* The link and the latest arguments; a NULL string is recorded as "". */
   bool connected;
+  bool ap_active;
+  panio_wifi_err_t ap_result;
+  char ap_ssid[MOCK_TEXT];
+  char ap_password[MOCK_TEXT];
+  uint8_t ap_channel;
   char ssid[MOCK_TEXT];
   char password[MOCK_TEXT];
   panio_http_method_t method;
@@ -33,6 +38,14 @@ typedef struct {
   char body[MOCK_TEXT];
   char content_type[MOCK_TEXT];
 } mock_wifi_t;
+#endif
+
+#if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
+typedef struct {
+  bool waiting, open;
+  mock_capture_t rx, tx;
+  uint8_t flags;
+} mock_tcp_t;
 #endif
 
 #if defined(PANIO_USE_BLE) && PANIO_USE_BLE
@@ -77,6 +90,9 @@ typedef struct {
 #if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
   mock_wifi_t wifi;
 #endif
+#if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
+  mock_tcp_t tcp[PANIO_TCP_MAX_SLOTS];
+#endif
 #if defined(PANIO_USE_BLE) && PANIO_USE_BLE
   mock_ble_t ble;
 #endif
@@ -100,6 +116,11 @@ void mock_gpio_edge_before_sleep(uint8_t pin, bool level);
 #if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
 /* Gains or loses the access point. */
 void mock_wifi_link(bool connected);
+#endif
+
+#if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
+void mock_tcp_connect(uint8_t slot);
+void mock_tcp_feed(uint8_t slot, const void *bytes, uint16_t len);
 #endif
 
 #if defined(PANIO_USE_BLE) && PANIO_USE_BLE

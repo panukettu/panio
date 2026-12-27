@@ -73,6 +73,61 @@ static panio_ble_err_t *start_adv_out_err; /* NULL while no start is in flight *
 
 /* ---- Virtual time & IRQs ---- */
 
+#if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
+typedef enum { TCP_IDLE, TCP_ACCEPT, TCP_RECV, TCP_SEND } tcp_action_t;
+
+typedef struct {
+  tcp_action_t action;
+  uint8_t task_id;
+  bool timed;
+  uint32_t due;
+  panio_tcp_err_t *err;
+  uint8_t *rx;
+  uint16_t *out_len;
+  const uint8_t *tx;
+  uint16_t size;
+} tcp_op_t;
+
+static tcp_op_t tcp_ops[PANIO_TCP_MAX_SLOTS];
+static uint8_t tcp_slots;
+static uint16_t tcp_port;
+
+static void finish_tcp(uint8_t slot, panio_tcp_err_t result) {
+  tcp_op_t *op = &tcp_ops[slot];
+  if (op->action == TCP_IDLE) return;
+  if (op->out_len && result != PANIO_TCP_OK) *op->out_len = 0;
+  *op->err = result;
+  uint8_t id = op->task_id;
+  *op = (tcp_op_t){0};
+  require(panio_rt_isr_push((panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = id}),
+          "TCP task wake dropped");
+}
+
+static void raise_tcp(uint8_t slot) {
+  tcp_op_t *op = &tcp_ops[slot];
+  if (!op->timed || !reached(mock.now_ms, op->due)) return;
+  mock_tcp_t *tcp = &mock.tcp[slot];
+  if (op->action == TCP_ACCEPT) {
+    tcp->waiting = false;
+    tcp->open = true;
+  } else if (op->action == TCP_RECV) {
+    mock_capture_t *rx = &tcp->rx;
+    if (!rx->len) {
+      finish_tcp(slot, PANIO_TCP_TIMEOUT);
+      return;
+    }
+    uint16_t n = op->size < rx->len ? op->size : rx->len;
+    memcpy(op->rx, rx->bytes, n);
+    *op->out_len = n;
+    rx->len -= n;
+    memmove(rx->bytes, rx->bytes + n, rx->len);
+  } else if (op->action == TCP_SEND && op->size) {
+    capture(&tcp->tx, op->tx, op->size);
+  }
+  finish_tcp(slot, PANIO_TCP_OK);
+}
+#endif
+
 static void schedule(mock_irq_t irq) {
   for (uint8_t i = 0; i < MOCK_IRQ_QUEUE; i++) {
     if (irqs[i].pending) continue;
@@ -115,6 +170,9 @@ static void raise_irq(mock_irq_t *irq) {
 
 static void raise_due_irqs(void) {
   if (alarm_armed && reached(mock.now_ms, alarm_ms)) alarm_armed = false;
+#if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
+  for (uint8_t i = 0; i < tcp_slots; i++) raise_tcp(i);
+#endif
   for (uint8_t i = 0; i < MOCK_IRQ_QUEUE; i++) {
     if (irqs[i].pending && reached(mock.now_ms, irqs[i].at_ms)) raise_irq(&irqs[i]);
   }
@@ -123,6 +181,11 @@ static void raise_due_irqs(void) {
 static uint32_t next_irq_ms(void) {
   uint32_t next = stop_ms + 1;
   if (alarm_armed && !reached(alarm_ms, next)) next = alarm_ms;
+#if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
+  for (uint8_t i = 0; i < tcp_slots; i++) {
+    if (tcp_ops[i].timed && !reached(tcp_ops[i].due, next)) next = tcp_ops[i].due;
+  }
+#endif
   for (uint8_t i = 0; i < MOCK_IRQ_QUEUE; i++) {
     if (irqs[i].pending && !reached(irqs[i].at_ms, next)) next = irqs[i].at_ms;
   }
@@ -137,6 +200,11 @@ void mock_reset(uint32_t now_ms) {
   alarm_armed = false;
   irq_depth = 0;
   mock.now_ms = now_ms;
+#if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
+  memset(tcp_ops, 0, sizeof tcp_ops);
+  tcp_slots = 0;
+  tcp_port = 0;
+#endif
 #if PANIO_CORES > 1
   reset_thread = pthread_self();
 #endif
@@ -385,6 +453,112 @@ panio_err_t panio_hal_wifi_http_async(panio_http_method_t method, const char *ur
   wifi_op.out_err = out_err;
   start_wifi_op(task_id, finish_http);
   return PANIO_OK;
+}
+
+static void finish_ap(void) {
+  wifi_op.pending = false;
+  *wifi_op.out_err = mock.wifi.ap_result;
+  mock.wifi.ap_active = mock.wifi.ap_result == PANIO_WIFI_OK;
+}
+
+panio_err_t panio_hal_wifi_start_ap_async(const char *ssid, const char *password, uint8_t channel,
+                                          uint8_t task_id, panio_wifi_err_t *out_err) {
+  if (!ssid || !*ssid || strlen(ssid) > 32 || !password || channel > 13) return PANIO_ERR_INVALID;
+  size_t len = strlen(password);
+  if ((len && len < 8) || len > 63) return PANIO_ERR_INVALID;
+  if (wifi_op.pending) return PANIO_ERR_BUSY;
+  copy_text(mock.wifi.ap_ssid, ssid);
+  copy_text(mock.wifi.ap_password, password);
+  mock.wifi.ap_channel = channel ? channel : 1;
+  wifi_op.out_err = out_err;
+  start_wifi_op(task_id, finish_ap);
+  return PANIO_OK;
+}
+
+void panio_hal_wifi_stop_ap(void) { mock.wifi.ap_active = false; }
+bool panio_hal_wifi_is_ap_active(void) { return mock.wifi.ap_active; }
+const char *panio_hal_wifi_ap_ip(void) { return mock.wifi.ap_active ? "192.168.4.1" : "0.0.0.0"; }
+#endif
+
+#if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
+panio_err_t panio_hal_tcp_listen(uint16_t port, uint8_t max_conns) {
+  if (!max_conns || max_conns > PANIO_TCP_MAX_SLOTS) return PANIO_ERR_INVALID;
+  if (tcp_slots) return PANIO_ERR_BUSY;
+  tcp_port = port ? port : 49152;
+  tcp_slots = max_conns;
+  return PANIO_OK;
+}
+
+uint16_t panio_hal_tcp_port(void) { return tcp_port; }
+
+bool panio_hal_tcp_is_open(uint8_t slot) { return slot < tcp_slots && mock.tcp[slot].open; }
+
+void panio_hal_tcp_close(uint8_t slot) {
+  if (slot >= tcp_slots) return;
+  mock.tcp[slot].open = false;
+  mock.tcp[slot].waiting = false;
+  finish_tcp(slot, PANIO_TCP_CLOSED);
+}
+
+void panio_hal_tcp_stop(void) {
+  for (uint8_t i = 0; i < tcp_slots; i++) panio_hal_tcp_close(i);
+  tcp_port = 0;
+  tcp_slots = 0;
+}
+
+static void tcp_ready(tcp_op_t *op) {
+  op->timed = true;
+  op->due = mock.now_ms + 1;
+}
+
+void mock_tcp_connect(uint8_t slot) {
+  require(slot < tcp_slots && !mock.tcp[slot].open && !mock.tcp[slot].waiting, "TCP connect");
+  mock.tcp[slot] = (mock_tcp_t){.waiting = true};
+  if (tcp_ops[slot].action == TCP_ACCEPT) tcp_ready(&tcp_ops[slot]);
+}
+
+void mock_tcp_feed(uint8_t slot, const void *bytes, uint16_t len) {
+  require(panio_hal_tcp_is_open(slot) || (slot < tcp_slots && mock.tcp[slot].waiting), "TCP feed");
+  if (!len) return;
+  capture(&mock.tcp[slot].rx, bytes, len);
+  if (tcp_ops[slot].action == TCP_RECV) tcp_ready(&tcp_ops[slot]);
+}
+
+static panio_err_t start_tcp(uint8_t slot, tcp_op_t op) {
+  if (slot >= tcp_slots || !op.err) return PANIO_ERR_INVALID;
+  if (tcp_ops[slot].action != TCP_IDLE) return PANIO_ERR_BUSY;
+  mock_tcp_t *tcp = &mock.tcp[slot];
+  if (op.action == TCP_ACCEPT) {
+    if (tcp->open) return PANIO_ERR_BUSY;
+    if (tcp->waiting) tcp_ready(&op);
+  } else {
+    if (!tcp->open) return PANIO_ERR_INVALID;
+    if (op.action == TCP_SEND || tcp->rx.len) tcp_ready(&op);
+  }
+  tcp_ops[slot] = op;
+  return PANIO_OK;
+}
+
+panio_err_t panio_hal_tcp_accept_async(uint8_t slot, uint8_t task_id, panio_tcp_err_t *out_err) {
+  return start_tcp(slot, (tcp_op_t){.action = TCP_ACCEPT, .task_id = task_id, .err = out_err});
+}
+
+panio_err_t panio_hal_tcp_recv_async(uint8_t slot, uint8_t *buf, uint16_t cap, uint32_t timeout_ms,
+                                     uint16_t *out_len, uint8_t task_id, panio_tcp_err_t *out_err) {
+  if (!buf || !cap || !out_len) return PANIO_ERR_INVALID;
+  return start_tcp(slot, (tcp_op_t){.action = TCP_RECV, .task_id = task_id, .err = out_err,
+                                    .rx = buf, .size = cap, .out_len = out_len,
+                                    .timed = timeout_ms != PANIO_TCP_NO_TIMEOUT,
+                                    .due = mock.now_ms + timeout_ms});
+}
+
+panio_err_t panio_hal_tcp_send_async(uint8_t slot, const uint8_t *data, uint16_t len, uint8_t flags,
+                                     uint8_t task_id, panio_tcp_err_t *out_err) {
+  if (!data && len) return PANIO_ERR_INVALID;
+  panio_err_t err = start_tcp(slot, (tcp_op_t){.action = TCP_SEND, .task_id = task_id,
+                                               .err = out_err, .tx = data, .size = len});
+  if (err == PANIO_OK) mock.tcp[slot].flags = flags;
+  return err;
 }
 #endif
 
