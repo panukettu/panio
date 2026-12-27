@@ -7,10 +7,13 @@ import { type CompileResult, compileProject } from "#compiler";
 const SERVER = "server: new HttpServer(board.wifi)";
 const HTTP = `import { Response, type Request, type RouteContext, type WsSocket } from "@0xp/panio/std/http";`;
 const GET = `${HTTP} export function GET() { return new Response("ok"); }`;
+const QUEUE = "export const queue = new Channel<number, 2>(2);";
+const SINGLE = "web: new HttpServer(board.wifi, { maxConnections: 1 })";
 
 interface App {
   readonly board?: BoardId;
   readonly devices?: string;
+  readonly state?: string;
   readonly extra?: string;
   readonly files?: Readonly<Record<string, string>>;
 }
@@ -18,14 +21,15 @@ interface App {
 async function compile({
   board = "picow",
   devices = SERVER,
+  state = "count: 0",
   extra = "",
   files = {},
 }: App): Promise<CompileResult> {
   const entry = "src/main.ts";
   const main = `import { board } from "@0xp/panio/board";
-    import { Channel, Led, Program, Wifi } from "@0xp/panio/std";
+    import { Channel, Led, Program, Wifi, ms, sleep } from "@0xp/panio/std";
     import { HttpServer } from "@0xp/panio/std/http";
-    export const program = new Program(board, { devices: { ${devices} }, state: { count: 0 } });
+    export const program = new Program(board, { devices: { ${devices} }, state: { ${state} } });
     ${extra}`;
   const routes = Object.entries(files).map(([name, text]) => [`src/api/${name}`, text]);
   return compileProject({
@@ -91,6 +95,57 @@ test("typecheck modules that the entry never imports", async () => {
   );
 });
 
+test("boot only the entry, active route modules and their dependencies", async () => {
+  const task = 'import { program } from "../main.ts"; program.spawn(async () => {});';
+  const { diagnostics, report } = await compile({
+    extra: 'import "./api/entry.ts";',
+    files: {
+      "entry.ts": task,
+      "live.ts": `import "./dep.ts"; ${GET}`,
+      "dep.ts": `import "./nested.ts"; ${task}`,
+      "nested.ts": task,
+      "unused.ts": `${task} program.state.count += 1; import "./dead.ts";`,
+      "dead.ts": task,
+    },
+  });
+  expect(diagnostics).toEqual([]);
+  expect(report?.tasks).toBe(3);
+});
+
+test.each([
+  [
+    `${HTTP} export default function GET() {} function h() { return new Response(); } export { h as GET };`,
+    "",
+  ],
+  [
+    `${HTTP} export default function handle() { return new Response(); } export { handle as GET };`,
+    "",
+  ],
+  [
+    'export { default as GET } from "./_handler.ts";',
+    `${HTTP} export default function handle() { return new Response(); }`,
+  ],
+  ['export * from "@0xp/panio/hal"; export * from "./_handler.ts";', GET],
+])("register only the named handler in %s", async (source, helper) => {
+  const files = { "page.ts": source, "_handler.ts": helper };
+  const { diagnostics } = await compile({ devices: "", files });
+  expect(diagnostics).toEqual([
+    expect.objectContaining({
+      severity: "warning",
+      message: expect.stringContaining("HttpServer"),
+    }),
+  ]);
+});
+
+test("a declaration without an implementation does not reserve a route", async () => {
+  const files = {
+    "info.ts": GET,
+    "info/route.ts": `${HTTP} export declare function GET(): Response;`,
+  };
+  const { diagnostics } = await compile({ files });
+  expect(diagnostics).toEqual([]);
+});
+
 test.each([
   ["user.ts", "user/route.ts"],
   ["[id].ts", "[slug].ts"],
@@ -117,6 +172,12 @@ test.each([
   'GET(req: Request, ctx: RouteContext<"slug">)',
   "POST(req: Request, {params}: {params: {slug: string}})",
   "POST(req: Request, {params}: {params: {id: number}})",
+  "GET(req: Request, ctx: { params: { id: string }, extra: number })",
+  "GET(req: Request, ctx: { params: { id: string }, [key: string]: unknown })",
+  "GET(req: Request, ctx: { params: { id: string }, [key: number]: unknown })",
+  "GET(req: Request, ctx: { params: { id: string, [key: number]: string } })",
+  "GET(req: Request, ctx: { params: { id: string, (): void } })",
+  "GET(req: Request, ctx: { params: { id: string, new (): object } })",
   "PATCH(req: Request, ctx: number)",
   "PUT(req: number)",
   "DELETE(req: Request, ctx: RouteContext<'id'>, extra: number)",
@@ -126,11 +187,34 @@ test.each([
   "WS(req: Request)",
   "WS(socket: WsSocket, ctx: RouteContext<'other'>)",
 ])("reject a bad handler signature %s", async (signature) => {
-  const files = { "[id].ts": `${HTTP} export function ${signature} {}` };
+  const body = signature.startsWith("WS") ? "" : "return new Response();";
+  const files = { "[id].ts": `${HTTP} export function ${signature} { ${body} }` };
   const { diagnostics } = await compile({ files });
   expect(diagnostics).toEqual([
     expect.objectContaining({ code: "ROUTE_SHAPE", file: "src/api/[id].ts" }),
   ]);
+});
+
+test.each([
+  "function GET() { return 123; }",
+  "function GET() {}",
+  'async function POST() { return "bad"; }',
+  "function WS(socket: WsSocket) { return new Response(); }",
+])("reject the return type of %s", async (handler) => {
+  const { diagnostics } = await compile({ files: { "bad.ts": `${HTTP} export ${handler}` } });
+  expect(diagnostics).toEqual([
+    expect.objectContaining({ code: "ROUTE_SHAPE", file: "src/api/bad.ts" }),
+  ]);
+});
+
+test("a project directory with the package suffix cannot supply Panio HTTP types", async () => {
+  const files = {
+    "packages/std/src/http.ts": "export interface Response { status: number }",
+    "fake.ts":
+      'import type { Response } from "./packages/std/src/http.ts"; export function GET(): Response { return { status: 200 }; }',
+  };
+  const { diagnostics } = await compile({ files });
+  expect(diagnostics).toContainEqual(expect.objectContaining({ code: "ROUTE_SHAPE" }));
 });
 
 test("distinguish project types named Request and Response from Panio types", async () => {
@@ -173,14 +257,16 @@ test("detect a WebSocket re-export and warn when the server is absent", async ()
 
 test("detect async recursion from a route", async () => {
   const { diagnostics } = await compile({
-    files: { "loop.ts": "export async function GET(): Promise<void> { await GET(); }" },
+    files: {
+      "loop.ts": `${HTTP} export async function GET(): Promise<Response> { return await GET(); }`,
+    },
   });
   expect(diagnostics).toEqual([expect.objectContaining({ code: "ASYNC_RECURSION" })]);
 });
 
 test("follow channel operations in streaming and SSE response callbacks", async () => {
   const { diagnostics } = await compile({
-    extra: "export const queue = new Channel<number, 2>(2);",
+    extra: QUEUE,
     files: {
       "stream.ts": `${HTTP} import { queue } from "../main.ts";
         export function GET() {
@@ -237,18 +323,17 @@ test("keeps the radio and devices reached from handlers on core 0", async () => 
 
 test("a route and core 1 cannot both send on a channel", async () => {
   const { diagnostics } = await compile({
-    devices: "web: new HttpServer(board.wifi, { maxConnections: 1 })",
-    extra: `export const queue = new Channel<number, 2>(2);
+    extra: `${QUEUE}
       program.spawn1(async () => { queue.trySend(1); });`,
     files: {
-      "send.ts": 'import { queue } from "../main.ts"; export function GET() { queue.trySend(2); }',
+      "send.ts": `${HTTP} import { queue } from "../main.ts"; export function GET() { queue.trySend(2); return new Response(); }`,
     },
   });
   expect(diagnostics.map(({ code }) => code)).toEqual(["CROSS_CORE_CHANNEL"]);
 });
 
 test("multiple connection slots can wait on the same channel through a helper", async () => {
-  const extra = "export const queue = new Channel<number, 2>(2);";
+  const extra = QUEUE;
   const files = {
     "read.ts": `${HTTP} import { queue } from "../main.ts";
       async function take() { await queue.recv(); }
@@ -262,4 +347,134 @@ test("multiple connection slots can wait on the same channel through a helper", 
     "web: new HttpServer(board.wifi, { maxConnections: 1, port: 0, rxBufferSize: 256, txBufferSize: 65535 })";
   const single = await compile({ extra, files, devices });
   expect(single.diagnostics).toEqual([]);
+});
+
+test("route slots can share non-blocking operations on the same core", async () => {
+  const files = {
+    "try.ts": `${HTTP} import { queue } from "../main.ts";
+      export function GET() { queue.trySend(1); queue.tryRecv(); return new Response(); }`,
+  };
+  const { diagnostics } = await compile({ extra: QUEUE, files });
+  expect(diagnostics).toEqual([]);
+});
+
+test("follow a channel parameter through helpers for slot and core ownership", async () => {
+  const files = {
+    "push.ts": `${HTTP} import { queue } from "../main.ts";
+      async function push(q: typeof queue) { await q.send(1); }
+      async function forward(q: typeof queue) { await push(q); }
+      export async function POST() { await forward(queue); return new Response(); }`,
+  };
+  const multi = await compile({ extra: QUEUE, files });
+  expect(multi.diagnostics.map(({ code }) => code)).toEqual(["CHANNEL_SPSC"]);
+  const single = await compile({ extra: QUEUE, files, devices: SINGLE });
+  expect(single.diagnostics).toEqual([]);
+  const extra = `${QUEUE} program.spawn1(async () => { queue.trySend(2); });`;
+  const shared = await compile({ extra, files, devices: SINGLE });
+  expect(shared.diagnostics.map(({ code }) => code)).toEqual(["CROSS_CORE_CHANNEL"]);
+});
+
+test.each([
+  "const { stream } = Response; return stream(write);",
+  "const { sse: events } = Response; return events(write);",
+  "const stream = Response.stream; return stream(write);",
+  "return (Response.stream)(write);",
+  'return new Response({ kind: "sse", write });',
+  'return new Response({ kind: "stream", write: async () => { await write(); } });',
+])("follow the response writer in %s", async (body) => {
+  const files = {
+    "events.ts": `${HTTP} import { queue } from "../main.ts";
+      async function write() { await queue.recv(); }
+      export function GET() { ${body} }`,
+  };
+  const { diagnostics } = await compile({ extra: QUEUE, files });
+  expect(diagnostics.map(({ code }) => code)).toEqual(["CHANNEL_SPSC"]);
+});
+
+test("a user stream method returning a Response need not invoke its argument", async () => {
+  const files = {
+    "custom.ts": `${HTTP} import { queue } from "../main.ts";
+      function ignore(cb: () => Promise<void>) { return new Response(); }
+      const user = { stream: ignore };
+      export function GET() { return user.stream(async () => { await queue.recv(); }); }`,
+  };
+  const { diagnostics } = await compile({ extra: QUEUE, files });
+  expect(diagnostics).toEqual([]);
+});
+
+test("detect recursion through a response writer", async () => {
+  const files = {
+    "loop.ts": `${HTTP}
+      async function write() { GET(); }
+      export function GET(): Response { return new Response({ kind: "stream", write }); }`,
+  };
+  const { diagnostics } = await compile({ files });
+  expect(diagnostics.map(({ code }) => code)).toEqual(["ASYNC_RECURSION"]);
+});
+
+test.each([
+  "xs.push(1); return new Response();",
+  "return Response.stream(async () => { xs.push(1); });",
+  "const { sse } = Response; return sse(async () => { xs.push(1); });",
+  'return new Response({ kind: "stream", write: async () => { xs.push(1); } });',
+])("bound array growth on repeated HTTP requests in %s", async (body) => {
+  const files = { "list.ts": `${HTTP} const xs = [1]; export function GET() { ${body} }` };
+  const { diagnostics } = await compile({ files, devices: SINGLE });
+  expect(diagnostics.map(({ code }) => code)).toEqual(["ARRAY_UNBOUNDED"]);
+});
+
+test("only concurrent requests can resize an array during the same handler's iteration", async () => {
+  const files = {
+    "items.ts": `${HTTP} import { ms, sleep } from "@0xp/panio/std";
+      const xs = [1];
+      export async function GET() {
+        for (const x of xs) { await sleep(ms(x)); }
+        xs.pop();
+        return new Response();
+      }`,
+  };
+  const multi = await compile({ files });
+  expect(multi.diagnostics.map(({ code }) => code)).toEqual(["ARRAY_ITERATION"]);
+  const single = await compile({ files, devices: SINGLE });
+  expect(single.diagnostics).toEqual([]);
+});
+
+test("a route can replace a state array while a task waits", async () => {
+  const files = {
+    "update.ts": `${HTTP} import { program } from "../main.ts";
+      export function PUT() { program.state.xs = [2]; return new Response(); }`,
+  };
+  const extra =
+    "program.spawn(async () => { const xs = program.state.xs; await sleep(ms(1)); xs.pop(); });";
+  const { diagnostics } = await compile({ files, state: "xs: [1]", extra });
+  expect(diagnostics.map(({ code }) => code)).toContain("ARRAY_REPLACED");
+});
+
+test("computed HTTP option names cannot bypass validation", async () => {
+  const devices = 'web: new HttpServer(board.wifi, { ["port"]: -2, ["maxConnections"]: 0 })';
+  const { diagnostics } = await compile({ devices });
+  expect(diagnostics.map(({ code }) => code)).toEqual(["NOT_CONSTANT", "NOT_CONSTANT"]);
+});
+
+test.each([
+  ['"", "short", { channel: 0 }', 3],
+  [`"${"☀".repeat(11)}", "${"é".repeat(32)}", { channel: 14 }`, 3],
+  ['"test", "", { channel: 1.5 }', 1],
+  [`"${"é".repeat(16)}", "${"é".repeat(4)}", { channel: 13 }`, 0],
+  ['req.path, "", { channel: 1 }', 0],
+  ['"open"', 0],
+] as const)("validate constant access point arguments %s", async (args, count) => {
+  const files = {
+    "ap.ts": `${HTTP} import { program } from "../main.ts";
+      export async function POST(req: Request) {
+        const wifi = program.devices.wifi;
+        await wifi.startAp(${args});
+        return new Response();
+      }`,
+  };
+  const { diagnostics } = await compile({
+    files,
+    devices: `${SERVER}, wifi: new Wifi(board.wifi)`,
+  });
+  expect(diagnostics.map(({ code }) => code)).toEqual(Array(count).fill("DEVICE_OPTION"));
 });

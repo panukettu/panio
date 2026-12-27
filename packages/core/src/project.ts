@@ -9,7 +9,7 @@ import {
 } from "#compiler";
 
 import { type DiscoveryOptions, discoverApi } from "./api.ts";
-import { loadConfig } from "./config.ts";
+import { ConfigError, loadConfig } from "./config.ts";
 import type { EventSink, Project, ProjectOptions } from "./types.ts";
 
 const SOURCE_PATTERNS = ["panio.config.{ts,json}", "src/**/*"];
@@ -39,19 +39,31 @@ export async function writeBoardDts(
   }
 }
 
+function overlayName(name: string): string {
+  // Editors may send a Windows source path even when checking on POSIX.
+  const windows = name.startsWith("src\\") && !name.includes("/");
+  const separator = windows ? path.win32.sep : path.sep;
+  return path.posix.normalize(name.replaceAll(separator, "/"));
+}
+
 export async function compilerOptions(
   project: Project,
   options: DiscoveryOptions,
 ): Promise<CompilerOptions> {
   const { root, config, board } = project;
   const heapBytes = config.memory?.heap;
+  const virtualFiles =
+    options.virtualFiles &&
+    Object.fromEntries(
+      Object.entries(options.virtualFiles).map(([name, text]) => [overlayName(name), text]),
+    );
   return {
     board,
     entry: config.entry,
     projectRoot: root,
     api: config.api,
-    http: await discoverApi(project, options),
-    ...(options.virtualFiles && { virtualFiles: options.virtualFiles }),
+    http: await discoverApi(project, { ...options, virtualFiles }),
+    ...(virtualFiles && { virtualFiles }),
     ...(heapBytes !== undefined && { heapBytes }),
   };
 }
@@ -67,16 +79,53 @@ export function emitAnalysis(
   }
 }
 
-/** Hash of the config and everything in `src/`. */
-export async function fingerprint(projectRoot: string): Promise<string> {
+async function diskOptions(projectRoot: string): Promise<CompilerOptions | undefined> {
+  try {
+    return await compilerOptions(await openProject({ projectRoot }), {});
+  } catch (error) {
+    // The dev loop fingerprints an invalid config before reporting it in the build cycle.
+    if (error instanceof ConfigError) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+function apiFiles({ api, http }: CompilerOptions): string[] {
+  if (!api || !http) {
+    return [];
+  }
+  return [
+    ...http.routeFiles.map((name) => path.posix.join(api.path, name)),
+    ...http.assets.map(({ file }) => file),
+  ];
+}
+
+async function sourceNames(
+  projectRoot: string,
+  input: CompilerOptions | undefined,
+): Promise<string[]> {
   const scans = SOURCE_PATTERNS.map(async (pattern) =>
     Array.fromAsync(new Bun.Glob(pattern).scan({ cwd: projectRoot, dot: true })),
   );
   const groups = await Promise.all(scans);
-  const names = groups.flat().toSorted((a, b) => a.localeCompare(b));
+  const saved = groups.flat().map((name) => name.replaceAll(path.sep, "/"));
+  const overlays = Object.keys(input?.virtualFiles ?? {}).filter((file) => file.startsWith("src/"));
+  const files = input ? apiFiles(input) : [];
+  return [...new Set([...saved, ...overlays, ...files])].toSorted((a, b) => a.localeCompare(b));
+}
+
+/** Include API inputs even when a configured directory is a link that the src glob skips. */
+export async function fingerprint(projectRoot: string, options?: CompilerOptions): Promise<string> {
+  const input = options ?? (await diskOptions(projectRoot));
+  const names = await sourceNames(projectRoot, input);
   const hash = createHash("sha256");
   for (const name of names) {
-    const content = await Bun.file(path.join(projectRoot, name)).bytes();
+    const text = input?.virtualFiles?.[name];
+    const content =
+      text === undefined
+        ? await Bun.file(path.join(projectRoot, name)).bytes()
+        : new TextEncoder().encode(text);
     hash.update(`${name}\0${content.byteLength}\0`).update(content);
   }
   return hash.digest("hex");

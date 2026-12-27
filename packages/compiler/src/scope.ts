@@ -5,6 +5,7 @@ import {
   type ImportDeclaration,
   type ImportSpecifier,
   type Node,
+  type SourceFile,
   type Statement,
   SyntaxKind,
   isBindingElement,
@@ -21,11 +22,13 @@ import {
   isNamedImports,
   isSourceFile,
   isStringLiteral,
+  isVariableDeclaration,
   isVariableDeclarationList,
   isVariableStatement,
 } from "typescript/ast";
+import type { Checker } from "typescript/async";
 
-import { isFunctionNode } from "./ast.ts";
+import { isConst, isFunctionNode, unwrap } from "./ast.ts";
 import type {
   Binding,
   LexicalDeclaration,
@@ -39,9 +42,29 @@ type Names = Map<string, LexicalDeclaration>;
 
 const PANIO_MODULE = /^@0xp\/panio(?:\/|$)/u;
 const cache = new WeakMap<Node, Names>();
+const wildcardNames = new WeakMap<Node, ReadonlySet<string>>();
 
 export function isPanioModule(specifier: string): boolean {
   return PANIO_MODULE.test(specifier);
+}
+
+/** Panio modules have no local AST in the compiler's module graph. */
+export async function collectWildcardNames(checker: Checker, file: SourceFile): Promise<void> {
+  const targets = file.statements
+    .filter(isExportDeclaration)
+    .flatMap(({ exportClause, moduleSpecifier }) =>
+      !exportClause &&
+      moduleSpecifier &&
+      isStringLiteral(moduleSpecifier) &&
+      isPanioModule(moduleSpecifier.text)
+        ? [moduleSpecifier]
+        : [],
+    );
+  for (const target of targets) {
+    const symbol = await checker.getSymbolAtLocation(target);
+    const exports = symbol ? await checker.getExportsOfModule(symbol) : [];
+    wildcardNames.set(target, new Set(exports.map(({ name }) => name)));
+  }
 }
 
 function bind(names: Names, name: BindingName | undefined, owner: ValueDeclaration): void {
@@ -141,6 +164,9 @@ function resolveSpecifier(
   visited: Set<string>,
 ): Binding | undefined {
   if (specifier !== undefined && isStringLiteral(specifier) && isPanioModule(specifier.text)) {
+    if (wildcardNames.get(specifier)?.has(name) === false) {
+      return undefined;
+    }
     return { kind: "panio", module: specifier.text, name };
   }
   const target = project.modules.get(importedModule(module, specifier) ?? "");
@@ -197,7 +223,9 @@ function findReExport(
   }
   const { exportClause, moduleSpecifier } = statement;
   if (exportClause === undefined) {
-    return resolveSpecifier(project, module, moduleSpecifier, name, visited);
+    return name === "default"
+      ? undefined
+      : resolveSpecifier(project, module, moduleSpecifier, name, visited);
   }
   const element = isNamedExports(exportClause)
     ? exportClause.elements.find(
@@ -213,12 +241,27 @@ function findReExport(
     : resolveSpecifier(project, module, moduleSpecifier, text, visited);
 }
 
+function isDefault(node: Node): boolean {
+  return node.getModifiers()?.some(({ kind }) => kind === SyntaxKind.DefaultKeyword) ?? false;
+}
+
 function isExported(node: LexicalDeclaration): boolean {
   let current: Node = node;
   while (!isSourceFile(current.parent)) {
     current = current.parent;
   }
-  return current.getModifiers()?.some(({ kind }) => kind === SyntaxKind.ExportKeyword) ?? false;
+  return (
+    !isDefault(current) &&
+    current.getModifiers()?.some(({ kind }) => kind === SyntaxKind.ExportKeyword) === true
+  );
+}
+
+function localExport(module: Module, name: string): LexicalDeclaration | undefined {
+  if (name === "default") {
+    return module.file.statements.filter(isFunctionDeclaration).find(isDefault);
+  }
+  const local = namesIn(module.file).get(name);
+  return local && isExported(local) ? local : undefined;
 }
 
 /** Modules may re-export each other, so `visited` holds the exports that are being looked for. */
@@ -233,8 +276,8 @@ export function findExport(
     return undefined;
   }
   visited.add(key);
-  const local = namesIn(module.file).get(name);
-  if (local !== undefined && isExported(local)) {
+  const local = localExport(module, name);
+  if (local !== undefined) {
     return resolveDeclaration(project, module, local, visited);
   }
   for (const statement of orderedExports(module)) {
@@ -261,4 +304,22 @@ export function resolveBinding(project: Project, id: Identifier): Binding | unde
     }
   }
   return undefined;
+}
+
+export function unalias(project: Project, node: Node): Node {
+  let target = unwrap(node);
+  const seen = new Set<Node>();
+  while (isIdentifier(target) && !seen.has(target)) {
+    seen.add(target);
+    const binding = resolveBinding(project, target);
+    if (binding?.kind !== "declaration") {
+      break;
+    }
+    const declaration = binding.node;
+    if (!isVariableDeclaration(declaration) || !isConst(declaration) || !declaration.initializer) {
+      return declaration;
+    }
+    target = unwrap(declaration.initializer);
+  }
+  return target;
 }

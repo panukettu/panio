@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, symlink } from "node:fs/promises";
 import path from "node:path";
 
 import { build, check } from "@0xp/panio";
@@ -126,10 +126,84 @@ test("check passes static metadata, including dotfiles and both index URLs", asy
   );
 });
 
-async function buildSite() {
+test("check overlays new, edited and empty static files and groups shadow warnings", async () => {
+  await write({
+    "src/api/[file].ts": GET,
+    "src/public/api/edit": "old",
+    "src/public/api/empty": "old",
+  });
+  const virtualFiles = {
+    "src/public/api/new": "new",
+    "src/public/api/edit": "☀☀",
+    "src/public/api/empty": "",
+    "src/public-other/wrong": "ignored",
+    "src/public/../wrong": "ignored",
+  };
+  using observed = spyOn(compiler, "checkProject");
+  const { diagnostics } = await check({ projectRoot, virtualFiles });
+  expect(observed.mock.calls[0]?.[0].http?.assets).toMatchObject([
+    { urlPath: "/api/edit", rawBytes: 6 },
+    { urlPath: "/api/empty", rawBytes: 0 },
+    { urlPath: "/api/new", rawBytes: 3 },
+  ]);
+  const conflicts = diagnostics.filter(({ code }) => code === "ROUTE_CONFLICT");
+  expect(conflicts).toMatchObject([{ severity: "warning", file: "src/api/[file].ts" }]);
+  for (const name of ["edit", "empty", "new"]) {
+    expect(conflicts[0]?.message).toContain(`/api/${name}`);
+  }
+});
+
+test("match literal route segments against encoded URLs", async () => {
+  const names = ["100%", "hello#world", "a%20b"];
+  for (const name of names) {
+    await write({ [`src/api/${name}.ts`]: GET, [`src/public/api/${name}`]: name });
+  }
+  const { diagnostics } = await check({ projectRoot });
+  for (const name of names) {
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({
+        code: "ROUTE_CONFLICT",
+        file: `src/api/${name}.ts`,
+        message: expect.stringContaining(`/api/${encodeURIComponent(name)}`),
+      }),
+    );
+  }
+});
+
+test.skipIf(path.sep !== "/")("keep literal backslashes inside POSIX filenames", async () => {
+  const file = String.raw`src/public/api/..\other.txt`;
+  await write({
+    [file]: "inside",
+    "src/public/api/..%5Cother.txt": "encoded",
+    "src/api/..\\other.txt.ts": GET,
+    "src/api/..%5Cother.txt.ts": GET,
+    "src/other.ts": "broken",
+    "src/api/..\\other.ts": GET,
+  });
+  using observed = spyOn(compiler, "checkProject");
+  const { diagnostics } = await check({ projectRoot });
+  expect(diagnostics.filter(({ severity }) => severity === "error")).toEqual([]);
+  expect(diagnostics.filter(({ code }) => code === "ROUTE_CONFLICT")).toHaveLength(2);
+  expect(observed.mock.calls[0]?.[0].http?.assets).toMatchObject([
+    { urlPath: "/api/..%255Cother.txt", rawBytes: 7 },
+    { file, urlPath: "/api/..%5Cother.txt", rawBytes: 6 },
+  ]);
+});
+
+test.skipIf(path.sep !== "/")(
+  "a static overlay cannot shadow an unrelated source file",
+  async () => {
+    const virtualFiles = { "src/public/..\\main.ts": "this is static content" };
+    const { ok } = await check({ projectRoot, virtualFiles });
+    expect(ok).toBe(true);
+  },
+);
+
+async function buildSite(virtualFiles?: Readonly<Record<string, string>>) {
   using observed = spyOn(compiler, "compileProject");
   const result = await build({
     projectRoot,
+    ...(virtualFiles && { virtualFiles }),
     target: "host",
     hostHalSources: [path.resolve(import.meta.dir, "../runtime/mock_hal.c")],
   });
@@ -167,6 +241,52 @@ test("build uses gzip only for smaller representations and keeps identity bytes 
   });
   expect(new TextDecoder().decode(script?.bytes)).toBe("a()");
 }, 30_000);
+
+test("build uses overlay bytes for compression, ETags and empty files", async () => {
+  const home = "src/public/index.html";
+  const script = "src/public/app.js";
+  await write({ [home]: "saved", [script]: "a()" });
+  const before = await buildSite();
+  const html = "☀".repeat(100);
+  const after = await buildSite({ [home]: html, [script]: "" });
+  expect(after.page).toMatchObject({ encoding: "gzip", rawBytes: 300 });
+  expect(after.page?.etag).not.toBe(before.page?.etag);
+  expect(after.fingerprint).not.toBe(before.fingerprint);
+  expect(after.script).toMatchObject({ rawBytes: 0, bytes: new Uint8Array() });
+}, 30_000);
+
+test("hash both symlinked API directories and load a directly imported route once", async () => {
+  await write({
+    "src/main.ts": `${MAIN} import "../endpoints/page.ts";`,
+    "endpoints/page.ts": `${GET} import { program } from "../src/main.ts"; program.spawn(async () => {});`,
+    "site/index.html": "home",
+  });
+  await Promise.all([
+    symlink("../endpoints", path.join(projectRoot, "src/api")),
+    symlink("../site", path.join(projectRoot, "src/public")),
+  ]);
+  const result = await check({ projectRoot });
+  expect(result.diagnostics.filter(({ severity }) => severity === "error")).toEqual([]);
+  expect(result.report?.tasks).toBe(1);
+  const before = await buildSite();
+  await write({ "site/index.html": "HOME" });
+  const edited = await buildSite();
+  expect(edited.fingerprint).not.toBe(before.fingerprint);
+  await write({ "endpoints/page.ts": GET });
+  const changedRoute = await buildSite();
+  expect(changedRoute.fingerprint).not.toBe(edited.fingerprint);
+}, 30_000);
+
+test("resolve an imported unsaved route under a linked directory", async () => {
+  await write({ "src/main.ts": `${MAIN} import "./api/new.ts";`, "endpoints/_helper.ts": "" });
+  await symlink("../endpoints", path.join(projectRoot, "src/api"));
+  const virtualFiles = {
+    "src/api/new.ts": `${GET} import { program } from "../src/main.ts"; program.spawn(async () => {});`,
+  };
+  const { diagnostics, report } = await check({ projectRoot, virtualFiles });
+  expect(diagnostics.filter(({ severity }) => severity === "error")).toEqual([]);
+  expect(report?.tasks).toBe(1);
+});
 
 test("editing HTML changes the ETag and firmware fingerprint even at the same length", async () => {
   const home = "src/public/index.html";

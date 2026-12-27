@@ -1,3 +1,4 @@
+import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 
 import {
@@ -14,12 +15,13 @@ import type { Program } from "typescript/async";
 
 import { STRING } from "./ctypes.ts";
 import { collectFacts } from "./facts.ts";
-import { isPanioModule } from "./scope.ts";
+import { collectWildcardNames, isPanioModule } from "./scope.ts";
 import type { Module, Project, ProjectOptions, Reporter, ScalarType, Session } from "./types.ts";
 
 interface Loader {
   readonly program: Program;
   readonly reporter: Reporter;
+  readonly routes: ReadonlyMap<string, string>;
   readonly visited: Set<string>;
   /** In evaluation order. */
   readonly modules: Map<string, Module>;
@@ -59,7 +61,8 @@ async function resolveImport(
 }
 
 async function loadModule(loader: Loader, fileName: string): Promise<string | undefined> {
-  const file = await loader.program.getSourceFile(fileName);
+  const target = loader.routes.get(path.resolve(fileName)) ?? fileName;
+  const file = await loader.program.getSourceFile(target);
   if (file === undefined || loader.visited.has(file.fileName)) {
     return file?.fileName;
   }
@@ -75,18 +78,44 @@ async function loadModule(loader: Loader, fileName: string): Promise<string | un
   return file.fileName;
 }
 
+function canonical(file: string): string {
+  return existsSync(file) ? realpathSync(file) : file;
+}
+
 function routeRoot({ projectRoot, api }: ProjectOptions): string {
   return path.resolve(projectRoot, api?.path ?? "src/api");
 }
 
-export function routePaths(options: ProjectOptions): readonly string[] {
-  const root = routeRoot(options);
-  return (options.http?.routeFiles ?? []).map((file) => path.resolve(root, file));
+/** Both tsgo and the route parser interpret backslashes as separators. */
+export function backslashEscape(files: readonly string[]): string {
+  let escape = "%5C";
+  while (files.some((file) => file.toUpperCase().includes(escape))) {
+    escape = `%25${escape.slice(1)}`;
+  }
+  return escape;
 }
 
-async function loadRoutes(loader: Loader, options: ProjectOptions): Promise<string[]> {
+/** Requested filenames mapped to their unique TypeScript module paths. */
+export function routePaths(options: ProjectOptions): ReadonlyMap<string, string> {
+  const directory = routeRoot(options);
+  const root = canonical(directory);
+  const files = options.http?.routeFiles ?? [];
+  const escape = backslashEscape(files);
+  const paths = new Map<string, string>();
+  for (const file of files) {
+    const source = canonical(path.resolve(root, file));
+    const relative = path.relative(root, source);
+    if (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+      const name = path.sep === "/" ? relative.replaceAll("\\", escape) : relative;
+      paths.set(path.resolve(directory, file), path.join(root, name));
+    }
+  }
+  return paths;
+}
+
+async function loadRoutes(loader: Loader): Promise<string[]> {
   const routes: string[] = [];
-  for (const file of routePaths(options)) {
+  for (const file of loader.routes.values()) {
     const canonical = await loadModule(loader, file);
     if (canonical !== undefined) {
       routes.push(canonical);
@@ -102,17 +131,26 @@ export async function loadProject(
   reporter: Reporter,
 ): Promise<Project> {
   const { board, entry, projectRoot, http } = options;
-  const loader: Loader = { program, reporter, visited: new Set(), modules: new Map() };
+  const loader: Loader = {
+    program,
+    reporter,
+    routes: routePaths(options),
+    visited: new Set(),
+    modules: new Map(),
+  };
   const requested = path.resolve(projectRoot, entry);
   const entryPath = (await loadModule(loader, requested)) ?? requested;
-  const routes = await loadRoutes(loader, options);
+  const routes = await loadRoutes(loader);
+  for (const { file } of loader.modules.values()) {
+    await collectWildcardNames(checker, file);
+  }
   const structs = new Map();
   const facts = await collectFacts(checker, loader.modules.values(), structs, STRING);
   return {
     board,
     root: path.resolve(projectRoot),
     entry: entryPath,
-    routeRoot: routeRoot(options),
+    routeRoot: canonical(routeRoot(options)),
     routes,
     http,
     modules: loader.modules,

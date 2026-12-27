@@ -1,4 +1,4 @@
-import { statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import path from "node:path";
 
 import { createRouteTable } from "@0xp/panio/hal";
@@ -33,32 +33,40 @@ const MIME: Readonly<Record<string, string>> = {
   ".woff2": "font/woff2",
 };
 
-async function filesUnder(root: string, directory: string, pattern: string): Promise<string[]> {
-  const cwd = path.join(root, directory);
-  if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
+async function diskNames(directory: string, pattern: string): Promise<string[]> {
+  if (!statSync(directory, { throwIfNoEntry: false })?.isDirectory()) {
     return [];
   }
+  const cwd = realpathSync(directory);
   const names = await Array.fromAsync(new Bun.Glob(pattern).scan({ cwd, dot: true }));
-  return names.map((name) => name.replaceAll("\\", "/"));
+  return names
+    .filter((name) => realpathSync(path.join(cwd, name)).startsWith(`${cwd}${path.sep}`))
+    .map((name) => name.replaceAll(path.sep, "/"));
 }
 
-async function routeFiles(
-  { root, config: { api } }: Project,
+async function filesUnder(
+  root: string,
+  directory: string,
+  pattern: string,
   { virtualFiles = {} }: DiscoveryOptions,
 ): Promise<string[]> {
-  const saved = await filesUnder(root, api.path, "**/*.ts");
-  const prefix = `${api.path}/`;
+  const cwd = path.join(root, directory);
+  const saved = await diskNames(cwd, pattern);
+  const prefix = `${directory}/`;
   const unsaved = Object.keys(virtualFiles)
-    .map((file) => path.posix.normalize(file.replaceAll("\\", "/")))
     .filter((file) => file.startsWith(prefix))
     .map((file) => file.slice(prefix.length));
-  // HAL applies its private isRouteFile filter. Keep even conflicts until exports are known.
-  const { routes, issues } = createRouteTable([...new Set([...saved, ...unsaved])], "");
-  return [...routes, ...issues].map(({ file }) => file).toSorted();
+  return [...new Set([...saved, ...unsaved])].toSorted();
+}
+
+function isRouteCandidate(name: string): boolean {
+  // HAL treats backslashes as separators. Keep the disk name and defer conflicts until exports are known.
+  const { routes, issues } = createRouteTable([name.replaceAll("\\", "%5C")], "");
+  return routes.length + issues.length > 0;
 }
 
 function urlPaths(name: string): string[] {
-  const url = `/${name}`;
+  const url = `/${name.split("/").map(encodeURIComponent).join("/")}`;
   if (!url.endsWith("/index.html")) {
     return [url];
   }
@@ -72,36 +80,48 @@ function representation(raw: Uint8Array<ArrayBuffer>): Pick<Asset, "bytes" | "en
   return { bytes, encoding: bytes === raw ? "identity" : "gzip", etag: `"${etag}"` };
 }
 
+async function assetBytes(
+  source: Bun.BunFile,
+  text: string | undefined,
+  includeBytes: boolean | undefined,
+): Promise<Uint8Array<ArrayBuffer> | undefined> {
+  if (text !== undefined) {
+    return new TextEncoder().encode(text);
+  }
+  return includeBytes ? source.bytes() : undefined;
+}
+
 async function readAsset(
   { root, config: { api } }: Project,
   name: string,
-  { includeBytes }: DiscoveryOptions,
+  { includeBytes, virtualFiles }: DiscoveryOptions,
 ): Promise<Asset[]> {
   const file = path.posix.join(api.static, name);
   const source = Bun.file(path.join(root, file));
   const contentType = MIME[path.posix.extname(name).toLowerCase()] ?? "application/octet-stream";
-  const raw = includeBytes ? await source.bytes() : undefined;
+  const raw = await assetBytes(source, virtualFiles?.[file], includeBytes);
   const rawBytes = raw?.length ?? source.size;
-  const asset = { file, contentType, rawBytes, ...(raw && representation(raw)) };
+  const asset = { file, contentType, rawBytes, ...(includeBytes && raw && representation(raw)) };
   return urlPaths(name).map((urlPath) => ({ ...asset, urlPath }));
 }
 
 async function staticAssets(project: Project, options: DiscoveryOptions): Promise<Asset[]> {
-  const files = await filesUnder(project.root, project.config.api.static, "**/*");
+  const files = await filesUnder(project.root, project.config.api.static, "**/*", options);
   const names = files.filter(
     (name) => ![".DS_Store", "Thumbs.db"].includes(path.posix.basename(name)),
   );
   const assets: Asset[] = [];
-  for (const name of names.toSorted()) {
+  for (const name of names) {
     assets.push(...(await readAsset(project, name, options)));
   }
   return assets;
 }
 
 export async function discoverApi(project: Project, options: DiscoveryOptions): Promise<HttpInput> {
+  const { api } = project.config;
   const [files, assets] = await Promise.all([
-    routeFiles(project, options),
+    filesUnder(project.root, api.path, "**/*.ts", options),
     staticAssets(project, options),
   ]);
-  return { prefix: project.config.api.prefix, routeFiles: files, assets };
+  return { prefix: api.prefix, routeFiles: files.filter(isRouteCandidate), assets };
 }

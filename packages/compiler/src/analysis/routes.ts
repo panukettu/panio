@@ -1,9 +1,10 @@
 import path from "node:path";
 
 import { type ApiRoute, createRouteTable, matchRoute } from "@0xp/panio/hal";
-import { type Node, type ParameterDeclaration, type SourceFile, SyntaxKind } from "typescript/ast";
+import type { Node, ParameterDeclaration, SourceFile } from "typescript/ast";
 
 import { httpType } from "../facts.ts";
+import { backslashEscape } from "../project.ts";
 import { findExport } from "../scope.ts";
 import type {
   Analysis,
@@ -42,12 +43,12 @@ function handlerOf(
   if (binding?.kind !== "declaration") {
     return undefined;
   }
-  const { node } = binding;
-  if (node.getModifiers()?.some(({ kind }) => kind === SyntaxKind.DefaultKeyword)) {
-    return undefined;
-  }
-  const ref = declarationRef(analysis, node);
-  return ref?.kind === "function" ? ref.node : undefined;
+  const ref = declarationRef(analysis, binding.node);
+  return ref?.kind === "function" && ref.node.body ? ref.node : undefined;
+}
+
+export function routeHandlers({ routes }: RouteModel): FunctionNode[] {
+  return routes.flatMap(({ handlers }) => [...handlers.values()]);
 }
 
 function handlersOf(analysis: Analysis, module: Module): HandlerRoute["handlers"] {
@@ -68,7 +69,7 @@ function routeModules(analysis: Analysis): ReadonlyMap<string, RouteModule> {
     const module = modules.get(file);
     const handlers = module && handlersOf(analysis, module);
     if (module && handlers && handlers.size > 0) {
-      const name = path.relative(routeRoot, file).replaceAll("\\", "/");
+      const name = path.relative(routeRoot, file).replaceAll(path.sep, "/");
       found.set(name, { file: module.file, handlers });
     }
   }
@@ -89,6 +90,26 @@ function checkContext(
   }
 }
 
+function checkReturn(
+  { project, reporter }: Analysis,
+  method: RouteMethod,
+  handler: FunctionNode,
+): void {
+  const returns = project.facts.ofFunction.get(handler)?.returns;
+  const valid =
+    method === "WS"
+      ? returns?.kind === "void"
+      : returns?.kind === "unsupported" && returns.http === "Response";
+  if (!valid) {
+    const expected = method === "WS" ? "void" : "Response";
+    reporter.error(
+      handler,
+      "ROUTE_SHAPE",
+      `${method} must return ${expected} or Promise<${expected}>`,
+    );
+  }
+}
+
 function checkHandler(
   analysis: Analysis,
   route: ApiRoute,
@@ -97,6 +118,7 @@ function checkHandler(
 ): void {
   const { project, reporter } = analysis;
   const [first, context, extra] = handler.parameters;
+  checkReturn(analysis, method, handler);
   if (extra) {
     reporter.error(extra, "ROUTE_SHAPE", `${method} takes at most two parameters`);
   }
@@ -118,17 +140,37 @@ function checkAssets(
   routes: readonly ApiRoute[],
   assets: HttpProjectInput["assets"],
 ): void {
-  for (const { urlPath } of assets) {
+  const groups = Map.groupBy(assets, ({ urlPath }) => {
     const match = matchRoute(routes, urlPath);
-    const source = match && modules.get(match.route.file);
-    if (source) {
-      const message = `this route shadows the static asset at ${urlPath}`;
-      reporter.warn(source.file, "ROUTE_CONFLICT", message);
+    return match && modules.get(match.route.file)?.file;
+  });
+  for (const [file, group] of groups) {
+    if (file) {
+      const paths = group.map(({ urlPath }) => urlPath).join(", ");
+      reporter.warn(file, "ROUTE_CONFLICT", `this route shadows static content at ${paths}`);
     }
   }
 }
 
-function collectRoutes(analysis: Analysis, { prefix, assets }: HttpProjectInput): HandlerRoute[] {
+function literalRoute(route: ApiRoute, escape: string): ApiRoute {
+  if (!route.file.includes(escape)) {
+    return route;
+  }
+  const segments = route.segments.map((part) =>
+    part.kind === "static" ? { ...part, text: part.text.replaceAll(escape, "\\") } : part,
+  );
+  return {
+    ...route,
+    segments,
+    path: route.path.replaceAll(escape, "\\"),
+    key: route.key.replaceAll(escape, "\\"),
+  };
+}
+
+function collectRoutes(
+  analysis: Analysis,
+  { prefix, assets, routeFiles }: HttpProjectInput,
+): HandlerRoute[] {
   const modules = routeModules(analysis);
   const table = createRouteTable([...modules.keys()], prefix);
   for (const issue of table.issues) {
@@ -138,8 +180,10 @@ function collectRoutes(analysis: Analysis, { prefix, assets }: HttpProjectInput)
       analysis.reporter.error(source.file, code, issue.message);
     }
   }
-  checkAssets(analysis, modules, table.routes, assets);
-  return table.routes.flatMap((route) => {
+  const escape = backslashEscape(routeFiles);
+  const routes = table.routes.map((route) => literalRoute(route, escape));
+  checkAssets(analysis, modules, routes, assets);
+  return routes.flatMap((route) => {
     const source = modules.get(route.file);
     if (!source) {
       return [];

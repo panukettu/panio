@@ -7,6 +7,7 @@ import {
   type ForOfStatement,
   type ForStatement,
   type IfStatement,
+  type NewExpression,
   type Node,
   type ReturnStatement,
   type SwitchStatement,
@@ -22,6 +23,7 @@ import {
   isForOfStatement,
   isForStatement,
   isIfStatement,
+  isNewExpression,
   isPrefixUnaryExpression,
   isPropertyAccessExpression,
   isReturnStatement,
@@ -78,7 +80,8 @@ import { solveLengths } from "./length-solver.ts";
 import { innerSteps, testedSteps } from "./length-steps.ts";
 import { arrayName, resolveRef } from "./refs.ts";
 import { returnedArray } from "./results.ts";
-import { fieldSource } from "./usage.ts";
+import { routeHandlers } from "./routes.ts";
+import { fieldSource, responseWriter } from "./usage.ts";
 
 /** What is known so far about the lengths in a program. */
 export interface Draft {
@@ -387,8 +390,12 @@ function methodSteps(draft: Draft, method: ArrayCall): LengthSteps {
   ];
 }
 
-function callSteps(draft: Draft, node: CallExpression): LengthSteps {
+function callSteps(draft: Draft, node: CallExpression | NewExpression): LengthSteps {
   const { analysis } = draft;
+  const writer = responseWriter(analysis, node);
+  if (writer || isNewExpression(node)) {
+    return [...childSteps(draft, node), ...(writer ? callbackSteps(draft, writer) : [])];
+  }
   if (filledArray(node) !== undefined) {
     return creationSteps(draft, node);
   }
@@ -396,7 +403,11 @@ function callSteps(draft: Draft, node: CallExpression): LengthSteps {
   if (method !== undefined) {
     return methodSteps(draft, method);
   }
-  const callee = resolveRef(analysis, node.expression);
+  return helperSteps(draft, node);
+}
+
+function helperSteps(draft: Draft, node: CallExpression): LengthSteps {
+  const callee = resolveRef(draft.analysis, node.expression);
   const before = childSteps(draft, node);
   if (callee?.kind !== "function") {
     return before;
@@ -424,6 +435,7 @@ const HANDLERS: NodeHandlers<Draft, LengthSteps> = {
   [SyntaxKind.AwaitExpression]: handle(isAwaitExpression, awaitSteps),
   [SyntaxKind.BinaryExpression]: handle(isBinaryExpression, binarySteps),
   [SyntaxKind.CallExpression]: handle(isCallExpression, callSteps),
+  [SyntaxKind.NewExpression]: handle(isNewExpression, callSteps),
   [SyntaxKind.ConditionalExpression]: handle(
     isConditionalExpression,
     (draft, { condition, whenTrue, whenFalse }) =>
@@ -490,10 +502,22 @@ function initialLength(analysis: Analysis, node: ArrayNode | undefined): number 
   return isLocal(analysis, node) ? 0 : (arrayLength(analysis, node) ?? 0);
 }
 
+function httpHandlers(draft: Draft, { http }: ProgramModel): LengthHandler[] {
+  const handlers = routeHandlers(http).map((handler): LengthHandler => ({
+    isRepeated: true,
+    body: [{ kind: "call", helper: helperOf(draft, handler), args: [] }],
+  }));
+  // Two slots expose interleaving with another invocation of the very same handler.
+  return (http.server?.maxConnections ?? 1) > 1 ? [...handlers, ...handlers] : handlers;
+}
+
 function programOf(draft: Draft, model: ProgramModel): LengthProgram {
   const { analysis, arrays, bodies: helpers } = draft;
   const boot = model.boot.flatMap((node) => stepsOf(draft, node));
-  const handlers = model.registrations.map((registration) => handlerOf(draft, registration));
+  const handlers = [
+    ...model.registrations.map((registration) => handlerOf(draft, registration)),
+    ...httpHandlers(draft, model),
+  ];
   const initial = [...arrays.keys()].map((node) => initialLength(analysis, node));
   const locals = [...arrays].filter(([node]) => node !== undefined && isLocal(analysis, node));
   return {

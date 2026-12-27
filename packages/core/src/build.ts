@@ -22,6 +22,7 @@ import {
 import type {
   BuildManifest,
   BuildOptions,
+  CheckOptions,
   CoreBuildResult,
   CoreFailure,
   CoreResult,
@@ -129,13 +130,16 @@ async function makeFirmware(
 
 /** Compiles a project to firmware in `build/<board>/`. GCC only runs on an error-free program. */
 export async function build(
-  options: BuildOptions,
+  options: BuildOptions & Pick<CheckOptions, "virtualFiles">,
   onEvent: EventSink = discardEvent,
 ): Promise<CoreBuildResult> {
   const project = await openProject(options);
-  const sources = await fingerprint(project.root);
+  const input = await compilerOptions(project, {
+    includeBytes: true,
+    virtualFiles: options.virtualFiles,
+  });
+  const sources = await fingerprint(project.root, input);
   await writeBoardDts(project.root, project.board, onEvent);
-  const input = await compilerOptions(project, { includeBytes: true });
   const { output, ...result } = await compileProject(input);
   emitAnalysis(project, result, onEvent);
   const analysis = { ...result, board: project.board.id };
@@ -159,7 +163,8 @@ export async function findFreshArtifact(project: Project): Promise<string | unde
   const artifact = path.join(outDir, manifest.artifact);
   const isFresh =
     manifest.target === "mcu" &&
-    manifest.fingerprint === (await fingerprint(project.root)) &&
+    manifest.fingerprint ===
+      (await fingerprint(project.root, await compilerOptions(project, {}))) &&
     (await Bun.file(artifact).exists());
   return isFresh ? artifact : undefined;
 }

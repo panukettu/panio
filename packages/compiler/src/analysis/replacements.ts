@@ -6,6 +6,7 @@ import {
   type ForStatement,
   type Identifier,
   type IfStatement,
+  type NewExpression,
   type Node,
   type SwitchStatement,
   SyntaxKind,
@@ -44,7 +45,8 @@ import { arrayCallAt, bodyDescendants, isInlineCallback, ownerFunction } from ".
 import { addAll } from "./length-steps.ts";
 import { arrayName, recordProperty, replacedArray, resolveRef } from "./refs.ts";
 import { projectNodes } from "./resizes.ts";
-import { arraysFor, callsAt } from "./usage.ts";
+import { routeHandlers } from "./routes.ts";
+import { arraysFor, callsAt, isInvocation } from "./usage.ts";
 
 /**
  * After `program.state.xs = ...`, JavaScript lets old names keep the old array, and C has only one
@@ -75,9 +77,9 @@ function omittedDefaults(analysis: Analysis, call: CallExpression): readonly Nod
 }
 
 /** Defaults run at the call site. Only the body runs for every call. */
-function callParts(analysis: Analysis, call: CallExpression): readonly Node[] {
+function callParts(analysis: Analysis, call: CallExpression | NewExpression): readonly Node[] {
   const bodies = callsAt(analysis, call).flatMap(({ callee }) => callee.body ?? []);
-  return [...omittedDefaults(analysis, call), ...bodies];
+  return isCallExpression(call) ? [...omittedDefaults(analysis, call), ...bodies] : bodies;
 }
 
 /** Replacements in a body or default initializer, including calls through other functions. */
@@ -89,7 +91,7 @@ function reachableReplacements(analysis: Analysis, root: Node): ReadonlySet<Arra
     for (const array of replacedIn(analysis, nodes)) {
       result.add(array);
     }
-    const calls = nodes.filter(isCallExpression);
+    const calls = nodes.filter(isInvocation);
     for (const called of calls.flatMap((call) => callParts(analysis, call))) {
       roots.add(called);
     }
@@ -116,7 +118,7 @@ function replacedAt(replacements: Replacements, node: Node): ReadonlySet<ArrayNo
   if (isAwaitExpression(node)) {
     return byHandlers;
   }
-  if (isCallExpression(node)) {
+  if (isInvocation(node)) {
     const parts = callParts(analysis, node);
     return new Set(parts.flatMap((part) => [...replacedBy(replacements, part)]));
   }
@@ -442,13 +444,12 @@ function checkNames(
 
 function findReplacements(
   analysis: Analysis,
-  { registrations }: ProgramModel,
+  { registrations, http }: ProgramModel,
   nodes: readonly Node[],
 ): Replacements {
   const byRoot = new Map<Node, ReadonlySet<ArrayNode>>();
-  const byHandlers = registrations.flatMap(({ handler }) => [
-    ...replacedBy({ analysis, byRoot }, handler),
-  ]);
+  const handlers = [...registrations.map(({ handler }) => handler), ...routeHandlers(http)];
+  const byHandlers = handlers.flatMap((handler) => [...replacedBy({ analysis, byRoot }, handler)]);
   return {
     analysis,
     byRoot,

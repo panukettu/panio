@@ -35,13 +35,43 @@ const COMPILER_OPTIONS = {
   noImplicitOverride: true,
 };
 
-function fileLayer(options: ProjectOptions, boardDts: string): [string, string][] {
-  const { board, projectRoot, virtualFiles = {} } = options;
-  const files = Object.entries(virtualFiles).map(([name, text]): [string, string] => [
-    path.resolve(projectRoot, name),
-    text,
-  ]);
-  return [...files, [boardDts, generateBoardDts(board)]];
+function hasLiteralBackslash(file: string): boolean {
+  return path.sep === "/" && file.includes("\\");
+}
+
+function virtualSources(
+  { projectRoot, virtualFiles = {} }: ProjectOptions,
+  routes: ReadonlyMap<string, string>,
+) {
+  const files = new Map<string, string>();
+  const links = new Map<string, string>();
+  for (const [name, text] of Object.entries(virtualFiles)) {
+    const file = path.resolve(projectRoot, name);
+    const target = routes.get(file) ?? file;
+    if (!hasLiteralBackslash(target)) {
+      files.set(target, text);
+    }
+    if (file !== target && !hasLiteralBackslash(file)) {
+      links.set(file, target);
+    }
+  }
+  return { files, links };
+}
+
+async function fileLayer(
+  options: ProjectOptions,
+  boardDts: string,
+  routes: ReadonlyMap<string, string>,
+) {
+  const { files, links } = virtualSources(options, routes);
+  for (const [file, target] of routes) {
+    if (hasLiteralBackslash(file) && !files.has(target)) {
+      files.set(target, await Bun.file(file).text());
+    }
+  }
+  files.set(boardDts, generateBoardDts(options.board));
+  const symlinks = Object.fromEntries([...links].map(([file, target]) => [file, { target }]));
+  return createFileSystemLayer([...files], { symlinks });
 }
 
 async function analyzeSnapshot<T>(
@@ -51,9 +81,11 @@ async function analyzeSnapshot<T>(
 ): Promise<T> {
   const entry = path.resolve(options.projectRoot, options.entry);
   const boardDts = path.resolve(options.projectRoot, ".panio/board.d.ts");
-  const rootFiles = [entry, ...routePaths(options), boardDts];
+  const routes = routePaths(options);
+  const rootFiles = [entry, ...routes.values(), boardDts];
+  const fileSystem = await fileLayer(options, boardDts, routes);
   const snapshot = await api.createSnapshot({
-    fileSystem: createFileSystemLayer(fileLayer(options, boardDts)),
+    fileSystem,
     createPrograms: [{ rootFiles, compilerOptions: COMPILER_OPTIONS }],
   });
   try {

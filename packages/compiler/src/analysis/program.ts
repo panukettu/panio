@@ -1,3 +1,5 @@
+import path from "node:path";
+
 import {
   type CallExpression,
   type NewExpression,
@@ -22,8 +24,10 @@ import type {
   EventOrigin,
   FunctionNode,
   LinkEvent,
+  Module,
   ProgramDevice,
   ProgramModel,
+  Project,
   Ref,
   Registration,
   ScalarType,
@@ -327,13 +331,26 @@ function registrationCall(statement: Statement): CallExpression | undefined {
   return expression && isCallExpression(expression) ? expression : undefined;
 }
 
+function activeModules({ entry, modules, routeRoot }: Project, { http }: Draft): Module[] {
+  const routes = http.routes.map(({ file }) =>
+    path.resolve(routeRoot, file).replaceAll(path.sep, "/"),
+  );
+  const active = new Set([entry, ...routes]);
+  for (const name of active) {
+    for (const target of modules.get(name)?.imports.values() ?? []) {
+      active.add(target);
+    }
+  }
+  return [...modules.values()].filter((module) => active.has(module.path));
+}
+
 function buildStatements(
   analysis: Analysis,
   model: Draft,
 ): Pick<ProgramModel, "registrations" | "boot"> {
   const registrations: Registration[] = [];
   const boot: Node[] = [];
-  const modules = [...analysis.project.modules.values()];
+  const modules = activeModules(analysis.project, model);
   for (const statement of modules.flatMap(({ file }) => [...file.statements])) {
     const call = registrationCall(statement);
     const method = call && registrationMethod(analysis, call);

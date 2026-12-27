@@ -1,18 +1,23 @@
 import {
   type CallExpression,
+  type NewExpression,
   type Node,
   type ParameterDeclaration,
   isBindingElement,
   isCallExpression,
   isIdentifier,
+  isNewExpression,
+  isParameterDeclaration,
   isPartOfTypeNode,
   isPropertyAccessExpression,
   isPropertyAssignment,
+  isVariableDeclaration,
 } from "typescript/ast";
 
 import { descendants, isAsync, isCreatedArray, isFunctionNode, isMemberName } from "../ast.ts";
 import { isManaged } from "../ctypes.ts";
 import { httpType } from "../facts.ts";
+import { unalias } from "../scope.ts";
 import type {
   Analysis,
   ArrayBindings,
@@ -26,6 +31,7 @@ import type {
   CoreId,
   FunctionNode,
   FunctionUsage,
+  InstanceRef,
   OwnershipModel,
   ProgramDevice,
   ProgramModel,
@@ -45,23 +51,42 @@ import { arrayCallAt, bodyDescendants, isInlineCallback } from "./callbacks.ts";
 import { heldArrays } from "./held.ts";
 import { addAll } from "./length-steps.ts";
 import { pointerBindings } from "./pointers.ts";
-import { isRadioDevice } from "./radios.ts";
-import { arrayName, bindingElementRef, dynamicField, resolveRef, rootOf } from "./refs.ts";
+import { checkStartAp, isRadioDevice } from "./radios.ts";
+import {
+  arrayName,
+  bindingElementRef,
+  dynamicField,
+  propertyKey,
+  recordProperty,
+  resolveRef,
+  rootOf,
+} from "./refs.ts";
 import { returnedArray } from "./results.ts";
+import { routeHandlers } from "./routes.ts";
 import { buildsText, isReadLine } from "./texts.ts";
 
 /** A registration, server connection or the boot statements. */
 interface Root {
   readonly core: CoreId;
-  readonly usages: readonly FunctionUsage[];
+  readonly usages: readonly Usage[];
   readonly isBoot?: true;
+}
+
+type ChannelSource = NewExpression | ParameterDeclaration;
+
+interface ChannelOperation extends Omit<ChannelUse, "channel"> {
+  readonly channel: ChannelSource;
+}
+
+interface Usage extends Omit<FunctionUsage, "channels"> {
+  readonly channels: readonly ChannelOperation[];
 }
 
 interface UsageDraft {
   readonly calls: CallEdge[];
   readonly state: Map<string, Node>;
   readonly devices: Map<ProgramDevice, Node>;
-  readonly channels: ChannelUse[];
+  readonly channels: ChannelOperation[];
   readonly arrays: Map<ArraySource, ArrayUse>;
   readonly texts: Node[];
 }
@@ -131,17 +156,69 @@ function namedCallbacks(analysis: Analysis, node: CallExpression): readonly Call
   });
 }
 
-function streamsResponse({ project }: Analysis, node: CallExpression): boolean {
-  const { expression } = node;
-  return (
-    isPropertyAccessExpression(expression) &&
-    (expression.name.text === "stream" || expression.name.text === "sse") &&
-    httpType(project, node) === "Response"
-  );
+interface MemberAccess {
+  readonly owner: Node;
+  readonly name: string;
 }
 
-export function callsAt(analysis: Analysis, node: CallExpression): readonly CallEdge[] {
-  if (arrayCallAt(analysis.project, node) !== undefined || streamsResponse(analysis, node)) {
+function memberAccess(analysis: Analysis, node: Node): MemberAccess | undefined {
+  const member = unalias(analysis.project, node);
+  if (isPropertyAccessExpression(member)) {
+    return { owner: member.expression, name: member.name.text };
+  }
+  if (!isBindingElement(member)) {
+    return undefined;
+  }
+  const source = member.parent.parent;
+  const key = member.propertyName ?? member.name;
+  const name = key && propertyKey(key);
+  const owner = isVariableDeclaration(source) && source.initializer;
+  return owner && name ? { owner, name } : undefined;
+}
+
+function responseFactory(analysis: Analysis, node: Node): boolean {
+  const member = memberAccess(analysis, node);
+  if (!member || (member.name !== "stream" && member.name !== "sse")) {
+    return false;
+  }
+  const owner = resolveRef(analysis, member.owner);
+  return owner?.kind === "builtin" && owner.name === "Response";
+}
+
+export function responseWriter(
+  analysis: Analysis,
+  node: CallExpression | NewExpression,
+): Node | undefined {
+  const first = node.arguments?.[0];
+  if (!first || httpType(analysis.project, node) !== "Response") {
+    return undefined;
+  }
+  if (isCallExpression(node)) {
+    return responseFactory(analysis, node.expression) ? first : undefined;
+  }
+  const body = resolveRef(analysis, unalias(analysis.project, first));
+  return body?.kind === "record" ? recordProperty(body.node, "write") : undefined;
+}
+
+export function isInvocation(node: Node): node is CallExpression | NewExpression {
+  return isCallExpression(node) || isNewExpression(node);
+}
+
+export function callsAt(
+  analysis: Analysis,
+  node: CallExpression | NewExpression,
+): readonly CallEdge[] {
+  const writer = responseWriter(analysis, node);
+  if (writer) {
+    const callback = resolveRef(analysis, writer);
+    return callback?.kind === "function"
+      ? [{ callee: callback.node, node, arrays: new Map() }]
+      : [];
+  }
+  if (isNewExpression(node)) {
+    return [];
+  }
+  if (arrayCallAt(analysis.project, node) !== undefined) {
     return namedCallbacks(analysis, node);
   }
   const ref = resolveRef(analysis, node.expression);
@@ -151,7 +228,7 @@ export function callsAt(analysis: Analysis, node: CallExpression): readonly Call
 }
 
 function directCalls(analysis: Analysis, node: Node): readonly FunctionNode[] {
-  const calls = [node, ...bodyDescendants(analysis.project, node)].filter(isCallExpression);
+  const calls = [node, ...bodyDescendants(analysis.project, node)].filter(isInvocation);
   return calls.flatMap((call) => callsAt(analysis, call)).map(({ callee }) => callee);
 }
 
@@ -164,15 +241,56 @@ export function calledFunctions(analysis: Analysis, node: Node): ReadonlySet<Fun
   return found;
 }
 
-function recordChannel(analysis: Analysis, draft: UsageDraft, node: CallExpression): void {
-  const callee = resolveRef(analysis, node.expression);
-  if (callee?.kind !== "member" || callee.owner.kind !== "instance") {
+function channelSource(analysis: Analysis, value: Node): ChannelSource | undefined {
+  const ref = resolveRef(analysis, value);
+  if (ref?.kind === "instance" && ref.className === "Channel") {
+    return ref.node;
+  }
+  const target = unalias(analysis.project, value);
+  return isParameterDeclaration(target) &&
+    analysis.project.facts.ofNode.get(target.name)?.kind === "channel"
+    ? target
+    : undefined;
+}
+
+function recordInvocation(
+  analysis: Analysis,
+  draft: UsageDraft,
+  node: CallExpression | NewExpression,
+): void {
+  draft.calls.push(...callsAt(analysis, node));
+  if (isNewExpression(node)) {
     return;
   }
-  const { className, node: channel } = callee.owner;
-  const use = className === "Channel" ? CHANNEL_METHODS[callee.name] : undefined;
-  if (use !== undefined) {
+  const callee = resolveRef(analysis, node.expression);
+  if (callee?.kind === "member" && callee.owner.kind === "instance") {
+    recordMethod(analysis, draft, node, callee.owner, callee.name);
+    return;
+  }
+  recordParameterUse(analysis, draft, node);
+}
+
+function recordParameterUse(analysis: Analysis, draft: UsageDraft, node: CallExpression): void {
+  const member = memberAccess(analysis, node.expression);
+  const use = member && CHANNEL_METHODS[member.name];
+  const channel = use && channelSource(analysis, member.owner);
+  if (channel && use) {
     draft.channels.push({ ...use, channel, node });
+  }
+}
+
+function recordMethod(
+  analysis: Analysis,
+  draft: UsageDraft,
+  node: CallExpression,
+  owner: InstanceRef,
+  name: string,
+): void {
+  const use = CHANNEL_METHODS[name];
+  if (owner.className === "Wifi" && name === "startAp") {
+    checkStartAp(analysis, node);
+  } else if (owner.className === "Channel" && use) {
+    draft.channels.push({ ...use, channel: owner.node, node });
   }
 }
 
@@ -220,16 +338,15 @@ function emptyUsage(): UsageDraft {
   };
 }
 
-function usageOf(analysis: Analysis, model: ProgramModel, nodes: readonly Node[]): FunctionUsage {
+function usageOf(analysis: Analysis, model: ProgramModel, nodes: readonly Node[]): Usage {
   const draft = emptyUsage();
   for (const node of nodes.filter(isValueUse)) {
     const ref = referenceAt(analysis, node);
     if (ref !== undefined) {
       recordRef(model, draft, ref, node);
     }
-    if (isCallExpression(node)) {
-      draft.calls.push(...callsAt(analysis, node));
-      recordChannel(analysis, draft, node);
+    if (isInvocation(node)) {
+      recordInvocation(analysis, draft, node);
     }
     recordArray(analysis, draft.arrays, node);
     if (buildsText(analysis, node) || isReadLine(analysis, node)) {
@@ -239,10 +356,7 @@ function usageOf(analysis: Analysis, model: ProgramModel, nodes: readonly Node[]
   return draft;
 }
 
-function functionUsages(
-  analysis: Analysis,
-  model: ProgramModel,
-): ReadonlyMap<FunctionNode, FunctionUsage> {
+function functionUsages(analysis: Analysis, model: ProgramModel): ReadonlyMap<FunctionNode, Usage> {
   const { project } = analysis;
   const functions = [...project.modules.values()]
     .flatMap(({ file }) => descendants(file))
@@ -254,7 +368,7 @@ function functionUsages(
 }
 
 function reachable(
-  usages: ReadonlyMap<FunctionNode, FunctionUsage>,
+  usages: ReadonlyMap<FunctionNode, Usage>,
   start: readonly FunctionNode[],
 ): ReadonlySet<FunctionNode> {
   const found = new Set(start);
@@ -267,10 +381,7 @@ function reachable(
 }
 
 /** A frame that contained itself would have no static size. */
-function checkRecursion(
-  analysis: Analysis,
-  usages: ReadonlyMap<FunctionNode, FunctionUsage>,
-): void {
+function checkRecursion(analysis: Analysis, usages: ReadonlyMap<FunctionNode, Usage>): void {
   for (const [node, { calls }] of usages) {
     const recursive = returnsPromise(analysis, node)
       ? calls.find(({ callee }) => reachable(usages, [callee]).has(node))
@@ -286,8 +397,8 @@ function checkRecursion(
 function triggerUsage(
   analysis: Analysis,
   registration: Registration,
-  { state, channels }: FunctionUsage,
-): FunctionUsage {
+  { state, channels }: Usage,
+): Usage {
   const { kind, node, handler } = registration;
   const usage = emptyUsage();
   if (returnedArray(analysis, handler)?.kind === "new") {
@@ -314,26 +425,24 @@ export function fieldSource(analysis: Analysis, array: ArrayNode): ArraySource {
   return dynamicField(analysis, array) ?? array;
 }
 
-function follow(
-  usages: ReadonlyMap<FunctionNode, FunctionUsage>,
-  start: readonly FunctionNode[],
-): FunctionUsage[] {
+function follow(usages: ReadonlyMap<FunctionNode, Usage>, start: readonly FunctionNode[]): Usage[] {
   return [...reachable(usages, start)].flatMap((node) => usages.get(node) ?? []);
 }
 
 function routeRoots(
   { reporter }: Analysis,
   { http }: ProgramModel,
-  usages: ReadonlyMap<FunctionNode, FunctionUsage>,
+  usages: ReadonlyMap<FunctionNode, Usage>,
 ): Root[] {
-  const handlers = http.routes.flatMap(({ handlers: methods }) => [...methods.values()]);
+  const handlers = routeHandlers(http);
   if (handlers.length === 0) {
     return [];
   }
   // A single connection runs one handler at a time. Other slots can run any of the same code.
   const used = follow(usages, handlers);
   if (http.server && http.server.maxConnections > 1) {
-    for (const { node, side } of used.flatMap(({ channels }) => channels)) {
+    const waiting = used.flatMap(({ channels }) => channels).filter(({ waits }) => waits);
+    for (const { node, side } of waiting) {
       const message = `multiple HTTP connections can act as the ${side} of this channel. Set maxConnections to 1`;
       reporter.error(node, "CHANNEL_SPSC", message);
     }
@@ -344,8 +453,8 @@ function routeRoots(
 function buildRoots(
   analysis: Analysis,
   model: ProgramModel,
-  usages: ReadonlyMap<FunctionNode, FunctionUsage>,
-  boot: FunctionUsage,
+  usages: ReadonlyMap<FunctionNode, Usage>,
+  boot: Usage,
 ): readonly Root[] {
   const registered = model.registrations.map((registration): Root => ({
     core: registration.kind === "spawn1" ? 1 : 0,
@@ -433,10 +542,47 @@ function checkChannelSide({ reporter }: Analysis, uses: readonly ChannelSide[]):
   }
 }
 
+function channelArguments(
+  analysis: Analysis,
+  calls: readonly CallEdge[],
+  parameter: ParameterDeclaration,
+): ChannelSource[] {
+  return calls.flatMap(({ callee, node }) => {
+    if (callee !== parameter.parent || !isCallExpression(node)) {
+      return [];
+    }
+    const index = callee.parameters.indexOf(parameter);
+    const value = node.arguments[index] ?? parameter.initializer;
+    const source = value && channelSource(analysis, value);
+    if (!source) {
+      analysis.reporter.error(
+        value ?? node,
+        "CHANNEL_SPSC",
+        "the channel argument must identify a single channel",
+      );
+    }
+    return source ?? [];
+  });
+}
+
+/** Follow only callers on this root, so a helper can serve different queues on different cores. */
+function channelSides(analysis: Analysis, root: Root): ChannelSide[] {
+  const calls = root.usages.flatMap(({ calls: edges }) => edges);
+  return root.usages
+    .flatMap(({ channels }) => channels)
+    .flatMap((use) => {
+      const sources = new Set([use.channel]);
+      for (const source of sources) {
+        if (isParameterDeclaration(source)) {
+          addAll(sources, channelArguments(analysis, calls, source));
+        }
+      }
+      return [...sources].filter(isNewExpression).map((channel) => ({ ...use, channel, root }));
+    });
+}
+
 function checkChannels(analysis: Analysis, roots: readonly Root[]): void {
-  const uses = roots.flatMap((root) =>
-    root.usages.flatMap(({ channels }) => channels.map((use): ChannelSide => ({ ...use, root }))),
-  );
+  const uses = roots.flatMap((root) => channelSides(analysis, root));
   const sides = Map.groupBy(uses, ({ channel }) => channel);
   for (const channelUses of sides.values()) {
     for (const side of ["sender", "receiver"]) {
@@ -473,7 +619,7 @@ export function bindArrays(
   return bindings;
 }
 
-function passedIn(usages: readonly FunctionUsage[]): readonly PassedArray[] {
+function passedIn(usages: readonly Usage[]): readonly PassedArray[] {
   return usages.flatMap(({ calls }) => calls.flatMap(({ arrays }) => [...arrays]));
 }
 
@@ -496,10 +642,7 @@ function isCreatedBy(analysis: Analysis, node: FunctionNode, array: ArrayNode): 
 }
 
 /** An array of a function has one static slot, so two runs cannot use it at the same time. */
-function checkArrayRecursion(
-  analysis: Analysis,
-  usages: ReadonlyMap<FunctionNode, FunctionUsage>,
-): void {
+function checkArrayRecursion(analysis: Analysis, usages: ReadonlyMap<FunctionNode, Usage>): void {
   for (const [node, { calls, arrays }] of usages) {
     const isRecursive = reachable(
       usages,
@@ -586,7 +729,7 @@ function checkHeap(analysis: Analysis, roots: readonly Root[]): void {
 function checkCore1Texts(
   { project, reporter }: Analysis,
   model: ProgramModel,
-  usages: readonly FunctionUsage[],
+  usages: readonly Usage[],
 ): void {
   const isText = (name: string): boolean => {
     const field = model.state.get(name);

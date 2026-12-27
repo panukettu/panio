@@ -1,6 +1,12 @@
 import type { BleValueType } from "@0xp/panio/hal";
-import type { NewExpression, Node } from "typescript/ast";
+import {
+  type CallExpression,
+  type NewExpression,
+  type Node,
+  isComputedPropertyName,
+} from "typescript/ast";
 
+import { unalias } from "../scope.ts";
 import type {
   Analysis,
   BleChar,
@@ -13,6 +19,7 @@ import type {
   RadioKind,
   Ref,
 } from "../types.ts";
+import { evaluate } from "./constants.ts";
 import {
   type DeviceContext,
   type OptionContext,
@@ -72,8 +79,75 @@ export function buildWifi(context: DeviceContext): Device {
   };
 }
 
+function validApText(field: "SSID" | "password", size: number): boolean {
+  return field === "SSID" ? size >= 1 && size <= 32 : size === 0 || (size >= 8 && size <= 63);
+}
+
+function checkApText(analysis: Analysis, node: Node | undefined, field: "SSID" | "password"): void {
+  const value = node && evaluate(analysis, node);
+  if (!node || typeof value !== "string") {
+    return;
+  }
+  const size = new TextEncoder().encode(value).length;
+  if (!validApText(field, size)) {
+    const range = field === "SSID" ? "1..32" : "0 or 8..63";
+    analysis.reporter.error(
+      node,
+      "DEVICE_OPTION",
+      `access point ${field} must be ${range} UTF-8 bytes`,
+    );
+  }
+}
+
+function apChannel(analysis: Analysis, node: Node): Node | undefined {
+  const options = resolveRef(analysis, unalias(analysis.project, node));
+  if (options?.kind !== "record") {
+    return undefined;
+  }
+  for (const property of options.node.properties) {
+    const entry = entryOf(property);
+    if (entry && optionName(analysis, entry) === "channel") {
+      return entry.value;
+    }
+  }
+  return undefined;
+}
+
+function optionName(analysis: Analysis, { name }: Entry) {
+  return isComputedPropertyName(name) ? evaluate(analysis, name.expression) : propertyKey(name);
+}
+
+export function checkStartAp(analysis: Analysis, call: CallExpression): void {
+  const [ssid, password, options] = call.arguments;
+  checkApText(analysis, ssid, "SSID");
+  checkApText(analysis, password, "password");
+  const node = options && apChannel(analysis, options);
+  const channel = node && evaluate(analysis, node);
+  if (
+    node &&
+    typeof channel === "number" &&
+    (!Number.isInteger(channel) || channel < 1 || channel > 13)
+  ) {
+    analysis.reporter.error(
+      node,
+      "DEVICE_OPTION",
+      "access point channel must be an integer in 1..13",
+    );
+  }
+}
+
 export function buildHttpServer(context: DeviceContext): HttpServerDevice {
   checkRadio(context, "wifi");
+  for (const property of context.options?.properties ?? []) {
+    const name = entryOf(property)?.name;
+    if (name && isComputedPropertyName(name)) {
+      context.analysis.reporter.error(
+        name,
+        "NOT_CONSTANT",
+        "HttpServer options must have plain names",
+      );
+    }
+  }
   const buffer = { min: 256, max: 65_535 };
   return {
     ...deviceBase(context, []),

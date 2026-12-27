@@ -1,3 +1,6 @@
+import { existsSync, realpathSync } from "node:fs";
+import path from "node:path";
+
 import {
   type CallExpression,
   type Node,
@@ -110,15 +113,30 @@ const HTTP_VALUES: ReadonlyMap<string, HttpValue> = new Map([
   ["WsSocket", "WsSocket"],
 ]);
 
+/** TypeScript folds case in declaration paths on case-insensitive volumes. */
+function packageRoot(): string {
+  const root = path.resolve(import.meta.dir, "../../..");
+  const lower = root.toLowerCase();
+  const folded = existsSync(lower) && realpathSync(lower) === realpathSync(root);
+  return (folded ? lower : root).replaceAll(path.sep, "/");
+}
+
+const PACKAGE_ROOT = packageRoot();
+const HTTP_SOURCES = ["/packages/hal/src/types.ts", "/packages/std/src/http.ts"];
+
+function isHttpSource(file: string): boolean {
+  return HTTP_SOURCES.some(
+    (suffix) =>
+      file === `${PACKAGE_ROOT}${suffix}` || file.endsWith(`/node_modules/@0xp/panio${suffix}`),
+  );
+}
+
 function httpValue(type: Type, symbol: TsSymbol): HttpValue | undefined {
   const value = HTTP_VALUES.get(symbol.name);
   if (value === undefined || !isClassOrInterfaceType(type)) {
     return undefined;
   }
-  const panio = symbol.declarations.some(
-    ({ path }) =>
-      path.endsWith("/packages/hal/src/types.ts") || path.endsWith("/packages/std/src/http.ts"),
-  );
+  const panio = symbol.declarations.some((declaration) => isHttpSource(declaration.path));
   return panio ? value : undefined;
 }
 
@@ -472,13 +490,28 @@ async function matchedStrings(
   );
 }
 
+async function isPlainRecord(type: Type): Promise<boolean> {
+  const [strings, numbers, calls, constructors] = await Promise.all([
+    type.getStringIndexType(),
+    type.getNumberIndexType(),
+    type.getCallSignatures(),
+    type.getConstructSignatures(),
+  ]);
+  return (
+    strings === undefined &&
+    numbers === undefined &&
+    calls.length === 0 &&
+    constructors.length === 0
+  );
+}
+
 async function routeParams(checker: Checker, type: Type): Promise<readonly string[] | undefined> {
-  const params = await type.getProperty("params");
-  if (params === undefined) {
+  const [params, extra] = await type.getProperties();
+  if (params?.name !== "params" || extra || !(await isPlainRecord(type))) {
     return undefined;
   }
   const record = await checker.getTypeOfSymbol(params);
-  if (!record.isObjectType() || (await record.getStringIndexType()) !== undefined) {
+  if (!record.isObjectType() || !(await isPlainRecord(record))) {
     return undefined;
   }
   const properties = await record.getProperties();
