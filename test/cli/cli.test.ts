@@ -285,6 +285,7 @@ describe("init and check", () => {
         "created panio.config.ts",
         "created tsconfig.json",
         "created src/main.ts",
+        "created test/main.test.ts",
         "generated .panio/board.d.ts for pico",
         "",
       ].join("\n"),
@@ -292,7 +293,7 @@ describe("init and check", () => {
     });
     const kept = await run(["init", "--board", "esp32-c3"], { cwd });
     expect(kept.stdout).toBe(
-      "kept package.json\nkept panio.config.ts\nkept tsconfig.json\nkept src/main.ts\n",
+      "kept package.json\nkept panio.config.ts\nkept tsconfig.json\nkept src/main.ts\nkept test/main.test.ts\n",
     );
 
     const checked = await run(["check"], { cwd });

@@ -6,7 +6,7 @@ import { type BoardId, type BoardManifest, getBoard } from "#boards";
 import { DEFAULT_ENTRY, findConfig, loadConfig } from "./config.ts";
 import { discardEvent } from "./events.ts";
 import { writeBoardDts } from "./project.ts";
-import { DEFAULT_TEMPLATE, templateSource } from "./templates.ts";
+import { DEFAULT_TEMPLATE, templateSource, templateTestSource } from "./templates.ts";
 import type {
   EventSink,
   InitFile,
@@ -39,8 +39,29 @@ function sanitizePackageName(raw: string): string {
   return cleaned.length > 0 ? cleaned : "panio-app";
 }
 
+const DEFAULT_TEST = "test/main.test.ts";
+const PACKAGE_SCRIPTS = {
+  dev: "panio dev",
+  sim: "panio-sim",
+  check: "panio check",
+  build: "panio build",
+  flash: "panio flash",
+  monitor: "panio monitor",
+  doctor: "panio doctor --install",
+  test: "bun test",
+} as const;
+
 function packageJsonSource(name: string): string {
-  return `${JSON.stringify({ name: sanitizePackageName(name), private: true, type: "module" }, null, 2)}\n`;
+  return `${JSON.stringify(
+    {
+      name: sanitizePackageName(name),
+      private: true,
+      type: "module",
+      scripts: PACKAGE_SCRIPTS,
+    },
+    null,
+    2,
+  )}\n`;
 }
 
 function configSource({ id }: BoardManifest, targets: readonly BoardId[]): string {
@@ -146,15 +167,13 @@ export async function initProject(
   await ensureInstalled(root, options.installPackages, onEvent);
   const plan = await planProject(root, options.board ?? DEFAULT_BOARD);
   const board = getBoard(plan.board);
+  const template = options.template ?? DEFAULT_TEMPLATE;
   const files = [
     pkgFile,
     await scaffold(plan.configFile, configSource(board, options.targets ?? []), onEvent),
     await scaffold(path.join(root, "tsconfig.json"), TSCONFIG, onEvent),
-    await scaffold(
-      path.join(root, plan.entry),
-      templateSource(options.template ?? DEFAULT_TEMPLATE, board),
-      onEvent,
-    ),
+    await scaffold(path.join(root, plan.entry), templateSource(template, board), onEvent),
+    await scaffold(path.join(root, DEFAULT_TEST), templateTestSource(template, board), onEvent),
   ];
   await writeBoardDts(root, board, onEvent);
   return { board: board.id, files };

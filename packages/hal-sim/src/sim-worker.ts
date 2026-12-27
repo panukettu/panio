@@ -190,9 +190,27 @@ async function receive(message: HostMessage): Promise<void> {
   }
 }
 
+const inbox: HostMessage[] = [];
+let draining = false;
+
+async function drain(): Promise<void> {
+  if (draining) {
+    return;
+  }
+  draining = true;
+  while (inbox.length > 0) {
+    const next = inbox.shift();
+    if (next !== undefined) {
+      await receive(next);
+    }
+  }
+  draining = false;
+}
+
 process.on("unhandledRejection", reportAppError);
 /* An "error" listener on `globalThis` would report the error too, but the worker would still exit. */
 process.on("uncaughtException", reportAppError);
 globalThis.addEventListener("message", (event: MessageEvent<HostMessage>) => {
-  void receive(event.data);
+  inbox.push(event.data);
+  void drain();
 });

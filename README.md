@@ -21,10 +21,12 @@ program.every(ms(500), () => {
 Needs [Bun](https://bun.sh) 1.5+.
 
 ```sh
-bunx @0xp/panio init my-app
+bunx @0xp/panio@latest init my-app
 cd my-app
-bunx panio doctor --install
-bunx panio dev
+bun test
+bun run sim
+bun run doctor
+bun run dev
 ```
 
 The optional [VS Code extension](editors/vscode/) checks on save, ranks pins by bus signal, shows hardware hovers and live syntax diagnostics (compatible with TypeScript 7), and lets you select a board and port, build, flash, monitor and simulate. Build with `bun run build:vscode` from the repo root.

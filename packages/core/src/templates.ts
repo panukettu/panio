@@ -163,9 +163,13 @@ program.watch("ledOn", (ledOn) => {
 });
 `;
 
-function buttonSource(board: BoardManifest): string {
+function buttonPin(board: BoardManifest): string {
   const led = board.pinAliases["LED"];
-  const btn = pickGpioPin(board, new Set(led === undefined ? [] : [led]));
+  return pickGpioPin(board, new Set(led === undefined ? [] : [led]));
+}
+
+function buttonSource(board: BoardManifest): string {
+  const btn = buttonPin(board);
   return [
     `import { board } from "@0xp/panio/board";`,
     `import { Program, log, ms } from "@0xp/panio/std/core";`,
@@ -257,6 +261,90 @@ function st7789Source(board: BoardManifest): string {
   ].join("\n");
 }
 
+function emptyTest({ name }: BoardManifest): string {
+  return [
+    `import { expect, test } from "bun:test";`,
+    `import { startSimProject } from "@0xp/panio/hal-sim";`,
+    ``,
+    `test("boots and logs startup message", async () => {`,
+    `  const sim = await startSimProject({ projectRoot: import.meta.dir + "/..", clock: "stepped", watch: false });`,
+    `  try {`,
+    `    const snap = await sim.snapshot();`,
+    `    expect(snap.logs.map((entry) => entry.message)).toContain("Hello from ${name}");`,
+    `  } finally {`,
+    `    await sim.stop();`,
+    `  }`,
+    `});`,
+    ``,
+  ].join("\n");
+}
+
+function blinkerTest(): string {
+  return [
+    `import { expect, test } from "bun:test";`,
+    `import { startSimProject } from "@0xp/panio/hal-sim";`,
+    ``,
+    `test("blinks the LED every 500 ms", async () => {`,
+    `  const sim = await startSimProject({ projectRoot: import.meta.dir + "/..", clock: "stepped", watch: false });`,
+    `  try {`,
+    `    await sim.send({ type: "step", ms: 500 });`,
+    `    expect((await sim.snapshot()).logs.map((entry) => entry.message)).toContain("led on");`,
+    ``,
+    `    await sim.send({ type: "step", ms: 500 });`,
+    `    expect((await sim.snapshot()).logs.map((entry) => entry.message)).toContain("led off");`,
+    `  } finally {`,
+    `    await sim.stop();`,
+    `  }`,
+    `});`,
+    ``,
+  ].join("\n");
+}
+
+function buttonTest(board: BoardManifest): string {
+  const btn = buttonPin(board);
+  return [
+    `import { expect, test } from "bun:test";`,
+    `import { startSimProject } from "@0xp/panio/hal-sim";`,
+    ``,
+    `test("pauses and resumes blinking on button press", async () => {`,
+    `  const sim = await startSimProject({ projectRoot: import.meta.dir + "/..", clock: "stepped", watch: false });`,
+    `  try {`,
+    `    await sim.send({ type: "pulsePin", pin: "${btn}", high: false, durationMs: 50 });`,
+    `    await sim.send({ type: "step", ms: 100 });`,
+    `    expect((await sim.snapshot()).logs.map((entry) => entry.message)).toContain("paused");`,
+    ``,
+    `    await sim.send({ type: "pulsePin", pin: "${btn}", high: false, durationMs: 50 });`,
+    `    await sim.send({ type: "step", ms: 100 });`,
+    `    expect((await sim.snapshot()).logs.map((entry) => entry.message)).toContain("blinking");`,
+    `  } finally {`,
+    `    await sim.stop();`,
+    `  }`,
+    `});`,
+    ``,
+  ].join("\n");
+}
+
+function displayTest(label: string, { name }: BoardManifest): string {
+  return [
+    `import { expect, test } from "bun:test";`,
+    `import { startSimProject } from "@0xp/panio/hal-sim";`,
+    ``,
+    `test("renders Hello world! on the ${label} display", async () => {`,
+    `  const sim = await startSimProject({ projectRoot: import.meta.dir + "/..", clock: "stepped", watch: false });`,
+    `  try {`,
+    `    await sim.send({ type: "step", ms: 200 });`,
+    `    const snap = await sim.snapshot();`,
+    `    expect(snap.displays).toHaveLength(1);`,
+    `    expect(snap.displays[0]?.displayOn).toBe(true);`,
+    `    expect(snap.logs.map((entry) => entry.message)).toContain("Hello from ${name}");`,
+    `  } finally {`,
+    `    await sim.stop();`,
+    `  }`,
+    `});`,
+    ``,
+  ].join("\n");
+}
+
 const GENERATORS: Readonly<Record<TemplateId, (board: BoardManifest) => string>> = {
   empty: emptySource,
   blinker: blinkerSource,
@@ -265,6 +353,18 @@ const GENERATORS: Readonly<Record<TemplateId, (board: BoardManifest) => string>>
   st7789: st7789Source,
 };
 
+const TEST_GENERATORS: Readonly<Record<TemplateId, (board: BoardManifest) => string>> = {
+  empty: emptyTest,
+  blinker: blinkerTest,
+  button: buttonTest,
+  ssd1306: (board) => displayTest("SSD1306", board),
+  st7789: (board) => displayTest("ST7789", board),
+};
+
 export function templateSource(template: TemplateId, board: BoardManifest): string {
   return GENERATORS[template](board);
+}
+
+export function templateTestSource(template: TemplateId, board: BoardManifest): string {
+  return TEST_GENERATORS[template](board);
 }
