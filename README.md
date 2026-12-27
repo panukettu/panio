@@ -27,7 +27,7 @@ bunx panio doctor --install
 bunx panio dev
 ```
 
-The optional [VS Code extension](editors/vscode/) checks on save and lets you select a board and port, build, flash and monitor. Its TypeScript plugin ranks pins by bus signal and flags unsupported syntax as you type. Build both with `bun run build:vscode` from the repo root.
+The optional [VS Code extension](editors/vscode/) checks on save, ranks pins by bus signal, shows hardware hovers and live syntax diagnostics (compatible with TypeScript 7), and lets you select a board and port, build, flash, monitor and simulate. Build with `bun run build:vscode` from the repo root.
 
 ## Commands
 

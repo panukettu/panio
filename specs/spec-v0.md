@@ -2,7 +2,7 @@
 
 ## 1. v0 Objective
 
-Write, typecheck, build, flash and monitor event-driven Panio TypeScript projects from **VS Code and the CLI** across all three MCU families. The toolchain requires neither Python nor Arduino Core. The VS Code extension and its TypeScript Language Service plugin are optional.
+Write, typecheck, build, flash and monitor event-driven Panio TypeScript projects from **VS Code and the CLI** across all three MCU families. The toolchain requires neither Python nor Arduino Core. The VS Code extension is optional.
 
 ---
 
@@ -118,7 +118,7 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 - TypeScript uses `tsconfig.json` and `.panio/board.d.ts` for pin completion, capability errors, hover docs and go-to-definition. `panio init`, `check` and `build` refresh the board declarations.
 - `panio check` and `panio build` emit clickable `file:line:col` diagnostics.
 - The optional extension in `editors/vscode/` checks on save by default, shows diagnostics and SRAM use, and provides board and port pickers, tasks, build, flash, monitor, dev and simulator commands.
-- Its TypeScript Language Service plugin ranks pins by bus signal, enriches hovers and reports unsupported syntax while typing. `bun run build:vscode` builds both from the repository root.
+- Its native VS Code providers (compatible with TypeScript 7) rank pins by bus signal, add board/bus/pin/primitive hovers, and report unsupported syntax while typing. `bun run build:vscode` builds it from the repository root.
 
 ### Core API (`@0xp/panio`)
 

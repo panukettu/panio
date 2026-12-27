@@ -327,10 +327,10 @@ Single Rust binary `panio-flasher` handles all USB/Serial/bootloader protocols w
 
 ### VS Code (`editors/vscode/`)
 
-`bun run build:vscode` bundles the optional extension and its TypeScript Language Service plugin for Node. Both may import `#boards` and `@0xp/panio/hal`. The extension runs `panio` and `panio-sim` as processes.
+`bun run build:vscode` bundles the optional extension for Node (and `bun run pack:vscode` packages the `.vsix`). It may import `#boards` and `@0xp/panio/hal`, and runs `panio` and `panio-sim` as processes.
 
 - The extension runs `panio check --json` on project open and, by default, on TypeScript saves. It sends diagnostics to Problems and shows SRAM use in the status bar. It also provides board and port pickers, tasks, build and flash commands, serial monitoring and the simulator.
-- `panio-ts-plugin` runs inside `tsserver`. It ranks pins by bus signal, adds board, bus, pin and primitive hover details, and flags unsupported syntax under `src/` while typing.
+- Native VS Code completion, hover, and live diagnostic providers (working with TypeScript 7 without `typescriptServerPlugins`) rank pins by bus signal, show board, bus, pin and primitive hover details, and flag unsupported syntax under `src/` while typing.
 
 ### Virtual Hardware Simulator
 

@@ -18,12 +18,6 @@
   "type": "commonjs",
   "main": "./dist/extension.js",
   "contributes": {
-    "typescriptServerPlugins": [
-      {
-        "name": "panio-ts-plugin",
-        "enableForWorkspaceTypeScriptVersions": true
-      }
-    ],
     "jsonValidation": [
       {
         "fileMatch": "panio.config.json",
@@ -50,7 +44,7 @@
           "default": true,
           "markdownDescription": "Run `panio check` when a TypeScript file of a Panio project is saved."
         },
-        "panio.tsPlugin.diagnostics": {
+        "panio.liveDiagnostics": {
           "type": "boolean",
           "default": true,
           "markdownDescription": "Report syntax that Panio cannot compile while typing."

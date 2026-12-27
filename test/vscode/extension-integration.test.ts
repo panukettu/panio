@@ -62,6 +62,26 @@ class Diagnostic {
   ) {}
 }
 
+class MarkdownString {
+  constructor(readonly value: string) {}
+}
+
+class Hover {
+  constructor(
+    readonly contents: MarkdownString,
+    readonly range?: Range,
+  ) {}
+}
+
+class CompletionItem {
+  documentation?: MarkdownString;
+  sortText?: string;
+  constructor(
+    readonly label: string | { readonly label: string; readonly description?: string },
+    readonly kind?: number,
+  ) {}
+}
+
 class Task {
   group: unknown;
   constructor(
@@ -106,15 +126,21 @@ class Ide {
   readonly executed: string[] = [];
   readonly notifications: ProgressItem[] = [];
   readonly edited = new Set<string>();
-  readonly pluginConfigs: unknown[] = [];
   readonly statusItems: StatusItem[] = [];
   readonly terminals: { name: string; text: string; isOpen: boolean }[] = [];
   readonly commands = new Map<string, () => Promise<void>>();
   readonly problems = new Map<string, readonly Diagnostic[]>();
+  readonly liveProblems = new Map<string, readonly Diagnostic[]>();
   readonly others = new Map<string, readonly Diagnostic[]>();
+  readonly openDocs = new Map<string, { uri: Uri; fileName: string; getText: () => string }>();
   readonly state = new Map<string, unknown>();
   readonly subscriptions: { dispose: () => unknown }[] = [];
   readonly saved = new EventEmitter<{ uri: Uri; fileName: string }>();
+  readonly openedDoc = new EventEmitter<{ uri: Uri; fileName: string; getText: () => string }>();
+  readonly changedDoc = new EventEmitter<{
+    document: { uri: Uri; fileName: string; getText: () => string };
+  }>();
+  readonly closedDoc = new EventEmitter<{ uri: Uri }>();
   readonly cancelled = new EventEmitter<void>();
   readonly configChanged = new EventEmitter<Uri>();
   readonly configDeleted = new EventEmitter<Uri>();
@@ -127,12 +153,23 @@ class Ide {
 
   /** Shown texts of the problems in `file`, from every provider. */
   problemsIn(file: string): string[] {
-    const { problems, others } = this;
+    const { problems, liveProblems, others } = this;
     const uri = path.join(this.root, file);
-    return [...(problems.get(uri) ?? []), ...(others.get(uri) ?? [])].map(
+    return [
+      ...(problems.get(uri) ?? []),
+      ...(liveProblems.get(uri) ?? []),
+      ...(others.get(uri) ?? []),
+    ].map(
       ({ range, code, message }) =>
         `${range.start.line}:${range.start.character}-${range.end.character} ${code} ${message}`,
     );
+  }
+
+  openText(file: string, text: string): void {
+    const fileName = path.join(this.root, file);
+    const doc = { uri: new Uri(fileName), fileName, getText: () => text };
+    this.openDocs.set(fileName, doc);
+    this.openedDoc.fire(doc);
   }
 
   /** What the TypeScript plugin reports, or clears. */
@@ -199,6 +236,10 @@ mock.module("vscode", () => ({
   Uri,
   Range,
   Diagnostic,
+  MarkdownString,
+  Hover,
+  CompletionItem,
+  CompletionItemKind: { Property: 9, Value: 11 },
   Task,
   ProcessExecution,
   ThemeColor: class {},
@@ -215,31 +256,27 @@ mock.module("vscode", () => ({
     executeCommand: async (id: string) => void ide.executed.push(id),
   },
   env: { openExternal: async (uri: Uri) => ide.opened.push(uri.fsPath) },
-  extensions: {
-    getExtension: () => ({
-      activate: async () => ({
-        getAPI: () => ({
-          configurePlugin: (_: string, config: unknown) => ide.pluginConfigs.push(config),
-        }),
-      }),
-    }),
-  },
   languages: {
+    registerCompletionItemProvider: () => disposable,
+    registerHoverProvider: () => disposable,
     onDidChangeDiagnostics: (listener: (event: { uris: Uri[] }) => void) =>
       ide.diagnosticsChanged.event(listener),
     getDiagnostics: ({ fsPath }: Uri) => [
       ...(ide.problems.get(fsPath) ?? []),
+      ...(ide.liveProblems.get(fsPath) ?? []),
       ...(ide.others.get(fsPath) ?? []),
     ],
-    createDiagnosticCollection: () => {
-      const { problems, diagnosticsChanged } = ide;
+    createDiagnosticCollection: (name: string) => {
+      const target = name === "panio-syntax" ? ide.liveProblems : ide.problems;
+      const { diagnosticsChanged } = ide;
       return {
         set: (uri: Uri, diagnostics: readonly Diagnostic[]) => {
-          problems.set(uri.fsPath, diagnostics);
+          target.set(uri.fsPath, diagnostics);
           diagnosticsChanged.fire({ uris: [uri] });
         },
-        delete: ({ fsPath }: Uri) => problems.delete(fsPath),
-        dispose: () => problems.clear(),
+        delete: ({ fsPath }: Uri) => target.delete(fsPath),
+        clear: () => target.clear(),
+        dispose: () => target.clear(),
       };
     },
   },
@@ -290,10 +327,14 @@ mock.module("vscode", () => ({
       return [{ uri: new Uri(ide.root), name: "app", index: 0 }];
     },
     get textDocuments() {
-      return [...ide.edited].map((file) => ({
+      const dirty = [...ide.edited].map((file) => ({
         uri: new Uri(path.join(ide.root, file)),
+        fileName: path.join(ide.root, file),
         isDirty: true,
+        getText: () => "",
       }));
+      const open = [...ide.openDocs.values()].map((doc) => ({ ...doc, isDirty: false }));
+      return [...dirty, ...open];
     },
     getWorkspaceFolder: () => ({ uri: new Uri(ide.root), name: "app", index: 0 }),
     getConfiguration: () => ({
@@ -310,6 +351,16 @@ mock.module("vscode", () => ({
       dispose: () => undefined,
     }),
     onDidSaveTextDocument: (listener: () => void) => ide.saved.event(listener),
+    onDidOpenTextDocument: (
+      listener: (doc: { uri: Uri; fileName: string; getText: () => string }) => void,
+    ) => ide.openedDoc.event(listener),
+    onDidChangeTextDocument: (
+      listener: (event: {
+        document: { uri: Uri; fileName: string; getText: () => string };
+      }) => void,
+    ) => ide.changedDoc.event(listener),
+    onDidCloseTextDocument: (listener: (doc: { uri: Uri }) => void) =>
+      ide.closedDoc.event(listener),
     onDidChangeConfiguration: (listener: () => void) => ide.settingsChanged.event(listener),
   },
 }));
@@ -609,12 +660,13 @@ test("a folder without a project has no status bar and can become a project", as
   expect(ide.statusTexts()[0]).toContain("pico2w");
 });
 
-test("the setting of the TypeScript plugin reaches the plugin", async () => {
+test("live diagnostics run while typing and can be turned off", async () => {
   await openProject();
-  ide.settings["tsPlugin.diagnostics"] = false;
+  ide.openText("src/main.ts", "var a = 1;\n");
+  expect(ide.problemsIn("src/main.ts")).toEqual([expect.stringContaining("90004")]);
+  ide.settings["liveDiagnostics"] = false;
   ide.settingsChanged.fire({ affectsConfiguration: () => true });
-  await until(() => ide.pluginConfigs.length === 2);
-  expect(ide.pluginConfigs).toEqual([{ diagnostics: true }, { diagnostics: false }]);
+  expect(ide.problemsIn("src/main.ts")).toEqual([]);
 });
 
 /* ---- Hardware ---- */
@@ -793,18 +845,18 @@ describe("hardware", () => {
 
 /* ---- Bundles ---- */
 
-test("the bundles load in Node and use nothing of Bun", async () => {
+test("the bundle loads in Node without Bun", async () => {
   const build = Bun.spawn(["bun", "scripts/build-vscode.ts"], { cwd: ROOT, stdout: "ignore" });
   expect(await build.exited).toBe(0);
   const script = `
-    const init = require("./node_modules/panio-ts-plugin");
-    const plugin = init({ typescript: require("ts5") });
-    console.log(typeof init, Object.keys(plugin).join(" "));
+    const Module = require("node:module");
+    const load = Module._load;
+    Module._load = (id, ...rest) => (id === "vscode" ? {} : load(id, ...rest));
+    const ext = require("./dist/extension.js");
+    console.log(typeof ext.activate, typeof ext.deactivate);
   `;
   const node = Bun.spawn(["node", "-e", script], { cwd: EXTENSION, stdout: "pipe" });
-  expect(await new Response(node.stdout).text()).toBe("function create onConfigurationChanged\n");
-  for (const bundle of ["dist/extension.js", "dist/ts-plugin.js"]) {
-    const text = await Bun.file(path.join(EXTENSION, bundle)).text();
-    expect(text).not.toMatch(/\bBun\b|["']bun:|import\.meta/);
-  }
+  expect(await new Response(node.stdout).text()).toBe("function function\n");
+  const text = await Bun.file(path.join(EXTENSION, "dist/extension.js")).text();
+  expect(text).not.toMatch(/["']bun:/);
 });

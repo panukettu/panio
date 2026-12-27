@@ -4,4 +4,3 @@
 !LICENSE
 !dist/**
 !schemas/**
-!node_modules/panio-ts-plugin/**

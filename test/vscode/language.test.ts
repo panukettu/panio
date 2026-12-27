@@ -1,14 +1,16 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import ts from "ts5";
-
 import { type BoardId, getBoard } from "#boards";
 import { checkProject, generateBoardDts } from "#compiler";
 
-import init from "../../editors/vscode/src/ts-plugin/index.ts";
+import { completeAt } from "../../editors/vscode/src/language/completions.ts";
+import { hoverAt } from "../../editors/vscode/src/language/hover.ts";
+import { diagnoseSource } from "../../editors/vscode/src/language/subset.ts";
+import type { CompletionCandidate } from "../../editors/vscode/src/language/types.ts";
 import { linkPanio } from "../link-panio.ts";
 
 type Files = Readonly<Record<string, string>>;
@@ -22,7 +24,7 @@ import { SSD1306, ST7789, Led } from "@0xp/panio/std";
 let workDir: string;
 
 beforeAll(async () => {
-  workDir = await realpath(await mkdtemp(path.join(tmpdir(), "panio-ts-plugin-")));
+  workDir = await realpath(await mkdtemp(path.join(tmpdir(), "panio-vscode-lang-")));
 });
 
 afterAll(async () => {
@@ -46,64 +48,44 @@ function projectOn(board: BoardId, files: Files = {}): Files {
   };
 }
 
-function languageServiceHost(root: string): ts.LanguageServiceHost {
-  const config = ts.getParsedCommandLineOfConfigFile(
-    path.join(root, "tsconfig.json"),
-    {},
-    { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => undefined },
-  );
-  const { fileExists, readFile, readDirectory, directoryExists, getDirectories } = ts.sys;
-  return {
-    fileExists,
-    readFile,
-    readDirectory,
-    directoryExists,
-    getDirectories,
-    getCompilationSettings: () => config?.options ?? {},
-    getScriptFileNames: () => config?.fileNames ?? [],
-    getScriptVersion: () => "1",
-    getScriptSnapshot: (file) => {
-      const text = ts.sys.readFile(file);
-      return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text);
-    },
-    getCurrentDirectory: () => root,
-    getDefaultLibFileName: ts.getDefaultLibFilePath,
-  };
+function readDisk(file: string): string | undefined {
+  try {
+    return readFileSync(file, "utf8");
+  } catch {
+    return undefined;
+  }
 }
 
-/** What `tsserver` hands to a plugin, around a real language service. */
-async function open(files: Files, config: object = {}) {
+async function open(files: Files) {
   const root = await mkdtemp(path.join(workDir, "project-"));
   await linkPanio(root);
   const cursors = new Map<string, number>();
-  for (const [name, text] of Object.entries(files)) {
-    cursors.set(name, text.indexOf(CURSOR));
-    await Bun.write(path.join(root, name), text.replace(CURSOR, ""));
+  const texts = new Map<string, string>();
+  for (const [name, raw] of Object.entries(files)) {
+    const clean = raw.replace(CURSOR, "");
+    cursors.set(name, raw.indexOf(CURSOR));
+    texts.set(name, clean);
+    await Bun.write(path.join(root, name), clean);
   }
-  const languageService = ts.createLanguageService(languageServiceHost(root));
-  const project = { getCurrentDirectory: () => root, refreshDiagnostics: () => undefined };
-  const info = { config, languageService, project, serverHost: ts.sys };
-  const plugin = init({ typescript: ts });
-  const service = plugin.create(info as unknown as ts.server.PluginCreateInfo);
-
-  const at = (name: string) => [path.join(root, name), cursors.get(name) ?? -1] as const;
+  const doc = (name: string) => ({
+    fileName: path.join(root, name),
+    text: texts.get(name) ?? readDisk(path.join(root, name)) ?? "",
+    root,
+    readText: readDisk,
+  });
   const complete = (name = "src/main.ts") =>
-    (service.getCompletionsAtPosition(...at(name), {})?.entries ?? []).toSorted(
-      (a, b) => a.sortText.localeCompare(b.sortText) || a.name.localeCompare(b.name),
+    completeAt(doc(name), cursors.get(name) ?? -1).toSorted(
+      (a, b) =>
+        (a.sortText ?? "").localeCompare(b.sortText ?? "") || a.label.localeCompare(b.label),
     );
-  const hover = (name = "src/main.ts") =>
-    ts.displayPartsToString(service.getQuickInfoAtPosition(...at(name))?.documentation);
-  const diagnose = (name = "src/main.ts") => {
-    const file = path.join(root, name);
-    return service.getSemanticDiagnostics(file).filter(({ source }) => source === "panio");
-  };
-  return { root, plugin, languageService, service, at, complete, hover, diagnose };
+  const hover = (name = "src/main.ts") => hoverAt(doc(name), cursors.get(name) ?? -1)?.text ?? "";
+  const diagnose = (name = "src/main.ts") =>
+    diagnoseSource(root, path.join(root, name), doc(name).text);
+  return { root, complete, hover, diagnose };
 }
 
-type Entries = readonly ts.CompletionEntry[];
-
-const describeEntry = (entries: Entries, name: string) =>
-  entries.find((entry) => entry.name === name)?.labelDetails?.description;
+const describeEntry = (entries: readonly CompletionCandidate[], name: string) =>
+  entries.find((entry) => entry.label === name)?.description;
 
 /* ---- Completions ---- */
 
@@ -114,9 +96,9 @@ describe("completions", () => {
     const entries = complete();
     const sda = ["GP0", "GP4", "GP8", "GP12", "GP16", "GP20", "GP28"];
 
-    expect(entries.slice(0, sda.length).map(({ name }) => name)).toEqual(sda);
+    expect(entries.slice(0, sda.length).map(({ label }) => label)).toEqual(sda);
     expect(entries[0]?.sortText).toStartWith("0_");
-    expect(entries.find(({ name }) => name === "GP2")?.sortText).toStartWith("2_");
+    expect(entries.find(({ label }) => label === "GP2")?.sortText).toStartWith("2_");
     expect(describeEntry(entries, "GP2")).toContain("not routable on i2c0");
     expect(describeEntry(entries, "GP4")).toContain("i2c0.sda");
   });
@@ -130,7 +112,7 @@ new ST7789(bus, { width: 1, height: 1, dc: pins.GP0, mosi: pins.GP11, sck: pins.
     expect(
       complete()
         .slice(0, 3)
-        .map(({ name }) => name),
+        .map(({ label }) => label),
     ).toEqual(["GP10", "GP14", "GP26"]);
   });
 
@@ -152,7 +134,7 @@ new ST7789(bus, { width: 1, height: 1, dc: pins.GP0, mosi: pins.GP11, sck: pins.
 
   test("survive a file without a finished statement", async () => {
     const { complete } = await open(projectOn("pico", { "src/main.ts": `${CURSOR}import` }));
-    expect(describeEntry(complete(), "import")).toBeUndefined();
+    expect(complete()).toEqual([]);
   });
 
   test("summarize the boards in panio.config.ts", async () => {
@@ -205,16 +187,14 @@ describe("hover", () => {
     expect(await hoverOn("pico", `const u8 = 1; const y = u${CURSOR}8;`)).toBe("");
   });
 
-  test("spaces and comments before a pin preserve TypeScript's quick info", async () => {
+  test("spaces and comments before a pin return no hover card", async () => {
     const files = {
       "src/space.ts": `${HEADER}new Led(board.pins. ${CURSOR} LED);`,
       "src/comment.ts": `${HEADER}new Led(board.pins./* ${CURSOR} */LED);`,
     };
-    const { at, languageService, service } = await open(projectOn("pico", files));
-    for (const name of Object.keys(files)) {
-      const original = languageService.getQuickInfoAtPosition(...at(name));
-      expect(service.getQuickInfoAtPosition(...at(name))).toStrictEqual(original);
-    }
+    const { hover } = await open(projectOn("pico", files));
+    expect(hover("src/space.ts")).toBe("");
+    expect(hover("src/comment.ts")).toBe("");
   });
 
   test("a board id in panio.config.ts shows the board", async () => {
@@ -303,10 +283,9 @@ describe("diagnostics", () => {
     const expected = checked.diagnostics
       .filter(({ code }) => SUBSET_CODES.includes(code))
       .map(({ line, col, code, message }) => `${line}:${col} [${code}] ${message}`);
-    const found = diagnose().map(({ file, start = 0, messageText }) => {
-      const { line, character } = file!.getLineAndCharacterOfPosition(start);
-      return `${line + 1}:${character + 1} ${ts.flattenDiagnosticMessageText(messageText, "\n")}`;
-    });
+    const found = diagnose().map(
+      ({ line, start, message }) => `${line + 1}:${start + 1} ${message}`,
+    );
 
     expect(found.toSorted()).toEqual(expected.toSorted());
     const codes = new Set(diagnose().map(({ code }) => code));
@@ -329,22 +308,4 @@ export const values = [new Map(), Function()];`;
     expect(diagnose(".panio/board.d.ts")).toEqual([]);
     expect(diagnose("src/types.d.ts")).toEqual([]);
   });
-
-  test("can be turned off before and while the project is open", async () => {
-    const project = projectOn("pico", { "src/main.ts": "var a = 1;" });
-    const { plugin, diagnose } = await open(project, { diagnostics: false });
-    expect(diagnose()).toEqual([]);
-    plugin.onConfigurationChanged?.({ diagnostics: true });
-    expect(diagnose()).toHaveLength(1);
-    plugin.onConfigurationChanged?.({ diagnostics: false });
-    expect(diagnose()).toEqual([]);
-  });
-});
-
-test("a project without Panio keeps its own language service", async () => {
-  const { languageService, service } = await open({
-    "tsconfig.json": "{}",
-    "src/main.ts": "var a: any;",
-  });
-  expect(service).toBe(languageService);
 });

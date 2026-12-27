@@ -2,37 +2,18 @@ import path from "node:path";
 
 import * as vscode from "vscode";
 
-import { PLUGIN_NAME } from "../shared/plugin-codes.ts";
 import { Checks } from "./checks.ts";
 import { PanioCli } from "./cli.ts";
 import { registerCommands } from "./commands.ts";
 import { ProblemList } from "./diagnostics.ts";
+import { registerLanguageFeatures } from "./language.ts";
 import { CONFIG_GLOB, Projects } from "./projects.ts";
 import { StatusBar } from "./status-bar.ts";
 import { TASK_TYPE, TaskProvider } from "./tasks.ts";
 import { Terminals } from "./terminals.ts";
 import type { Services } from "./types.ts";
 
-/** The part of the API of VS Code's TypeScript extension that configures plugins. */
-interface TypeScriptApi {
-  readonly configurePlugin: (plugin: string, configuration: object) => void;
-}
-
-interface TypeScriptExports {
-  readonly getAPI?: (version: 0) => TypeScriptApi | undefined;
-}
-
-const TYPESCRIPT_EXTENSION = "vscode.typescript-language-features";
-const PLUGIN_SETTING = "tsPlugin.diagnostics";
-
 const terminals = new Terminals();
-
-async function configurePlugin(): Promise<void> {
-  const extension = vscode.extensions.getExtension<TypeScriptExports>(TYPESCRIPT_EXTENSION);
-  const api = await extension?.activate();
-  const diagnostics = vscode.workspace.getConfiguration("panio").get(PLUGIN_SETTING, true);
-  api?.getAPI?.(0)?.configurePlugin(PLUGIN_NAME, { diagnostics });
-}
 
 function onSave({ projects, checks }: Services, { uri, fileName }: vscode.TextDocument): void {
   const root = projects.containing(fileName);
@@ -72,11 +53,6 @@ function watchFiles(services: Services): readonly vscode.Disposable[] {
     configs.onDidChange(onChange),
     configs.onDidDelete(onChange),
     workspace.onDidSaveTextDocument((document) => onSave(services, document)),
-    workspace.onDidChangeConfiguration((event) => {
-      if (event.affectsConfiguration(`panio.${PLUGIN_SETTING}`)) {
-        void configurePlugin();
-      }
-    }),
     window.onDidChangeActiveTextEditor((editor) => {
       if (editor !== undefined) {
         projects.follow(editor.document.fileName);
@@ -112,11 +88,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(
     ...showState(services),
     ...registerCommands(services),
+    ...registerLanguageFeatures(projects),
     ...watchFiles(services),
     vscode.tasks.onDidEndTaskProcess(({ execution }) => onTaskEnd(services, execution.task)),
     vscode.tasks.registerTaskProvider(TASK_TYPE, new TaskProvider(cli, projects)),
   );
-  await Promise.all([projects.refresh(), configurePlugin()]);
+  await projects.refresh();
   const file = vscode.window.activeTextEditor?.document.fileName;
   if (file !== undefined) {
     projects.follow(file);
