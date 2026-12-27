@@ -1,5 +1,6 @@
 import type { PowerReading, VirtualI2cOptions } from "../types.ts";
-import { MEASURES_BUS, MEASURES_SHUNT, PowerMonitor } from "./ina226.ts";
+import { MEASURES_BUS, MEASURES_SHUNT, PowerMonitor, requireShunt } from "./ina226.ts";
+import { requireFinite } from "./registers.ts";
 
 const POWER_ON = 0x71_27;
 const CHANNEL_1_ENABLED = 0x40_00;
@@ -31,7 +32,11 @@ export class VirtualINA3221 extends PowerMonitor {
 
   constructor({ address = 0x40, shuntOhms = [0.1, 0.1, 0.1] }: VirtualINA3221Options = {}) {
     super({ address, powerOnConfig: POWER_ON, ids: IDS });
-    this.#channels = shuntOhms.map((ohms) => ({ shuntOhms: ohms, busVolts: 0, currentAmps: 0 }));
+    this.#channels = shuntOhms.map((ohms) => ({
+      shuntOhms: requireShunt(ohms),
+      busVolts: 0,
+      currentAmps: 0,
+    }));
   }
 
   /** `channel` is 1, 2 or 3. Values left out stay as they are. */
@@ -40,7 +45,11 @@ export class VirtualINA3221 extends PowerMonitor {
     if (current === undefined) {
       throw new RangeError(`invalid INA3221 channel ${channel}`);
     }
-    this.#channels[channel - 1] = { ...current, ...change };
+    this.#channels[channel - 1] = {
+      shuntOhms: current.shuntOhms,
+      busVolts: requireFinite("busVolts", change.busVolts ?? current.busVolts),
+      currentAmps: requireFinite("currentAmps", change.currentAmps ?? current.currentAmps),
+    };
     this.refresh();
   }
 

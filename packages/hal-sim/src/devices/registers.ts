@@ -1,5 +1,12 @@
 import type { DeviceHost, PeripheralState, VirtualI2cDevice } from "../types.ts";
 
+export function requireFinite(name: string, value: number): number {
+  if (!Number.isFinite(value)) {
+    throw new RangeError(`${name} must be finite, not ${value}`);
+  }
+  return value;
+}
+
 export abstract class Peripheral implements VirtualI2cDevice {
   abstract readonly kind: PeripheralState["kind"];
   readonly address: number;

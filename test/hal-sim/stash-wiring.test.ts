@@ -8,7 +8,9 @@ import {
   AutoDevices,
   type SimEvent,
   SimRunner,
+  VirtualAS5600,
   VirtualHX711,
+  VirtualINA226,
   VirtualLD2410C,
   createSimBoard,
 } from "@0xp/panio/hal-sim";
@@ -23,6 +25,8 @@ import {
   MT6701,
   SSD1306,
 } from "@0xp/panio/std";
+
+import { parseCommand } from "../../packages/hal-sim/src/worker-protocol.ts";
 
 function setup() {
   const { board, sim } = createSimBoard("pico", new AutoDevices());
@@ -42,6 +46,7 @@ function setup() {
 
 test.each([
   [72, 40],
+  [128, 40],
   [128, 32],
   [128, 64],
 ])("A detected SSD1306 is as large as its %p x %p glass", async (width, height) => {
@@ -130,6 +135,47 @@ test("INA219, INA226 and INA3221 on one bus are told apart and read what the sim
   await sim.dispose();
 });
 
+test.each([
+  [0x40, [0, 0x45, 0x27], "ina226"],
+  [0x44, [0, 0x44, 0x25], "ina226"],
+  [0x40, [0, 0x73, 0x27], "ina3221"],
+  [0x43, [0, 0x7f, 0xff], "ina3221"],
+  [0x40, [0, 0x3f, 0xff], "ina219"],
+] as const)("After an ID probe of %i, config %p selects %s", async (address, config, kind) => {
+  const { board, sim } = setup();
+  const { i2c } = board.hal;
+  const id = new Uint8Array(2);
+  expect(await i2c.writeRead(board.i2c0, address, Uint8Array.of(0xfe), id)).toEqual(err("nack"));
+  expect(await i2c.write(board.i2c0, address, Uint8Array.from(config))).toEqual(ok(undefined));
+  expect(sim.snapshot().peripherals).toMatchObject([{ kind }]);
+  await sim.dispose();
+});
+
+test("A replaced peripheral no longer reports changes under the id of its successor", async () => {
+  const { sim, events } = setup();
+  const [old, current] = [new VirtualINA226(), new VirtualINA226()];
+  sim.attachI2c(0, old);
+  sim.attachI2c(0, current);
+  events.length = 0;
+  old.setPower(24, 1);
+  expect(events).toBeEmpty();
+  current.setPower(5, 2);
+  expect(events).toMatchObject([{ deviceId: "i2c0:0x40", busVolts: 5, currentAmps: 2 }]);
+  await sim.dispose();
+});
+
+test("setAs5600 reports the angle and the magnet as one change", async () => {
+  const { sim, events } = setup();
+  sim.attachI2c(0, new VirtualAS5600());
+  events.length = 0;
+  sim.setAs5600("i2c0:0x36", 90, { tooWeak: true });
+  const magnet = { detected: true, tooWeak: true, tooStrong: false };
+  expect(events).toMatchObject([{ type: "peripheral_change", degrees: 90, magnet }]);
+  expect(() => sim.setAs5600("i2c0:0x36", Number.NaN, { tooWeak: false })).toThrow(RangeError);
+  expect(sim.snapshot().peripherals).toMatchObject([{ degrees: 90, magnet }]);
+  await sim.dispose();
+});
+
 test("MT6701 and AS5600 are detected and read the angle that the sim sets", async () => {
   const { board, sim, events, wiring } = setup();
   const knob = new MT6701(board.i2c0, wiring);
@@ -171,11 +217,13 @@ test("worker commands set the power monitors and encoders", async () => {
     await runner.start();
     await runner.send({ type: "setIna226", deviceId: "i2c0:0x40", reading });
     await runner.send({ type: "setIna3221", deviceId: "i2c0:0x41", channel: 3, reading });
+    const change = { type: "setIna3221", deviceId: "i2c0:0x41", channel: 3 };
+    await runner.send(parseCommand(JSON.stringify({ ...change, reading: { busVolts: 12 } })));
     await runner.send({ type: "setMt6701", deviceId: "i2c0:0x06", degrees: 45 });
     await runner.send({ type: "setAs5600", deviceId: "i2c0:0x36", degrees: 90, magnet });
     expect((await runner.snapshot()).peripherals).toMatchObject([
       { kind: "ina226", ...reading },
-      { kind: "ina3221", channels: [{}, {}, reading] },
+      { kind: "ina3221", channels: [{}, {}, { busVolts: 12, currentAmps: 2 }] },
       { kind: "mt6701", degrees: 45 },
       { kind: "as5600", degrees: 90, magnet },
     ]);
@@ -183,6 +231,17 @@ test("worker commands set the power monitors and encoders", async () => {
     await runner.stop();
     await rm(projectRoot, { recursive: true });
   }
+});
+
+test.each([
+  ['"channel":0,"reading":{}', '"channel" must be 1, 2 or 3'],
+  ['"channel":4,"reading":{}', '"channel" must be 1, 2 or 3'],
+  ['"channel":1.5,"reading":{}', '"channel" must be 1, 2 or 3'],
+  ['"channel":1,"reading":{"busVolts":1e309}', '"busVolts" must be a finite number'],
+  ['"channel":1,"reading":{"currentAmps":"1"}', '"currentAmps" must be a finite number'],
+])("setIna3221 with %s is rejected", (fields, message) => {
+  const json = `{"type":"setIna3221","deviceId":"i2c0:0x41",${fields}}`;
+  expect(() => parseCommand(json)).toThrow(message);
 });
 
 function wireScale() {
@@ -231,6 +290,48 @@ test("Another HX711 on the same DOUT replaces the first one", async () => {
   expect(isReady()).toBe(false);
   first.detach();
   expect(await settle(scale.readRaw(), 110)).toEqual(ok(-2));
+  await sim.dispose();
+});
+
+test("An HX711 moved to another DOUT leaves the first one and the shared SCK alone", async () => {
+  const { board, sim, settle, isReady } = wireScale();
+  const { device, detach } = sim.attachHx711("GP11", "GP10");
+  sim.attachHx711("GP12", "GP10").device.setRawValue(-7);
+  const [moved, other] = ["GP13", "GP12"].map((dout) => new HX711(sim.pin(dout), sim.pin("GP10")));
+  moved?.attachHal(board.hal);
+  other?.attachHal(board.hal);
+  device.setRawValue(1234);
+  await sim.advance(401);
+  expect(isReady()).toBe(true);
+  sim.attachHx711("GP13", "GP10", device);
+  expect(isReady()).toBe(false);
+  detach();
+  await sim.advance(401);
+  expect(isReady()).toBe(false);
+  expect(await settle(Promise.resolve(moved?.readRaw()), 10)).toEqual(ok(1234));
+  await sim.advance(401);
+  expect(await settle(Promise.resolve(other?.readRaw()), 10)).toEqual(ok(-7));
+  await sim.dispose();
+});
+
+test("An HX711 needs two GPIO pins, and a rejected one changes no wiring", async () => {
+  const { board, sim } = createSimBoard("arduino-nano");
+  const [dout, sck, analog] = [sim.pin("D2"), sim.pin("D3"), sim.pin("A6")];
+  const { device } = sim.attachHx711(dout, sck);
+  await sim.advance(401);
+  const events: SimEvent[] = [];
+  sim.subscribe((event) => {
+    events.push(event);
+  });
+  const notGpio = "A6 of arduino-nano is not a GPIO pin";
+  expect(() => sim.attachHx711(analog, sck, device)).toThrow(notGpio);
+  expect(() => sim.attachHx711(dout, analog)).toThrow(notGpio);
+  expect(() => sim.attachHx711(dout, dout)).toThrow("DOUT and SCK are both D2");
+  expect(events).toBeEmpty();
+  board.hal.gpio.configure(sck, "output");
+  board.hal.gpio.write(sck, true);
+  await sim.advance(1);
+  expect(board.hal.gpio.read(dout)).toBe(true);
   await sim.dispose();
 });
 

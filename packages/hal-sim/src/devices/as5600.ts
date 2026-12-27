@@ -18,10 +18,14 @@ export class VirtualAS5600 extends MagneticEncoder {
 
   /** Values left out stay as they are. */
   setMagnetStatus(change: Partial<MagnetStatus>): void {
-    this.#magnet = { ...this.#magnet, ...change };
-    const { detected, tooWeak, tooStrong } = this.#magnet;
-    this.registers[STATUS] =
-      (Number(detected) << 5) | (Number(tooWeak) << 4) | (Number(tooStrong) << 3);
+    this.#storeMagnet(change);
+    this.report();
+  }
+
+  /** Reports the angle and the magnet as one change. Magnet flags left out stay as they are. */
+  setReading(degrees: number, magnet: Partial<MagnetStatus> = {}): void {
+    this.turn(degrees);
+    this.#storeMagnet(magnet);
     this.report();
   }
 
@@ -39,5 +43,14 @@ export class VirtualAS5600 extends MagneticEncoder {
       this.registers[register] = raw >> 8;
       this.registers[register + 1] = raw;
     }
+  }
+
+  #storeMagnet(change: Partial<MagnetStatus>): void {
+    const detected = change.detected ?? this.#magnet.detected;
+    const tooWeak = change.tooWeak ?? this.#magnet.tooWeak;
+    const tooStrong = change.tooStrong ?? this.#magnet.tooStrong;
+    this.#magnet = { detected, tooWeak, tooStrong };
+    this.registers[STATUS] =
+      (Number(detected) << 5) | (Number(tooWeak) << 4) | (Number(tooStrong) << 3);
   }
 }

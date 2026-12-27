@@ -1,5 +1,5 @@
 import type { AngleReading, VirtualI2cOptions } from "../types.ts";
-import { Peripheral } from "./registers.ts";
+import { Peripheral, requireFinite } from "./registers.ts";
 
 /** Byte registers behind an auto-incrementing pointer that hold an angle of `steps` per turn. */
 export abstract class MagneticEncoder extends Peripheral {
@@ -19,8 +19,7 @@ export abstract class MagneticEncoder extends Peripheral {
 
   /** Any number of turns in either direction. */
   setAngleDegrees(degrees: number): void {
-    this.raw = Math.round((degrees / 360) * this.#steps) & (this.#steps - 1);
-    this.store(this.raw);
+    this.turn(degrees);
     this.report();
   }
 
@@ -35,6 +34,13 @@ export abstract class MagneticEncoder extends Peripheral {
       const isRepeated = this.repeated.has(this.#selected) && this.pointer === this.#selected + 1;
       this.pointer = isRepeated ? this.#selected : this.pointer + 1;
     }
+  }
+
+  /** Leaves it to the caller to report the change. */
+  protected turn(degrees: number): void {
+    const turns = requireFinite("degrees", degrees) / 360;
+    this.raw = Math.round(turns * this.#steps) & (this.#steps - 1);
+    this.store(this.raw);
   }
 
   protected angle(): AngleReading {

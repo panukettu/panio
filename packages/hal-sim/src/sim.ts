@@ -178,11 +178,7 @@ export class SimController {
 
   /** Magnet flags left out stay as they are. */
   setAs5600(deviceId: string, degrees: number, magnet?: Partial<MagnetStatus>): void {
-    const encoder = this.#device(deviceId, VirtualAS5600);
-    encoder.setAngleDegrees(degrees);
-    if (magnet !== undefined) {
-      encoder.setMagnetStatus(magnet);
-    }
+    this.#device(deviceId, VirtualAS5600).setReading(degrees, magnet);
   }
 
   setAds1115(deviceId: string, channel: number, volts: number): void {

@@ -6,6 +6,7 @@ import type {
   EmitEvent,
   PeripheralSnapshot,
   SensorSnapshot,
+  SimEventBody,
   VirtualI2cDevice,
   VirtualSpiDevice,
 } from "./types.ts";
@@ -37,16 +38,24 @@ export class AttachedDevices<Device extends VirtualI2cDevice | VirtualSpiDevice>
   }
 
   attach(id: string, device: Device): void {
+    const attached: AttachedDevice = { id, device };
     this.#devices.set(id, device);
     this.#emit({ type: "device_attached", deviceId: id, kind: device.kind });
     device.connect?.({
       nowMs: this.#clock.hal.nowMs,
       schedule: (delayUs, fire) => this.#clock.schedule(delayUs, fire),
-      showPeripheral: (state) => this.#emit({ type: "peripheral_change", deviceId: id, ...state }),
+      showPeripheral: (state) =>
+        this.#emitFrom(attached, { type: "peripheral_change", deviceId: id, ...state }),
       readPin: (pinId) => this.#pins.level(pinId),
-      showFrame: (frame) => this.#emit({ type: "display_frame", deviceId: id, ...frame }),
+      showFrame: (frame) =>
+        this.#emitFrom(attached, { type: "display_frame", deviceId: id, ...frame }),
       showReading: (reading) =>
-        this.#emit({ type: "sensor_change", deviceId: id, kind: device.kind, ...reading }),
+        this.#emitFrom(attached, {
+          type: "sensor_change",
+          deviceId: id,
+          kind: device.kind,
+          ...reading,
+        }),
     });
   }
 
@@ -67,6 +76,13 @@ export class AttachedDevices<Device extends VirtualI2cDevice | VirtualSpiDevice>
 
   sensors(): readonly SensorSnapshot[] {
     return this.#list().flatMap(sensorSnapshot);
+  }
+
+  /** A replaced device keeps its host, but its id belongs to another one. */
+  #emitFrom({ id, device }: AttachedDevice, event: SimEventBody): void {
+    if (this.#devices.get(id) === device) {
+      this.#emit(event);
+    }
   }
 
   #list(): readonly AttachedDevice[] {

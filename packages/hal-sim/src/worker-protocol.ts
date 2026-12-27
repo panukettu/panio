@@ -42,7 +42,7 @@ interface CommandFields {
   readonly setIna3221: {
     readonly deviceId: string;
     readonly channel: number;
-    readonly reading: PowerReading;
+    readonly reading: Partial<PowerReading>;
   };
   readonly setMt6701: { readonly deviceId: string; readonly degrees: number };
   readonly setAs5600: {
@@ -215,10 +215,18 @@ function stringField(fields: Fields, name: string): string {
 
 function numberField(fields: Fields, name: string): number {
   const value = fields[name];
-  if (typeof value !== "number") {
-    throw new TypeError(`"${name}" must be a number`);
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new TypeError(`"${name}" must be a finite number`);
   }
   return value;
+}
+
+function ina3221ChannelField(fields: Fields): number {
+  const channel = numberField(fields, "channel");
+  if (!Number.isInteger(channel) || channel < 1 || channel > 3) {
+    throw new TypeError('"channel" must be 1, 2 or 3');
+  }
+  return channel;
 }
 
 function booleanField(fields: Fields, name: string): boolean {
@@ -305,6 +313,17 @@ function powerField(fields: Fields): PowerReading {
   };
 }
 
+function partialPowerField(fields: Fields): Partial<PowerReading> {
+  const reading = objectField(fields, "reading");
+  const power: Partial<Record<keyof PowerReading, number>> = {};
+  for (const key of ["busVolts", "currentAmps"] as const) {
+    if (reading[key] !== undefined) {
+      power[key] = numberField(reading, key);
+    }
+  }
+  return power;
+}
+
 function magnetField(fields: Fields): Partial<MagnetStatus> {
   const value = objectField(fields, "magnet");
   const magnet: Partial<Record<keyof MagnetStatus, boolean>> = {};
@@ -374,8 +393,8 @@ const PARSERS: { readonly [Type in CommandType]: (fields: Fields) => SimCommand<
   setIna3221: (fields) => ({
     type: "setIna3221",
     deviceId: stringField(fields, "deviceId"),
-    channel: numberField(fields, "channel"),
-    reading: powerField(fields),
+    channel: ina3221ChannelField(fields),
+    reading: partialPowerField(fields),
   }),
   setMt6701: (fields) => ({
     type: "setMt6701",

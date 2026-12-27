@@ -27,16 +27,24 @@ const SSD1306_DATA = 0x40;
 const SSD1306_MULTIPLEX = 0xa8;
 const SSD1306_HEIGHTS: ReadonlySet<number> = new Set([32, 40, 48, 64]);
 const SSD1306_DEFAULT_HEIGHT = 64;
+/** Only the 72x40 glass takes its reference current from the controller. */
+const SSD1306_IREF = 0xad;
+const SSD1306_INTERNAL_IREF = 0x30;
 
 const BME280_ADDRESSES: ReadonlySet<number> = new Set([0x76, 0x77]);
 const BME280_CHIP_ID = 0xd0;
 const ADS1115_ADDRESSES: ReadonlySet<number> = new Set([0x48, 0x49, 0x4a, 0x4b]);
 const INA3221_ADDRESSES: ReadonlySet<number> = new Set([0x40, 0x41, 0x42, 0x43]);
 const PCA9685_SLEEP_OR_AI = 0x30;
+const PCA9685_PRE_SCALE = 0xfe;
 
-/** What the drivers write to the register at 0: continuous conversion of every input. */
-const INA226_CONFIG = 0x41_27;
-const INA3221_CONFIG = 0x71_27;
+/** The top bits of the config register: reset, then three that tell the power monitors apart. */
+const POWER_MONITOR_BITS = 0xf0_00;
+/** Fixed bits of the INA226. */
+const INA226_BITS = 0x40_00;
+/** All three channels of the INA3221 enabled. */
+const INA3221_BITS = 0x70_00;
+const INA219_UNUSED_BIT = 0x40_00;
 
 const MT6701_ADDRESS = 0x06;
 const MT6701_ANGLE = 0x03;
@@ -53,6 +61,22 @@ function panelHeight(data: Uint8Array): number {
   const multiplex = data[0] === SSD1306_COMMANDS ? data.indexOf(SSD1306_MULTIPLEX, 1) : -1;
   const height = multiplex === -1 ? 0 : (data[multiplex + 1] ?? 0) + 1;
   return SSD1306_HEIGHTS.has(height) ? height : SSD1306_DEFAULT_HEIGHT;
+}
+
+function hasInternalIref(data: Uint8Array): boolean {
+  return data.some(
+    (byte, index) => byte === SSD1306_IREF && data[index + 1] === SSD1306_INTERNAL_IREF,
+  );
+}
+
+function detectOled({ address, data }: UnmatchedI2c): VirtualI2cDevice | undefined {
+  const [control] = data;
+  if (control !== SSD1306_COMMANDS && control !== SSD1306_DATA) {
+    return undefined;
+  }
+  const height = panelHeight(data);
+  const width = height === 40 && hasInternalIref(data) ? 72 : 128;
+  return new VirtualSSD1306({ address, width, height });
 }
 
 function detectSpiDisplay(request: UnmatchedSpi): VirtualSpiDevice | undefined {
@@ -78,17 +102,15 @@ function detectMotionOrClock({ address, data }: UnmatchedI2c): VirtualI2cDevice 
     : undefined;
 }
 
-function isIna219(data: Uint8Array): boolean {
-  const [reg] = data;
-  return (reg === 0 && data.length === 3) || ((reg === 1 || reg === 2) && data.length === 1);
-}
-
 function isPca9685({ address, data }: UnmatchedI2c): boolean {
   if (address < 0x40 || address > 0x7f) {
     return false;
   }
-  const [reg, mode = 0] = data;
-  return reg === 0xfe || (reg === 0 && data.length === 2 && (mode & PCA9685_SLEEP_OR_AI) !== 0);
+  const [reg, value = 0] = data;
+  if (data.length !== 2) {
+    return false;
+  }
+  return reg === PCA9685_PRE_SCALE || (reg === 0 && (value & PCA9685_SLEEP_OR_AI) !== 0);
 }
 
 /** The value of a write to the 16-bit register at 0. */
@@ -97,15 +119,21 @@ function configWord(data: Uint8Array): number | undefined {
   return reg === 0 && data.length === 3 ? (hi << 8) | lo : undefined;
 }
 
+function isIna219(data: Uint8Array, config: number | undefined): boolean {
+  const isMeasurementRead = data.length === 1 && (data[0] === 1 || data[0] === 2);
+  return config === undefined ? isMeasurementRead : (config & INA219_UNUSED_BIT) === 0;
+}
+
 function detectPowerMonitor({ address, data }: UnmatchedI2c): VirtualI2cDevice | undefined {
   const config = configWord(data);
-  if (INA3221_ADDRESSES.has(address) && config === INA3221_CONFIG) {
+  const bits = (config ?? 0) & POWER_MONITOR_BITS;
+  if (bits === INA3221_BITS && INA3221_ADDRESSES.has(address)) {
     return new VirtualINA3221({ address });
   }
-  if (config === INA226_CONFIG) {
+  if (bits === INA226_BITS) {
     return new VirtualINA226({ address });
   }
-  return isIna219(data) ? new VirtualINA219({ address }) : undefined;
+  return isIna219(data, config) ? new VirtualINA219({ address }) : undefined;
 }
 
 function detectMeter(request: UnmatchedI2c): VirtualI2cDevice | undefined {
@@ -147,9 +175,8 @@ export class AutoDevices implements UnmatchedHooks {
   readonly onUnmatchedI2c = (request: UnmatchedI2c): VirtualI2cDevice | undefined => {
     const { busId, address, data } = request;
     const [first] = data;
-    if (SSD1306_ADDRESSES.has(address) && (first === SSD1306_COMMANDS || first === SSD1306_DATA)) {
-      const height = panelHeight(data);
-      return new VirtualSSD1306({ address, width: height === 40 ? 72 : 128, height });
+    if (SSD1306_ADDRESSES.has(address)) {
+      return detectOled(request);
     }
     if (BME280_ADDRESSES.has(address) && data.length === 1 && first === BME280_CHIP_ID) {
       const sensor = new VirtualBME280({ address });

@@ -70,6 +70,47 @@ test("INA226 converts continuously from power-up and has chip IDs", async () => 
   expect(await read(0xfe)).toEqual([0x54, 0x49]);
 });
 
+test("INA226 measures the shunt voltage exactly as it was set", async () => {
+  const sensor = new VirtualINA226({ shuntOhms: 0.1 });
+  const { read } = wire(sensor);
+  sensor.setShuntVolts(0.000_098_75);
+  sensor.setBusVolts(5);
+  expect(await read(0x01)).toEqual([0, 40]);
+  expect(sensor.snapshot().shuntVolts).toBe(0.000_098_75);
+});
+
+test.each([0, -0.1, Number.NaN, Infinity])("A shunt of %p ohms is rejected", (ohms) => {
+  expect(() => new VirtualINA226({ shuntOhms: ohms })).toThrow(RangeError);
+  expect(() => new VirtualINA3221({ shuntOhms: [0.1, ohms, 0.1] })).toThrow(RangeError);
+});
+
+test.each([Number.NaN, Infinity, -Infinity])("%p is rejected and changes nothing", (value) => {
+  const single = new VirtualINA226();
+  const triple = new VirtualINA3221();
+  const encoder = new VirtualMT6701();
+  single.setPower(5, 1);
+  triple.setChannel(1, { busVolts: 5, currentAmps: 1 });
+  encoder.setAngleDegrees(90);
+  const before = [single.state(), triple.state(), encoder.state()];
+  expect(() => single.setPower(value, 1)).toThrow(RangeError);
+  expect(() => single.setPower(5, value)).toThrow(RangeError);
+  expect(() => triple.setChannel(1, { busVolts: value })).toThrow(RangeError);
+  expect(() => triple.setChannel(1, { currentAmps: value })).toThrow(RangeError);
+  expect(() => encoder.setAngleDegrees(value)).toThrow(RangeError);
+  expect([single.state(), triple.state(), encoder.state()]).toEqual(before);
+});
+
+test("Values passed as undefined stay as they are", () => {
+  const unset: object = { busVolts: undefined, detected: undefined };
+  const triple = new VirtualINA3221();
+  triple.setChannel(1, { busVolts: 5, currentAmps: 1 });
+  triple.setChannel(1, { ...unset, currentAmps: 2 });
+  expect(triple.state().channels[0]).toEqual({ busVolts: 5, currentAmps: 2 });
+  const encoder = new VirtualAS5600();
+  encoder.setMagnetStatus({ ...unset, tooWeak: true });
+  expect(encoder.state().magnet).toEqual({ detected: true, tooWeak: true, tooStrong: false });
+});
+
 test("INA231 reads zero until it is configured and has no chip IDs", async () => {
   const sensor = new VirtualINA226({ chip: "ina231" });
   const { read, write } = wire(sensor);

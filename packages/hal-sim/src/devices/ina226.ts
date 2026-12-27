@@ -1,7 +1,7 @@
 import { asI16 } from "@0xp/panio/hal";
 
 import type { PowerReading, VirtualI2cOptions } from "../types.ts";
-import { WordRegisters } from "./registers.ts";
+import { WordRegisters, requireFinite } from "./registers.ts";
 
 const CONFIG = 0x00;
 const RESET = 0x80_00;
@@ -65,6 +65,17 @@ export abstract class PowerMonitor extends WordRegisters {
   protected abstract measure(mode: number): void;
 }
 
+export function requireShunt(ohms: number): number {
+  if (!Number.isFinite(ohms) || ohms <= 0) {
+    throw new RangeError(`a shunt must have more than 0 ohms, not ${ohms}`);
+  }
+  return ohms;
+}
+
+interface ShuntReading extends PowerReading {
+  readonly shuntVolts: number;
+}
+
 export interface VirtualINA226Options extends VirtualI2cOptions {
   readonly shuntOhms?: number;
   /** An INA231 has no ID registers and, as the B variant, sleeps until it is configured. */
@@ -74,7 +85,7 @@ export interface VirtualINA226Options extends VirtualI2cOptions {
 export class VirtualINA226 extends PowerMonitor {
   readonly kind = "ina226";
   readonly #shuntOhms: number;
-  #power: PowerReading = { busVolts: 0, currentAmps: 0 };
+  #power: ShuntReading = { busVolts: 0, currentAmps: 0, shuntVolts: 0 };
 
   constructor({ address = 0x40, shuntOhms = 0.1, chip = "ina226" }: VirtualINA226Options = {}) {
     const isIna226 = chip === "ina226";
@@ -83,25 +94,25 @@ export class VirtualINA226 extends PowerMonitor {
       powerOnConfig: isIna226 ? POWER_ON : ASLEEP,
       ids: isIna226 ? IDS : new Map(),
     });
-    this.#shuntOhms = shuntOhms;
+    this.#shuntOhms = requireShunt(shuntOhms);
   }
 
   setBusVolts(busVolts: number): void {
-    this.setPower(busVolts, this.#power.currentAmps);
+    this.#measureInput({ ...this.#power, busVolts });
   }
 
   setShuntVolts(shuntVolts: number): void {
-    this.setPower(this.#power.busVolts, shuntVolts / this.#shuntOhms);
+    const currentAmps = shuntVolts / this.#shuntOhms;
+    this.#measureInput({ ...this.#power, currentAmps, shuntVolts });
   }
 
   setPower(busVolts: number, currentAmps: number): void {
-    this.#power = { busVolts, currentAmps };
-    this.refresh();
+    const shuntVolts = currentAmps * this.#shuntOhms;
+    this.#measureInput({ busVolts, currentAmps, shuntVolts });
   }
 
   state() {
-    const shuntVolts = this.#power.currentAmps * this.#shuntOhms;
-    return { kind: this.kind, ...this.#power, shuntVolts } as const;
+    return { kind: this.kind, ...this.#power } as const;
   }
 
   snapshot() {
@@ -109,12 +120,21 @@ export class VirtualINA226 extends PowerMonitor {
   }
 
   protected measure(mode: number): void {
-    const { busVolts, shuntVolts } = this.state();
+    const { busVolts, shuntVolts } = this.#power;
     if ((mode & MEASURES_SHUNT) !== 0) {
       this.words.set(1, asI16(Math.round(shuntVolts / 2.5e-6)));
     }
     if ((mode & MEASURES_BUS) !== 0) {
       this.words.set(2, Math.max(0, asI16(Math.round(busVolts / 1.25e-3))));
     }
+  }
+
+  #measureInput({ busVolts, currentAmps, shuntVolts }: ShuntReading): void {
+    this.#power = {
+      busVolts: requireFinite("busVolts", busVolts),
+      currentAmps: requireFinite("currentAmps", currentAmps),
+      shuntVolts: requireFinite("shuntVolts", shuntVolts),
+    };
+    this.refresh();
   }
 }
