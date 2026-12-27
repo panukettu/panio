@@ -14,6 +14,7 @@ import type {
   SimProjectOptions,
   SimRunnerOptions,
   SimSnapshot,
+  VirtualHttpPorts,
   WifiRoute,
 } from "./types.ts";
 
@@ -52,6 +53,7 @@ interface CommandFields {
   readonly step: { readonly ms: number };
   readonly setSpeed: { readonly speed: number };
   readonly wifiDrop: object;
+  readonly wifiStopAp: object;
   readonly wifiSetRssi: { readonly rssi: number };
   /** Answers requests whose URL starts with `url`, also after a reload. */
   readonly wifiMockHttp: {
@@ -93,13 +95,25 @@ interface ReloadedMessage {
   readonly boardId: BoardId;
 }
 
+/** Static assets have changed on disk. The next requests get the new ones without a restart. */
+interface AssetsChangedMessage {
+  readonly type: "assets_changed";
+  /** URL paths. */
+  readonly paths: readonly string[];
+}
+
 interface BoardsMessage {
   readonly type: "boards";
   readonly boards: readonly BoardInfo[];
 }
 
 /** What the runner reports to its observers. */
-export type RunnerMessage = JsonSimEvent | AppErrorMessage | ReloadedMessage | SnapshotMessage;
+export type RunnerMessage =
+  | JsonSimEvent
+  | AppErrorMessage
+  | ReloadedMessage
+  | SnapshotMessage
+  | AssetsChangedMessage;
 export type RunnerListener = (message: RunnerMessage) => void;
 
 /** What WebSocket clients receive. */
@@ -111,6 +125,7 @@ export interface StartRequest
     Pick<SimProjectOptions, "board" | "entry"> {
   readonly type: "start";
   readonly wifiRoutes: readonly WifiRoute[];
+  readonly http: VirtualHttpPorts;
   /** Simulated without the app when the config has become invalid. */
   readonly fallbackBoard?: BoardId;
 }
@@ -120,7 +135,13 @@ interface SnapshotRequest {
   readonly requestId: number;
 }
 
+/** Stops the simulation, answered with `shut_down` once the port of the HTTP server is free. */
+interface ShutDownRequest {
+  readonly type: "shutDown";
+}
+
 export type HostMessage = StartRequest | SnapshotRequest | SimCommand<WorkerCommandType>;
+export type WorkerRequest = HostMessage | ShutDownRequest;
 
 /** The board exists and takes commands; the app is about to be imported. */
 interface ConfiguredMessage {
@@ -146,11 +167,16 @@ export interface SnapshotResponse {
   readonly snapshot: SimSnapshot;
 }
 
+export interface ShutDownMessage {
+  readonly type: "shut_down";
+}
+
 export type WorkerMessage =
   | ConfiguredMessage
   | BootedMessage
   | StartFailedMessage
   | SnapshotResponse
+  | ShutDownMessage
   | AppErrorMessage
   | JsonSimEvent;
 
@@ -334,6 +360,7 @@ const PARSERS: { readonly [Type in CommandType]: (fields: Fields) => SimCommand<
   step: (fields) => ({ type: "step", ms: numberField(fields, "ms") }),
   setSpeed: (fields) => ({ type: "setSpeed", speed: numberField(fields, "speed") }),
   wifiDrop: () => ({ type: "wifiDrop" }),
+  wifiStopAp: () => ({ type: "wifiStopAp" }),
   wifiSetRssi: (fields) => ({ type: "wifiSetRssi", rssi: numberField(fields, "rssi") }),
   wifiMockHttp: (fields) => ({
     type: "wifiMockHttp",

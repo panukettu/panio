@@ -1,4 +1,5 @@
 import type {
+  ApiRoute,
   BleCharSpec,
   BleRef,
   BleValue,
@@ -11,15 +12,19 @@ import type {
   HttpMethod,
   HttpRequest,
   HttpResponse,
+  HttpServerMethod,
   I2cBusRef,
   NeoPixelOrder,
   Pin,
   Result,
+  RouteMatch,
+  ServerRequest,
   SpiBusRef,
   UartBusRef,
   WifiAccessPoint,
   WifiError,
   WifiRef,
+  WsSocket,
 } from "@0xp/panio/hal";
 
 import type { RunnerListener } from "./worker-protocol.ts";
@@ -271,6 +276,51 @@ export interface VirtualWifiOptions extends Partial<WifiSetup> {
   readonly routes?: readonly WifiRoute[];
 }
 
+export type HttpRouteContext = Pick<RouteMatch, "params">;
+
+/** Its reply is checked at run time. */
+export type HttpRouteHandler = (request: ServerRequest, context: HttpRouteContext) => unknown;
+export type HttpSocketHandler = (socket: WsSocket, context: HttpRouteContext) => unknown;
+
+/** What a route file exports. */
+export interface HttpRouteHandlers extends Readonly<
+  Partial<Record<HttpServerMethod, HttpRouteHandler>>
+> {
+  readonly WS?: HttpSocketHandler;
+}
+
+/** What the HTTP server of an app serves. */
+export interface HttpSite {
+  readonly routes: readonly ApiRoute[];
+  /** By `file` of the route. */
+  readonly handlers: ReadonlyMap<string, HttpRouteHandlers>;
+  /** Absolute path. Its files are read for every request. */
+  readonly assetsDir?: string;
+}
+
+export interface VirtualHttpPorts {
+  /** Port of the host, whatever the app asks for; 0 picks a free one. */
+  readonly port?: number;
+  /** Tried first where any free port will do. */
+  readonly preferredPort?: number;
+}
+
+export interface VirtualHttpOptions extends VirtualHttpPorts {
+  /** Awaited by every `start` of the server. Without it, there is nothing to serve. */
+  readonly site?: () => HttpSite | Promise<HttpSite>;
+  /** Gets what a handler throws, whose client gets a 500 in any case. */
+  readonly onError?: (error: unknown) => void;
+}
+
+/** What the HTTP server sees of the simulated board. */
+export interface HttpHost {
+  readonly emit: EmitEvent;
+  readonly nowMs: () => number;
+  readonly schedule: (delayUs: number, fire: () => void) => void;
+  /** The board has joined a network or is an access point. */
+  readonly isOnline: () => boolean;
+}
+
 /** The id or the UUID of a characteristic. */
 export type BleCharRef = number | string;
 
@@ -281,6 +331,8 @@ export interface SimOptions extends UnmatchedHooks {
   readonly speed?: number;
   /** Ignored by boards without Wi-Fi. */
   readonly wifi?: VirtualWifiOptions;
+  /** Ignored by boards without Wi-Fi. */
+  readonly http?: VirtualHttpOptions;
 }
 
 export interface NeoPixelStrip {
@@ -379,6 +431,43 @@ export interface WifiHttpEvent {
   readonly result: Result<HttpResponse, WifiError>;
 }
 
+export interface HttpRouteInfo extends Pick<ApiRoute, "path"> {
+  readonly methods: readonly (keyof HttpRouteHandlers)[];
+}
+
+export interface HttpServerState {
+  readonly running: boolean;
+  /** Port of the host; 0 while stopped. */
+  readonly port: number;
+  /** What the app has asked for. */
+  readonly firmwarePort: number;
+  /** `null` while stopped. */
+  readonly url: string | null;
+  readonly routes: readonly HttpRouteInfo[];
+  /** Requests, streams and WebSockets whose handler has not returned yet. */
+  readonly activeConnections: number;
+}
+
+/** The server was started or stopped, or a connection was taken or freed. */
+export interface HttpServerEvent extends HttpServerState {
+  readonly type: "http_server";
+}
+
+export interface HttpExchange {
+  readonly method: string;
+  /** Path and query. */
+  readonly url: string;
+  /** 101 for a WebSocket. */
+  readonly status: number;
+  /** Why the request was turned down or its handler has failed. */
+  readonly error?: string;
+}
+
+/** A client got its response, or the beginning of a stream. */
+export interface HttpRequestEvent extends HttpExchange {
+  readonly type: "http_request";
+}
+
 export interface BleStateEvent extends BleSnapshot {
   readonly type: "ble_state";
 }
@@ -404,6 +493,8 @@ export type SimEventBody =
   | ClockStateEvent
   | WifiStateEvent
   | WifiHttpEvent
+  | HttpServerEvent
+  | HttpRequestEvent
   | BleStateEvent
   | BleCharEvent;
 
@@ -442,6 +533,11 @@ export interface WifiSnapshot extends WifiState {
   readonly exchanges: readonly WifiExchange[];
 }
 
+export interface HttpServerSnapshot extends HttpServerState {
+  /** The last 50 requests. */
+  readonly requests: readonly (HttpExchange & EventTime)[];
+}
+
 export interface BleCharSnapshot extends BleCharSpec {
   readonly value: BleValue;
   readonly notifyCount: number;
@@ -471,6 +567,8 @@ export interface SimSnapshot {
   /** Radios are absent on boards without them. */
   readonly wifi?: WifiSnapshot;
   readonly ble?: BleSnapshot;
+  /** Absent until the app has started its HTTP server. */
+  readonly httpServer?: HttpServerSnapshot;
 }
 
 /** `SimEvent` as plain JSON, with `pixels` like in `SimSnapshot`. */
@@ -487,6 +585,16 @@ export interface SimProject {
   readonly boardId: BoardId;
   /** Absolute path of the entry module. */
   readonly entry: string;
+  readonly api: SimApi;
+}
+
+/** `api` of the config. */
+export interface SimApi {
+  /** Absolute path of `api.path`. */
+  readonly routesDir: string;
+  /** Absolute path of `api.static`. */
+  readonly assetsDir: string;
+  readonly prefix: string;
 }
 
 export interface SimProjectOptions {
@@ -503,8 +611,16 @@ export interface SimRunnerOptions extends SimProjectOptions {
   readonly clock?: ClockMode;
   /** Attach virtual displays and sensors when the app first talks to them. Defaults to `true`. */
   readonly autoDevices?: boolean;
-  /** Restart the app when its sources or the config change. Defaults to `true`. */
+  /**
+   * Restart the app when its sources or the config change, and report changes of the static assets,
+   * which need no restart. Defaults to `true`.
+   */
   readonly watch?: boolean;
+  /**
+   * Port of the host for the HTTP server of the app; 0 picks a free one. Defaults to the port that
+   * the app asks for or, in place of one below 1024, to 8080 or a free one.
+   */
+  readonly httpPort?: number;
   /** Like `SimRunner.subscribe`, but also gets what the app does while it is loaded. */
   readonly onMessage?: RunnerListener;
 }

@@ -1,14 +1,18 @@
+import { getBoard } from "#boards";
+
 import { AutoDevices } from "./auto-devices.ts";
-import { resolveProject } from "./project.ts";
+import { EMPTY_SITE } from "./http-server.ts";
+import { loadHttpSite, resolveProject } from "./project.ts";
 import { resolvePackagesDir } from "./sim-packages.ts";
 import { type SimController, createSimBoard } from "./sim.ts";
-import type { SimBoard, SimProject } from "./types.ts";
+import type { HttpSite, SimBoard, SimProject } from "./types.ts";
 import {
   type HostMessage,
   type SimCommand,
   type StartRequest,
   type WorkerCommandType,
   type WorkerMessage,
+  type WorkerRequest,
   errorMessage,
   toJsonEvent,
 } from "./worker-protocol.ts";
@@ -17,10 +21,10 @@ interface Simulated {
   readonly sim: SimController;
   readonly autoDevices: AutoDevices;
   /** Absent when the config is invalid. */
-  readonly entry: string | undefined;
+  readonly project: SimProject | undefined;
 }
 
-type LaunchPlan = Pick<SimProject, "boardId"> & Pick<Simulated, "entry">;
+type LaunchPlan = Pick<SimProject, "boardId"> & Pick<Simulated, "project">;
 
 type CommandHandler<Type extends WorkerCommandType> = (
   simulated: Simulated,
@@ -47,6 +51,7 @@ const HANDLERS: { readonly [Type in WorkerCommandType]: CommandHandler<Type> } =
   },
   setSpeed: ({ sim }, { speed }) => sim.setSpeed(speed),
   wifiDrop: ({ sim }) => sim.dropWifi(),
+  wifiStopAp: async ({ sim }) => sim.stopWifiAp(),
   wifiSetRssi: ({ sim }, { rssi }) => sim.configureWifi({ rssi }),
   wifiMockHttp: ({ sim }, { method, url, status, body }) =>
     sim.setWifiRoute(method, url, { status, body }),
@@ -57,6 +62,8 @@ const HANDLERS: { readonly [Type in WorkerCommandType]: CommandHandler<Type> } =
 
 /** Set by the first message; the later ones wait for it. */
 let simulated: Promise<Simulated> | undefined;
+/** Set when the app starts to load, so before it can start its HTTP server. */
+let appSite: Promise<HttpSite> | undefined;
 
 function post(message: WorkerMessage): void {
   globalThis.postMessage(message, []);
@@ -114,47 +121,56 @@ async function planLaunch(request: StartRequest): Promise<LaunchPlan> {
   try {
     const project = await resolveProject(request.projectRoot, request);
     post({ type: "configured", project });
-    return project;
+    return { boardId: project.boardId, project };
   } catch (error) {
     if (request.fallbackBoard === undefined) {
       throw error;
     }
     reportAppError(errorMessage(error));
-    return { boardId: request.fallbackBoard, entry: undefined };
+    return { boardId: request.fallbackBoard, project: undefined };
   }
 }
 
 async function simulate(request: StartRequest): Promise<Simulated> {
   provideModule("@0xp/panio", { defineConfig: (config: unknown) => config });
   providePackages(await resolvePackagesDir());
-  const { boardId, entry } = await planLaunch(request);
+  const { boardId, project } = await planLaunch(request);
   const autoDevices = new AutoDevices();
   const { onUnmatchedI2c, onUnmatchedSpi } = autoDevices;
   const { board, sim } = createSimBoard(boardId, {
     clock: request.clock,
     wifi: { routes: request.wifiRoutes },
+    http: { ...request.http, site: getAppSite, onError: reportAppError },
     ...(request.autoDevices && { onUnmatchedI2c, onUnmatchedSpi }),
   });
   sim.subscribe((event) => post(toJsonEvent(event)));
   provideModule("@0xp/panio/board", { board: { ...board, pins: requirePins(board) } });
-  return { sim, autoDevices, entry };
+  return { sim, autoDevices, project };
 }
 
-async function runApp(entry: string): Promise<void> {
+async function getAppSite(): Promise<HttpSite> {
+  return (await appSite) ?? EMPTY_SITE;
+}
+
+/** Route files come last, because they may import the entry module. */
+async function loadApp({ boardId, entry, api }: SimProject): Promise<HttpSite> {
   try {
     await import(entry);
+    return getBoard(boardId).wireless.includes("wifi")
+      ? await loadHttpSite(api, reportAppError)
+      : EMPTY_SITE;
   } catch (error) {
     reportAppError(error);
+    return EMPTY_SITE;
   }
 }
 
 async function start(request: StartRequest): Promise<void> {
   simulated = simulate(request);
   try {
-    const { sim, entry } = await simulated;
-    if (entry !== undefined) {
-      await runApp(entry);
-    }
+    const { sim, project } = await simulated;
+    appSite = project && loadApp(project);
+    await appSite;
     /* Runs the tasks that the app has spawned until they wait for time to pass. */
     await sim.advance(0);
     post({ type: "booted", snapshot: sim.snapshot() });
@@ -190,6 +206,12 @@ async function receive(message: HostMessage): Promise<void> {
   }
 }
 
+async function shutDown(): Promise<void> {
+  const target = await simulated;
+  await target?.sim.dispose();
+  post({ type: "shut_down" });
+}
+
 const inbox: HostMessage[] = [];
 let draining = false;
 
@@ -210,7 +232,11 @@ async function drain(): Promise<void> {
 process.on("unhandledRejection", reportAppError);
 /* An "error" listener on `globalThis` would report the error too, but the worker would still exit. */
 process.on("uncaughtException", reportAppError);
-globalThis.addEventListener("message", (event: MessageEvent<HostMessage>) => {
-  inbox.push(event.data);
-  void drain();
+globalThis.addEventListener("message", ({ data }: MessageEvent<WorkerRequest>) => {
+  if (data.type === "shutDown") {
+    void shutDown();
+  } else {
+    inbox.push(data);
+    void drain();
+  }
 });

@@ -415,10 +415,22 @@
       #mock button {
         grid-column: 1 / -1;
       }
-      #wifi-routes {
+      #wifi-routes,
+      #http-routes {
         display: grid;
         gap: 4px;
         margin-top: 6px;
+      }
+      #http-routes {
+        font: 11px var(--mono);
+        overflow-wrap: anywhere;
+      }
+      #http-routes span,
+      #http-port {
+        color: var(--muted);
+      }
+      #http-panel a {
+        color: var(--accent);
       }
       #wifi-routes button {
         overflow: hidden;
@@ -427,7 +439,7 @@
         text-overflow: ellipsis;
         white-space: nowrap;
       }
-      #wifi-log {
+      .requests {
         max-height: 220px;
         margin: 10px 0 0;
         padding: 0;
@@ -435,16 +447,16 @@
         font: 11px/1.6 var(--mono);
         list-style: none;
       }
-      #wifi-log li {
+      .requests li {
         padding: 4px 0;
         border-top: 1px solid var(--line);
         overflow-wrap: anywhere;
       }
-      #wifi-log time,
-      #wifi-log div {
+      .requests time,
+      .requests div {
         color: var(--muted);
       }
-      #wifi-log .failed {
+      .requests .failed {
         color: var(--danger);
       }
 
@@ -626,7 +638,29 @@
             <button type="submit">Set Response</button>
           </form>
           <div id="wifi-routes"></div>
-          <ol id="wifi-log" aria-label="HTTP requests"></ol>
+          <ol id="wifi-log" class="requests" aria-label="HTTP requests"></ol>
+        </section>
+        <section id="http-panel" hidden>
+          <div class="panel-head">
+            <h2>Web Server</h2>
+            <span class="badge" id="http-status"></span>
+            <button id="ap-stop" type="button">Stop AP</button>
+          </div>
+          <dl class="facts">
+            <dt>URL</dt>
+            <dd>
+              <a id="http-url" target="_blank" rel="noreferrer"></a>
+              <span id="http-port"></span>
+            </dd>
+            <dt>Connections</dt>
+            <dd id="http-connections"></dd>
+            <dt>AP SSID</dt>
+            <dd id="ap-ssid"></dd>
+            <dt>AP IP</dt>
+            <dd id="ap-ip"></dd>
+          </dl>
+          <div id="http-routes"></div>
+          <ol id="http-log" class="requests" aria-label="Requests to the app"></ol>
         </section>
         <section id="ble-panel" hidden>
           <div class="panel-head">
@@ -1155,7 +1189,14 @@
         return button;
       }
 
-      function showWifi({ connected, ssid, ip, rssi, routes }) {
+      function showAccessPoint(ap) {
+        $("ap-ssid").textContent = ap?.ssid ?? "–";
+        $("ap-ip").textContent = ap === undefined ? "–" : `${ap.ip}, channel ${ap.channel}`;
+        $("ap-stop").disabled = ap === undefined;
+      }
+
+      function showWifi({ connected, ssid, ip, rssi, routes, ap }) {
+        showAccessPoint(ap);
         $("wifi-status").textContent = connected ? "Connected" : "Disconnected";
         $("wifi-status").classList.toggle("on", connected);
         $("wifi-drop").disabled = !connected;
@@ -1165,19 +1206,63 @@
         $("wifi-routes").replaceChildren(...routes.map(createRouteButton));
       }
 
+      function prependEntry(log, ...content) {
+        log.prepend(element("li", {}, ...content));
+        while (log.childElementCount > EXCHANGE_CAPACITY) {
+          log.lastElementChild.remove();
+        }
+      }
+
+      function createTime(timestampMs) {
+        return element("time", {}, `${(timestampMs / 1000).toFixed(3)} `);
+      }
+
       function showExchange({ timestampMs, request, result }) {
         const { method, url, body: sent } = request;
         const outcome = result.ok
           ? element("span", {}, ` ${result.value.status}`)
           : element("span", { className: "failed" }, ` ${result.error}`);
-        const time = element("time", {}, `${(timestampMs / 1000).toFixed(3)} `);
         const bodies = [sent, result.value?.body].filter(Boolean);
         const lines = bodies.map((body) => element("div", {}, body));
-        const log = $("wifi-log");
-        log.prepend(element("li", {}, time, `${method} ${url}`, outcome, ...lines));
-        while (log.childElementCount > EXCHANGE_CAPACITY) {
-          log.lastElementChild.remove();
+        const time = createTime(timestampMs);
+        prependEntry($("wifi-log"), time, `${method} ${url}`, outcome, ...lines);
+      }
+
+      /* ---- Web server ---- */
+
+      const STOPPED_SERVER = { running: false, url: null, routes: [], activeConnections: 0 };
+
+      /** Pages can be opened, other methods and unknown parameters cannot. */
+      function createHttpRoute({ path, methods }, url) {
+        const isPage = url !== null && methods.includes("GET") && !path.includes("/:");
+        const label = isPage
+          ? element("a", { href: url + path, target: "_blank", rel: "noreferrer" }, path)
+          : path;
+        return element("div", {}, element("span", {}, `${methods.join(" ")} `), label);
+      }
+
+      function showHttpServer({ running, url, firmwarePort, routes, activeConnections }) {
+        $("http-status").textContent = running ? "Running" : "Stopped";
+        $("http-status").classList.toggle("on", running);
+        $("http-url").textContent = url ?? "–";
+        if (url === null) {
+          $("http-url").removeAttribute("href");
+        } else {
+          $("http-url").href = url;
         }
+        $("http-port").textContent = running ? `port ${firmwarePort} of the board` : "";
+        $("http-connections").textContent = activeConnections;
+        $("http-routes").replaceChildren(...routes.map((route) => createHttpRoute(route, url)));
+      }
+
+      function showRequest({ timestampMs, method, url, status, error }) {
+        const outcome = element("span", { className: status < 400 ? "" : "failed" }, ` ${status}`);
+        const reason = error === undefined ? "" : element("div", {}, error);
+        prependEntry($("http-log"), createTime(timestampMs), `${method} ${url}`, outcome, reason);
+      }
+
+      function showChangedAssets({ paths }) {
+        prependEntry($("http-log"), createTime(currentMs()), `Updated ${paths.join(", ")}`);
       }
 
       /* ---- Bluetooth LE ---- */
@@ -1360,7 +1445,16 @@
         ]) {
           views.clear();
         }
-        for (const id of ["pins", "displays", "strips", "sensors", "wifi-log", "ble-rows", "log"]) {
+        for (const id of [
+          "pins",
+          "displays",
+          "strips",
+          "sensors",
+          "wifi-log",
+          "http-log",
+          "ble-rows",
+          "log",
+        ]) {
           $(id).replaceChildren();
         }
         $("no-pins").hidden = false;
@@ -1369,8 +1463,11 @@
         $("sensors-panel").hidden = true;
       }
 
-      function showRadios({ wifi, ble: gatt }) {
+      function showRadios({ wifi, ble: gatt, httpServer }) {
         $("wifi-panel").hidden = wifi === undefined;
+        $("http-panel").hidden = wifi === undefined;
+        showHttpServer(httpServer ?? STOPPED_SERVER);
+        httpServer?.requests.forEach(showRequest);
         $("ble-panel").hidden = gatt === undefined;
         if (wifi !== undefined) {
           showWifi(wifi);
@@ -1426,6 +1523,9 @@
         uart_log: (line) => appendLogs([line]),
         wifi_state: showWifi,
         wifi_http: showExchange,
+        http_server: showHttpServer,
+        http_request: showRequest,
+        assets_changed: showChangedAssets,
         ble_state: showBle,
         ble_char: showBleChar,
       };
@@ -1495,6 +1595,7 @@
       });
 
       $("wifi-drop").addEventListener("click", () => send({ type: "wifiDrop" }));
+      $("ap-stop").addEventListener("click", () => send({ type: "wifiStopAp" }));
       $("mock").addEventListener("submit", (event) => {
         event.preventDefault();
         send({

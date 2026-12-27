@@ -3,18 +3,31 @@ import path from "node:path";
 import type { BoardId } from "#boards";
 
 import { ProjectWatcher } from "./project-watcher.ts";
-import type { SimProject, SimRunnerOptions, SimSnapshot, WifiRoute } from "./types.ts";
+import type {
+  HttpServerState,
+  JsonSimEvent,
+  SimProject,
+  SimRunnerOptions,
+  SimSnapshot,
+  VirtualHttpPorts,
+  WifiRoute,
+} from "./types.ts";
 import type {
   AppErrorMessage,
-  HostMessage,
   RunnerListener,
   RunnerMessage,
+  ShutDownMessage,
   SimCommand,
   SnapshotResponse,
   WorkerMessage,
+  WorkerRequest,
 } from "./worker-protocol.ts";
 
 const BOOT_DEADLINE_MS = 5000;
+/** An app that blocks its worker cannot answer. */
+const SHUT_DOWN_DEADLINE_MS = 500;
+/** Preferred over any free port when the app asks for one that needs privileges. */
+export const DEFAULT_HTTP_PORT = 8080;
 const BOOT_OVERDUE = `the app has been loading for ${BOOT_DEADLINE_MS} ms: does an endless loop or an \`await\` at the top level of a module block it?`;
 
 interface Boot {
@@ -44,6 +57,10 @@ export class SimRunner {
   #worker: Worker | undefined;
   /** Set while the app is being loaded. */
   #boot: Boot | undefined;
+  #isServingHttp = false;
+  /** Of the last HTTP server, so that its URL outlasts reloads. */
+  #httpPort: number | undefined;
+  readonly #shutDownListeners = new Set<() => void>();
   #hasStarted = false;
   #stopped = false;
   #appError: AppErrorMessage | undefined;
@@ -123,6 +140,7 @@ export class SimRunner {
   async stop(): Promise<void> {
     this.#stopped = true;
     this.#watcher?.close();
+    await this.#closeHttpServer();
     this.#terminate();
     this.#rejectRequests("the simulation was stopped");
     this.#listeners.clear();
@@ -133,6 +151,7 @@ export class SimRunner {
   }
 
   async #launch(): Promise<void> {
+    await this.#closeHttpServer();
     if (this.#stopped) {
       return;
     }
@@ -166,9 +185,40 @@ export class SimRunner {
     return worker;
   }
 
+  /** The port of a terminated worker stays taken for a moment, so its server is stopped first. */
+  async #closeHttpServer(): Promise<void> {
+    if (!this.#isServingHttp) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      const deadline = setTimeout(resolve, SHUT_DOWN_DEADLINE_MS);
+      this.#shutDownListeners.add(() => {
+        clearTimeout(deadline);
+        resolve();
+      });
+      this.#post({ type: "shutDown" });
+    });
+  }
+
+  #onShutDown(): void {
+    this.#isServingHttp = false;
+    for (const listener of this.#shutDownListeners) {
+      listener();
+    }
+    this.#shutDownListeners.clear();
+  }
+
+  #trackHttpServer({ running, port }: HttpServerState): void {
+    this.#isServingHttp = running;
+    if (running) {
+      this.#httpPort = port;
+    }
+  }
+
   #terminate(): void {
     this.#worker?.terminate();
     this.#worker = undefined;
+    this.#onShutDown();
     this.#finishBoot()?.settle();
   }
 
@@ -179,7 +229,13 @@ export class SimRunner {
     return boot;
   }
 
-  #post(message: HostMessage): void {
+  #httpPorts(): VirtualHttpPorts {
+    const { httpPort: port } = this.#options;
+    const preferredPort = this.#httpPort ?? (port === undefined ? DEFAULT_HTTP_PORT : 0);
+    return { preferredPort, ...(port !== undefined && { port }) };
+  }
+
+  #post(message: WorkerRequest): void {
     if (this.#worker === undefined) {
       throw new Error("the simulation is not running");
     }
@@ -196,6 +252,7 @@ export class SimRunner {
       clock,
       autoDevices,
       wifiRoutes: [...this.#wifiRoutes.values()],
+      http: this.#httpPorts(),
       ...(board !== undefined && { board }),
       ...(entry !== undefined && { entry }),
       ...(fallbackBoard !== undefined && { fallbackBoard }),
@@ -225,9 +282,20 @@ export class SimRunner {
         break;
       }
       default: {
-        this.#emit(message);
+        this.#onEvent(message);
       }
     }
+  }
+
+  #onEvent(message: JsonSimEvent | ShutDownMessage): void {
+    if (message.type === "shut_down") {
+      this.#onShutDown();
+      return;
+    }
+    if (message.type === "http_server") {
+      this.#trackHttpServer(message);
+    }
+    this.#emit(message);
   }
 
   #answer({ requestId, snapshot }: SnapshotResponse): void {
@@ -236,17 +304,26 @@ export class SimRunner {
   }
 
   #configure(project: SimProject): void {
-    const hasMoved = project.entry !== this.#project?.entry;
+    const { entry, api } = project;
+    const { assetsDir } = api;
+    const hasMoved = entry !== this.#project?.entry || assetsDir !== this.#project.api.assetsDir;
     this.#project = project;
     if (hasMoved && this.#options.watch !== false) {
       this.#watcher?.close();
       this.#watcher = new ProjectWatcher({
         projectRoot: this.#projectRoot,
-        entry: project.entry,
+        entry,
+        assetsDir,
+        onAssets: (files) => this.#onAssets(files, assetsDir),
         onChange: () => void this.reload(),
         onError: ({ message }) => this.#onError({ type: "app_error", source: "command", message }),
       });
     }
+  }
+
+  #onAssets(files: readonly string[], assetsDir: string): void {
+    const paths = files.map((file) => file.slice(assetsDir.length).replaceAll("\\", "/"));
+    this.#emit({ type: "assets_changed", paths });
   }
 
   #onBooted(snapshot: SimSnapshot): void {
@@ -273,6 +350,7 @@ export class SimRunner {
 
   #onExit(message: string): void {
     this.#worker = undefined;
+    this.#onShutDown();
     this.#finishBoot()?.settle();
     this.#onError({ type: "app_error", source: "app", message });
     this.#rejectRequests(message);

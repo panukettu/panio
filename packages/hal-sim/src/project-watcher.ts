@@ -13,8 +13,12 @@ export interface WatchOptions {
   readonly projectRoot: string;
   /** Absolute path of the entry module. */
   readonly entry: string;
-  /** Called once per burst of changes. */
+  /** Absolute path of the static assets. */
+  readonly assetsDir: string;
+  /** Called once per burst of changes that need a restart. */
   readonly onChange: () => void;
+  /** Called with absolute paths once per burst of changes that need none. */
+  readonly onAssets: (files: readonly string[]) => void;
   readonly onError: (error: Error) => void;
 }
 
@@ -26,14 +30,18 @@ function sourceDirectories(projectRoot: string, entry: string): readonly string[
 }
 
 function isSource(name: string): boolean {
-  return SOURCE_FILE.test(name) && !IGNORED_DIRECTORY.test(name);
+  return SOURCE_FILE.test(name) && isVisible(name);
+}
+
+function isVisible(name: string): boolean {
+  return !IGNORED_DIRECTORY.test(name);
 }
 
 function isConfig(name: string): boolean {
   return name.startsWith("panio.config.") && SOURCE_FILE.test(name);
 }
 
-/** Watches the sources of a project and its config. */
+/** Watches the sources of a project, its static assets and its config. */
 export class ProjectWatcher {
   readonly #options: WatchOptions;
   readonly #watchers: FSWatcher[] = [];
@@ -46,11 +54,14 @@ export class ProjectWatcher {
 
   constructor(options: WatchOptions) {
     this.#options = options;
-    const { projectRoot, entry } = options;
+    const { projectRoot, entry, assetsDir } = options;
     try {
       this.#watch(projectRoot, false, isConfig);
       for (const directory of sourceDirectories(projectRoot, entry)) {
-        this.#watch(directory, true, isSource);
+        const toAsset = path.relative(directory, assetsDir) + path.sep;
+        this.#watch(directory, true, (name) =>
+          name.startsWith(toAsset) ? isVisible(name) : isSource(name),
+        );
       }
     } catch (error) {
       this.close();
@@ -82,8 +93,12 @@ export class ProjectWatcher {
   #settle(): void {
     const changed = [...this.#touched].filter((file) => this.#hasChanged(file));
     this.#touched.clear();
-    if (changed.length > 0) {
-      this.#options.onChange();
+    const { assetsDir, onChange, onAssets } = this.#options;
+    const assets = changed.filter((file) => file.startsWith(assetsDir + path.sep));
+    if (assets.length < changed.length) {
+      onChange();
+    } else if (assets.length > 0) {
+      onAssets(assets);
     }
   }
 

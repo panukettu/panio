@@ -7,25 +7,33 @@ import { I2cBuses, SpiBuses, UartPorts } from "./buses.ts";
 import { VirtualClock } from "./clock.ts";
 import { EventStream } from "./event-stream.ts";
 import { PinHal } from "./gpio.ts";
+import { VirtualHttpServer } from "./http-server.ts";
 import { NeoPixelStrips } from "./neopixels.ts";
 import { PinBank } from "./pins.ts";
-import type { EmitEvent, SimOptions, VirtualWifiOptions } from "./types.ts";
+import type { EmitEvent, HttpHost, SimOptions } from "./types.ts";
 import { VirtualWifi } from "./wifi.ts";
 
 interface Radios {
   readonly wifi: VirtualWifi | undefined;
   readonly ble: VirtualBle | undefined;
+  readonly httpServer: VirtualHttpServer | undefined;
 }
 
 function createRadios(
   { wireless }: BoardManifest,
   emit: EmitEvent,
-  nowMs: () => number,
-  wifi: VirtualWifiOptions | undefined,
+  clock: VirtualClock,
+  options: SimOptions,
 ): Radios {
+  const { nowMs } = clock.hal;
+  const schedule: HttpHost["schedule"] = (delayUs, fire) => clock.schedule(delayUs, fire);
+  const wifi = wireless.includes("wifi") ? new VirtualWifi(emit, nowMs, options.wifi) : undefined;
+  const isOnline = (): boolean =>
+    wifi !== undefined && (wifi.hal.isConnected() || wifi.hal.isApActive());
   return {
-    wifi: wireless.includes("wifi") ? new VirtualWifi(emit, nowMs, wifi) : undefined,
+    wifi,
     ble: wireless.includes("ble") ? new VirtualBle(emit) : undefined,
+    httpServer: wifi && new VirtualHttpServer({ emit, nowMs, schedule, isOnline }, options.http),
   };
 }
 
@@ -53,14 +61,16 @@ export class VirtualHardware {
     this.i2c = new I2cBuses(manifest, this.pins, emit, options, this.clock);
     this.spi = new SpiBuses(manifest, this.pins, emit, options, this.clock);
     this.uart = new UartPorts(manifest, this.pins, emit, this.clock.hal.nowMs);
-    this.radios = createRadios(manifest, emit, this.clock.hal.nowMs, options.wifi);
+    this.radios = createRadios(manifest, emit, this.clock, options);
     this.hal = this.#createHal();
   }
 
-  dispose(): void {
+  async dispose(): Promise<void> {
+    const portFreed = this.radios.httpServer?.dispose();
     this.clock.dispose();
     this.uart.dispose();
     this.events.dispose();
+    await portFreed;
   }
 
   #createHal(): Hal {
@@ -71,7 +81,7 @@ export class VirtualHardware {
       this.events.emit,
     );
     const { clock, i2c, spi, uart } = this;
-    const { wifi, ble } = this.radios;
+    const { wifi, ble, httpServer } = this.radios;
     return {
       clock: clock.hal,
       gpio,
@@ -83,6 +93,7 @@ export class VirtualHardware {
       neopixel,
       ...(wifi && { wifi: wifi.hal }),
       ...(ble && { ble: ble.hal }),
+      ...(httpServer && { httpServer: httpServer.hal }),
     };
   }
 }

@@ -4,10 +4,10 @@ import { parseArgs } from "node:util";
 
 import { BOARD_IDS, getBoard, isBoardId } from "#boards";
 
-import { startSimProject } from "./runner.ts";
+import { DEFAULT_HTTP_PORT, startSimProject } from "./runner.ts";
 import { DEFAULT_PORT, startSimServer } from "./server.ts";
 import type { SimProject, SimServerOptions } from "./types.ts";
-import { type RunnerMessage, errorMessage } from "./worker-protocol.ts";
+import { type RunnerListener, type RunnerMessage, errorMessage } from "./worker-protocol.ts";
 
 const EXIT_OK = 0;
 const EXIT_FAILURE = 1;
@@ -21,6 +21,8 @@ Runs a panio project on a virtual board and serves a live workbench for it.
   --board <id>       Board to use instead of the configured one
   --entry <path>     Entry module to use instead of the configured one
   --port <n>         Port of the workbench, ${DEFAULT_PORT} by default, 0 for a free one
+  --http-port <n>    Port of this machine for the HTTP server of the app, 0 for a free one.
+                     By default the one the app asks for or, if below 1024, ${DEFAULT_HTTP_PORT}
   --no-watch         Do not restart the app when its sources change
   --no-auto-devices  Do not attach virtual displays and sensors
   --headless         Print the serial log without serving the workbench
@@ -72,6 +74,7 @@ function parseTokens(argv: readonly string[]) {
       board: { type: "string" },
       entry: { type: "string" },
       port: { type: "string" },
+      "http-port": { type: "string" },
       "no-watch": { type: "boolean", default: false },
       "no-auto-devices": { type: "boolean", default: false },
       headless: { type: "boolean", default: false },
@@ -87,11 +90,21 @@ function toBoard(value: string | undefined): Pick<SimServerOptions, "board"> {
   return value === undefined ? {} : { board: value };
 }
 
-function toPort(value: string | undefined): Pick<SimServerOptions, "port"> {
-  if (value !== undefined && !(/^\d+$/u.test(value) && Number(value) <= MAX_PORT)) {
-    throw new TypeError(`--port is "${value}", expected 0 to ${MAX_PORT}`);
+function toPort(flag: string, value: string): number {
+  if (!/^\d+$/u.test(value) || Number(value) > MAX_PORT) {
+    throw new TypeError(`${flag} is "${value}", expected 0 to ${MAX_PORT}`);
   }
-  return value === undefined ? {} : { port: Number(value) };
+  return Number(value);
+}
+
+function toPorts(
+  port: string | undefined,
+  httpPort: string | undefined,
+): Pick<SimServerOptions, "port" | "httpPort"> {
+  return {
+    ...(port !== undefined && { port: toPort("--port", port) }),
+    ...(httpPort !== undefined && { httpPort: toPort("--http-port", httpPort) }),
+  };
 }
 
 function parseCommandLine(argv: readonly string[], cwd: string): SimCliRequest {
@@ -106,11 +119,23 @@ function parseCommandLine(argv: readonly string[], cwd: string): SimCliRequest {
     options: {
       projectRoot: path.resolve(cwd, directory),
       ...toBoard(values.board),
-      ...toPort(values.port),
+      ...toPorts(values.port, values["http-port"]),
       ...(values.entry !== undefined && { entry: values.entry }),
       watch: !values["no-watch"],
       autoDevices: !values["no-auto-devices"],
     },
+  };
+}
+
+/** A reload mostly gets the same port again, which is no news. */
+function createPrinter(stdout: Print, stderr: Print): RunnerListener {
+  let shownUrl: string | null = null;
+  return (message) => {
+    printMessage(message, stdout, stderr);
+    if (message.type === "http_server" && message.url !== null && message.url !== shownUrl) {
+      shownUrl = message.url;
+      stdout(`HTTP server: ${message.url} (port ${message.firmwarePort} of the board)\n`);
+    }
   };
 }
 
@@ -121,6 +146,8 @@ function printMessage(message: RunnerMessage, stdout: Print, stderr: Print): voi
     stderr(`error: ${message.message}\n`);
   } else if (message.type === "reloaded") {
     stdout(`Reloaded on ${getBoard(message.boardId).name}\n`);
+  } else if (message.type === "assets_changed") {
+    stdout(`Updated ${message.paths.join(", ")}\n`);
   }
 }
 
@@ -141,7 +168,7 @@ function describe({ project, url }: RunningSim): string {
 
 async function simulate(request: SimCliRequest, session: SimCliSession): Promise<number> {
   const { signal, stdout, stderr } = session;
-  const onMessage = (message: RunnerMessage): void => printMessage(message, stdout, stderr);
+  const onMessage = createPrinter(stdout, stderr);
   try {
     const running = await open({ ...request, options: { ...request.options, onMessage } });
     stdout(describe(running));

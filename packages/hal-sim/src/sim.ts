@@ -62,7 +62,8 @@ export class SimController {
 
   snapshot(): SimSnapshot {
     const { manifest, clock, pins, strips, i2c, spi, uart } = this.#hardware;
-    const { wifi, ble } = this.#hardware.radios;
+    const { wifi, ble, httpServer } = this.#hardware.radios;
+    const http = httpServer?.snapshot();
     const { id, name, mcu, hal, cores } = manifest;
     return {
       board: { id, name, mcu, hal, cores },
@@ -77,6 +78,7 @@ export class SimController {
       logs: uart.lines(),
       ...(wifi && { wifi: wifi.snapshot() }),
       ...(ble && { ble: ble.snapshot() }),
+      ...(http && { httpServer: http }),
     };
   }
 
@@ -162,6 +164,11 @@ export class SimController {
     this.#wifi().drop();
   }
 
+  /** The access point stays down until the app starts it again. */
+  async stopWifiAp(): Promise<void> {
+    await this.#wifi().hal.stopAp();
+  }
+
   /** Connects a central. Throws unless the app is advertising. */
   bleConnect(): void {
     this.#ble().connect();
@@ -207,9 +214,12 @@ export class SimController {
     events.emit({ type: "clock_state", ...clock.state() });
   }
 
-  /** Stops time and events for good. Pending `sleep`s and UART reads of the app never settle. */
-  dispose(): void {
-    this.#hardware.dispose();
+  /**
+   * Stops time, events and the HTTP server for good. Pending `sleep`s and UART reads of the app
+   * never settle. Resolves once the port of the HTTP server is free.
+   */
+  async dispose(): Promise<void> {
+    await this.#hardware.dispose();
   }
 
   #device<T extends VirtualI2cDevice>(id: string, model: new () => T): T {
