@@ -18,6 +18,7 @@
 #include "esp_tls_errors.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #define CONNECT_TIMEOUT_US 30000000
@@ -35,7 +36,8 @@ enum {
   IDLE = 0,
   STARTING = 1, /* connect: the station is about to start */
   JOINING = 2,  /* connect: waiting for the access point, then for an address */
-  REQUESTING = 4
+  REQUESTING = 4,
+  STOPPING = 8 /* connect: given up, but the station is still going down */
 };
 
 static struct {
@@ -69,17 +71,67 @@ static bool finish(uint8_t phases, panio_wifi_err_t err) {
   return pending;
 }
 
+/* Takes a connect away from the events and the deadline. The next operation can start only once the
+ * caller has turned the station off and called finish. */
+static bool give_up_connect(void) {
+  uint32_t irq = panio_hal_irq_save();
+  bool connecting = (operation.phase & (STARTING | JOINING)) != 0;
+  if (connecting) operation.phase = STOPPING;
+  panio_hal_irq_restore(irq);
+  return connecting;
+}
+
 /* ---- Radio ---- */
 
 enum { UNTRIED = 0, READY, FAILED };
 
 static struct {
-  uint8_t driver; /* UNTRIED, READY or FAILED */
-  uint8_t wanted; /* WIFI_MODE_STA and WIFI_MODE_AP are independent bits */
+  uint8_t driver;     /* UNTRIED, READY or FAILED */
+  uint8_t wanted : 2; /* WIFI_MODE_STA and WIFI_MODE_AP are independent bits */
+  uint8_t locked : 1; /* without a mutex */
 } radio;
 
-/* The radio stops with the last interface; until then the other one keeps its links. */
+/* Both executors and the timer task switch interfaces. The lock is never taken in a critical
+ * section or an event callback. */
+
+#if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
+
+static SemaphoreHandle_t radio_mutex;
+
+static void create_radio_lock(void) {
+  static StaticSemaphore_t storage;
+  radio_mutex = xSemaphoreCreateMutexStatic(&storage);
+}
+
+static void lock_radio(void) { xSemaphoreTake(radio_mutex, portMAX_DELAY); }
+static void unlock_radio(void) { xSemaphoreGive(radio_mutex); }
+
+#else
+
+/* Firmware without a server is spared the 92 bytes of SRAM that the mutex takes. */
+static void create_radio_lock(void) {}
+
+/* Writes only to a free lock, since the holder may be changing wanted in the same byte. */
+static bool try_lock_radio(void) {
+  uint32_t irq = panio_hal_irq_save();
+  bool is_free = !radio.locked;
+  if (is_free) radio.locked = 1;
+  panio_hal_irq_restore(irq);
+  return is_free;
+}
+
+static void lock_radio(void) {
+  while (!try_lock_radio()) vTaskDelay(1);
+}
+
+static void unlock_radio(void) { radio.locked = 0; }
+
+#endif
+
+/* Needs the lock, like switch_on. The radio stops with the last interface; until then the other one
+ * keeps its links. */
 static void switch_off(wifi_mode_t interface) {
+  if ((radio.wanted & interface) == 0) return;
   radio.wanted &= (uint8_t)~interface;
   if (radio.wanted == WIFI_MODE_NULL) esp_wifi_stop();
   else esp_wifi_set_mode((wifi_mode_t)radio.wanted);
@@ -89,6 +141,14 @@ static void switch_off(wifi_mode_t interface) {
 static void switch_on(wifi_mode_t interface) {
   radio.wanted |= (uint8_t)interface;
   esp_wifi_set_mode((wifi_mode_t)radio.wanted);
+}
+
+/* The lock exists once the driver is ready. Before that, every interface is off. */
+static void turn_off(wifi_mode_t interface) {
+  if (radio.driver != READY) return;
+  lock_radio();
+  switch_off(interface);
+  unlock_radio();
 }
 
 /* ---- Station ---- */
@@ -148,7 +208,25 @@ static void on_got_ip(void *context, esp_event_base_t base, int32_t id, void *da
 
 static void on_deadline(void *context) {
   (void)context;
-  if (finish(STARTING | JOINING, PANIO_WIFI_TIMEOUT)) switch_off(WIFI_MODE_STA);
+  if (!give_up_connect()) return;
+  turn_off(WIFI_MODE_STA);
+  finish(STOPPING, PANIO_WIFI_TIMEOUT);
+}
+
+/* An access point that joins a running station is on air before it takes its configuration. Without
+ * this one it would be visible and open to everybody for that moment. */
+static bool hide_unconfigured_ap(void) {
+  wifi_config_t config = {.ap = {
+                              .ssid = "panio",
+                              .password = "unconfigured",
+                              .channel = 1,
+                              .authmode = WIFI_AUTH_WPA2_PSK,
+                              .ssid_hidden = 1,
+                              .max_connection = 1,
+                          }};
+  return esp_wifi_set_mode(WIFI_MODE_AP) == ESP_OK &&
+         esp_wifi_set_config(WIFI_IF_AP, &config) == ESP_OK &&
+         esp_wifi_set_mode(WIFI_MODE_NULL) == ESP_OK;
 }
 
 static bool init_driver(void) {
@@ -156,7 +234,8 @@ static bool init_driver(void) {
   if (panio_esp32_event_loop_init() != ESP_OK) return false;
   esp_netif_create_default_wifi_sta(); /* aborts when it fails */
   wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
-  return esp_wifi_init(&config) == ESP_OK && esp_wifi_set_storage(WIFI_STORAGE_RAM) == ESP_OK;
+  return esp_wifi_init(&config) == ESP_OK && esp_wifi_set_storage(WIFI_STORAGE_RAM) == ESP_OK &&
+         hide_unconfigured_ap();
 }
 
 static bool init_events(void) {
@@ -167,7 +246,10 @@ static bool init_events(void) {
 }
 
 static bool radio_ready(void) {
-  if (radio.driver == UNTRIED) radio.driver = init_driver() && init_events() ? READY : FAILED;
+  if (radio.driver == UNTRIED) {
+    create_radio_lock();
+    radio.driver = init_driver() && init_events() ? READY : FAILED;
+  }
   return radio.driver == READY;
 }
 
@@ -181,11 +263,15 @@ static esp_err_t restart_station(const char *ssid, size_t ssid_len, const char *
                           }};
   memcpy(config.sta.ssid, ssid, ssid_len);
   memcpy(config.sta.password, password, password_len);
+  lock_radio();
   switch_off(WIFI_MODE_STA);
   switch_on(WIFI_MODE_STA);
   esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &config);
   if (err == ESP_OK) err = esp_wifi_start();
-  return err == ESP_OK ? esp_wifi_connect() : err;
+  if (err == ESP_OK) err = esp_wifi_connect();
+  if (err != ESP_OK) switch_off(WIFI_MODE_STA);
+  unlock_radio();
+  return err;
 }
 
 panio_err_t panio_hal_wifi_connect_async(const char *ssid, const char *password, uint8_t task_id,
@@ -205,8 +291,9 @@ panio_err_t panio_hal_wifi_connect_async(const char *ssid, const char *password,
 }
 
 void panio_hal_wifi_disconnect(void) {
-  finish(STARTING | JOINING, PANIO_WIFI_DISCONNECTED);
-  switch_off(WIFI_MODE_STA);
+  bool connecting = give_up_connect();
+  turn_off(WIFI_MODE_STA);
+  if (connecting) finish(STOPPING, PANIO_WIFI_DISCONNECTED);
 }
 
 bool panio_hal_wifi_is_connected(void) { return address != 0; }
@@ -241,9 +328,13 @@ static esp_err_t start_access_point(const char *ssid, const char *password, uint
                           }};
   memcpy(config.ap.ssid, ssid, config.ap.ssid_len);
   memcpy(config.ap.password, password, password_len);
+  lock_radio();
   switch_on(WIFI_MODE_AP);
   esp_err_t err = esp_wifi_set_config(WIFI_IF_AP, &config);
-  return err == ESP_OK ? esp_wifi_start() : err;
+  if (err == ESP_OK) err = esp_wifi_start();
+  if (err != ESP_OK) switch_off(WIFI_MODE_AP);
+  unlock_radio();
+  return err;
 }
 
 /* The driver starts an access point before it returns, so the operation never stays in flight. */
@@ -258,13 +349,12 @@ panio_err_t panio_hal_wifi_start_ap_async(const char *ssid, const char *password
   if (operation.phase != IDLE) return PANIO_ERR_BUSY;
   if (!access_point_ready()) return PANIO_ERR_BUS;
   bool started = start_access_point(ssid, password, channel) == ESP_OK;
-  if (!started) switch_off(WIFI_MODE_AP);
   *out_err = started ? PANIO_WIFI_OK : PANIO_WIFI_IO_ERROR;
   panio_esp32_push(0, (panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = task_id});
   return PANIO_OK;
 }
 
-void panio_hal_wifi_stop_ap(void) { switch_off(WIFI_MODE_AP); }
+void panio_hal_wifi_stop_ap(void) { turn_off(WIFI_MODE_AP); }
 
 bool panio_hal_wifi_is_ap_active(void) { return (radio.wanted & WIFI_MODE_AP) != 0; }
 

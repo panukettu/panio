@@ -17,6 +17,7 @@
 #define LEASES 8
 #define LEASE_SECONDS 3600
 #define MAC_BYTES 6
+#define MALFORMED UINT32_MAX /* neither a message type nor an address that a client may name */
 
 typedef struct {
   uint8_t mac[MAC_BYTES];
@@ -49,15 +50,20 @@ static uint32_t read_number(const struct pbuf *request, size_t at, uint8_t bytes
   return value;
 }
 
-/* Returns 0 without the option. */
-static uint32_t read_option(const struct pbuf *request, uint8_t code) {
+/* Returns 0 without the option, and MALFORMED when it or one before it does not fit. */
+static uint32_t read_option(const struct pbuf *request, uint8_t code, uint8_t expected_len) {
   size_t at = DHCP_OPTIONS_OFS;
   while (at + 1 < request->tot_len) {
     uint8_t found = pbuf_get_at(request, (uint16_t)at);
     uint8_t len = pbuf_get_at(request, (uint16_t)(at + 1));
     if (found == DHCP_OPTION_END) return 0;
-    if (found == code) return read_number(request, at + 2, len);
-    at += found == DHCP_OPTION_PAD ? 1u : 2u + len;
+    if (found == DHCP_OPTION_PAD) {
+      at++;
+      continue;
+    }
+    if (at + 2u + len > request->tot_len) return MALFORMED;
+    if (found == code) return len == expected_len ? read_number(request, at + 2, len) : MALFORMED;
+    at += 2u + len;
   }
   return 0;
 }
@@ -87,6 +93,11 @@ static void reply(struct netif *netif, const struct pbuf *request, uint8_t type,
   memset(message, 0, sizeof *message);
   pbuf_copy_partial(request, message, DHCP_SNAME_OFS, 0);
   message->op = DHCP_BOOTREPLY;
+  message->hops = 0;
+  message->secs = 0;
+  message->siaddr.addr = 0;
+  message->giaddr.addr = 0;
+  if (type != DHCP_ACK) message->ciaddr.addr = 0;
   message->yiaddr.addr = lwip_htonl(address);
   message->cookie = PP_HTONL(DHCP_MAGIC_COOKIE);
   uint8_t *at = message->options;
@@ -101,16 +112,23 @@ static void reply(struct netif *netif, const struct pbuf *request, uint8_t type,
 }
 
 static uint32_t requested_address(const struct pbuf *request) {
-  uint32_t address = read_option(request, DHCP_OPTION_REQUESTED_IP);
+  uint32_t address = read_option(request, DHCP_OPTION_REQUESTED_IP, sizeof address);
   return address != 0 ? address : read_number(request, offsetof(struct dhcp_msg, ciaddr), 4);
+}
+
+static bool is_request(const struct pbuf *packet) {
+  return packet->tot_len >= DHCP_OPTIONS_OFS && pbuf_get_at(packet, 0) == DHCP_BOOTREQUEST &&
+         pbuf_get_at(packet, offsetof(struct dhcp_msg, hlen)) == MAC_BYTES &&
+         read_number(packet, offsetof(struct dhcp_msg, cookie), 4) == DHCP_MAGIC_COOKIE;
 }
 
 /* A client that asks for an address from another network is refused, so that it starts over. */
 static void answer(struct netif *netif, const struct pbuf *request) {
   uint8_t mac[MAC_BYTES];
+  if (!is_request(request)) return;
   uint32_t router = lwip_ntohl(netif_ip4_addr(netif)->addr);
-  uint32_t type = read_option(request, DHCP_OPTION_MESSAGE_TYPE);
-  uint32_t chosen_server = read_option(request, DHCP_OPTION_SERVER_ID);
+  uint32_t type = read_option(request, DHCP_OPTION_MESSAGE_TYPE, DHCP_OPTION_MESSAGE_TYPE_LEN);
+  uint32_t chosen_server = read_option(request, DHCP_OPTION_SERVER_ID, sizeof chosen_server);
   if (type != DHCP_DISCOVER && type != DHCP_REQUEST) return;
   if (chosen_server != 0 && chosen_server != router) return;
   pbuf_copy_partial(request, mac, sizeof mac, offsetof(struct dhcp_msg, chaddr));
@@ -136,6 +154,7 @@ static void on_packet(void *netif, struct udp_pcb *pcb, struct pbuf *request,
 
 /* Bound to netif, because a station link may see the DHCP requests of its own network. */
 bool panio_dhcp_start(struct netif *netif) {
+  panio_dhcp_stop();
   server = udp_new();
   if (server == NULL) return false;
   udp_bind_netif(server, netif);

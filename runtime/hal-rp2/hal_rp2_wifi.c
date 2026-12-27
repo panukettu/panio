@@ -429,10 +429,14 @@ const char *panio_hal_wifi_ip(void) {
 
 static absolute_time_t ap_deadline;
 
+static bool has_ap_interface(void) {
+  return (cyw43_state.itf_state & (1u << CYW43_ITF_AP)) != 0;
+}
+
 /* The drivers of older Pico SDKs leave the network interface behind. */
 static void shut_down_ap(void) {
-  if ((cyw43_state.itf_state & 1u << CYW43_ITF_AP) == 0) return;
   panio_dhcp_stop();
+  if (!has_ap_interface()) return;
   cyw43_arch_disable_ap_mode();
   cyw43_cb_tcpip_deinit(&cyw43_state, CYW43_ITF_AP);
 }
@@ -443,6 +447,7 @@ static bool set_up_ap(const char *ssid, const char *password, uint8_t channel) {
   shut_down_ap();
   cyw43_wifi_ap_set_channel(&cyw43_state, channel != 0 ? channel : 1);
   cyw43_arch_enable_ap_mode(ssid, password[0] != '\0' ? password : NULL, CYW43_AUTH_WPA2_AES_PSK);
+  if (!has_ap_interface()) return false; /* the driver reports it nowhere else */
   if (station.linked) netif_set_default(&cyw43_state.netif[CYW43_ITF_STA]);
   if (panio_dhcp_start(&cyw43_state.netif[CYW43_ITF_AP])) return true;
   shut_down_ap();

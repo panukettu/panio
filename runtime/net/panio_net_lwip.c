@@ -121,7 +121,8 @@ struct slot {
 };
 
 static struct tcp_pcb *listener;
-static uint8_t slot_count; /* of the last listen, 0 before the first */
+static volatile uint16_t bound_port; /* 0 without a listener, for either core to read */
+static uint8_t slot_count;           /* of the last listen, 0 before the first */
 static slot_t slots[PANIO_TCP_MAX_SLOTS];
 static connection_t connections[2 * PANIO_TCP_MAX_SLOTS]; /* of the slots and in the queue */
 static connection_t *queue;                               /* oldest first */
@@ -254,11 +255,22 @@ static void release(connection_t *connection) {
   serve_send(slot);
 }
 
+static err_t discard_received(void *context, struct tcp_pcb *pcb, struct pbuf *packet, err_t err) {
+  (void)context, (void)err;
+  if (packet != NULL) {
+    tcp_recved(pcb, packet->tot_len);
+    pbuf_free(packet);
+  }
+  return ERR_OK;
+}
+
 /* Leaves lwIP to send what is queued. It would reset the connection over unread data, and with that
- * lose the response. */
+ * lose the response. That includes the data that on_received refused. */
 static void disconnect(connection_t *connection) {
   struct tcp_pcb *pcb = connection->pcb;
   tcp_arg(pcb, NULL);
+  tcp_recv(pcb, discard_received);
+  if (pcb->refused_data != NULL) tcp_process_refused_data(pcb);
   tcp_recv(pcb, NULL);
   tcp_sent(pcb, NULL);
   tcp_poll(pcb, NULL, 0);
@@ -337,7 +349,8 @@ static err_t on_accept(void *context, struct tcp_pcb *pcb, err_t err) {
 
 /* ---- HAL ---- */
 
-/* SOF_REUSEADDR allows a restart while old connections are still in TIME_WAIT. */
+/* For port 0, lwIP picks one. SOF_REUSEADDR allows a restart while old connections are still in
+ * TIME_WAIT. */
 static struct tcp_pcb *open_listener(uint16_t port, uint8_t max_conns) {
   struct tcp_pcb *pcb = tcp_new();
   struct tcp_pcb *listening = NULL;
@@ -351,12 +364,13 @@ static struct tcp_pcb *open_listener(uint16_t port, uint8_t max_conns) {
 }
 
 panio_err_t panio_hal_tcp_listen(uint16_t port, uint8_t max_conns) {
-  if (!on_radio_core() || port == 0) return PANIO_ERR_INVALID;
+  if (!on_radio_core()) return PANIO_ERR_INVALID;
   if (max_conns == 0 || max_conns > PANIO_TCP_MAX_SLOTS) return PANIO_ERR_INVALID;
   if (listener != NULL) return PANIO_ERR_BUSY;
   if (!start_network()) return PANIO_ERR_BUS;
   lock();
   listener = open_listener(port, max_conns);
+  if (listener != NULL) bound_port = listener->local_port;
   unlock();
   if (listener == NULL) return PANIO_ERR_BUS;
   slot_count = max_conns;
@@ -368,19 +382,20 @@ void panio_hal_tcp_stop(void) {
   lock();
   tcp_close(listener);
   listener = NULL;
+  bound_port = 0;
   for (size_t i = 0; i < LWIP_ARRAYSIZE(connections); i++)
     if (connections[i].pcb != NULL) disconnect(&connections[i]);
   for (size_t i = 0; i < PANIO_TCP_MAX_SLOTS; i++) finish(&slots[i].accept, PANIO_TCP_CLOSED);
   unlock();
 }
 
-uint16_t panio_hal_tcp_port(void) { return listener != NULL ? listener->local_port : 0; }
+uint16_t panio_hal_tcp_port(void) { return bound_port; }
 
 /* The lock exists from the first listen on. */
 static bool is_usable(uint8_t slot) { return on_radio_core() && slot < slot_count; }
 
 panio_err_t panio_hal_tcp_accept_async(uint8_t slot, uint8_t task_id, panio_tcp_err_t *out_err) {
-  if (!is_usable(slot) || listener == NULL) return PANIO_ERR_INVALID;
+  if (!is_usable(slot) || listener == NULL || out_err == NULL) return PANIO_ERR_INVALID;
   slot_t *target = &slots[slot];
   lock();
   bool busy = target->accept.out_err != NULL || target->connection != NULL;
@@ -394,7 +409,8 @@ panio_err_t panio_hal_tcp_accept_async(uint8_t slot, uint8_t task_id, panio_tcp_
 
 panio_err_t panio_hal_tcp_recv_async(uint8_t slot, uint8_t *buf, uint16_t cap, uint32_t timeout_ms,
                                      uint16_t *out_len, uint8_t task_id, panio_tcp_err_t *out_err) {
-  if (!is_usable(slot)) return PANIO_ERR_INVALID;
+  if (!is_usable(slot) || out_err == NULL || out_len == NULL) return PANIO_ERR_INVALID;
+  if (cap > 0 && buf == NULL) return PANIO_ERR_INVALID;
   slot_t *target = &slots[slot];
   lock();
   bool busy = target->recv.out_err != NULL;
@@ -414,7 +430,8 @@ panio_err_t panio_hal_tcp_recv_async(uint8_t slot, uint8_t *buf, uint16_t cap, u
 
 panio_err_t panio_hal_tcp_send_async(uint8_t slot, const uint8_t *data, uint16_t len, uint8_t flags,
                                      uint8_t task_id, panio_tcp_err_t *out_err) {
-  if (!is_usable(slot)) return PANIO_ERR_INVALID;
+  if (!is_usable(slot) || out_err == NULL) return PANIO_ERR_INVALID;
+  if (data == NULL || len == 0) return PANIO_ERR_INVALID;
   slot_t *target = &slots[slot];
   lock();
   bool busy = target->send.out_err != NULL;
