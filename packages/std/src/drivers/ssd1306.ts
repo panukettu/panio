@@ -23,6 +23,7 @@ const CONTROLLER_COLUMNS = 128;
 
 function initSequence(width: number, height: number): Uint8Array {
   const comPins = width > 2 * height ? 0x02 : 0x12;
+  const internalIref = width === 72 && height === 40 ? [0xad, 0x30] : [];
   return Uint8Array.of(
     COMMAND_STREAM,
     0xae, // display off
@@ -50,6 +51,7 @@ function initSequence(width: number, height: number): Uint8Array {
     0xa4, // show RAM
     0xa6, // not inverted
     0x2e, // scrolling off
+    ...internalIref, // the 0.42" glass has no IREF resistor
     0xaf, // display on
   );
 }
