@@ -64,15 +64,21 @@ static panio_poll_t panio_hx711_read_raw(panio_hx711_t *dev, panio_hx711_op_t *o
   return PANIO_POLL_READY;
 }
 
+/* @snippet panio_hx711_is_scale */
+/* Finite and not 0. Upside-down load cells have negative scales. */
+static bool panio_hx711_is_scale(float scale) { return scale != 0.0f && scale - scale == 0.0f; }
+
 /* @snippet panio_hx711_read */
 static panio_poll_t panio_hx711_read(panio_hx711_t *dev, panio_hx711_op_t *op,
                                      const panio_ctx_t *ctx) {
   if (panio_hx711_sample(dev, op, ctx)) return PANIO_POLL_PENDING;
   op->weight.ok = op->err == PANIO_OK;
-  if (op->weight.ok) {
+  if (!op->weight.ok) {
+    op->weight.error = PANIO_SYM_timeout;
+  } else if (panio_hx711_is_scale(dev->scale)) {
     op->weight.value = ((float)op->raw.value - (float)dev->offset) / dev->scale;
   } else {
-    op->weight.error = PANIO_SYM_timeout;
+    op->weight.value = 0.0f;
   }
   return PANIO_POLL_READY;
 }
@@ -98,7 +104,9 @@ static panio_poll_t panio_hx711_tare(panio_hx711_t *dev, panio_hx711_op_t *op,
 }
 
 /* @snippet panio_hx711_set_scale */
-static void panio_hx711_set_scale(panio_hx711_t *dev, float scale) { dev->scale = scale; }
+static void panio_hx711_set_scale(panio_hx711_t *dev, float scale) {
+  if (panio_hx711_is_scale(scale)) dev->scale = scale;
+}
 
 /* @snippet panio_hx711_set_offset */
 static void panio_hx711_set_offset(panio_hx711_t *dev, int32_t offset) { dev->offset = offset; }

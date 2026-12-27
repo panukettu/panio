@@ -1,4 +1,4 @@
-/* @snippet panio_gc9a01_configure */
+/* @snippet panio_gc9a01_attach */
 enum { PANIO_SPI_MODE_0 = 0 };
 
 static panio_err_t panio_gc9a01_configure(const panio_gc9a01_t *dev) {
@@ -6,7 +6,6 @@ static panio_err_t panio_gc9a01_configure(const panio_gc9a01_t *dev) {
                                  dev->freq_hz, PANIO_SPI_MODE_0);
 }
 
-/* @snippet panio_gc9a01_attach */
 static void panio_gc9a01_attach(const panio_gc9a01_t *dev) {
   panio_gc9a01_configure(dev);
   panio_hal_gpio_configure(dev->dc, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
@@ -133,7 +132,7 @@ static const uint8_t PANIO_GC9A01_INIT[] PANIO_PROGMEM = {
     0x67, 10, 0x00, 0x3C, 0x00, 0x00, 0x00, 0x01, 0x54, 0x10, 0x32, 0x98,
     0x74, 7, 0x10, 0x85, 0x80, 0x00, 0x00, 0x4E, 0x00,
     0x98, 2, 0x3E, 0x07,
-    0x35, 0, /* tearing effect line on */
+    0x35, 1, 0x00, /* tearing effect line on, for vertical blanking only */
     0x21, 0, /* IPS panels are inverted */
     0x11, PANIO_GC9A01_DELAY, 120, /* sleep out */
     0x29, PANIO_GC9A01_DELAY, 20,  /* display on */

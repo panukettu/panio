@@ -37,9 +37,14 @@ function wire(device: VirtualI2cDevice) {
     expect(await i2c.writeRead(board.i2c0, device.address, command, bytes)).toEqual(ok(undefined));
     return [...bytes];
   };
+  const readOn = async (length = 2) => {
+    const bytes = new Uint8Array(length);
+    expect(await i2c.read(board.i2c0, device.address, bytes)).toEqual(ok(undefined));
+    return [...bytes];
+  };
   const write = async (...bytes: number[]) =>
     i2c.write(board.i2c0, device.address, Uint8Array.from(bytes));
-  return { read, write };
+  return { read, readOn, write };
 }
 
 test("INA226 converts continuously from power-up and has chip IDs", async () => {
@@ -62,6 +67,7 @@ test("INA226 converts continuously from power-up and has chip IDs", async () => 
   await write(0x00, 0x80, 0x00);
   expect(await read(0x00)).toEqual([0x41, 0x27]);
   expect(await read(0x02)).toEqual([0, 0]);
+  expect(await read(0xfe)).toEqual([0x54, 0x49]);
 });
 
 test("INA231 reads zero until it is configured and has no chip IDs", async () => {
@@ -72,6 +78,10 @@ test("INA231 reads zero until it is configured and has no chip IDs", async () =>
   expect(await read(0xfe)).toEqual([0, 0]);
   await write(0x00, 0x41, 0x27);
   expect(await read(0x02)).toEqual([0x25, 0x80]);
+  await write(0x00, 0x80, 0x00);
+  expect(await read(0x00)).toEqual([0x41, 0x20]);
+  expect(await read(0x01)).toEqual([0, 0]);
+  expect(await read(0x02)).toEqual([0, 0]);
 });
 
 test("INA3221 measures the enabled channels in left-aligned 13-bit words", async () => {
@@ -118,6 +128,26 @@ test("AS5600 reports magnet flags and the 12-bit angle in one read", async () =>
   expect(encoder.snapshot()).toMatchObject({ degrees: 270, magnet: { tooStrong: true } });
 });
 
+test("AS5600 stays on an angle that its pointer was set to, MT6701 moves on", async () => {
+  const encoder = new VirtualAS5600();
+  const { read, readOn } = wire(encoder);
+  encoder.setAngleDegrees(270);
+  for (const register of [0x0c, 0x0e]) {
+    expect(await read(register)).toEqual([0x0c, 0x00]);
+    encoder.setAngleDegrees(90);
+    expect(await readOn()).toEqual([0x04, 0x00]);
+    expect(await readOn(4)).toEqual([0x04, 0x00, 0x04, 0x00]);
+    encoder.setAngleDegrees(270);
+  }
+  expect(await read(0x0d, 1)).toEqual([0x00]);
+  expect(await readOn(1)).toEqual([0x0c]);
+  const other = new VirtualMT6701();
+  const next = wire(other);
+  other.setAngleDegrees(180.022);
+  expect(await next.read(0x03)).toEqual([0x80, 0x04]);
+  expect(await next.readOn()).toEqual([0, 0]);
+});
+
 function wireScale() {
   const { board, sim, schedule } = setup();
   const [sck, dout] = [sim.pin("GP10"), sim.pin("GP11")];
@@ -158,6 +188,7 @@ test("HX711 shifts out signed samples and converts between them", async () => {
   expect(read(25)).toBe(8_388_607);
   scale.setRawValue(-1);
   await sim.advance(101);
+  scale.setRawValue(5);
   expect(read(25)).toBe(-1);
 });
 
@@ -165,11 +196,17 @@ test("HX711 takes its gain from the pulse count and forgets it when powered down
   const { sim, sck, gpio, scale, isReady, read } = wireScale();
   await sim.advance(401);
   read(27);
+  await sim.advance(399);
+  expect(isReady()).toBe(false);
   expect(scale.snapshot().gain).toBe(128);
-  await sim.advance(101);
+  await sim.advance(2);
+  expect(isReady()).toBe(true);
   expect(scale.snapshot().gain).toBe(64);
-  read(26);
+  read(27);
   await sim.advance(101);
+  expect(isReady()).toBe(true);
+  read(26);
+  await sim.advance(401);
   expect(scale.snapshot().gain).toBe(32);
   gpio.write(sck, true);
   await sim.advanceUs(61);
@@ -266,4 +303,24 @@ test("GC9A01 drops pixels until 16-bit color is selected", async () => {
   await send(0x2c, [0xff, 0xff]);
   expect(frames()).toBe(0);
   expect(display()?.pixels.every((byte) => byte === 0)).toBe(true);
+});
+
+test("GC9A01 continues behind the last pixel with RAMWRC", async () => {
+  const { send, display, frames } = wireDisplay();
+  await send(0x3a, [0x05]);
+  await send(0x2a, [0, 0, 0, 1]);
+  await send(0x2b, [0, 0, 0, 1]);
+  await send(0x2c, [1, 2, 3]);
+  await send(0x00);
+  await send(0x3c, [4, 5, 6]);
+  expect(frames()).toBe(0);
+  await send(0x3c, [7, 8]);
+  expect(frames()).toBe(1);
+  const pixels = display()?.pixels ?? [];
+  expect(pixels.slice(0, 4)).toEqual([1, 2, 3, 4]);
+  expect(pixels.slice(480, 484)).toEqual([5, 6, 7, 8]);
+  await send(0x2c, [9, 9, 9, 9, 9, 9]);
+  await send(0x2b, [0, 0, 0, 0]);
+  await send(0x3c, [10, 11]);
+  expect(display()?.pixels.slice(0, 2)).toEqual([10, 11]);
 });

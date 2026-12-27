@@ -4,7 +4,7 @@ const DATA_BITS = 24;
 const RAW_MAX = 0x7f_ff_ff;
 /** 10 samples per second, the rate of the common modules. */
 const CONVERSION_US = 100_000;
-/** After power-up, the first conversion waits for the input to settle. */
+/** After power-up or a change of gain, the first conversion waits for the input to settle. */
 const SETTLING_US = 400_000;
 const POWER_DOWN_US = 60;
 
@@ -63,35 +63,37 @@ export class VirtualHX711 {
   #powerUp(): void {
     this.#isPoweredDown = false;
     this.#gain = 128;
-    this.#convert(SETTLING_US);
+    this.#convert(this.#gain, SETTLING_US);
   }
 
-  #convert(delayUs: number): void {
+  #convert(gain: Gain, delayUs: number): void {
     this.#conversions += 1;
     const conversion = this.#conversions;
     this.#host?.setDout(true);
     this.#host?.schedule(delayUs, () => {
       if (conversion === this.#conversions) {
-        this.#gain = GAINS.get(this.#pulses ?? 0) ?? this.#gain;
+        this.#gain = gain;
+        this.#sample = this.#raw;
         this.#pulses = 0;
         this.#host?.setDout(false);
       }
     });
   }
 
-  /** DOUT stays high from the 25th pulse to the end of the next conversion. */
+  /**
+   * DOUT stays high from the 25th pulse to the end of the next conversion, which starts over when
+   * another pulse selects another gain.
+   */
   #shift(): void {
     if (this.#pulses === undefined) {
       return;
     }
-    if (this.#pulses === 0) {
-      this.#sample = this.#raw;
-    }
     this.#pulses += 1;
+    const gain = GAINS.get(this.#pulses);
     if (this.#pulses <= DATA_BITS) {
       this.#host?.setDout(((this.#sample >> (DATA_BITS - this.#pulses)) & 1) === 1);
-    } else if (this.#pulses === DATA_BITS + 1) {
-      this.#convert(CONVERSION_US);
+    } else if (gain !== undefined) {
+      this.#convert(gain, gain === this.#gain ? CONVERSION_US : SETTLING_US);
     }
   }
 

@@ -28,8 +28,9 @@ interface PowerMonitorChip {
 export abstract class PowerMonitor implements VirtualI2cDevice {
   abstract readonly kind: string;
   readonly address: number;
-  protected readonly words: Map<number, number>;
+  protected words: Map<number, number>;
   protected config: number;
+  readonly #ids: ReadonlyMap<number, number>;
   readonly #powerOnConfig: number;
   #pointer = CONFIG;
 
@@ -37,6 +38,7 @@ export abstract class PowerMonitor implements VirtualI2cDevice {
     this.address = address;
     this.words = new Map(ids);
     this.config = powerOnConfig;
+    this.#ids = ids;
     this.#powerOnConfig = powerOnConfig;
   }
 
@@ -44,9 +46,7 @@ export abstract class PowerMonitor implements VirtualI2cDevice {
     const [register = 0, hi = 0, lo = 0] = data;
     this.#pointer = register;
     if (register === CONFIG && data.length === 3) {
-      const config = (hi << 8) | lo;
-      this.config = (config & RESET) === 0 ? config : this.#powerOnConfig;
-      this.measure(this.config & MODE);
+      this.#configure((hi << 8) | lo);
     }
   }
 
@@ -55,6 +55,15 @@ export abstract class PowerMonitor implements VirtualI2cDevice {
     for (let i = 0; i < into.length; i += 1) {
       into[i] = i % 2 === 0 ? word >> 8 : word;
     }
+  }
+
+  #configure(config: number): void {
+    const isReset = (config & RESET) !== 0;
+    if (isReset) {
+      this.words = new Map(this.#ids);
+    }
+    this.config = isReset ? this.#powerOnConfig : config;
+    this.measure(this.config & MODE);
   }
 
   /** To be called when an input changes. Triggered modes keep the result of their last trigger. */

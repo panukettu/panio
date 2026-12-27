@@ -202,9 +202,9 @@ typedef struct {
   uint8_t error;
   struct { float busVolts, shuntVolts, currentAmps, powerWatts; } value;
 } power_t;
-typedef struct { float shunt_ohms; uint8_t bus, address; bool configured; } panio_ina226_t;
+typedef struct { float shunt_ohms; uint8_t bus, address, state; } panio_ina226_t;
 typedef struct { TRANSFER; uint8_t tx[3], rx[2]; power_t result; } panio_ina226_op_t;
-typedef struct { float shunt_ohms[3]; uint8_t bus, address; bool configured; } panio_ina3221_t;
+typedef struct { float shunt_ohms[3]; uint8_t bus, address, state; } panio_ina3221_t;
 typedef struct { TRANSFER; uint8_t tx[3], rx[2], channel; power_t result; } panio_ina3221_op_t;
 
 typedef struct {
@@ -274,6 +274,7 @@ typedef struct {
   const uint8_t *tx;
   uint8_t *rx;
   uint16_t tx_len, rx_len;
+  bool tx_flash;
   status_t result;
 } panio_i2c_dev_op_t;
 typedef struct {
@@ -294,6 +295,7 @@ typedef struct {
   const uint8_t *tx;
   uint8_t *rx;
   uint16_t len;
+  bool tx_flash;
   status_t result;
 } panio_spi_dev_op_t;
 
@@ -307,6 +309,16 @@ static uint8_t adc_busy, i2c_busy, pwm_busy;
 static panio_err_t uart_fault, uart_late_fault;
 static const uint8_t *pending_tx;
 static uint32_t pwm_hz[MOCK_PINS];
+static uint8_t pwm_refused;
+
+#ifndef __AVR__
+/* Flash reads arrive inverted, so that a plain memcpy from flash shows on the wire. */
+static void read_flash(uint8_t *to, const uint8_t *from, size_t size) {
+  for (size_t i = 0; i < size; i++) to[i] = (uint8_t)~from[i];
+}
+#undef PANIO_READ_FLASH
+#define PANIO_READ_FLASH read_flash
+#endif
 
 static panio_err_t adc_read(uint8_t pin, uint8_t task, uint16_t *value) {
   if (!adc_busy) return panio_hal_adc_read_async(pin, task, value);
@@ -316,6 +328,7 @@ static panio_err_t adc_read(uint8_t pin, uint8_t task, uint16_t *value) {
 
 static panio_err_t transfer(uint8_t bus, uint8_t address, const uint8_t *tx, uint16_t n,
                             uint8_t *rx, uint16_t len, uint8_t task, panio_err_t *err) {
+  if (n + len == 0) return PANIO_ERR_INVALID;
   if (i2c_busy) {
     i2c_busy--;
     return PANIO_ERR_BUSY;
@@ -329,8 +342,14 @@ static panio_err_t configure_pwm(uint8_t pin, uint32_t hz) {
     pwm_busy--;
     return PANIO_ERR_BUSY;
   }
+  if (pin == pwm_refused) return PANIO_ERR_INVALID;
   pwm_hz[pin] = hz;
   return panio_hal_pwm_configure(pin, hz);
+}
+
+static void stop_pwm(uint8_t pin) {
+  pwm_hz[pin] = 0;
+  panio_hal_pwm_stop(pin);
 }
 
 /* The mock supplies a fixed reply. Consume only what fit before the ring wrapped. */
@@ -370,6 +389,7 @@ static panio_err_t configure_spi(uint8_t bus, uint8_t mosi, uint8_t miso, uint8_
 
 static panio_err_t transfer_spi(uint8_t bus, const uint8_t *tx, uint8_t *rx, size_t len,
                                 uint8_t task, panio_err_t *err) {
+  if (len == 0) return PANIO_ERR_INVALID;
   if (mock.now_ms < spi[bus].busy_until) return PANIO_ERR_BUSY;
   spi[bus].busy_until = mock.now_ms + 1;
   if (spi[bus].cs == LCD_CS) {
@@ -431,6 +451,7 @@ static void write_pin(uint8_t pin, bool level) {
 #define panio_hal_uart_read_async uart_read
 #define panio_hal_adc_read_async adc_read
 #define panio_hal_pwm_configure configure_pwm
+#define panio_hal_pwm_stop stop_pwm
 #define panio_hal_i2c_write_read_async transfer
 #define panio_hal_i2c_write_async(bus, addr, tx, n, task, err) \
   transfer(bus, addr, tx, n, NULL, 0, task, err)
@@ -464,6 +485,7 @@ static void reset(void) {
   panio_rt_init(&rt);
   adc_busy = i2c_busy = pwm_busy = 0;
   uart_fault = uart_late_fault = PANIO_OK;
+  pwm_refused = PANIO_PIN_NONE;
   memset(pwm_hz, 0, sizeof pwm_hz);
   memset(spi, 0, sizeof spi);
   wire_len = wire_calls = raw_tx.len = 0;
@@ -648,8 +670,7 @@ static void check_motors(void) {
   panio_servo_write(&servo, -5);
   assert(mock.duty[4] == 3277);
   panio_servo_detach(&servo);
-  assert(!mock.duty[4]);
-  pwm_hz[4] = 0;
+  assert(!mock.duty[4] && !pwm_hz[4]);
   panio_servo_write_us(&servo, 25000);
   assert(pwm_hz[4] == 50 && mock.duty[4] == 65535);
   panio_motor_t motor = {.pwm_pin = 4, .in1 = 6, .in2 = 7, .freq_hz = 2000, .inverted = true};
@@ -674,6 +695,10 @@ static void check_two_pin_motor(void) {
   pwm_busy = 1;
   panio_motor_drive(&motor, 1);
   assert(!mock.duty[6] && !mock.duty[7]);
+  pwm_refused = 7;
+  panio_motor_drive(&motor, 1);
+  assert(!pwm_hz[6] && !mock.duty[6]);
+  pwm_refused = PANIO_PIN_NONE;
   panio_motor_drive(&motor, 0.25f);
   assert(pwm_hz[6] == 20000 && pwm_hz[7] == 20000);
   assert(mock.duty[6] == 16384 && !mock.duty[7]);
@@ -1028,7 +1053,7 @@ static void check_monitor(void) {
   mock.i2c_result = PANIO_ERR_NACK;
   start(ina226_read, &absent);
   run(1);
-  assert(absent.result.error == PANIO_SYM_nack && !monitor.configured);
+  assert(absent.result.error == PANIO_SYM_nack && !monitor.state);
   mock.i2c_result = PANIO_OK;
   mock.i2c_tx.len = 0;
   start(ina226_read, &first);
@@ -1051,8 +1076,61 @@ static void check_monitor(void) {
   assert(next.result.ok);
 }
 
+/* Reads that start before the first conversion is done wait for it, or configure the chip themselves
+ * when that failed. */
+static void check_monitor_start(void) {
+  reset();
+  monitor.state = 0;
+  panio_ina226_op_t lost = {0}, first = {0}, late = {0};
+  mock.i2c_result = PANIO_ERR_NACK;
+  start(ina226_read, &lost);
+  mock.i2c_result = PANIO_OK;
+  start(ina226_read, &first);
+  run(2);
+  assert(lost.result.error == PANIO_SYM_nack);
+  start(ina226_read, &late);
+  run(3);
+  SENT(0, 0x41, 0x27, 0, 0x41, 0x27);
+  REPLY(0x25, 0x80);
+  run(10);
+  assert(first.result.ok && late.result.ok && mock.i2c_tx.len == 4);
+  CLOSE(first.result.value.currentAmps, 12);
+  CLOSE(late.result.value.busVolts, 12);
+}
+
+static void check_invalid_shunts(void) {
+  reset();
+  const float shunts[] = {0, -0.1f, NAN, INFINITY};
+  REPLY(0x25, 0x80);
+  for (size_t i = 0; i < sizeof shunts / sizeof *shunts; i++) {
+    panio_ina226_op_t read = {0};
+    monitor.shunt_ohms = shunts[i];
+    start(ina226_read, &read);
+    run(2);
+    assert(read.result.ok && !read.result.value.currentAmps && !read.result.value.powerWatts);
+    CLOSE(read.result.value.busVolts, 12);
+  }
+}
+
 static panio_ina3221_t triple = {.address = 0x41, .shunt_ohms = {0.1f, 0.1f, 0.01f}};
 TASK(ina3221_read, triple)
+
+static void check_triple_start(void) {
+  reset();
+  triple.state = 0;
+  triple.shunt_ohms[1] = 0;
+  panio_ina3221_op_t first = {.channel = 1}, second = {.channel = 2};
+  start(ina3221_read, &first);
+  start(ina3221_read, &second);
+  run(9);
+  SENT(0, 0x71, 0x27);
+  REPLY(0x2E, 0xE0);
+  run(10);
+  assert(first.result.ok && second.result.ok && mock.i2c_tx.len == 4);
+  CLOSE(first.result.value.currentAmps, 0.6f);
+  CLOSE(second.result.value.busVolts, 12);
+  assert(!second.result.value.currentAmps && !second.result.value.powerWatts);
+}
 
 static void check_triple(void) {
   reset();
@@ -1220,8 +1298,8 @@ static void check_lcd_init(void) {
   assert(init.result.ok);
   const uint16_t first[] = {0x1EF, 0x1EB, 0x14, 0x1FE, 0x1EF, 0x1EB, 0x14, 0x184, 0x40};
   assert(!memcmp(wire, first, sizeof first));
-  const uint16_t last[] = {0x198, 0x3E, 7, 0x135, 0x121, 0x111, 0x129};
-  assert(!memcmp(&wire[wire_len - 7], last, sizeof last));
+  const uint16_t last[] = {0x198, 0x3E, 7, 0x135, 0, 0x121, 0x111, 0x129};
+  assert(!memcmp(&wire[wire_len - 8], last, sizeof last));
   check_args(0x36, 1, 0x48);
   check_args(0x3A, 1, 0x05);
   check_args(0x90, 4, 0x08);
@@ -1321,6 +1399,35 @@ static void check_raw_i2c(void) {
   assert(write.result.error == PANIO_SYM_nack && !raw_i2c.busy);
 }
 
+static void check_empty_transfers(void) {
+  reset();
+  const uint8_t out[] = {1, 2};
+  uint8_t back[1] = {0};
+  panio_i2c_dev_op_t write = {.tx = out, .tx_len = 2}, none = {0};
+  panio_spi_dev_op_t swap = {.rx = back};
+  start(i2c_dev_write, &write);
+  start(i2c_dev_write_read, &none);
+  start(spi_dev_transfer, &swap);
+  assert(none.result.ok && swap.result.ok && !raw_tx.len);
+  assert(raw_i2c.busy && !write.result.ok);
+  run(1);
+  assert(write.result.ok && !raw_i2c.busy);
+}
+
+static void check_flash_transfers(void) {
+  reset();
+  static const uint8_t table[] PANIO_PROGMEM = {0x01, 0x82, 0xFF};
+  const uint8_t inverted[] = {0xFE, 0x7D, 0x00};
+  panio_i2c_dev_op_t write = {.tx = table, .tx_len = 3, .tx_flash = true};
+  panio_spi_dev_op_t shift = {.tx = table, .len = 3, .tx_flash = true};
+  start(i2c_dev_write, &write);
+  start(spi_dev_write, &shift);
+  run(1);
+  assert(write.result.ok && shift.result.ok);
+  SENT(0xFE, 0x7D, 0x00);
+  assert(raw_tx.len == 3 && !memcmp(raw_tx.bytes, inverted, sizeof inverted));
+}
+
 static uint8_t edges[4], edge_count;
 static void on_edge(bool level) { edges[edge_count++] = level; }
 
@@ -1400,6 +1507,23 @@ static void check_scale(void) {
   assert(!missing.weight.error);
   run(1);
   assert(missing.weight.error == PANIO_SYM_timeout && !missing.weight.ok);
+}
+
+static void check_invalid_scales(void) {
+  reset();
+  panio_hx711_init(&scale);
+  const float invalid[] = {0, NAN, INFINITY, -INFINITY};
+  panio_hx711_set_scale(&scale, -2);
+  for (size_t i = 0; i < sizeof invalid / sizeof *invalid; i++) {
+    panio_hx711_set_scale(&scale, invalid[i]);
+    assert(scale.scale == -2);
+    panio_hx711_op_t weight = {0};
+    scale.scale = invalid[i];
+    convert(250);
+    start(hx711_read, &weight);
+    assert(weight.weight.ok && weight.weight.value == 0);
+    scale.scale = -2;
+  }
 }
 
 /* The chip converts at its previous gain until a read selects the next one. */
@@ -1490,6 +1614,30 @@ static void check_radar_resync(void) {
   assert(sense().result.value.movingDistanceCm == 155);
 }
 
+/* Frames that lost their end, up to where a declared length would end with the next frame. */
+static void check_radar_truncated(void) {
+  reset();
+  radar.len = 0;
+  FEED(0xF4, 0xF3, 0xF2, 0xF1, 21, 0, 2, 0xAA, FRAME(1, 156));
+  assert(sense().result.value.movingDistanceCm == 156);
+  FEED(0xF4, 0xF3, 0xF2, 0xF1, 35, 0, 1, 0xAA, 2, FRAME(1, 157));
+  assert(sense().result.value.movingDistanceCm == 157);
+  FEED(0xF4, 0xF3, 0xF2, 0xF1, 35, 0, 1, 0xAA, 2, 0, 0, 0, 0x63, 0, 33, 0x63, 0, 8, 8, 1, 2, 3,
+       FRAME(1, 158));
+  assert(sense().result.value.movingDistanceCm == 158);
+}
+
+static void check_radar_full_buffer(void) {
+  reset();
+  radar.len = 0;
+  FEED(FRAME(1, 159), FRAME(1, 160), 0, 0);
+  assert(mock.uart_rx.len == sizeof radar.frame);
+  panio_ld2410c_op_t full = {0};
+  start(ld2410c_read, &full);
+  run(1);
+  assert(!radar.busy && full.result.ok && full.result.value.movingDistanceCm == 160);
+}
+
 int main(void) {
   check_adc();
   check_uart();
@@ -1509,18 +1657,26 @@ int main(void) {
   check_bme();
   check_two_pin_motor();
   check_monitor();
+  check_monitor_start();
+  check_invalid_shunts();
   check_triple();
+  check_triple_start();
   check_angles();
   check_oled();
   check_lcd_init();
   check_lcd_settles();
   check_spi();
   check_raw_i2c();
+  check_empty_transfers();
+  check_flash_transfers();
   check_gpio();
   check_scale();
+  check_invalid_scales();
   check_gain();
   check_radar();
   check_radar_resync();
+  check_radar_truncated();
+  check_radar_full_buffer();
   return 0;
 }
 `;

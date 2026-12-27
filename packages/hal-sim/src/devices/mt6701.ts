@@ -6,7 +6,11 @@ export abstract class MagneticEncoder implements VirtualI2cDevice {
   readonly address: number;
   protected readonly registers = new Uint8Array(256);
   protected raw = 0;
+  /** High bytes. A pointer set to one of them goes back to it after the low byte. */
+  protected readonly repeated: ReadonlySet<number> = new Set();
   readonly #steps: number;
+  /** The register that the last write selected. */
+  #selected = 0;
   #pointer = 0;
 
   /** `steps` is a power of two. */
@@ -22,12 +26,16 @@ export abstract class MagneticEncoder implements VirtualI2cDevice {
   }
 
   write([register = 0]: Uint8Array): void {
+    this.#selected = register;
     this.#pointer = register;
   }
 
   read(into: Uint8Array): void {
-    into.set(this.registers.subarray(this.#pointer, this.#pointer + into.length));
-    this.#pointer += into.length;
+    for (let i = 0; i < into.length; i += 1) {
+      into[i] = this.registers[this.#pointer] ?? 0;
+      const isRepeated = this.repeated.has(this.#selected) && this.#pointer === this.#selected + 1;
+      this.#pointer = isRepeated ? this.#selected : this.#pointer + 1;
+    }
   }
 
   protected angle() {

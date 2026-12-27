@@ -5,6 +5,10 @@ const BYTES_PER_PIXEL = 2;
 /** The low bits of COLMOD select the format on the wire. */
 const COLOR_FORMAT_MASK = 0x07;
 const COLOR_16_BIT = 0x05;
+const COLUMNS = 0x2a;
+const ROWS = 0x2b;
+const WRITE_PIXELS = 0x2c;
+const CONTINUE_PIXELS = 0x3c;
 
 export interface VirtualGC9A01Options {
   readonly dcPinId: number;
@@ -37,7 +41,7 @@ export class VirtualGC9A01 implements VirtualSpiDevice {
   #parameters: number[] = [];
   #columns = FULL;
   #rows = FULL;
-  /** Bytes written to the window since the last RAMWR. */
+  /** Bytes written to the window since it or RAMWR was last sent. */
   #cursor = 0;
   #is16Bit = false;
   #awake = false;
@@ -56,7 +60,7 @@ export class VirtualGC9A01 implements VirtualSpiDevice {
       for (const code of data) {
         this.#start(code);
       }
-    } else if (this.#command === 0x2c) {
+    } else if (this.#command === WRITE_PIXELS || this.#command === CONTINUE_PIXELS) {
       this.#draw(data);
     } else {
       this.#parameters.push(...data);
@@ -77,7 +81,9 @@ export class VirtualGC9A01 implements VirtualSpiDevice {
   #start(code: number): void {
     this.#command = code;
     this.#parameters = [];
-    this.#cursor = 0;
+    if (code === COLUMNS || code === ROWS || code === WRITE_PIXELS) {
+      this.#cursor = 0;
+    }
     if (code === 0x10 || code === 0x11) {
       this.#setPower(code === 0x11, this.#enabled);
     } else if (code === 0x28 || code === 0x29) {
@@ -93,9 +99,9 @@ export class VirtualGC9A01 implements VirtualSpiDevice {
     if (this.#parameters.length !== 4) {
       return;
     }
-    if (this.#command === 0x2a) {
+    if (this.#command === COLUMNS) {
       this.#columns = addressRange(this.#parameters);
-    } else if (this.#command === 0x2b) {
+    } else if (this.#command === ROWS) {
       this.#rows = addressRange(this.#parameters);
     }
   }

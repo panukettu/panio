@@ -28,8 +28,10 @@ static void panio_servo_detach(panio_servo_t *dev) {
 /* Without a pwm pin, in1 and in2 carry the duty themselves. */
 static bool panio_motor_configure(const panio_motor_t *dev) {
   if (dev->pwm_pin == PANIO_PIN_NONE) {
-    return panio_hal_pwm_configure(dev->in1, dev->freq_hz) == PANIO_OK &&
-           panio_hal_pwm_configure(dev->in2, dev->freq_hz) == PANIO_OK;
+    if (panio_hal_pwm_configure(dev->in1, dev->freq_hz) != PANIO_OK) return false;
+    if (panio_hal_pwm_configure(dev->in2, dev->freq_hz) == PANIO_OK) return true;
+    panio_hal_pwm_stop(dev->in1);
+    return false;
   }
   panio_hal_gpio_configure(dev->in1, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
   panio_hal_gpio_configure(dev->in2, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);

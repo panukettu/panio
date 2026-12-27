@@ -4,6 +4,7 @@ import { MagneticEncoder } from "./mt6701.ts";
 const STATUS = 0x0b;
 const RAW_ANGLE = 0x0c;
 const ANGLE = 0x0e;
+const MAGNITUDE = 0x1b;
 
 export interface MagnetStatus {
   readonly detected: boolean;
@@ -13,6 +14,7 @@ export interface MagnetStatus {
 
 export class VirtualAS5600 extends MagneticEncoder {
   readonly kind = "as5600";
+  protected override readonly repeated = new Set([RAW_ANGLE, ANGLE, MAGNITUDE]);
   #magnet: MagnetStatus = { detected: true, tooWeak: false, tooStrong: false };
 
   constructor({ address = 0x36 }: VirtualI2cOptions = {}) {

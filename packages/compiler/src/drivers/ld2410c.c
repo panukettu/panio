@@ -4,40 +4,51 @@ static void panio_ld2410c_init(const panio_ld2410c_t *dev) {
 }
 
 /* @snippet panio_ld2410c_read */
-/* F4 F3 F2 F1, payload length, payload, F8 F7 F6 F5. The payload is a type, AA, the target,
- * engineering data, 55 00. */
+/* F4 F3 F2 F1, payload length, payload, F8 F7 F6 F5. The payload is a type, AA, the target, 55 00.
+ * Engineering mode adds the farthest gates, the energy of each gate and two inputs behind the
+ * target. */
 enum {
-  PANIO_LD2410C_HEAD = 6,
   PANIO_LD2410C_WRAP = 10,
-  PANIO_LD2410C_MIN_PAYLOAD = 13,
+  PANIO_LD2410C_BASIC = 13,
+  PANIO_LD2410C_ENGINEERING = 35,
+  PANIO_LD2410C_GATES = 17,
+  PANIO_LD2410C_LAST_GATE = 8,
 };
-
-static bool panio_ld2410c_counts_down(const uint8_t *bytes, uint8_t first, uint8_t count) {
-  for (uint8_t i = 0; i < count; i++) {
-    if (bytes[i] != first - i) return false;
-  }
-  return true;
-}
 
 static uint16_t panio_ld2410c_u16(const uint8_t *bytes) {
   return (uint16_t)(bytes[0] | (uint16_t)bytes[1] << 8);
 }
 
+static bool panio_ld2410c_is_header(const uint8_t *bytes) {
+  return bytes[0] == 0xF4 && bytes[1] == 0xF3 && bytes[2] == 0xF2 && bytes[3] == 0xF1;
+}
+
+/* Whether the byte at this index fits the ones before it. A header inside of a frame means that the
+ * frame lost its end. */
+static bool panio_ld2410c_fits(const uint8_t *frame, uint8_t at) {
+  uint8_t byte = frame[at];
+  if (at < 4) return byte == 0xF4 - at;
+  bool basic = frame[4] == PANIO_LD2410C_BASIC;
+  if (at == 4) return basic || byte == PANIO_LD2410C_ENGINEERING;
+  if (at == 5) return byte == 0x00;
+  if (at == 6) return byte == (basic ? 0x02 : 0x01);
+  if (at == 7) return byte == 0xAA;
+  uint8_t foot = frame[4] + PANIO_LD2410C_WRAP - 4;
+  if (at >= foot) return byte == 0xF8 - (at - foot);
+  if (at == foot - 1) return byte == 0x00;
+  if (at == foot - 2) return byte == 0x55;
+  bool gate = at == PANIO_LD2410C_GATES || at == PANIO_LD2410C_GATES + 1;
+  if (!basic && gate) return byte <= PANIO_LD2410C_LAST_GATE;
+  return !panio_ld2410c_is_header(&frame[at - 3]);
+}
+
 /* Bytes to take off the front: a whole frame, one that starts no frame, or 0 to wait for more. */
 static uint8_t panio_ld2410c_scan(const panio_ld2410c_t *dev) {
-  const uint8_t *frame = dev->frame;
-  if (!panio_ld2410c_counts_down(frame, 0xF4, dev->len < 4 ? dev->len : 4)) return 1;
-  if (dev->len < PANIO_LD2410C_HEAD) return 0;
-  uint16_t payload = panio_ld2410c_u16(&frame[4]);
-  if (payload < PANIO_LD2410C_MIN_PAYLOAD || payload > sizeof dev->frame - PANIO_LD2410C_WRAP) {
-    return 1;
+  for (uint8_t at = 0; at < dev->len; at++) {
+    if (!panio_ld2410c_fits(dev->frame, at)) return 1;
+    if (at > 4 && at + 1 == dev->frame[4] + PANIO_LD2410C_WRAP) return at + 1;
   }
-  uint8_t size = (uint8_t)(payload + PANIO_LD2410C_WRAP);
-  if (dev->len < size) return 0;
-  const uint8_t *foot = &frame[size - 4];
-  bool typed = (frame[6] == 0x01 || frame[6] == 0x02) && frame[7] == 0xAA;
-  bool closed = foot[-2] == 0x55 && foot[-1] == 0x00 && panio_ld2410c_counts_down(foot, 0xF8, 4);
-  return typed && closed ? size : 1;
+  return 0;
 }
 
 /* Later frames replace earlier ones. */
@@ -58,7 +69,8 @@ static void panio_ld2410c_decode(panio_ld2410c_t *dev, panio_ld2410c_op_t *op) {
   }
 }
 
-/* Resolves with the newest frame: while reads fill the buffer, the HAL holds later bytes. */
+/* Resolves with the newest frame: while reads fill the buffer and leave the start of another frame,
+ * the HAL holds later bytes. */
 static panio_poll_t panio_ld2410c_read(panio_ld2410c_t *dev, panio_ld2410c_op_t *op,
                                        const panio_ctx_t *ctx) {
   if (!op->started && dev->busy) {
@@ -70,8 +82,9 @@ static panio_poll_t panio_ld2410c_read(panio_ld2410c_t *dev, panio_ld2410c_op_t 
     /* An overrun lost bytes behind the received ones; decoding resyncs after the gap. */
     if (op->err == PANIO_ERR_OVERRUN) op->err = PANIO_OK;
     dev->len = op->err == PANIO_OK ? (uint8_t)(dev->len + op->received) : 0;
-    drained = dev->len < sizeof dev->frame;
+    bool filled = dev->len == sizeof dev->frame;
     panio_ld2410c_decode(dev, op);
+    drained = !filled || dev->len == 0;
   }
   if (op->err == PANIO_OK && !(op->result.ok && drained)) {
     dev->busy = true;
