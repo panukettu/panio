@@ -1,6 +1,7 @@
 import { asI16 } from "@0xp/panio/hal";
 
-import type { VirtualI2cDevice, VirtualI2cOptions } from "../types.ts";
+import type { PowerReading, VirtualI2cOptions } from "../types.ts";
+import { WordRegisters } from "./registers.ts";
 
 const CONFIG = 0x00;
 const RESET = 0x80_00;
@@ -24,40 +25,27 @@ interface PowerMonitorChip {
   readonly ids: ReadonlyMap<number, number>;
 }
 
-/** Big-endian words behind a register pointer. Results change only while the mode measures them. */
-export abstract class PowerMonitor implements VirtualI2cDevice {
-  abstract readonly kind: string;
-  readonly address: number;
+/** Results change only while the mode measures them. */
+export abstract class PowerMonitor extends WordRegisters {
+  protected readonly configRegister = CONFIG;
   protected words: Map<number, number>;
   protected config: number;
   readonly #ids: ReadonlyMap<number, number>;
   readonly #powerOnConfig: number;
-  #pointer = CONFIG;
 
   constructor({ address, powerOnConfig, ids }: PowerMonitorChip) {
-    this.address = address;
+    super(address);
     this.words = new Map(ids);
     this.config = powerOnConfig;
     this.#ids = ids;
     this.#powerOnConfig = powerOnConfig;
   }
 
-  write(data: Uint8Array): void {
-    const [register = 0, hi = 0, lo = 0] = data;
-    this.#pointer = register;
-    if (register === CONFIG && data.length === 3) {
-      this.#configure((hi << 8) | lo);
-    }
+  protected word(register: number): number {
+    return register === CONFIG ? this.config : (this.words.get(register) ?? 0);
   }
 
-  read(into: Uint8Array): void {
-    const word = this.#pointer === CONFIG ? this.config : (this.words.get(this.#pointer) ?? 0);
-    for (let i = 0; i < into.length; i += 1) {
-      into[i] = i % 2 === 0 ? word >> 8 : word;
-    }
-  }
-
-  #configure(config: number): void {
+  protected configure(config: number): void {
     const isReset = (config & RESET) !== 0;
     if (isReset) {
       this.words = new Map(this.#ids);
@@ -71,6 +59,7 @@ export abstract class PowerMonitor implements VirtualI2cDevice {
     if ((this.config & CONTINUOUS) !== 0) {
       this.measure(this.config & MODE);
     }
+    this.report();
   }
 
   protected abstract measure(mode: number): void;
@@ -85,8 +74,7 @@ export interface VirtualINA226Options extends VirtualI2cOptions {
 export class VirtualINA226 extends PowerMonitor {
   readonly kind = "ina226";
   readonly #shuntOhms: number;
-  #busVolts = 0;
-  #shuntVolts = 0;
+  #power: PowerReading = { busVolts: 0, currentAmps: 0 };
 
   constructor({ address = 0x40, shuntOhms = 0.1, chip = "ina226" }: VirtualINA226Options = {}) {
     const isIna226 = chip === "ina226";
@@ -99,36 +87,34 @@ export class VirtualINA226 extends PowerMonitor {
   }
 
   setBusVolts(busVolts: number): void {
-    this.#busVolts = busVolts;
-    this.refresh();
+    this.setPower(busVolts, this.#power.currentAmps);
   }
 
   setShuntVolts(shuntVolts: number): void {
-    this.#shuntVolts = shuntVolts;
-    this.refresh();
+    this.setPower(this.#power.busVolts, shuntVolts / this.#shuntOhms);
   }
 
   setPower(busVolts: number, currentAmps: number): void {
-    this.setBusVolts(busVolts);
-    this.setShuntVolts(currentAmps * this.#shuntOhms);
+    this.#power = { busVolts, currentAmps };
+    this.refresh();
+  }
+
+  state() {
+    const shuntVolts = this.#power.currentAmps * this.#shuntOhms;
+    return { kind: this.kind, ...this.#power, shuntVolts } as const;
   }
 
   snapshot() {
-    const currentAmps = this.#shuntVolts / this.#shuntOhms;
-    return {
-      kind: this.kind,
-      busVolts: this.#busVolts,
-      shuntVolts: this.#shuntVolts,
-      currentAmps,
-    } as const;
+    return this.state();
   }
 
   protected measure(mode: number): void {
+    const { busVolts, shuntVolts } = this.state();
     if ((mode & MEASURES_SHUNT) !== 0) {
-      this.words.set(1, asI16(Math.round(this.#shuntVolts / 2.5e-6)));
+      this.words.set(1, asI16(Math.round(shuntVolts / 2.5e-6)));
     }
     if ((mode & MEASURES_BUS) !== 0) {
-      this.words.set(2, Math.max(0, asI16(Math.round(this.#busVolts / 1.25e-3))));
+      this.words.set(2, Math.max(0, asI16(Math.round(busVolts / 1.25e-3))));
     }
   }
 }

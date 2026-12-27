@@ -62,6 +62,7 @@ export class VirtualHX711 {
 
   #powerUp(): void {
     this.#isPoweredDown = false;
+    this.#pulses = undefined;
     this.#gain = 128;
     this.#convert(this.#gain, SETTLING_US);
   }
@@ -101,7 +102,6 @@ export class VirtualHX711 {
     this.#host?.schedule(POWER_DOWN_US, () => {
       if (edge === this.#edges) {
         this.#isPoweredDown = true;
-        this.#pulses = undefined;
         this.#conversions += 1;
         this.#host?.setDout(true);
       }

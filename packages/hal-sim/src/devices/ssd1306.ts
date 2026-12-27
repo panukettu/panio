@@ -18,6 +18,7 @@ const ARGUMENT_COUNTS: ReadonlyMap<number, number> = new Map([
   [0x8d, 1], // charge pump
   [0xa3, 2], // vertical scroll area
   [0xa8, 1], // multiplex ratio
+  [0xad, 1], // internal IREF
   [0xd3, 1], // vertical offset
   [0xd5, 1], // clock divider
   [0xd9, 1], // pre-charge period

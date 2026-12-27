@@ -1,9 +1,14 @@
 import { i2cDeviceId } from "./buses.ts";
 import { VirtualADS1115 } from "./devices/ads1115.ts";
+import { VirtualAS5600 } from "./devices/as5600.ts";
 import { VirtualBME280 } from "./devices/bme280.ts";
 import { VirtualDS3231 } from "./devices/ds3231.ts";
+import { VirtualGC9A01 } from "./devices/gc9a01.ts";
 import { VirtualINA219 } from "./devices/ina219.ts";
+import { VirtualINA226 } from "./devices/ina226.ts";
+import { VirtualINA3221 } from "./devices/ina3221.ts";
 import { VirtualMPU6050 } from "./devices/mpu6050.ts";
+import { VirtualMT6701 } from "./devices/mt6701.ts";
 import { VirtualPCA9685 } from "./devices/pca9685.ts";
 import { VirtualSSD1306 } from "./devices/ssd1306.ts";
 import { VirtualST7789 } from "./devices/st7789.ts";
@@ -20,16 +25,29 @@ const SSD1306_ADDRESSES: ReadonlySet<number> = new Set([0x3c, 0x3d]);
 const SSD1306_COMMANDS = 0x00;
 const SSD1306_DATA = 0x40;
 const SSD1306_MULTIPLEX = 0xa8;
-const SSD1306_HEIGHTS: ReadonlySet<number> = new Set([32, 48, 64]);
+const SSD1306_HEIGHTS: ReadonlySet<number> = new Set([32, 40, 48, 64]);
 const SSD1306_DEFAULT_HEIGHT = 64;
 
 const BME280_ADDRESSES: ReadonlySet<number> = new Set([0x76, 0x77]);
 const BME280_CHIP_ID = 0xd0;
 const ADS1115_ADDRESSES: ReadonlySet<number> = new Set([0x48, 0x49, 0x4a, 0x4b]);
+const INA3221_ADDRESSES: ReadonlySet<number> = new Set([0x40, 0x41, 0x42, 0x43]);
 const PCA9685_SLEEP_OR_AI = 0x30;
+
+/** What the drivers write to the register at 0: continuous conversion of every input. */
+const INA226_CONFIG = 0x41_27;
+const INA3221_CONFIG = 0x71_27;
+
+const MT6701_ADDRESS = 0x06;
+const MT6701_ANGLE = 0x03;
+const AS5600_ADDRESS = 0x36;
+/** STATUS, RAW ANGLE and ANGLE. */
+const AS5600_READOUTS: ReadonlySet<number> = new Set([0x0b, 0x0c, 0x0e]);
 
 const ST7789_RESET = 0x01;
 const ST7789_COLUMNS = 0x2a;
+/** The vendor's init sequence starts with it. */
+const GC9A01_UNLOCK = 0xef;
 
 function panelHeight(data: Uint8Array): number {
   const multiplex = data[0] === SSD1306_COMMANDS ? data.indexOf(SSD1306_MULTIPLEX, 1) : -1;
@@ -37,11 +55,17 @@ function panelHeight(data: Uint8Array): number {
   return SSD1306_HEIGHTS.has(height) ? height : SSD1306_DEFAULT_HEIGHT;
 }
 
-function detectSt7789(request: UnmatchedSpi): VirtualSpiDevice | undefined {
+function detectSpiDisplay(request: UnmatchedSpi): VirtualSpiDevice | undefined {
   const { data, lastLowOutputPinId: dcPinId } = request;
   const [command] = data;
-  const isFirst = data.length === 1 && (command === ST7789_RESET || command === ST7789_COLUMNS);
-  return isFirst && dcPinId !== undefined ? new VirtualST7789({ dcPinId }) : undefined;
+  if (data.length !== 1 || dcPinId === undefined) {
+    return undefined;
+  }
+  if (command === GC9A01_UNLOCK) {
+    return new VirtualGC9A01({ dcPinId });
+  }
+  const isSt7789 = command === ST7789_RESET || command === ST7789_COLUMNS;
+  return isSt7789 ? new VirtualST7789({ dcPinId }) : undefined;
 }
 
 function detectMotionOrClock({ address, data }: UnmatchedI2c): VirtualI2cDevice | undefined {
@@ -67,11 +91,41 @@ function isPca9685({ address, data }: UnmatchedI2c): boolean {
   return reg === 0xfe || (reg === 0 && data.length === 2 && (mode & PCA9685_SLEEP_OR_AI) !== 0);
 }
 
-function detectMeter({ address, data }: UnmatchedI2c): VirtualI2cDevice | undefined {
-  if (ADS1115_ADDRESSES.has(address) && data[0] === 1 && data.length === 3) {
-    return new VirtualADS1115({ address });
+/** The value of a write to the 16-bit register at 0. */
+function configWord(data: Uint8Array): number | undefined {
+  const [reg, hi = 0, lo = 0] = data;
+  return reg === 0 && data.length === 3 ? (hi << 8) | lo : undefined;
+}
+
+function detectPowerMonitor({ address, data }: UnmatchedI2c): VirtualI2cDevice | undefined {
+  const config = configWord(data);
+  if (INA3221_ADDRESSES.has(address) && config === INA3221_CONFIG) {
+    return new VirtualINA3221({ address });
+  }
+  if (config === INA226_CONFIG) {
+    return new VirtualINA226({ address });
   }
   return isIna219(data) ? new VirtualINA219({ address }) : undefined;
+}
+
+function detectMeter(request: UnmatchedI2c): VirtualI2cDevice | undefined {
+  const { address, data } = request;
+  return ADS1115_ADDRESSES.has(address) && data[0] === 1 && data.length === 3
+    ? new VirtualADS1115({ address })
+    : detectPowerMonitor(request);
+}
+
+function detectEncoder({ address, data }: UnmatchedI2c): VirtualI2cDevice | undefined {
+  const [reg] = data;
+  if (data.length !== 1 || reg === undefined) {
+    return undefined;
+  }
+  if (address === MT6701_ADDRESS && reg === MT6701_ANGLE) {
+    return new VirtualMT6701({ address });
+  }
+  return address === AS5600_ADDRESS && AS5600_READOUTS.has(reg)
+    ? new VirtualAS5600({ address })
+    : undefined;
 }
 
 function detectPeripheral(request: UnmatchedI2c): VirtualI2cDevice | undefined {
@@ -82,19 +136,20 @@ function detectPeripheral(request: UnmatchedI2c): VirtualI2cDevice | undefined {
   if (address === 0x68 || address === 0x69) {
     return detectMotionOrClock(request);
   }
-  return address >= 0x40 && address <= 0x4f ? detectMeter(request) : undefined;
+  return address >= 0x40 && address <= 0x4f ? detectMeter(request) : detectEncoder(request);
 }
 
 /** Recognizes the supported displays and sensors by the first bytes a driver sends them. */
 export class AutoDevices implements UnmatchedHooks {
-  readonly onUnmatchedSpi = detectSt7789;
+  readonly onUnmatchedSpi = detectSpiDisplay;
   readonly #sensors = new Map<string, VirtualBME280>();
 
   readonly onUnmatchedI2c = (request: UnmatchedI2c): VirtualI2cDevice | undefined => {
     const { busId, address, data } = request;
     const [first] = data;
     if (SSD1306_ADDRESSES.has(address) && (first === SSD1306_COMMANDS || first === SSD1306_DATA)) {
-      return new VirtualSSD1306({ address, height: panelHeight(data) });
+      const height = panelHeight(data);
+      return new VirtualSSD1306({ address, width: height === 40 ? 72 : 128, height });
     }
     if (BME280_ADDRESSES.has(address) && data.length === 1 && first === BME280_CHIP_ID) {
       const sensor = new VirtualBME280({ address });

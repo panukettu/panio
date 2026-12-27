@@ -204,10 +204,26 @@ export interface PowerReading {
   readonly currentAmps: number;
 }
 
+/** Within one turn, as the `raw` steps of the encoder. */
+export interface AngleReading {
+  readonly raw: number;
+  readonly degrees: number;
+}
+
+export interface MagnetStatus {
+  readonly detected: boolean;
+  readonly tooWeak: boolean;
+  readonly tooStrong: boolean;
+}
+
 export type PeripheralState =
   | ({ readonly kind: "mpu6050" } & MotionReading)
   | ({ readonly kind: "ds3231"; readonly timeLost: boolean } & RtcTime)
   | ({ readonly kind: "ina219" } & PowerReading)
+  | ({ readonly kind: "ina226"; readonly shuntVolts: number } & PowerReading)
+  | { readonly kind: "ina3221"; readonly channels: readonly PowerReading[] }
+  | ({ readonly kind: "mt6701" } & AngleReading)
+  | ({ readonly kind: "as5600"; readonly magnet: MagnetStatus } & AngleReading)
   | { readonly kind: "ads1115"; readonly voltages: readonly number[] }
   | { readonly kind: "pca9685"; readonly duties: readonly number[]; readonly frequencyHz: number };
 
@@ -253,6 +269,13 @@ export interface AttachedDevice {
   /** `i2c0:0x3c`, `spi0:cs17`, or `spi0` without a chip select. */
   readonly id: string;
   readonly device: VirtualI2cDevice | VirtualSpiDevice;
+}
+
+/** A chip that is wired to pins or a UART instead of an I2C or SPI bus. */
+export interface WiredChip<Chip> {
+  readonly device: Chip;
+  /** Does nothing once another chip has taken its place. */
+  readonly detach: () => void;
 }
 
 export interface UnmatchedI2c {
@@ -468,7 +491,10 @@ export interface HttpServerState {
   /** `null` while stopped. */
   readonly url: string | null;
   readonly routes: readonly HttpRouteInfo[];
-  /** Requests, streams and WebSockets whose handler has not returned yet. */
+  /**
+   * Requests, streams and WebSockets in progress. A client that leaves is not counted any more,
+   * even if its handler has not returned yet.
+   */
   readonly activeConnections: number;
 }
 

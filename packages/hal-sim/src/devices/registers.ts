@@ -1,6 +1,6 @@
 import type { DeviceHost, PeripheralState, VirtualI2cDevice } from "../types.ts";
 
-abstract class Peripheral implements VirtualI2cDevice {
+export abstract class Peripheral implements VirtualI2cDevice {
   abstract readonly kind: PeripheralState["kind"];
   readonly address: number;
   protected host: DeviceHost | undefined;

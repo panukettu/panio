@@ -6,6 +6,7 @@ import type {
   BoardInfo,
   EnvironmentReading,
   JsonSimEvent,
+  MagnetStatus,
   MotionReading,
   RtcTime,
   PowerReading,
@@ -37,6 +38,18 @@ interface CommandFields {
     readonly timeLost?: boolean;
   };
   readonly setIna219: { readonly deviceId: string; readonly reading: PowerReading };
+  readonly setIna226: { readonly deviceId: string; readonly reading: PowerReading };
+  readonly setIna3221: {
+    readonly deviceId: string;
+    readonly channel: number;
+    readonly reading: PowerReading;
+  };
+  readonly setMt6701: { readonly deviceId: string; readonly degrees: number };
+  readonly setAs5600: {
+    readonly deviceId: string;
+    readonly degrees: number;
+    readonly magnet?: Partial<MagnetStatus>;
+  };
   readonly setAds1115: {
     readonly deviceId: string;
     readonly channel: number;
@@ -292,6 +305,17 @@ function powerField(fields: Fields): PowerReading {
   };
 }
 
+function magnetField(fields: Fields): Partial<MagnetStatus> {
+  const value = objectField(fields, "magnet");
+  const magnet: Partial<Record<keyof MagnetStatus, boolean>> = {};
+  for (const key of ["detected", "tooWeak", "tooStrong"] as const) {
+    if (value[key] !== undefined) {
+      magnet[key] = booleanField(value, key);
+    }
+  }
+  return magnet;
+}
+
 function readingField(fields: Fields, name: string): Partial<EnvironmentReading> {
   const value = objectField(fields, name);
   return {
@@ -341,6 +365,28 @@ const PARSERS: { readonly [Type in CommandType]: (fields: Fields) => SimCommand<
     type: "setIna219",
     deviceId: stringField(fields, "deviceId"),
     reading: powerField(fields),
+  }),
+  setIna226: (fields) => ({
+    type: "setIna226",
+    deviceId: stringField(fields, "deviceId"),
+    reading: powerField(fields),
+  }),
+  setIna3221: (fields) => ({
+    type: "setIna3221",
+    deviceId: stringField(fields, "deviceId"),
+    channel: numberField(fields, "channel"),
+    reading: powerField(fields),
+  }),
+  setMt6701: (fields) => ({
+    type: "setMt6701",
+    deviceId: stringField(fields, "deviceId"),
+    degrees: numberField(fields, "degrees"),
+  }),
+  setAs5600: (fields) => ({
+    type: "setAs5600",
+    deviceId: stringField(fields, "deviceId"),
+    degrees: numberField(fields, "degrees"),
+    ...(fields["magnet"] !== undefined && { magnet: magnetField(fields) }),
   }),
   setAds1115: (fields) => ({
     type: "setAds1115",

@@ -5,13 +5,20 @@ import { getBoard, getPinById } from "#boards";
 import type { VirtualBle } from "./ble.ts";
 import { createBoard } from "./board.ts";
 import { VirtualADS1115 } from "./devices/ads1115.ts";
+import { VirtualAS5600 } from "./devices/as5600.ts";
 import { VirtualDS3231 } from "./devices/ds3231.ts";
+import { VirtualHX711 } from "./devices/hx711.ts";
 import { VirtualINA219 } from "./devices/ina219.ts";
+import { VirtualINA226 } from "./devices/ina226.ts";
+import { VirtualINA3221 } from "./devices/ina3221.ts";
+import { VirtualLD2410C } from "./devices/ld2410c.ts";
 import { VirtualMPU6050 } from "./devices/mpu6050.ts";
+import { VirtualMT6701 } from "./devices/mt6701.ts";
 import { VirtualHardware } from "./hal.ts";
 import type {
   BleCharRef,
   CoresOf,
+  MagnetStatus,
   MotionReading,
   RtcTime,
   PowerReading,
@@ -28,8 +35,10 @@ import type {
   VirtualSpiDevice,
   WifiReply,
   WifiSetup,
+  WiredChip,
 } from "./types.ts";
 import type { VirtualWifi } from "./wifi.ts";
+import { WiredChips } from "./wired-chips.ts";
 
 export interface Simulation<Cores extends 1 | 2 = 1 | 2, Radios extends RadioRefs = RadioRefs> {
   readonly board: SimBoard<Cores> & Radios;
@@ -40,10 +49,12 @@ export interface Simulation<Cores extends 1 | 2 = 1 | 2, Radios extends RadioRef
 export class SimController {
   readonly #hardware: VirtualHardware;
   readonly #pins: Readonly<Record<string, SimPin>>;
+  readonly #chips: WiredChips;
 
   constructor(hardware: VirtualHardware, pins: Readonly<Record<string, SimPin>>) {
     this.#hardware = hardware;
     this.#pins = pins;
+    this.#chips = new WiredChips(hardware);
   }
 
   /** Throws `RangeError` when the board has no pin or alias called `name`. */
@@ -91,6 +102,20 @@ export class SimController {
     this.#hardware.spi.attach(busId, device, csPinId);
   }
 
+  /** Replaces the chip that drives `doutPin`. Several chips can share an SCK pin. */
+  attachHx711(
+    doutPin: PinRef,
+    sckPin: PinRef,
+    device = new VirtualHX711(),
+  ): WiredChip<VirtualHX711> {
+    return this.#chips.attachHx711(this.#pinId(doutPin), this.#pinId(sckPin), device);
+  }
+
+  /** Replaces the sensor on the UART. Its frames wait there for the app like `injectUartRx`. */
+  attachLd2410c(busId: number, device = new VirtualLD2410C()): WiredChip<VirtualLD2410C> {
+    return this.#chips.attachLd2410c(busId, device);
+  }
+
   /** Drives a pin from outside. The app sees it while the pin is an input. */
   setPin(pin: PinRef, high: boolean): void {
     this.#hardware.pins.update(this.#pinId(pin), { external: high, pulse: undefined });
@@ -136,6 +161,28 @@ export class SimController {
 
   setIna219(deviceId: string, { busVolts, currentAmps }: PowerReading): void {
     this.#device(deviceId, VirtualINA219).setPower(busVolts, currentAmps);
+  }
+
+  setIna226(deviceId: string, { busVolts, currentAmps }: PowerReading): void {
+    this.#device(deviceId, VirtualINA226).setPower(busVolts, currentAmps);
+  }
+
+  /** `channel` is 1, 2 or 3. Values left out stay as they are. */
+  setIna3221(deviceId: string, channel: number, change: Partial<PowerReading>): void {
+    this.#device(deviceId, VirtualINA3221).setChannel(channel, change);
+  }
+
+  setMt6701(deviceId: string, degrees: number): void {
+    this.#device(deviceId, VirtualMT6701).setAngleDegrees(degrees);
+  }
+
+  /** Magnet flags left out stay as they are. */
+  setAs5600(deviceId: string, degrees: number, magnet?: Partial<MagnetStatus>): void {
+    const encoder = this.#device(deviceId, VirtualAS5600);
+    encoder.setAngleDegrees(degrees);
+    if (magnet !== undefined) {
+      encoder.setMagnetStatus(magnet);
+    }
   }
 
   setAds1115(deviceId: string, channel: number, volts: number): void {
@@ -219,6 +266,7 @@ export class SimController {
    * never settle. Resolves once the port of the HTTP server is free.
    */
   async dispose(): Promise<void> {
+    this.#chips.dispose();
     await this.#hardware.dispose();
   }
 

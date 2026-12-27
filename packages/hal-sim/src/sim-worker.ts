@@ -40,6 +40,11 @@ const HANDLERS: { readonly [Type in WorkerCommandType]: CommandHandler<Type> } =
   setMpu6050: ({ sim }, { deviceId, reading }) => sim.setMpu6050(deviceId, reading),
   setDs3231: ({ sim }, { deviceId, time, timeLost }) => sim.setDs3231(deviceId, time, timeLost),
   setIna219: ({ sim }, { deviceId, reading }) => sim.setIna219(deviceId, reading),
+  setIna226: ({ sim }, { deviceId, reading }) => sim.setIna226(deviceId, reading),
+  setIna3221: ({ sim }, { deviceId, channel, reading }) =>
+    sim.setIna3221(deviceId, channel, reading),
+  setMt6701: ({ sim }, { deviceId, degrees }) => sim.setMt6701(deviceId, degrees),
+  setAs5600: ({ sim }, { deviceId, degrees, magnet }) => sim.setAs5600(deviceId, degrees, magnet),
   setAds1115: ({ sim }, { deviceId, channel, volts }) => sim.setAds1115(deviceId, channel, volts),
   injectUartRx: ({ sim }, { busId = 0, text = "", bytes = new TextEncoder().encode(text) }) =>
     sim.injectUartRx(busId, Uint8Array.from(bytes)),

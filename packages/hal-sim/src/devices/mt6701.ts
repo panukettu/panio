@@ -1,9 +1,8 @@
-import type { VirtualI2cDevice, VirtualI2cOptions } from "../types.ts";
+import type { AngleReading, VirtualI2cOptions } from "../types.ts";
+import { Peripheral } from "./registers.ts";
 
 /** Byte registers behind an auto-incrementing pointer that hold an angle of `steps` per turn. */
-export abstract class MagneticEncoder implements VirtualI2cDevice {
-  abstract readonly kind: string;
-  readonly address: number;
+export abstract class MagneticEncoder extends Peripheral {
   protected readonly registers = new Uint8Array(256);
   protected raw = 0;
   /** High bytes. A pointer set to one of them goes back to it after the low byte. */
@@ -11,11 +10,10 @@ export abstract class MagneticEncoder implements VirtualI2cDevice {
   readonly #steps: number;
   /** The register that the last write selected. */
   #selected = 0;
-  #pointer = 0;
 
   /** `steps` is a power of two. */
   constructor(address: number, steps: number) {
-    this.address = address;
+    super(address);
     this.#steps = steps;
   }
 
@@ -23,22 +21,23 @@ export abstract class MagneticEncoder implements VirtualI2cDevice {
   setAngleDegrees(degrees: number): void {
     this.raw = Math.round((degrees / 360) * this.#steps) & (this.#steps - 1);
     this.store(this.raw);
+    this.report();
   }
 
   write([register = 0]: Uint8Array): void {
     this.#selected = register;
-    this.#pointer = register;
+    this.pointer = register;
   }
 
   read(into: Uint8Array): void {
     for (let i = 0; i < into.length; i += 1) {
-      into[i] = this.registers[this.#pointer] ?? 0;
-      const isRepeated = this.repeated.has(this.#selected) && this.#pointer === this.#selected + 1;
-      this.#pointer = isRepeated ? this.#selected : this.#pointer + 1;
+      into[i] = this.registers[this.pointer] ?? 0;
+      const isRepeated = this.repeated.has(this.#selected) && this.pointer === this.#selected + 1;
+      this.pointer = isRepeated ? this.#selected : this.pointer + 1;
     }
   }
 
-  protected angle() {
+  protected angle(): AngleReading {
     return { raw: this.raw, degrees: (this.raw * 360) / this.#steps };
   }
 
@@ -52,8 +51,12 @@ export class VirtualMT6701 extends MagneticEncoder {
     super(address, 16_384);
   }
 
-  snapshot() {
+  state() {
     return { kind: this.kind, ...this.angle() } as const;
+  }
+
+  snapshot() {
+    return this.state();
   }
 
   protected store(raw: number): void {

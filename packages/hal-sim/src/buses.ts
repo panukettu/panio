@@ -32,7 +32,7 @@ const OPEN_BUS = 0xff;
 const UART_TX_CAPACITY = 4096;
 const LOG_CAPACITY = 1000;
 
-function requireBus({ id, buses }: BoardManifest, kind: BusKind, busId: number): void {
+export function requireBus({ id, buses }: BoardManifest, kind: BusKind, busId: number): void {
   if (!buses[kind].some((bus) => bus.id === busId)) {
     throw new RangeError(`${id} has no ${kind}${busId}`);
   }

@@ -44,9 +44,13 @@ export class VirtualINA3221 extends PowerMonitor {
     this.refresh();
   }
 
-  snapshot() {
+  state() {
     const channels = this.#channels.map(({ busVolts, currentAmps }) => ({ busVolts, currentAmps }));
     return { kind: this.kind, channels } as const;
+  }
+
+  snapshot() {
+    return this.state();
   }
 
   protected measure(mode: number): void {
