@@ -74,6 +74,15 @@ test("polls immediately and times out on the simulator clock, independently per 
   expect(await later).toEqual(ok({ ip: PEER, port: 42, length: 0 }));
 });
 
+test("a negative timeout polls only datagrams already queued", async () => {
+  const { b, sim } = setup();
+  b.bind();
+  const poll = b.recv([], ms(-1));
+  sim.injectUdp(PORT, PEER, 42, []);
+  expect(await poll).toEqual(err("timeout"));
+  expect(await b.recv([], ms(-1))).toEqual(ok({ ip: PEER, port: 42, length: 0 }));
+});
+
 test("a completed receive's deadline cannot time out the next reader", async () => {
   const { a, sim } = setup();
   a.bind();

@@ -589,7 +589,7 @@ static void deliver_udp(udp_slot_t *slot) {
   const udp_packet_t *packet = &slot->packets[slot->tail];
   uint16_t cap = reader->cap < slot->max_packet ? reader->cap : slot->max_packet;
   uint16_t len = packet->len < cap ? packet->len : cap;
-  memcpy(reader->buf, slot->storage + slot->tail * slot->max_packet, len);
+  if (len > 0) memcpy(reader->buf, slot->storage + slot->tail * slot->max_packet, len);
   memcpy(reader->ip, packet->ip, sizeof packet->ip);
   *reader->len = len;
   *reader->port = packet->port;
@@ -617,7 +617,7 @@ panio_err_t panio_hal_udp_recv_async(uint8_t slot, uint8_t *buf, uint16_t cap,
                                      uint32_t timeout_ms, uint16_t *out_len,
                                      char out_ip[16], uint16_t *out_port,
                                      uint8_t task_id, panio_udp_err_t *out_err) {
-  if (!valid_udp_slot(slot) || !buf || !out_len || !out_ip || !out_port || !out_err)
+  if (!valid_udp_slot(slot) || (cap > 0 && !buf) || !out_len || !out_ip || !out_port || !out_err)
     return PANIO_ERR_INVALID;
   udp_slot_t *target = &udp_slots[slot];
   if (target->reader.err) return PANIO_ERR_BUSY;
@@ -645,7 +645,7 @@ static panio_udp_err_t send_udp(uint8_t slot, const char *ip, uint16_t port,
   memcpy(udp->tx_ip, ip, strlen(ip) + 1);
   udp->tx_port = port;
   udp->tx.len = 0;
-  capture(&udp->tx, data, len);
+  if (len > 0) capture(&udp->tx, data, len);
   if (strcmp(ip, "127.0.0.1") == 0) {
     for (uint8_t i = 0; i < PANIO_UDP_MAX_SLOTS; i++)
       if (mock.udp[i].port == port) mock_udp_feed(i, ip, udp->port, data, len);
@@ -656,7 +656,7 @@ static panio_udp_err_t send_udp(uint8_t slot, const char *ip, uint16_t port,
 panio_err_t panio_hal_udp_send_async(uint8_t slot, const char *ip, uint16_t port,
                                      const uint8_t *data, uint16_t len, uint8_t task_id,
                                      panio_udp_err_t *out_err) {
-  if (!valid_udp_slot(slot) || !ip || !data || !out_err) return PANIO_ERR_INVALID;
+  if (!valid_udp_slot(slot) || !ip || (len > 0 && !data) || !out_err) return PANIO_ERR_INVALID;
   udp_wake(task_id, out_err, send_udp(slot, ip, port, data, len));
   return PANIO_OK;
 }

@@ -28,6 +28,10 @@
 #define SO_REUSE 1
 #endif
 
+#if defined(PANIO_USE_UDP) && PANIO_USE_UDP
+#define SO_REUSE_RXTOALL 1
+#endif
+
 #if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
 
 /* The server's connections share the pools. */

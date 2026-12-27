@@ -130,6 +130,7 @@ static void unlock_radio(void) { radio.locked = 0; }
 #endif
 
 void panio_hal_wifi_set_power_save(bool enabled) {
+  if (!panio_esp32_on_radio_core()) return;
   bool ready = radio.driver == READY;
   if (ready) lock_radio();
   set_ps = esp_wifi_set_ps;

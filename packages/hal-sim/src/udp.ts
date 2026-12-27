@@ -91,7 +91,7 @@ class Socket implements UdpSocketHal {
     if (next) {
       return read(next, into);
     }
-    if (timeout?.us === 0) {
+    if (timeout !== undefined && timeout.us <= 0) {
       return err("timeout");
     }
     return new Promise((resolve) => this.#wait({ into, resolve }, timeout));

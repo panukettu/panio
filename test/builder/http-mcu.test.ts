@@ -273,8 +273,18 @@ static panio_poll_t echo(void *frame, const panio_ctx_t *ctx) {
       assert(err == PANIO_UDP_OK);
       assert(panio_hal_udp_recv_async(0, data, 4, 3, &len, ip, &port, ctx->task_id, &err) == PANIO_OK);
       return PANIO_POLL_PENDING;
-    default:
+    case 3:
       assert(err == PANIO_UDP_TIMEOUT && len == 0 && mock.now_ms == 5);
+      assert(mock.udp[0].tx_port == 123 && !memcmp(mock.udp[0].tx.bytes, "ping", 4));
+      port = panio_hal_udp_port(0);
+      assert(panio_hal_udp_send_async(0, "127.0.0.1", port, NULL, 0, ctx->task_id, &err) == PANIO_OK);
+      return PANIO_POLL_PENDING;
+    case 4:
+      assert(err == PANIO_UDP_OK && mock.udp[0].tx.len == 0);
+      assert(panio_hal_udp_recv_async(0, NULL, 0, 0, &len, ip, &port, ctx->task_id, &err) == PANIO_OK);
+      return PANIO_POLL_PENDING;
+    default:
+      assert(err == PANIO_UDP_OK && len == 0 && port == panio_hal_udp_port(0));
       panio_hal_udp_close(0);
       return PANIO_POLL_READY;
   }
@@ -293,8 +303,7 @@ int main(void) {
   mock_run_for(&rt, 2);
   mock_udp_feed(0, "192.168.4.7", 123, "ping", 4);
   mock_run_for(&rt, 10);
-  assert(step == 4 && !panio_hal_udp_is_open(0));
-  assert(mock.udp[0].tx_port == 123 && !memcmp(mock.udp[0].tx.bytes, "ping", 4));
+  assert(step == 6 && !panio_hal_udp_is_open(0));
 }
 `;
 
@@ -401,12 +410,16 @@ static void ask(const char *hex) {
   putchar('.');
 }
 
-static void serve_dhcp(int count, char **requests) {
-  static struct netif netif;
+static void add_interface(struct netif *netif) {
   ip4_addr_t address, mask;
   IP4_ADDR(&address, 192, 168, 4, 1);
   IP4_ADDR(&mask, 255, 255, 255, 0);
-  netif_add(&netif, &address, &mask, &address, NULL, set_up, ip_input);
+  assert(netif_add(netif, &address, &mask, &address, NULL, set_up, ip_input));
+}
+
+static void serve_dhcp(int count, char **requests) {
+  static struct netif netif;
+  add_interface(&netif);
   assert(panio_dhcp_start(&netif) && panio_dhcp_start(&netif));
   for (int i = 0; i < count; i++) ask(requests[i]);
   panio_dhcp_stop();
@@ -520,7 +533,8 @@ static void read_udp(uint8_t slot, datagram_t *d, uint32_t timeout) {
 static void write_udp(const char *ip, uint16_t port, const char *data, panio_udp_err_t expected) {
   panio_udp_err_t err = PANIO_UDP_IO_ERROR;
   unsigned before = wakes[2];
-  assert(panio_hal_udp_send_async(0, ip, port, (const uint8_t *)data, strlen(data),
+  uint16_t len = data ? strlen(data) : 0;
+  assert(panio_hal_udp_send_async(0, ip, port, (const uint8_t *)data, len,
                                   2, &err) == PANIO_OK);
   assert(err == expected && wakes[2] == before + 1);
   netif_poll_all();
@@ -544,12 +558,35 @@ static void udp_loopback(void) {
   assert(!strcmp(d.ip, "127.0.0.1") && d.port == source);
   read_udp(1, &d, 0);
   assert(d.err == PANIO_UDP_TIMEOUT && d.len == 0 && wakes[1] == 3);
-  read_udp(1, &d, PANIO_UDP_NO_TIMEOUT);
-  write_udp("127.0.0.1", port, "", PANIO_UDP_OK);
+  assert(panio_hal_udp_recv_async(1, NULL, 0, PANIO_UDP_NO_TIMEOUT,
+                                  &d.len, d.ip, &d.port, 1, &d.err) == PANIO_OK);
+  write_udp("127.0.0.1", port, NULL, PANIO_UDP_OK);
   assert(wakes[1] == 4 && d.err == PANIO_UDP_OK && d.len == 0);
   panio_hal_udp_close(0);
   panio_hal_udp_close(1);
   assert(!udp_pcbs && !panio_hal_udp_port(1));
+}
+
+static err_t loop_broadcast(struct netif *netif, struct pbuf *packet, const ip4_addr_t *to) {
+  (void)to;
+  return netif_loop_output(netif, packet);
+}
+
+static void udp_broadcast(void) {
+  static struct netif netif;
+  add_interface(&netif);
+  netif.output = loop_broadcast;
+  uint8_t storage[2];
+  uint16_t port;
+  assert(panio_hal_udp_bind(0, 8000, storage, 1, 1, &port) == PANIO_OK);
+  assert(panio_hal_udp_bind(1, 8000, storage + 1, 1, 1, &port) == PANIO_OK);
+  write_udp("192.168.4.255", port, "x", PANIO_UDP_OK);
+  for (uint8_t i = 0; i < 2; i++) {
+    datagram_t d;
+    read_udp(i, &d, 0);
+    assert(d.err == PANIO_UDP_OK && d.len == 1 && d.bytes[0] == 'x');
+    panio_hal_udp_close(i);
+  }
 }
 
 static void udp_deadlines(void) {
@@ -580,6 +617,9 @@ static void udp_arguments(void) {
   assert(panio_hal_udp_bind(0, 0, &byte, 1, 9, &d.port) == PANIO_ERR_INVALID);
   assert(panio_hal_udp_bind(0, 0, &byte, 1, 1, NULL) == PANIO_ERR_INVALID);
   assert(panio_hal_udp_send_async(0, NULL, 1, &byte, 1, 0, &d.err) == PANIO_ERR_INVALID);
+  assert(panio_hal_udp_send_async(0, "127.0.0.1", 1, NULL, 1, 0, &d.err) == PANIO_ERR_INVALID);
+  assert(panio_hal_udp_recv_async(0, NULL, 1, 0, &d.len, d.ip, &d.port, 0, &d.err)
+         == PANIO_ERR_INVALID);
   assert(panio_hal_udp_recv_async(0, &byte, 1, 0, &d.len, NULL, &d.port, 0, &d.err)
          == PANIO_ERR_INVALID);
   read_udp(0, &d, 0);
@@ -608,6 +648,7 @@ int main(int argc, char **argv) {
   if (strcmp(argv[1], "port") == 0) pick_port();
   if (strcmp(argv[1], "arguments") == 0) reject_arguments();
   if (strcmp(argv[1], "udp") == 0) udp_loopback();
+  if (strcmp(argv[1], "broadcast") == 0) udp_broadcast();
   if (strcmp(argv[1], "timers") == 0) udp_deadlines();
   if (strcmp(argv[1], "invalid") == 0) udp_arguments();
 }
@@ -757,6 +798,10 @@ describe.skipIf(lwipRoot === undefined)("over lwIP", () => {
 
   test("UDP loopback preserves packet boundaries and frees dropped packets", async () => {
     await run([hostApp, "udp"]);
+  });
+
+  test("UDP broadcasts reach both sockets sharing a port", async () => {
+    await run([hostApp, "broadcast"]);
   });
 
   test("UDP receive deadlines and close wake only the waiting task", async () => {

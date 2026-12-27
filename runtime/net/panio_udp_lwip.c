@@ -70,7 +70,7 @@ static void deliver(slot_t *slot) {
   ip4_addr_t ip = {.addr = packet->ip_be};
   uint16_t len = LWIP_MIN(packet->len, reader->cap);
   bool overflow = packet->truncated || len < packet->len;
-  memcpy(reader->buf, payload(slot, slot->tail), len);
+  if (len > 0) memcpy(reader->buf, payload(slot, slot->tail), len);
   ip4addr_ntoa_r(&ip, reader->out_ip, 16);
   *reader->out_port = packet->port;
   *reader->out_len = len;
@@ -160,9 +160,12 @@ static panio_udp_err_t send_packet(slot_t *slot, const char *ip, uint16_t port,
   if (len > slot->max_packet) return PANIO_UDP_BUFFER_OVERFLOW;
   panio_net_lock();
   struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, len, PBUF_RAM);
-  err_t err = p == NULL ? ERR_MEM : pbuf_take(p, data, len);
-  if (err == ERR_OK) err = udp_sendto(slot->pcb, p, &address, port);
-  if (p != NULL) pbuf_free(p);
+  err_t err = ERR_MEM;
+  if (p != NULL) {
+    err = len > 0 ? pbuf_take(p, data, len) : ERR_OK;
+    if (err == ERR_OK) err = udp_sendto(slot->pcb, p, &address, port);
+    pbuf_free(p);
+  }
   panio_net_unlock();
   return err == ERR_OK ? PANIO_UDP_OK : PANIO_UDP_IO_ERROR;
 }
@@ -170,7 +173,7 @@ static panio_udp_err_t send_packet(slot_t *slot, const char *ip, uint16_t port,
 panio_err_t panio_hal_udp_send_async(uint8_t slot, const char *ip, uint16_t port,
                                      const uint8_t *data, uint16_t len, uint8_t task_id,
                                      panio_udp_err_t *out_err) {
-  if (!valid_slot(slot) || !ip || !data || !out_err) return PANIO_ERR_INVALID;
+  if (!valid_slot(slot) || !ip || (len > 0 && !data) || !out_err) return PANIO_ERR_INVALID;
   wake(task_id, out_err, send_packet(&slots[slot], ip, port, data, len));
   return PANIO_OK;
 }
@@ -196,7 +199,7 @@ panio_err_t panio_hal_udp_recv_async(uint8_t slot, uint8_t *buf, uint16_t cap,
                                      uint32_t timeout_ms, uint16_t *out_len,
                                      char out_ip[16], uint16_t *out_port,
                                      uint8_t task_id, panio_udp_err_t *out_err) {
-  if (!valid_slot(slot) || !buf || !out_len || !out_ip || !out_port || !out_err)
+  if (!valid_slot(slot) || (cap > 0 && !buf) || !out_len || !out_ip || !out_port || !out_err)
     return PANIO_ERR_INVALID;
   slot_t *target = &slots[slot];
   bool open = target->pcb != NULL;
