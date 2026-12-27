@@ -113,6 +113,36 @@ const JSON_FILES: Files = {
         ? Response.json({ settings: settings.value, bytes: settings.value.name.length })
         : Response.json({ error: settings.error }, { status: 400 });
     }`,
+  "src/api/json/optional.ts": `${HTTP}
+    import type { u8 } from "@0xp/panio/hal";
+    interface Own { n: u8; pos?: { x: u8 } | undefined }
+    interface Some { a?: u8; b: u8 }
+    function make(req: Request): { n?: u8 } | undefined {
+      return req.query("n") === undefined ? undefined : { n: 3 };
+    }
+    function first(): { a: u8 } { return { a: 1 }; }
+    export function GET(req: Request) {
+      const own: Own = { n: 1 };
+      own.pos = { x: 1 };
+      if (own.pos) own.pos.x = 5;
+      const gone: Own = { n: 1, pos: { x: 1 } };
+      gone.pos = undefined;
+      const some: Some = req.query("n") === undefined ? { b: 4 } : { a: 3, b: 4 };
+      return Response.json({
+        default: 3, default_: 4,
+        n: (make(req) ?? { n: 1 }).n,
+        own, pos: own.pos, isGone: gone.pos === undefined, gone,
+        merged: { ...first(), ...some },
+        listed: [0, ...[\`hi-\${req.path}\`]],
+      });
+    }`,
+  "src/api/json/ratio.ts": `${HTTP}
+    import type { u8 } from "@0xp/panio/hal";
+    type Ratio = { kind: 1; x: u8 } | { kind: 2.5; y: u8 };
+    export function POST(req: Request) {
+      const ratio = req.json<Ratio>();
+      return ratio.ok ? Response.json(ratio.value) : Response.json(ratio.error, { status: 400 });
+    }`,
   "src/api/json/command.ts": `${HTTP}
     import type { i32, u8 } from "@0xp/panio/hal";
     type Command =
@@ -320,6 +350,14 @@ const HEAP_FILES: Files = {
       program.state.note = "none";
       return Response.json(kept);
     }`,
+  "src/api/json/config.ts": `${HTTP}
+    import type { u8 } from "@0xp/panio/hal";
+    const cfg: { deep: { levels: u8[] }; n: u8 } = { deep: { levels: [1, 2] }, n: 3 };
+    export function GET(req: Request) {
+      cfg.deep.levels[0] = 9;
+      const text = (req.path === "/" ? req.path : \`hi-\${req.path}\`) ?? "none";
+      return Response.json({ cfg, text, joined: [1, 2].join("-") ?? "none" });
+    }`,
 };
 
 interface Server {
@@ -523,7 +561,7 @@ const EXCHANGES: readonly Exchange[] = [
 
 const POST = (body: string): RequestInit => ({ method: "POST", body });
 
-const JSON_TYPE = expect.stringMatching(/^application\/json/u);
+const JSON_TYPE = "application/json";
 
 const SETTINGS = {
   name: 'living "room" π',
@@ -716,6 +754,44 @@ const JSON_EXCHANGES: readonly Exchange[] = [
     status: 200,
     body: "42",
   },
+  {
+    name: "values that can be missing",
+    path: "/api/json/optional",
+    status: 200,
+    json: {
+      ...{ default: 3, default_: 4, n: 1, own: { n: 1, pos: { x: 5 } }, pos: { x: 5 } },
+      ...{
+        isGone: true,
+        gone: { n: 1 },
+        merged: { a: 1, b: 4 },
+        listed: [0, "hi-/api/json/optional"],
+      },
+    },
+  },
+  {
+    name: "values that can be missing, but are there",
+    path: "/api/json/optional?n=1",
+    status: 200,
+    json: {
+      ...{ default: 3, default_: 4, n: 3, own: { n: 1, pos: { x: 5 } }, pos: { x: 5 } },
+      ...{
+        isGone: true,
+        gone: { n: 1 },
+        merged: { a: 3, b: 4 },
+        listed: [0, "hi-/api/json/optional"],
+      },
+    },
+  },
+  ...[
+    { kind: 2.5, y: 7 },
+    { kind: 1, x: 7 },
+  ].map((ratio) => ({
+    name: `a variant with the tag ${ratio.kind}`,
+    path: "/api/json/ratio",
+    request: POST(JSON.stringify(ratio)),
+    status: 200,
+    json: ratio,
+  })),
   ...["", "{", '{"name": }', `${JSON.stringify(SETTINGS)}]`].map((body) => ({
     name: `the invalid JSON "${body.slice(0, 10)}"`,
     path: "/api/json/settings",
@@ -789,10 +865,11 @@ const STRICT: readonly Exchange[] = [
     body: "type_mismatch",
   },
   {
-    name: "the type of JSON",
-    path: "/api/json/value/null",
-    status: 200,
-    headers: { "content-type": "application/json; charset=utf-8" },
+    name: "a tag that is none of the numbers",
+    path: "/api/json/ratio",
+    request: POST('{"kind":2,"y":7}'),
+    status: 400,
+    json: "type_mismatch",
   },
 ];
 
@@ -811,6 +888,12 @@ const LISTS: readonly Exchange[] = [
     status: 200,
     json: { kept: KEPT, count: 2, note: "bob" },
   },
+  {
+    name: "an array of a named object, as it is now",
+    path: "/api/json/config",
+    status: 200,
+    json: { cfg: { deep: { levels: [9, 2] }, n: 3 }, text: "hi-/api/json/config", joined: "1-2" },
+  },
 ];
 
 const STRICT_LISTS: readonly Exchange[] = [
@@ -818,6 +901,7 @@ const STRICT_LISTS: readonly Exchange[] = [
     ['[{"name":"x","levels":[1,2],"tags":["a"]},{"name":"y","levels":[1,"2"]}]', "type_mismatch"],
     ['[{"name":"x","levels":[1]},{"name":"y"}]', "missing_field"],
     ['[{"levels":[1],"levels":[2],"name":"x","name":"y","tags":["a"],"tags":["b"', "invalid_json"],
+    [String.raw`[{"name":"x","levels":[1]},{"name":"a\u0000b","levels":[]}]`, "invalid_json"],
   ].map(([body = "", error]) => ({
     name: `arrays with ${error}`,
     path: "/api/json/list",
@@ -1137,9 +1221,10 @@ test.each(["req.path", "wrap(req).text"])(
   60_000,
 );
 
-test("a heap that only holds what clients send gives it back", async () => {
+test("a heap that only holds what clients send gives it back, also when that does not fit", async () => {
   const projectRoot = await createProject({
-    "panio.config.ts": HEAP_FILES["panio.config.ts"] ?? "",
+    "panio.config.ts": `import { defineConfig } from "@0xp/panio";
+      export default defineConfig({ board: "picow", memory: { heap: 1024 } });`,
     "src/main.ts": `import { board } from "@0xp/panio/board";
       import { HttpServer, Program, Wifi, log } from "@0xp/panio/std";
       const server = new HttpServer(board.wifi, { port: 0 });
@@ -1162,20 +1247,37 @@ test("a heap that only holds what clients send gives it back", async () => {
         if (!rows.ok) return Response.json(rows.error);
         for (const row of rows.value) row.push(100);
         return Response.json({ sums: rows.value.map((row) => total(row)), rows: rows.value });
+      }
+      export function PUT(req: Request) {
+        const names = req.json<string[]>();
+        return Response.json(names.ok ? names.value.length : names.error);
       }`,
     "probe.c": HEAP_PROBE,
   });
   const server = await runC11(projectRoot, [path.join(projectRoot, "probe.c")]);
   const url = await serverUrl(server, 1);
+  const lists = `[${"[1],".repeat(150)}[1]]`;
+  const numbers = `[[${"1,".repeat(400)}1]]`;
+  const names = JSON.stringify(Array.from({ length: 20 }, () => "x".repeat(30)));
+  const bodies = [lists, numbers, "[[1, 2], [], [3]]", "[[1, 2], [3, null]]", "[[1], [2]", "[]"];
+  const requests = [
+    ...bodies.map(POST),
+    { method: "PUT", body: names },
+    { method: "PUT", body: '["a"]' },
+  ];
   const replies: unknown[] = [];
-  for (const body of ["[[1, 2], [], [3]]", "[[1, 2], [3, null]]", "[[1], [2]", "[]"]) {
-    replies.push(await (await fetch(`${url}/api/sum`, POST(body))).json());
+  for (const request of requests) {
+    replies.push(await (await fetch(`${url}/api/sum`, request)).json());
   }
   expect(replies).toEqual([
+    "buffer_overflow",
+    "buffer_overflow",
     { sums: [103, 100, 103], rows: [[1, 2, 100], [100], [3, 100]] },
     "type_mismatch",
     "invalid_json",
     { sums: [], rows: [] },
+    "buffer_overflow",
+    1,
   ]);
   expect(await server.stop()).toBe(0);
   await rm(projectRoot, { recursive: true });

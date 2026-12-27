@@ -5,9 +5,11 @@ import {
   isBinaryExpression,
   isCallExpression,
   isPropertyAssignment,
+  isShorthandPropertyAssignment,
+  isSpreadElement,
 } from "typescript/ast";
 
-import { isBranch, outermost } from "../ast.ts";
+import { isBranch, outermost, unwrap } from "../ast.ts";
 import type { Analysis, JsonSchema } from "../types.ts";
 import { isResponse, resolveRef } from "./refs.ts";
 
@@ -22,20 +24,30 @@ function isJsonReply(analysis: Analysis, node: Node, body: Node): boolean {
   return callee?.kind === "member" && callee.name === "json" && isResponse(callee.owner);
 }
 
-function isFallback({ parent }: Node): boolean {
+/** Whether `node` is what `a ?? node` falls back to; the left side is computed before its check. */
+function isFallback(node: Node): boolean {
+  const { parent } = node;
   return (
-    isBinaryExpression(parent) && parent.operatorToken.kind === SyntaxKind.QuestionQuestionToken
+    isBinaryExpression(parent) &&
+    parent.operatorToken.kind === SyntaxKind.QuestionQuestionToken &&
+    parent.right === node
   );
+}
+
+/** Whether `node` is a literal that only lists more elements for the one around it. */
+function isListedPart(node: Node): boolean {
+  return isSpreadElement(node.parent) && isArrayLiteralExpression(unwrap(node));
 }
 
 /** Whether `Response.json` writes the value of `node` right away, so that nothing has to keep it. */
 export function isWrittenAsJson(analysis: Analysis, node: Node): boolean {
   const value = outermost(node);
   const { parent } = value;
-  if (isPropertyAssignment(parent)) {
+  if (isPropertyAssignment(parent) || isShorthandPropertyAssignment(parent)) {
     return isWrittenAsJson(analysis, parent.parent);
   }
-  return isArrayLiteralExpression(parent) || isBranch(value) || isFallback(value)
+  const isPart = isArrayLiteralExpression(parent) || isListedPart(value);
+  return isPart || isBranch(value) || isFallback(value)
     ? isWrittenAsJson(analysis, parent)
     : isJsonReply(analysis, parent, value);
 }

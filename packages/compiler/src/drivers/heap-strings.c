@@ -54,6 +54,21 @@ static panio_string_t panio_string_copy(const char *chars, const char *file, uin
   return panio_text_finish(&text);
 }
 
+/* @snippet panio_string_try_copy */
+/* Copies size characters, none of which is a NUL, if the heap has room for them. */
+static bool panio_string_try_copy(const char *chars, uint16_t size, panio_string_t *out) {
+  if (size == 0) {
+    *out = (panio_string_t){PANIO_STR(""), 0, 0};
+    return true;
+  }
+  char *copy = panio_heap_try_alloc(size + 1u);
+  if (copy == NULL) return false;
+  memcpy(copy, chars, size);
+  copy[size] = '\0';
+  *out = panio_string_of(copy, PANIO_STR_HEAP);
+  return true;
+}
+
 /* @snippet panio_string_release */
 static void panio_string_release(panio_string_t string) {
   if ((string.flags & PANIO_STR_HEAP) != 0) {

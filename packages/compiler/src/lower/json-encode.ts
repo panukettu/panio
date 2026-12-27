@@ -5,16 +5,14 @@ import {
   type ObjectLiteralExpression,
   SyntaxKind,
   isArrayLiteralExpression,
-  isCallExpression,
   isConditionalExpression,
-  isObjectLiteralExpression,
   isSpreadElement,
   isTemplateExpression,
 } from "typescript/ast";
 
-import { arraySource } from "../analysis/arrays.ts";
-import { evaluate, isPure } from "../analysis/constants.ts";
-import { entryOf, resolveRef } from "../analysis/refs.ts";
+import { arraySource, isConstantArray } from "../analysis/arrays.ts";
+import { evaluate } from "../analysis/constants.ts";
+import { resolveRef } from "../analysis/refs.ts";
 import { isConcatenation, isJoin } from "../analysis/texts.ts";
 import { unwrap } from "../ast.ts";
 import {
@@ -22,6 +20,7 @@ import {
   describeType,
   headerElement,
   isOptional,
+  keyOf,
   optionalPlace,
   typeName,
 } from "../ctypes.ts";
@@ -37,13 +36,14 @@ import type {
   ScalarType,
   StructType,
 } from "../types.ts";
-import { arrayView } from "./elements.ts";
+import { elementType } from "./arrays.ts";
+import { arrayView, viewOf } from "./elements.ts";
 import { lowerCondition, lowerExpression } from "./expressions.ts";
+import { checkJsonOrder, checkSpreadOrder } from "./json-order.ts";
 import { eachElement } from "./methods.ts";
-import { mayBeMissing, nullishOperands, optionalValue } from "./optionals.ts";
-import { lateEffects } from "./order.ts";
+import { evaluatedOnce, mayBeMissing, nullishOperands, optionalValue } from "./optionals.ts";
 import { isUndefined } from "./presence.ts";
-import { type FieldValue, computeSource, draftRecord } from "./records.ts";
+import { type FieldValue, computeSource, draftRecord, isReplaceable } from "./records.ts";
 import { appendPart, lowerParts } from "./text.ts";
 import { fieldCodes, recordsOf, variantTest } from "./unions.ts";
 import {
@@ -69,6 +69,8 @@ interface Spot {
   readonly before: readonly string[];
   /** Lines for a value that is missing; there are none where TypeScript requires a value. */
   readonly missing?: readonly string[];
+  /** Whether the value is in an object that has a name, so that its arrays exist already. */
+  readonly isNamed?: boolean;
 }
 
 const NULL = "panio_json_write_null(w);";
@@ -123,16 +125,14 @@ function scalarLine(codegen: Codegen, { name }: ScalarType, code: string): strin
 }
 
 /** A field that is missing has no key either. */
-function fieldLines(
-  codegen: Codegen,
-  { name, sourceName = name, type }: Field,
-  code: string,
-): readonly string[] {
+function fieldLines(codegen: Codegen, field: Field, code: string): readonly string[] {
+  const { type } = field;
+  const key = keyLine(keyOf(field));
   if (!isOptional(type)) {
-    return [keyLine(sourceName), typeLine(codegen, type, code)];
+    return [key, typeLine(codegen, type, code)];
   }
   const value = typeLine(codegen, optionalPlace(type), `${code}.value`);
-  return [`if (${code}.some) {`, keyLine(sourceName), value, "}"];
+  return [`if (${code}.some) {`, key, value, "}"];
 }
 
 function recordLines(codegen: Codegen, type: StructType, record: StructType): readonly string[] {
@@ -247,8 +247,12 @@ function textPart(scope: FunctionScope, node: Node, { before }: Spot): JsonPart 
 }
 
 /** The elements of an array that is not written right here. */
-function elementsPart(scope: FunctionScope, node: Node): JsonPart {
-  const { setup, value: array } = capture(scope, () => arrayView(scope, node));
+function elementsPart(scope: FunctionScope, node: Node, isNamed = false): JsonPart {
+  const { setup, value: array } = capture(scope, () =>
+    isNamed
+      ? viewOf(scope, node, resolveRef(scope.codegen.analysis, node))
+      : arrayView(scope, node),
+  );
   if (array === undefined) {
     return constant([]);
   }
@@ -272,11 +276,11 @@ function optionalLines(
 
 function plainPart(scope: FunctionScope, node: Node, spot: Spot): JsonPart {
   if (arraySource(resolveRef(scope.codegen.analysis, node)) !== undefined) {
-    const { setup, value } = elementsPart(scope, node);
+    const { setup, value } = elementsPart(scope, node, spot.isNamed);
     return { setup, value: [...spot.before, ARRAY_BEGIN, ...value, ARRAY_END] };
   }
-  const { setup, value } = capture(scope, () => lowerExpression(scope, node));
-  return { setup, value: [...spot.before, ...valueLines(scope, node, value)] };
+  const { setup, value } = capture(scope, () => evaluatedOnce(scope, lowerExpression(scope, node)));
+  return { setup, value: optionalLines(scope, node, value, spot) };
 }
 
 /** A value that the device computes. */
@@ -328,45 +332,65 @@ function spreadLines(
   scope: FunctionScope,
   part: Expr,
   { node, key, previous }: FieldValue,
+  isNamed: boolean,
 ): readonly string[] {
   if (!isOptional(part.type)) {
     return [keyLine(key), ...valueLines(scope, node, part)];
   }
-  if (previous !== undefined && !isPure(scope.codegen.analysis, previous.node)) {
+  if (previous !== undefined && !isReplaceable(scope, previous)) {
     fail(
       scope,
       previous.node,
       "a later spread can replace this value; store it in a `const` first",
     );
   }
-  const other = previous === undefined ? [] : linesOf(propertyParts(scope, previous));
+  const other = previous === undefined ? [] : linesOf(propertyParts(scope, previous, isNamed));
   const held = { code: `${part.code}.value`, type: optionalPlace(part.type) };
   const lines = [keyLine(key), ...valueLines(scope, node, held)];
   return chooseLines(`${part.code}.some`, lines, other);
 }
 
-function propertyParts(scope: FunctionScope, value: FieldValue): readonly JsonPart[] {
+function propertyParts(
+  scope: FunctionScope,
+  value: FieldValue,
+  isNamed: boolean,
+): readonly JsonPart[] {
   const { node, key, part } = value;
   return part === undefined
-    ? valueParts(scope, node, { before: [keyLine(key)], missing: [] })
-    : [{ setup: [], value: spreadLines(scope, part, value) }];
+    ? valueParts(scope, node, { before: [keyLine(key)], missing: [], isNamed })
+    : [{ setup: [], value: spreadLines(scope, part, value, isNamed) }];
 }
 
-function objectParts(scope: FunctionScope, node: ObjectLiteralExpression): readonly JsonPart[] {
+function objectParts(
+  scope: FunctionScope,
+  node: ObjectLiteralExpression,
+  isNamed: boolean,
+): readonly JsonPart[] {
+  checkSpreadOrder(scope, node);
   const { setup, value: draft } = capture(scope, () => draftRecord(scope, node));
   const sources = draft.sources.map((source) => `${computeSource(scope, draft, source)};`);
-  const values = [...draft.values.values()].flatMap((value) => propertyParts(scope, value));
+  const values = [...draft.values.values()].flatMap((value) =>
+    propertyParts(scope, value, isNamed),
+  );
   return setup.length + sources.length === 0
     ? values
     : [{ setup: [...setup, ...sources], value: [] }, ...values];
 }
 
+/** Whether other code can use, and so change, an array that a named object has. */
+function isKept(scope: FunctionScope, node: ArrayLiteralExpression): boolean {
+  return isConstantArray(scope.codegen.analysis, node) && elementType(scope, node) !== undefined;
+}
+
 function literalParts(
   scope: FunctionScope,
   node: Node,
-  { before }: Spot,
+  { before, isNamed = false }: Spot,
 ): readonly JsonPart[] | undefined {
   if (isArrayLiteralExpression(node)) {
+    if (isNamed && isKept(scope, node)) {
+      return undefined;
+    }
     return [
       constant([...before, ARRAY_BEGIN]),
       ...elementParts(scope, node),
@@ -377,7 +401,7 @@ function literalParts(
   if (ref?.kind !== "record") {
     return undefined;
   }
-  const parts = objectParts(scope, ref.node);
+  const parts = objectParts(scope, ref.node, isNamed || ref.node !== node);
   return [constant([...before, OBJECT_BEGIN]), ...parts, constant([OBJECT_END])];
 }
 
@@ -417,34 +441,9 @@ function valueParts(scope: FunctionScope, node: Node, spot: Spot): readonly Json
 
 /* ---- Responses ---- */
 
-/** The values that a literal is made of, in the order in which they run. */
-function leavesOf(node: Node): readonly Node[] {
-  const target = unwrap(node);
-  if (isArrayLiteralExpression(target)) {
-    return target.elements.flatMap(leavesOf);
-  }
-  return isObjectLiteralExpression(target)
-    ? target.properties.flatMap((property) => leavesOf(entryOf(property)?.value ?? property))
-    : [target];
-}
-
-/** JavaScript writes the elements of an array after it has computed everything. */
-function checkArrays(scope: FunctionScope, node: Node): void {
-  const { analysis } = scope.codegen;
-  const { changed } = lateEffects(scope, leavesOf(node));
-  const array = changed.find(
-    (leaf) => !isCallExpression(leaf) && arraySource(resolveRef(analysis, leaf)) !== undefined,
-  );
-  if (array !== undefined) {
-    const message =
-      "a later value of this JSON can change the array; store that value in a `const` first";
-    analysis.reporter.error(array, "EVALUATION_ORDER", message);
-  }
-}
-
 /** Writes JSON into the buffer of the connection. An `await` can only be in its first value. */
 export function encodeJson(scope: FunctionScope, node: Node, capacity: number): void {
-  checkArrays(scope, node);
+  checkJsonOrder(scope, node);
   const parts = valueParts(scope, node, { before: [] });
   const first = parts.find(({ isConstant }) => isConstant !== true);
   const lines = parts.flatMap(({ setup, value }, index) =>

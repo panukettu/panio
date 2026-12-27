@@ -2,6 +2,7 @@ import type { Node } from "typescript/ast";
 import { type Symbol as TsSymbol, type Type, TypeFlags } from "typescript/async";
 
 import {
+  TAG,
   cIdentifier,
   headerElement,
   isNumeric,
@@ -14,6 +15,7 @@ import {
 import { type Conversion, convert, literalProperties, okType } from "./facts.ts";
 import type {
   CType,
+  Field,
   JsonField,
   JsonMember,
   JsonRecord,
@@ -102,12 +104,26 @@ async function memberSchema(
   return record && { tags, record };
 }
 
+/** A union keeps the tag in a field of its own, which has room for the tags of all members. */
+function tagType({ union, fields }: StructType, own: Field): CType {
+  const common = union && fields.find(({ name }) => name === TAG);
+  return (common ?? own).type;
+}
+
 /** The property that tells the members apart, which has the values of all of them. */
-function tagField(name: string, members: readonly JsonMember[]): JsonField | undefined {
-  const fields = members.flatMap(({ record }) => record.fields);
-  const field = fields.find((entry) => entry.field.name === name);
-  return field?.value.kind === "scalar"
-    ? { ...field, value: { ...field.value, values: members.flatMap(({ tags }) => tags) } }
+function tagField(
+  name: string,
+  members: readonly JsonMember[],
+  struct: StructType,
+): JsonField | undefined {
+  const known = members.flatMap(({ record }) => record.fields);
+  const own = known.find(({ field }) => field.name === name)?.field;
+  const type = own && tagType(struct, own);
+  return own && type?.kind === "scalar"
+    ? {
+        field: { ...own, type },
+        value: { kind: "scalar", type, values: members.flatMap(({ tags }) => tags) },
+      }
     : undefined;
 }
 
@@ -126,7 +142,7 @@ async function unionSchema(
     ),
   );
   const known = members.filter((member) => member !== undefined);
-  const tag = tagField(name, known);
+  const tag = tagField(name, known, type);
   return tag && known.length === members.length
     ? { kind: "union", type, tag, members: known }
     : undefined;

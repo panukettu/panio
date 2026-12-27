@@ -4,6 +4,7 @@ import {
   declare,
   describeType,
   headerElement,
+  keyOf,
   intOf,
   intRange,
   isManaged,
@@ -17,7 +18,6 @@ import type {
   CType,
   Codegen,
   Expr,
-  Field,
   FunctionScope,
   JsonArray,
   JsonField,
@@ -29,7 +29,6 @@ import type {
   ScalarType,
   StructType,
 } from "../types.ts";
-import { heapPlace } from "./items.ts";
 import { dropValue, heapCall, moveValue, ownValue } from "./managed.ts";
 import { type FieldCodes, fieldCodes, tagCode } from "./unions.ts";
 import {
@@ -46,6 +45,7 @@ import {
 type JsonStructure = Exclude<JsonSchema, JsonScalar>;
 
 const MISMATCH = "s->err = PANIO_JSON_TYPE_MISMATCH;";
+const NO_ROOM = "s->err = PANIO_JSON_BUFFER_OVERFLOW;";
 const SKIP = "panio_json_skip_value(s);";
 const INPUT = "panio_http_conn_t *conn, panio_json_scanner_t *s";
 
@@ -82,16 +82,9 @@ function readLiteral(codegen: Codegen, texts: readonly string[], place: string):
 
 /** Characters of a request last as long as it does; a heap keeps a copy. */
 function readText(codegen: Codegen, type: ScalarType, place: string): readonly string[] {
-  if (isSlice(type)) {
-    return [`${place} = ${use(codegen, "panio_http_json_string")}(conn, s);`];
-  }
-  const copy = `${use(codegen, "panio_string_copy")}(chars, file, line)`;
-  return [
-    "{",
-    `const char *chars = ${use(codegen, "panio_http_json_chars")}(conn, s);`,
-    `if (chars != NULL) ${moveValue(codegen, place, type, copy)};`,
-    "}",
-  ];
+  return isSlice(type)
+    ? [`${place} = ${use(codegen, "panio_http_json_string")}(conn, s);`]
+    : [`${use(codegen, "panio_http_json_text")}(conn, s, &${place});`];
 }
 
 const SMALL = new Set(["u8", "i8", "u16", "i16"]);
@@ -126,14 +119,6 @@ function readScalar(
 
 /* ---- Structures ---- */
 
-function placeArguments(type: CType): string {
-  return isManaged(type) ? ", file, line" : "";
-}
-
-function placeParameters(type: CType): string {
-  return isManaged(type) ? ", const char *file, uint16_t line" : "";
-}
-
 /** A function that reads one kind of value. */
 interface Reader {
   readonly key?: string;
@@ -146,7 +131,7 @@ interface Reader {
 /** Adds a function that returns whether the value had all its fields. */
 function addReader(codegen: Codegen, { type, out = type, body, ...reader }: Reader): string {
   const name = uniqueName(codegen, "panio_json_decode", describeType(type));
-  const signature = `static bool ${name}(${INPUT}, ${declare(out, "*out")}${placeParameters(type)})`;
+  const signature = `static bool ${name}(${INPUT}, ${declare(out, "*out")})`;
   codegen.json.set(reader.key ?? name, { name, signature, body: ["(void)conn;", ...body] });
   return name;
 }
@@ -176,7 +161,7 @@ function readerOf(codegen: Codegen, schema: JsonStructure): string {
 }
 
 function readStructure(codegen: Codegen, schema: JsonStructure, place: string): string {
-  return `${readerOf(codegen, schema)}(conn, s, &${place}${placeArguments(schema.type)})`;
+  return `${readerOf(codegen, schema)}(conn, s, &${place})`;
 }
 
 /** Reads a value into a place that holds a value already, if only zeros. */
@@ -190,24 +175,24 @@ function readValue(codegen: Codegen, schema: JsonSchema, place: string): readonl
 
 function arrayBody(codegen: Codegen, { type, element }: JsonArray): readonly string[] {
   const held = headerElement(type) ?? type;
-  const slot = "(*out)->data[index]";
   return [
-    `${heapCall(codegen, "renew", held, ["out", "file", "line"])};`,
+    `if (!${heapCall(codegen, "try_renew", held, ["out"])}) {`,
+    NO_ROOM,
+    "return false;",
+    "}",
     "if (!panio_json_array_begin(s)) return false;",
     "while (panio_json_array_next(s)) {",
-    `const uint16_t index = ${heapCall(codegen, "extend", held, ["*out", "1", "file", "line"])};`,
-    `memset(&${slot}, 0, sizeof ${slot});`,
-    ...readValue(codegen, element, slot),
+    `if (!${heapCall(codegen, "try_extend", held, ["*out"])}) {`,
+    NO_ROOM,
+    "return false;",
+    "}",
+    ...readValue(codegen, element, "(*out)->data[(*out)->length - 1]"),
     "}",
     "return panio_json_array_end(s);",
   ];
 }
 
 /* ---- Objects ---- */
-
-function keyOf({ name, sourceName = name }: Field): string {
-  return sourceName;
-}
 
 /** Runs `choices` for each key that fits, and skips the values of all others. */
 function objectLoop(fields: readonly JsonField[], choices: readonly string[]): readonly string[] {
@@ -300,7 +285,7 @@ function readMember(codegen: Codegen, union: JsonUnion, { record }: JsonMember):
   const places = fieldCodes(type, record.type, "(*out)");
   const body = fieldLines(codegen, fields, places);
   const name = addReader(codegen, { type: record.type, out: type, body });
-  return [...begin, "*s = start;", `return ${name}(conn, s, out${placeArguments(record.type)});`];
+  return [...begin, "*s = start;", `return ${name}(conn, s, out);`];
 }
 
 /** The tag can come after the fields that need it, so the first pass only looks for that. */
@@ -360,7 +345,7 @@ function requestReader(codegen: Codegen, schema: JsonSchema, type: StructType): 
   }
   const body = resultBody(codegen, schema, type);
   const name = uniqueName(codegen, "panio_json_read", describeType(schema.type));
-  const signature = `static ${type.name} ${name}(panio_http_conn_t *conn${placeParameters(type)})`;
+  const signature = `static ${type.name} ${name}(panio_http_conn_t *conn)`;
   codegen.json.set(key, { name, signature, body });
   return name;
 }
@@ -374,6 +359,5 @@ export function decodeJson(scope: FunctionScope, node: Node): Expr {
   if (schema === undefined || type?.kind !== "struct" || isOptional(type)) {
     return INVALID;
   }
-  const place = isManaged(type) ? `, ${heapPlace(codegen, node)}` : "";
-  return ownValue(scope, { code: `${requestReader(codegen, schema, type)}(conn${place})`, type });
+  return ownValue(scope, { code: `${requestReader(codegen, schema, type)}(conn)`, type });
 }

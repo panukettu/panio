@@ -456,7 +456,7 @@ export function lowerCondition(scope: FunctionScope, node: Node): string {
 function lowerOptional(scope: FunctionScope, node: Node, type: StructType): string {
   return isUndefined(scope, node)
     ? emptyOptional(scope.codegen, type)
-    : lowerMaybe(scope, node, type);
+    : holdValue(scope, node, { code: lowerMaybe(scope, node, type), type }).code;
 }
 
 function lowerStruct(scope: FunctionScope, node: Node, type: StructType): string | undefined {

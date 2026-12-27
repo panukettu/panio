@@ -181,6 +181,22 @@ static panio_http_slice_t panio_http_json_string(panio_http_conn_t *conn,
   return (panio_http_slice_t){chars, s->string_len};
 }
 
+/* @snippet panio_http_json_text */
+/* Keeps a copy of a string on the heap, where a NUL would end it. */
+static void panio_http_json_text(panio_http_conn_t *conn, panio_json_scanner_t *s,
+                                 panio_string_t *out) {
+  const char *chars = panio_http_json_chars(conn, s);
+  if (chars == NULL) return;
+  panio_string_t copy;
+  if (memchr(chars, '\0', s->string_len) != NULL) {
+    s->err = PANIO_JSON_INVALID_JSON;
+  } else if (panio_string_try_copy(chars, s->string_len, &copy)) {
+    panio_string_move(out, copy);
+  } else {
+    s->err = PANIO_JSON_BUFFER_OVERFLOW;
+  }
+}
+
 /* @snippet panio_http_json_literal */
 /* A string that does not fit is longer than all those that the type allows. */
 static bool panio_http_json_literal(panio_json_scanner_t *s, char *out, uint16_t cap) {

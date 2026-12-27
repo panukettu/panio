@@ -2984,6 +2984,35 @@ describe("generated C11", () => {
     );
   });
 
+  test("keeps an optional field while its callee empties the array that has it", async () => {
+    await checkHeapApp(
+      `
+      interface Item { label?: string }
+      const items: Item[] = [];
+      function fill() { items.push({ label: [1, 2].join("-") }); }
+      function show(label: string | undefined): string {
+        items.length = 0;
+        return [label ?? "none", "now"].join(" ");
+      }
+      async function wait(label: string | undefined): Promise<string> {
+        items.length = 0;
+        await sleep(ms(1));
+        return [label ?? "none", "late"].join(" ");
+      }
+      program.spawn(async () => {
+        fill();
+        log(\`\${show(items[0]?.label)} \`);
+        fill();
+        log(\`\${show(items[0]!.label)} \`);
+        fill();
+        log(\`\${await wait(items[0]?.label)} \`);
+        fill();
+        log(\`\${await wait(items[0]!.label)}\`);
+      });`,
+      "1-2 now 1-2 now 1-2 late 1-2 late",
+    );
+  });
+
   test("evaluates string updates once even past the end of an array", async () => {
     await checkHeapApp(
       `

@@ -647,6 +647,101 @@ test.each(["", "<unknown>", "<string | number>", "<{ a: null }>", "<Map<string, 
   },
 );
 
+const BOXES = `${HTTP} import type { u8 } from "@0xp/panio/hal";
+  import { program } from "../main.ts";
+  interface Box { xs: u8[]; n: u8 }
+  const xs: u8[] = [1, 2];
+  const rows: u8[][] = [[1, 2], [3]];
+  const boxes: Box[] = [{ xs: [1, 2], n: 1 }];
+  const cfg: Box = { xs: [1, 2], n: 3 };
+  function change(): u8 {
+    xs[0] = 9;
+    rows[0]![0] = 9;
+    boxes[0]!.xs[0] = 9;
+    cfg.xs[0] = 9;
+    program.state.count += 1;
+    return 3;
+  }
+  function pair(): { n: u8 } { program.state.count += 1; return { n: 1 }; }
+  export type Used = [typeof xs, typeof rows, typeof boxes, typeof cfg, typeof change, typeof pair];`;
+
+function replyWith(value: string): App {
+  const get = `export function GET(req: Request) {
+    const box = boxes[0]!;
+    return Response.json(${value});
+  }`;
+  return { heapBytes: 4096, files: { "boxes.ts": `${BOXES} ${get}` } };
+}
+
+test.each([
+  '{ a: req.path === "/" ? [] : xs, b: change() }',
+  "{ a: rows[0] ?? xs, b: change() }",
+  "[[boxes[0]], change()]",
+  "{ a: box, b: change() }",
+  "{ ...box, b: change() }",
+  "[...rows, [change()]]",
+  "{ cfg, b: change() }",
+  "{ a: change(), ...pair() }",
+])("JSON whose order matters is an error in %s", async (value) => {
+  const { diagnostics } = await compile(replyWith(value));
+  expect(diagnostics.map(({ code }) => code)).toEqual(["EVALUATION_ORDER"]);
+});
+
+test.each([
+  "{ b: change(), cfg, box, xs }",
+  '{ a: req.path === "/" ? xs : [change()] }',
+  "[...xs, box.n, change()]",
+  "{ ...pair(), a: change() }",
+])("JSON in an order that C keeps can be %s", async (value) => {
+  const { diagnostics } = await compile(replyWith(value));
+  expect(diagnostics).toEqual([]);
+});
+
+test("a text that JSON computes before a `??` needs a heap, one behind it does not", async () => {
+  const files = (value: string) => ({
+    "text.ts": `${HTTP} export const GET = (req: Request) => Response.json({ a: ${value} });`,
+  });
+  const before = '(req.path === "/" ? req.path : `hi-${req.path}`) ?? "none"';
+  const { diagnostics } = await compile({ files: files(before) });
+  expect(diagnostics.map(({ code }) => code)).toEqual(["DYNAMIC_ALLOC"]);
+  const kept = await compile({ files: files(before), heapBytes: 4096 });
+  expect(kept.diagnostics).toEqual([]);
+  const behind = await compile({ files: files('req.query("a") ?? `hi-${req.path}`') });
+  expect(behind.diagnostics).toEqual([]);
+});
+
+test.each([
+  ["const { x } = own.at; own.at.x = 7; return Response.json([x, own]);", []],
+  [
+    "const { to } = own.at; own.at.x = 7; return Response.json([to?.y ?? 0, own]);",
+    ["UNSUPPORTED"],
+  ],
+])("only parts that are copied leave the struct they are from alone: %s", async (body, codes) => {
+  const files = {
+    "own.ts": `${HTTP} import type { u8 } from "@0xp/panio/hal";
+      interface Own { at?: { x: u8; to?: { y: u8 } } }
+      export function GET() {
+        const own: Own = { at: { x: 1, to: { y: 2 } } };
+        if (!own.at) return Response.json(null);
+        ${body}
+      }`,
+  };
+  const { diagnostics } = await compile({ files });
+  expect(diagnostics.map(({ code }): string => code)).toEqual(codes);
+});
+
+test("names two fields of a struct that would have the same name in C", async () => {
+  const files = {
+    "twins.ts": `${HTTP} import type { u8 } from "@0xp/panio/hal";
+      interface Twins { default: u8; default_: u8 }
+      function twins(): Twins { return { default: 3, default_: 4 }; }
+      export const GET = () => Response.json(twins());`,
+  };
+  const { diagnostics } = await compile({ files });
+  const message = "the fields `default` and `default_` have the same name in C; rename one of them";
+  expect(diagnostics).toEqual([expect.objectContaining({ code: "UNSUPPORTED", message })]);
+});
+
 test("a handler can use the texts of its request until it answers", async () => {
   const files = {
     "[id].ts": `${HTTP} import { ms, sleep } from "@0xp/panio/std";

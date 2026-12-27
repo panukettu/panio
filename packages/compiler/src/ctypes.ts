@@ -187,6 +187,11 @@ export function fieldFor(property: string, type: CType): Field {
   return { name, ...(name !== property && { sourceName: property }), type };
 }
 
+/** The key of a field in the source and in JSON. */
+export function keyOf({ name, sourceName = name }: Field): string {
+  return sourceName;
+}
+
 export function claimName(taken: Set<string>, base: string): string {
   let candidate = base;
   for (let index = 2; taken.has(candidate); index += 1) {

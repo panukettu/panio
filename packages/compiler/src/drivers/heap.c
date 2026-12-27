@@ -49,6 +49,17 @@ static void panio_arr_renew_T(panio_array_T_t **slot, const char *file, uint16_t
   *slot = made;
 }
 
+/* @snippet panio_arr_try_renew_T */
+/* Like renew, but leaves the slot empty if the heap has no room. */
+static bool panio_arr_try_renew_T(panio_array_T_t **slot) {
+  panio_arr_drop_T(slot);
+  panio_array_T_t *made = panio_heap_try_alloc(sizeof *made);
+  if (made == NULL) return false;
+  *made = (panio_array_T_t){NULL, 0, 0, PANIO_ARR_HEAP, PANIO_ARR_UNWATCHED};
+  *slot = made;
+  return true;
+}
+
 /* @snippet panio_arr_extend_T */
 /* Makes room for count elements at the end and returns the index of the first one. */
 static uint16_t panio_arr_extend_T(panio_array_T_t *array, uint16_t count, const char *file,
@@ -62,6 +73,21 @@ static uint16_t panio_arr_extend_T(panio_array_T_t *array, uint16_t count, const
   }
   array->length = (uint16_t)(at + count);
   return at;
+}
+
+/* @snippet panio_arr_try_extend_T */
+/* Adds one element of zeros to an array on the heap, if that has room for it. */
+static bool panio_arr_try_extend_T(panio_array_T_t *array) {
+  uint16_t at = array->length;
+  if (at == array->capacity) {
+    void *data = panio_heap_try_grow_array(array->data, &array->capacity, (uint16_t)(at + 1u),
+                                           sizeof *array->data);
+    if (data == NULL) return false;
+    array->data = data;
+  }
+  memset(&array->data[at], 0, sizeof *array->data);
+  array->length = (uint16_t)(at + 1u);
+  return true;
 }
 
 /* @snippet panio_arr_gap_T */

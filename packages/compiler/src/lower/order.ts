@@ -163,10 +163,34 @@ function effectsOf(codegen: Codegen, operand: Node): Effects {
   };
 }
 
+/** Whether `a` changes a variable or array that `b` names. */
+function writesTo(b: Effects, a: Effects): boolean {
+  return [...a.written].some((source) => b.named.has(source));
+}
+
 /** Whether `b` can get another value, or do something else, depending on when `a` runs. */
 function dependsOn(b: Effects, a: Effects): boolean {
-  const isShared = a.isImpure && (b.isImpure || b.readsShared);
-  return isShared || [...a.written].some((source) => b.named.has(source));
+  return (a.isImpure && (b.isImpure || b.readsShared)) || writesTo(b, a);
+}
+
+export function canChange(codegen: Codegen, node: Node, other: Node): boolean {
+  return dependsOn(effectsOf(codegen, node), effectsOf(codegen, other));
+}
+
+/** An expression for an object, and whether other code can have the arrays in it as well. */
+interface ObjectRead {
+  readonly node: Node;
+  readonly isShared: boolean;
+}
+
+/** Whether `other` can change what is in an object, after `node` has got it. */
+export function canChangeObject(
+  codegen: Codegen,
+  { node, isShared }: ObjectRead,
+  other: Node,
+): boolean {
+  const effects = effectsOf(codegen, other);
+  return (isShared && effects.isImpure) || writesTo(effectsOf(codegen, node), effects);
 }
 
 /** C may evaluate operands in any order, JavaScript goes left to right. */
@@ -210,8 +234,7 @@ function isReadLate(codegen: Codegen, operand: Node, later: readonly Node[]): bo
   if (source === undefined || contains(operand, source)) {
     return false;
   }
-  const read = effectsOf(codegen, operand);
-  return later.some((other) => dependsOn(read, effectsOf(codegen, other)));
+  return later.some((other) => canChange(codegen, operand, other));
 }
 
 /** C copies the elements of a spread array after it has evaluated all operands. */

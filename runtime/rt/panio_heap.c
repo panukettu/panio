@@ -144,7 +144,7 @@ static void *claim(uint8_t *block, size_t available, size_t bytes) {
   return data;
 }
 
-void *panio_heap_alloc(size_t bytes, const char *file, uint16_t line) {
+void *panio_heap_try_alloc(size_t bytes) {
   if (bytes == 0) return NULL;
   for (uint8_t *block = first; block; block = next_block(block)) {
     if (is_free(block) && payload(block) >= bytes) {
@@ -152,7 +152,13 @@ void *panio_heap_alloc(size_t bytes, const char *file, uint16_t line) {
       return claim(block, payload(block), bytes);
     }
   }
-  fault(out_of_heap, file, line, bytes);
+  return NULL;
+}
+
+void *panio_heap_alloc(size_t bytes, const char *file, uint16_t line) {
+  void *data = panio_heap_try_alloc(bytes);
+  if (!data && bytes) fault(out_of_heap, file, line, bytes);
+  return data;
 }
 
 void panio_heap_free(void *ptr) {
@@ -173,12 +179,8 @@ void panio_heap_free(void *ptr) {
   if (prev && is_free(prev)) set_size(prev, size_bits(prev) + sizeof(block_t) + size);
 }
 
-void *panio_heap_realloc(void *ptr, size_t new_bytes, const char *file, uint16_t line) {
-  if (!ptr) return panio_heap_alloc(new_bytes, file, line);
-  if (!new_bytes) {
-    panio_heap_free(ptr);
-    return NULL;
-  }
+static void *try_realloc(void *ptr, size_t new_bytes) {
+  if (!ptr) return panio_heap_try_alloc(new_bytes);
   uint8_t *block = block_of(ptr);
   size_t available = combined_size(block);
   if (new_bytes <= available) {
@@ -186,11 +188,22 @@ void *panio_heap_realloc(void *ptr, size_t new_bytes, const char *file, uint16_t
     return claim(block, available, new_bytes);
   }
 
-  void *moved = panio_heap_alloc(new_bytes, file, line);
+  void *moved = panio_heap_try_alloc(new_bytes);
+  if (!moved) return NULL;
   memcpy(moved, ptr, payload(block));
   set_rc(block_of(moved), panio_heap_rc(ptr));
   panio_heap_free(ptr);
   return moved;
+}
+
+void *panio_heap_realloc(void *ptr, size_t new_bytes, const char *file, uint16_t line) {
+  if (!new_bytes) {
+    panio_heap_free(ptr);
+    return NULL;
+  }
+  void *data = try_realloc(ptr, new_bytes);
+  if (!data) fault(out_of_heap, file, line, new_bytes);
+  return data;
 }
 
 uint16_t panio_heap_rc(const void *ptr) {
@@ -220,8 +233,7 @@ bool panio_heap_release(void *ptr) {
   return true;
 }
 
-uint16_t panio_heap_next_cap(uint16_t current_cap, uint16_t needed, const char *file, uint16_t line) {
-  if (needed > MAX_CAP) fault(length_limit, file, line, 0);
+static uint16_t next_cap(uint16_t current_cap, uint16_t needed) {
   uint16_t step = current_cap / 4u;
   if (step < 4u) step = 4u;
   uint32_t grown = (uint32_t)current_cap + step;
@@ -230,7 +242,12 @@ uint16_t panio_heap_next_cap(uint16_t current_cap, uint16_t needed, const char *
   return (uint16_t)grown;
 }
 
-/* The largest size that panio_heap_realloc(ptr, ...) can return right now. */
+uint16_t panio_heap_next_cap(uint16_t current_cap, uint16_t needed, const char *file, uint16_t line) {
+  if (needed > MAX_CAP) fault(length_limit, file, line, 0);
+  return next_cap(current_cap, needed);
+}
+
+/* The largest size that try_realloc(ptr, ...) can return right now. */
 static size_t largest_fit(void *ptr) {
   size_t fit = ptr ? combined_size(block_of(ptr)) : 0;
   for (uint8_t *block = first; block; block = next_block(block)) {
@@ -246,15 +263,23 @@ static request_t array_bytes(uint16_t count, size_t elem_size) {
   return (request_t)count * elem_size;
 }
 
-void *panio_heap_grow_array(void *data, uint16_t *cap_io, uint16_t needed, size_t elem_size,
-                            const char *file, uint16_t line) {
-  uint16_t cap = panio_heap_next_cap(*cap_io, needed, file, line);
+void *panio_heap_try_grow_array(void *data, uint16_t *cap_io, uint16_t needed, size_t elem_size) {
+  if (needed > MAX_CAP) return NULL;
+  uint16_t cap = next_cap(*cap_io, needed);
   if (elem_size) {
     size_t max_fit = largest_fit(data) / elem_size;
-    if (max_fit < needed) fault(out_of_heap, file, line, array_bytes(needed, elem_size));
+    if (max_fit < needed) return NULL;
     if (cap > max_fit) cap = (uint16_t)max_fit;
-    data = panio_heap_realloc(data, cap * elem_size, file, line);
+    data = try_realloc(data, cap * elem_size);
   }
   *cap_io = cap;
   return data;
+}
+
+void *panio_heap_grow_array(void *data, uint16_t *cap_io, uint16_t needed, size_t elem_size,
+                            const char *file, uint16_t line) {
+  void *grown = panio_heap_try_grow_array(data, cap_io, needed, elem_size);
+  if (needed <= *cap_io) return grown;
+  if (needed > MAX_CAP) fault(length_limit, file, line, 0);
+  fault(out_of_heap, file, line, array_bytes(needed, elem_size));
 }

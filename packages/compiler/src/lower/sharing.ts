@@ -1,22 +1,29 @@
 import {
+  type BinaryExpression,
   type Node,
   SyntaxKind,
   isBinaryExpression,
+  isConditionalExpression,
   isIdentifier,
+  isIfStatement,
   isObjectBindingPattern,
   isObjectLiteralExpression,
+  isPrefixUnaryExpression,
   isPropertyAccessExpression,
   isSpreadAssignment,
   isVariableDeclaration,
 } from "typescript/ast";
 
 import { bodyDescendants } from "../analysis/callbacks.ts";
+import { isWrittenAsJson } from "../analysis/json.ts";
 import { entryOf, propertyKey } from "../analysis/refs.ts";
-import { isMemberName, unwrap } from "../ast.ts";
+import { isMemberName, outermost, unwrap } from "../ast.ts";
 import { isOptional, optionalPlace } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, FunctionScope, TypeFact } from "../types.ts";
 import { memberType } from "./expressions.ts";
+import { COMPARISONS } from "./numbers.ts";
+import { isUndefined } from "./presence.ts";
 import { recordsOf } from "./unions.ts";
 
 /** Whether JavaScript passes a value of this type by reference. */
@@ -71,18 +78,24 @@ function keepsPrivate(scope: FunctionScope, name: Node, declared: CType | undefi
   if (type === undefined || !isReference(type)) {
     return true;
   }
-  return isCopied(access, type) || isReplaced(scope, access);
+  return (
+    isCopied(access, type) ||
+    isReplaced(scope, access) ||
+    isWrittenAsJson(scope.codegen.analysis, access) ||
+    isTested(scope, access)
+  );
 }
 
 /** Reads that copy every value they take, which holds unless one of them is a struct. */
 function isCopied({ parent }: Node, type: CType): boolean {
+  const record = isOptional(type) ? optionalPlace(type) : type;
   if (isVariableDeclaration(parent) && isObjectBindingPattern(parent.name)) {
     return parent.name.elements.every((element) => {
       const key = element.propertyName ?? element.name;
-      return !isReference(memberType(type, (key && propertyKey(key)) ?? ""));
+      return !isReference(memberType(record, (key && propertyKey(key)) ?? ""));
     });
   }
-  return isSpreadAssignment(parent) && !holdsReference(type);
+  return isSpreadAssignment(parent) && !holdsReference(record);
 }
 
 function isReplaced(scope: FunctionScope, access: Node): boolean {
@@ -91,7 +104,30 @@ function isReplaced(scope: FunctionScope, access: Node): boolean {
     isBinaryExpression(parent) &&
     parent.left === access &&
     parent.operatorToken.kind === SyntaxKind.EqualsToken &&
-    isFresh(scope, parent.right)
+    (isFresh(scope, parent.right) || isUndefined(scope, parent.right))
+  );
+}
+
+/** `a.b && c`, `a.b === undefined` */
+function isTestedBy(
+  scope: FunctionScope,
+  { left, operatorToken: { kind }, right }: BinaryExpression,
+  value: Node,
+): boolean {
+  const isGuard = kind === SyntaxKind.AmpersandAmpersandToken && left === value;
+  const isCompared = COMPARISONS[kind] !== undefined;
+  return isGuard || (isCompared && [left, right].some((side) => isUndefined(scope, side)));
+}
+
+/** Whether the source only looks if there is a value, as `if (a.b)` and `!a.b` do. */
+function isTested(scope: FunctionScope, node: Node): boolean {
+  const value = outermost(node);
+  const { parent } = value;
+  return (
+    (isBinaryExpression(parent) && isTestedBy(scope, parent, value)) ||
+    (isIfStatement(parent) && parent.expression === value) ||
+    (isConditionalExpression(parent) && parent.condition === value) ||
+    (isPrefixUnaryExpression(parent) && parent.operator === SyntaxKind.ExclamationToken)
   );
 }
 

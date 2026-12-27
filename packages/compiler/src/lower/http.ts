@@ -209,7 +209,7 @@ const CONTENT_TYPES: ReadonlyMap<string, string> = new Map([
   ["html", "text/html; charset=utf-8"],
 ]);
 
-const JSON_TYPE = "application/json; charset=utf-8";
+const JSON_TYPE = "application/json";
 
 const HEADER_NAME = /^[\w!#$%&'*+.^`|~-]+$/u;
 

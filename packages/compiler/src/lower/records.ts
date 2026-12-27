@@ -11,6 +11,7 @@ import {
   cIdentifier,
   declare,
   isOptional,
+  keyOf,
   optionalPlace,
   sizedType,
   TAG,
@@ -46,6 +47,7 @@ interface SpreadSource {
 }
 
 interface RecordDraft {
+  /** By the names in the source. */
   readonly values: Map<string, FieldValue>;
   readonly sources: SpreadSource[];
   /** The records that are spread. */
@@ -91,11 +93,11 @@ export function computeSource(
 function spreadField(
   node: Expression,
   source: string,
-  { name, sourceName: key = name, type }: Field,
+  field: Field,
   previous: FieldValue | undefined,
 ): FieldValue {
-  const part = { code: `${source}.${name}`, type };
-  return { node, key, part, ...(previous && { previous }) };
+  const part = { code: `${source}.${field.name}`, type: field.type };
+  return { node, key: keyOf(field), part, ...(previous && { previous }) };
 }
 
 function addSpread(scope: FunctionScope, draft: RecordDraft, node: Expression): void {
@@ -109,9 +111,9 @@ function addSpread(scope: FunctionScope, draft: RecordDraft, node: Expression): 
   const source = spreadSource(scope, draft, node, type);
   draft.spread.add(type.name);
   for (const field of type.fields) {
-    const { name } = field;
-    const previous = omittable.get(node)?.has(name) ? draft.values.get(name) : undefined;
-    draft.values.set(name, spreadField(node, source, field, previous));
+    const key = keyOf(field);
+    const previous = omittable.get(node)?.has(field.name) ? draft.values.get(key) : undefined;
+    draft.values.set(key, spreadField(node, source, field, previous));
   }
 }
 
@@ -121,7 +123,7 @@ function addProperty(scope: FunctionScope, { values }: RecordDraft, property: No
   if (entry === undefined || key === undefined) {
     fail(scope, property, "an object literal must list every field as `name: value`");
   } else {
-    values.set(cIdentifier(key), { node: entry.value, key });
+    values.set(key, { node: entry.value, key });
   }
 }
 
@@ -146,6 +148,11 @@ function lowerField(
     : replaceField(scope, node, field, { code: part.code, type: part.type }, previous);
 }
 
+/** Whether nobody can tell if, or when, the value from before a spread is computed. */
+export function isReplaceable(scope: FunctionScope, { node, part }: FieldValue): boolean {
+  return part !== undefined || isPure(scope.codegen.analysis, node);
+}
+
 /** The field of a spread struct, or else what the literal had before. */
 function replaceField(
   scope: FunctionScope,
@@ -154,7 +161,7 @@ function replaceField(
   { code, type }: Place,
   previous: FieldValue,
 ): string {
-  if (!isPure(scope.codegen.analysis, previous.node)) {
+  if (!isReplaceable(scope, previous)) {
     const message = "a later spread can replace this value; store it in a `const` first";
     return fail(scope, previous.node, message).code;
   }
@@ -165,10 +172,10 @@ function replaceField(
 
 /** Whether a literal has exactly the fields of a record, except for optional ones. */
 function hasFieldsOf({ fields }: StructType, values: RecordDraft["values"]): boolean {
-  const names = new Set(fields.map(({ name }) => name));
+  const keys = new Set(fields.map(keyOf));
   return (
-    [...values.keys()].every((name) => names.has(name)) &&
-    fields.every(({ name, type }) => values.has(name) || isOptional(type))
+    [...values.keys()].every((key) => keys.has(key)) &&
+    fields.every((field) => values.has(keyOf(field)) || isOptional(field.type))
   );
 }
 
@@ -179,7 +186,7 @@ function variantOf(
   { values, spread }: RecordDraft,
 ): Variant | undefined {
   const { tag, variants } = union ?? { tag: "", variants: [] };
-  const value = values.get(tag);
+  const value = [...values.values()].find(({ key }) => cIdentifier(key) === tag);
   const constant = value && !value.part ? evaluate(codegen.analysis, value.node) : undefined;
   const tagged = variants.find(({ tags }) => tags.some((entry) => entry === constant));
   const similar = variants.filter(({ record }) => hasFieldsOf(record, values));
@@ -233,7 +240,7 @@ function literalOf(
   const codes = new Map(
     fields.map((field) => [
       field.name,
-      lowerField(scope, node, field, draft.values.get(field.name)),
+      lowerField(scope, node, field, draft.values.get(keyOf(field))),
     ]),
   );
   const literal = `(${type.name}){${fieldList(type, codes, variant)}}`;

@@ -1,4 +1,6 @@
-import { U16, U8, declare, defineStruct, spell } from "../ctypes.ts";
+import type { Node } from "typescript/ast";
+
+import { U16, U8, declare, defineStruct, keyOf, sizedType, spell } from "../ctypes.ts";
 import { receivedType } from "../lower/channels.ts";
 import type { CType, ChannelInstance, Codegen, Field, StaticObject, StructType } from "../types.ts";
 import { indent } from "./format.ts";
@@ -94,6 +96,32 @@ export function defineStructs(structs: Iterable<StructType>): readonly string[] 
   return [...structs]
     .filter(({ isExternal }) => isExternal !== true)
     .flatMap((type) => [...indent(defineStruct(type))]);
+}
+
+/** The names in the source of fields that have the same one in C. */
+function clashIn({ fields }: StructType): readonly string[] | undefined {
+  const groups = [...Map.groupBy(fields, ({ name }) => name).values()];
+  return groups.find(({ length }) => length > 1)?.map(keyOf);
+}
+
+/** The first place where the source has a value with the struct in it. */
+function firstUse({ analysis, model }: Codegen, { name }: StructType): Node {
+  const [node] =
+    [...analysis.project.facts.ofNode].find(([, fact]) => {
+      const type = sizedType(fact);
+      return type !== undefined && structsIn([type]).has(name);
+    }) ?? [];
+  return node ?? model.node;
+}
+
+export function checkFieldNames(codegen: Codegen, structs: Iterable<StructType>): void {
+  for (const struct of structs) {
+    const clash = clashIn(struct);
+    if (clash !== undefined) {
+      const message = `the fields ${clash.map((key) => `\`${key}\``).join(" and ")} have the same name in C; rename one of them`;
+      codegen.analysis.reporter.error(firstUse(codegen, struct), "UNSUPPORTED", message);
+    }
+  }
 }
 
 /** `const` comes last for pointers, which are what the table itself holds. */
