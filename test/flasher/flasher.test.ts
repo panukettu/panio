@@ -105,8 +105,15 @@ describe("version and detect", () => {
 
   test.each([
     [
-      ["esp32-s3", "future-board", "esp32-c3", "xiao-esp32-s3", "esp32-s3-n16r8"],
-      ["esp32-s3", "esp32-c3", "xiao-esp32-s3", "esp32-s3-n16r8"],
+      [
+        "esp32-s3",
+        "future-board",
+        "esp32-c3",
+        "xiao-esp32-s3",
+        "esp32-s3-n16r8",
+        "esp32-s3-supermini",
+      ],
+      ["esp32-s3", "esp32-c3", "xiao-esp32-s3", "esp32-s3-n16r8", "esp32-s3-supermini"],
     ],
     [["future-board"], []],
   ])("detect keeps the port and known board hints from %p", async (hints, known) => {
@@ -132,6 +139,7 @@ describe("flash", () => {
     ["esp32-c3", "espflash", 460_800, 4 << 20],
     ["esp32-s3", "espflash", 460_800, 8 << 20],
     ["esp32-s3-n16r8", "espflash", 460_800, 16 << 20],
+    ["esp32-s3-supermini", "espflash", 460_800, 4 << 20],
     ["beetle-rp2350", "uf2-picoboot", null, 2 << 20],
     ["arduino-micro", "avr109", 57_600, 32_768],
     ["arduino-nano", "stk500v1", null, 32_768],

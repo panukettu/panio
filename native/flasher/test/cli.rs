@@ -177,6 +177,7 @@ fn esp_variants_check_their_bootloader_and_default_capacity() {
         ("esp32-c6-supermini", 13, 4 << 20),
         ("xiao-esp32-s3", 9, 8 << 20),
         ("esp32-s3-n16r8", 9, 16 << 20),
+        ("esp32-s3-supermini", 9, 4 << 20),
     ] {
         let artifact = esp_image("variant.bin", chip, capacity + 4);
         let command = json!({

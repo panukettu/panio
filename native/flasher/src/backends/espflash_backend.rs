@@ -110,6 +110,7 @@ pub const ESP32_S3: EspChip = EspChip {
     assumed_crystal: None,
 };
 
+pub const ESP32_S3_4M: EspChip = EspChip { flash_bytes: 4 << 20, ..ESP32_S3 };
 pub const ESP32_S3_N16R8: EspChip = EspChip { flash_bytes: 16 << 20, ..ESP32_S3 };
 
 pub const ESP32_C3: EspChip = EspChip {

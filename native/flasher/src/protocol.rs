@@ -33,6 +33,8 @@ pub enum Board {
     XiaoEsp32S3,
     #[serde(rename = "esp32-s3-n16r8")]
     Esp32S3N16R8,
+    #[serde(rename = "esp32-s3-supermini")]
+    Esp32S3Supermini,
     #[serde(rename = "esp32-c3")]
     Esp32C3,
     #[serde(rename = "esp32-c3-supermini")]

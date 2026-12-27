@@ -160,6 +160,7 @@ fn board_hints(vid: u16, pid: u16) -> &'static [Board] {
             Esp32C6Supermini,
             XiaoEsp32S3,
             Esp32S3N16R8,
+            Esp32S3Supermini,
         ],
         (VID_SILABS | VID_WCH | VID_FTDI, _) => {
             &[Esp32S3, Esp32C3, Esp32C6, Esp32C5, ArduinoNano, Esp32S3N16R8]
@@ -292,10 +293,18 @@ mod tests {
                 "esp32-c3-oled",
                 "esp32-c6-supermini",
                 "xiao-esp32-s3",
-                "esp32-s3-n16r8"
+                "esp32-s3-n16r8",
+                "esp32-s3-supermini"
             ]
         );
+    }
+
+    #[test]
+    fn unknown_product_ids_hint_the_s3_supermini_only_on_native_esp_usb() {
         assert_eq!(hints(0x303A, 0xFFFF), hints(0x303A, 0x1001));
+        for vid in [VID_SILABS, VID_WCH, VID_FTDI] {
+            assert!(!board_hints(vid, 0xFFFF).contains(&Board::Esp32S3Supermini));
+        }
     }
 
     #[test]

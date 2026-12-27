@@ -40,7 +40,7 @@ function capabilitiesOf(id: BoardId, pinName: string): readonly string[] | undef
 }
 
 describe("registry", () => {
-  test("holds all 21 native flasher boards keyed by their own id", async () => {
+  test("holds all 22 native flasher boards keyed by their own id", async () => {
     const protocol = await Bun.file(
       new URL("../../native/flasher/src/protocol.rs", import.meta.url),
     ).text();
@@ -53,12 +53,13 @@ describe("registry", () => {
   });
 
   test("filters by phase, hal, and core count", () => {
-    expect(listBoards()).toHaveLength(21);
+    expect(listBoards()).toHaveLength(22);
     expect(sortedIds(listBoards({ phase: 1 }))).toEqual(["arduino-nano", "esp32-c3", "pico"]);
     expect(sortedIds(listBoards({ dualCore: true }))).toEqual([
       "beetle-rp2350",
       "esp32-s3",
       "esp32-s3-n16r8",
+      "esp32-s3-supermini",
       "feather-rp2040",
       "maker-pi-pico-mini-w",
       "pico",
@@ -147,6 +148,7 @@ describe("hardware facts", () => {
       { id: "esp32-c6-supermini", wifi: 65_536, ble: 49_152 },
       { id: "esp32-s3", wifi: 65_536, ble: 49_152 },
       { id: "esp32-s3-n16r8", wifi: 65_536, ble: 49_152 },
+      { id: "esp32-s3-supermini", wifi: 65_536, ble: 49_152 },
       { id: "maker-pi-pico-mini-w", wifi: 49_152, ble: 32_768 },
       { id: "pico2w", wifi: 49_152, ble: 32_768 },
       { id: "picow", wifi: 49_152, ble: 32_768 },
@@ -191,6 +193,60 @@ describe("hardware facts", () => {
   });
 });
 
+test("ESP32-S3 SuperMini exposes its header pins and drives the RGB LED with RMT", () => {
+  const board = getBoard("esp32-s3-supermini");
+  expect(board).toMatchObject({
+    flashBytes: 4_194_304,
+    psramBytes: 2_097_152,
+    rgbLedPin: 48,
+    pinAliases: {
+      SDA: 8,
+      SCL: 9,
+      SS: 10,
+      MOSI: 11,
+      SCK: 12,
+      MISO: 13,
+      TX: 43,
+      RX: 44,
+      LED: 48,
+      RGB_LED: 48,
+    },
+  });
+  expect(board.usb).toEqual([{ vid: 0x303a, pid: 0x1001 }]);
+  expect(board.pins.map(({ id }) => id)).toEqual([
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 43, 44, 48,
+  ]);
+  const analog = board.pins.filter((pin) => pin.capabilities.includes("adc"));
+  expect(analog.map(({ id }) => id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  expect(board.pwm.pins[48]?.group).toBe("RMT");
+});
+
+test("N16R8 resolves the Freenove camera and 1-bit SDMMC pins", () => {
+  const { board } = createSimBoard("esp32-s3-n16r8");
+  const aliases = {
+    CAM_XCLK: 15,
+    CAM_SIOD: 4,
+    CAM_SIOC: 5,
+    CAM_VSYNC: 6,
+    CAM_HREF: 7,
+    CAM_PCLK: 13,
+    CAM_Y2: 11,
+    CAM_Y3: 9,
+    CAM_Y4: 8,
+    CAM_Y5: 10,
+    CAM_Y6: 12,
+    CAM_Y7: 18,
+    CAM_Y8: 17,
+    CAM_Y9: 16,
+    SD_CMD: 38,
+    SD_CLK: 39,
+    SD_D0: 40,
+  };
+  for (const [alias, id] of Object.entries(aliases)) {
+    expect(board.pins[alias], alias).toMatchObject({ id, name: `GPIO${id}` });
+  }
+});
+
 describe("ESP32 variants", () => {
   test("N16R8 supports native USB, CP210x and WCH bridges", () => {
     expect(getBoard("esp32-s3-n16r8").usb).toEqual([
@@ -208,6 +264,7 @@ describe("ESP32 variants", () => {
     expect(board.sramBytes).toBe(524_288);
     expect(board.pins).toEqual(getBoard("esp32-s3").pins);
     expect(board.rgbLedPin).toBe(48);
+    expect(getPinByName(board, "RGB_LED")?.id).toBe(48);
   });
 
   test.each([
@@ -320,7 +377,7 @@ test.each([
   expect(board.uart2).toBeUndefined();
 });
 
-test.each(["esp32-s3", "xiao-esp32-s3", "esp32-s3-n16r8"] as const)(
+test.each(["esp32-s3", "xiao-esp32-s3", "esp32-s3-n16r8", "esp32-s3-supermini"] as const)(
   "%s has three typed simulator UARTs",
   (id) => {
     const { board } = createSimBoard(id);

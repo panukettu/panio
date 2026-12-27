@@ -40,6 +40,7 @@ const ESP32_IMAGES: readonly EspImageCase[] = [
   { board: "esp32-s3", chipId: 9, flashHeader: 0x3f, bootloaderOffset: 0 },
   { board: "xiao-esp32-s3", chipId: 9, flashHeader: 0x3f, bootloaderOffset: 0 },
   { board: "esp32-s3-n16r8", chipId: 9, flashHeader: 0x4f, bootloaderOffset: 0 },
+  { board: "esp32-s3-supermini", chipId: 9, flashHeader: 0x2f, bootloaderOffset: 0 },
   { board: "esp32-c6", chipId: 13, flashHeader: 0x20, bootloaderOffset: 0 },
   { board: "esp32-c6-supermini", chipId: 13, flashHeader: 0x20, bootloaderOffset: 0 },
   { board: "esp32-c5", chipId: 23, flashHeader: 0x2f, bootloaderOffset: 0x2000 },
@@ -805,6 +806,10 @@ const BOARD_FLAGS: Record<BoardId, { defines: string[]; cpu: string }> = {
   "esp32-c6-supermini": { defines: ["-DPANIO_CORES=1"], cpu: "-march=rv32imac_zicsr_zifencei" },
   "xiao-esp32-s3": { defines: ["-DPANIO_CORES=2"], cpu: "-mlongcalls" },
   "esp32-s3-n16r8": {
+    defines: ["-DPANIO_CORES=2", "-DPANIO_ESP32_RGB_LED_PIN=48"],
+    cpu: "-mlongcalls",
+  },
+  "esp32-s3-supermini": {
     defines: ["-DPANIO_CORES=2", "-DPANIO_ESP32_RGB_LED_PIN=48"],
     cpu: "-mlongcalls",
   },

@@ -101,6 +101,7 @@ export type BoardId =
   | "esp32-s3"
   | "xiao-esp32-s3"
   | "esp32-s3-n16r8"
+  | "esp32-s3-supermini"
   | "esp32-c3"
   | "esp32-c3-supermini"
   | "esp32-c3-oled"

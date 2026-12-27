@@ -251,6 +251,7 @@ export type Esp32BoardId =
   | "esp32-c6-supermini"
   | "esp32-s3"
   | "esp32-s3-n16r8"
+  | "esp32-s3-supermini"
   | "xiao-esp32-s3";
 
 export interface EspImageOptions {

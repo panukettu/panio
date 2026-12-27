@@ -29,7 +29,7 @@ import type {
 
 import type { RunnerListener } from "./worker-protocol.ts";
 
-type Esp32S3BoardId = "esp32-s3" | "xiao-esp32-s3" | "esp32-s3-n16r8";
+type Esp32S3BoardId = "esp32-s3" | "xiao-esp32-s3" | "esp32-s3-n16r8" | "esp32-s3-supermini";
 
 type Esp32BoardId =
   | Esp32S3BoardId

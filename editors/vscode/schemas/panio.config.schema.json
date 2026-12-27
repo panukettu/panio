@@ -24,6 +24,7 @@
         "esp32-c6-supermini",
         "xiao-esp32-s3",
         "esp32-s3-n16r8",
+        "esp32-s3-supermini",
         "pico-lipo",
         "maker-pi-pico-mini-w",
         "feather-rp2040",

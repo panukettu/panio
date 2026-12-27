@@ -46,7 +46,7 @@ pub fn reset(request: &ResetRequest, reporter: &mut Reporter) -> Result<(), Erro
 }
 
 fn dispatch(request: &FlashRequest, reporter: &mut Reporter) -> Result<Flashed, Error> {
-    use espflash_backend::{ESP32_C3, ESP32_C5, ESP32_C6, ESP32_S3, ESP32_S3_N16R8};
+    use espflash_backend::{ESP32_C3, ESP32_C5, ESP32_C6, ESP32_S3, ESP32_S3_4M, ESP32_S3_N16R8};
     use Board::*;
     use FlashProtocol::*;
 
@@ -60,6 +60,7 @@ fn dispatch(request: &FlashRequest, reporter: &mut Reporter) -> Result<Flashed, 
         }
         (Espflash, Esp32S3 | XiaoEsp32S3) => espflash_backend::flash(ESP32_S3, request, reporter),
         (Espflash, Esp32S3N16R8) => espflash_backend::flash(ESP32_S3_N16R8, request, reporter),
+        (Espflash, Esp32S3Supermini) => espflash_backend::flash(ESP32_S3_4M, request, reporter),
         (Espflash, Esp32C3 | Esp32C3Supermini | Esp32C3Oled) => {
             espflash_backend::flash(ESP32_C3, request, reporter)
         }

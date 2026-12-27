@@ -21,7 +21,7 @@ Fields marked `?` may be omitted. Optional `board`, `port`, `baud` and `flashByt
 type Board =
   | "pico" | "picow" | "pico-lipo" | "maker-pi-pico-mini-w" | "feather-rp2040" | "ws-rp2040-round"
   | "pico2" | "pico2w" | "beetle-rp2350"
-  | "esp32-s3" | "xiao-esp32-s3" | "esp32-s3-n16r8"
+  | "esp32-s3" | "xiao-esp32-s3" | "esp32-s3-n16r8" | "esp32-s3-supermini"
   | "esp32-c3" | "esp32-c3-supermini" | "esp32-c3-oled"
   | "esp32-c6" | "esp32-c6-supermini" | "esp32-c5"
   | "arduino-nano" | "arduino-micro" | "arduino-uno-v2";
@@ -126,6 +126,6 @@ type Port = {
 
 `flashBytes` (`--flash-bytes` on the CLI) sets the full flash capacity sent to the ROM in `SPI_SET_PARAMS`. Supply a power of two in bytes from 1 MiB to 128 MiB inclusive. Invalid ESP capacities return `PROTOCOL_ERROR` before the flasher reads the image or opens a port. Other protocols ignore this field.
 
-If omitted or `null`, the capacity defaults to 16 MiB for `esp32-s3-n16r8`, 8 MiB for `esp32-s3` and `xiao-esp32-s3`, and 4 MiB for all ESP32-C3, C6 and C5 boards.
+If omitted or `null`, the capacity defaults to 16 MiB for `esp32-s3-n16r8`, 8 MiB for `esp32-s3` and `xiao-esp32-s3`, and 4 MiB for `esp32-s3-supermini` and all ESP32-C3, C6 and C5 boards.
 
 Without a flasher stub, ROM write addresses wrap at 16 MiB. The flasher rejects merged images larger than the configured capacity or 16 MiB, whichever is smaller, with `INVALID_ARTIFACT` before opening a port.
