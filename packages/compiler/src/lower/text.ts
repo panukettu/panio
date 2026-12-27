@@ -20,6 +20,7 @@ import {
   isMaybe,
   isNumeric,
   isScalar,
+  isSlice,
   isString,
   TEXT,
   declare,
@@ -68,6 +69,8 @@ const STACK_TEXT_BYTES = 64;
 /** Adds a string that knows whether it is in flash. */
 const STRING_HELPER = "panio_text_string";
 
+const SLICE_HELPER = "panio_text_slice";
+
 function flashPart(text: string): readonly TextValue[] {
   const args = `PANIO_STR(${stringLiteral(text)})`;
   return text === "" ? [] : [{ kind: "value", helper: "panio_text_flash", args, isConstant: true }];
@@ -85,6 +88,9 @@ function numberPart(expr: Expr): TextValue {
 function stringPart({ codegen }: FunctionScope, { type, code }: Expr): TextValue {
   if (isFlagged(type)) {
     return { kind: "value", helper: STRING_HELPER, args: code };
+  }
+  if (isSlice(type)) {
+    return { kind: "value", helper: SLICE_HELPER, args: code };
   }
   return isFlagged(codegen.analysis.project.facts.text)
     ? { kind: "value", helper: STRING_HELPER, args: borrowedText(codegen, code) }
@@ -344,10 +350,17 @@ export function lowerBuilt(scope: FunctionScope, node: Node): Expr {
   return buildText(scope, node, lowerParts(scope, node));
 }
 
+/** Adds a text to the one that is being formatted. */
+export function appendText(scope: FunctionScope, node: Node): readonly string[] {
+  return textParts(scope, node).flatMap((part) => appendPart(scope.codegen, part));
+}
+
 /** Copies a text into static memory, where it survives an `await`. */
 export function lowerTextInto(scope: FunctionScope, node: Node, target: TextTarget): void {
+  const { length, overflow } = target;
   const lines = format(scope, lowerParts(scope, node), target);
-  scope.lines.push("{", ...lines, `if (text.cut) ${target.overflow} = true;`, "}");
+  const end = length === undefined ? [] : [`${length} = text.len;`];
+  scope.lines.push("{", ...lines, `if (text.cut) ${overflow} = true;`, ...end, "}");
 }
 
 /** Strings that are not static are formatted into a stack buffer around the call. */
@@ -478,6 +491,11 @@ function logParts(scope: FunctionScope, parts: readonly TextPart[]): void {
   }
 }
 
+function onlySlice([part, ...others]: readonly TextPart[]): string | undefined {
+  const isSliceOnly = others.length === 0 && part?.kind === "value" && part.helper === SLICE_HELPER;
+  return isSliceOnly ? part.args : undefined;
+}
+
 export function lowerLog(
   scope: FunctionScope,
   node: CallExpression,
@@ -489,6 +507,10 @@ export function lowerLog(
   }
   const late = lateParts(scope, message);
   const parts = late ? storedParts(scope, message, late) : lowerParts(scope, message);
+  const slice = onlySlice(parts);
+  if (slice !== undefined) {
+    return { code: `${use(scope.codegen, "panio_slice_log")}(${slice})`, type: VOID };
+  }
   if (parts.some(isLong)) {
     logParts(scope, parts);
     return { code: "", type: VOID };

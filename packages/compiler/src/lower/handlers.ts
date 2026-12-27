@@ -122,6 +122,16 @@ function resultSlot(codegen: Codegen, registration: Registration): ArrayView | u
   return isNew ? handlerSlot(codegen, registration, declaredName(handler) ?? "handler") : undefined;
 }
 
+function checkConnection(
+  { analysis }: Codegen,
+  { node }: Registration,
+  { connection }: FunctionUnit,
+): void {
+  if (connection !== undefined) {
+    analysis.reporter.error(node, "UNSUPPORTED", "only a route can answer a request");
+  }
+}
+
 function lowerHandler(codegen: Codegen, registration: Registration): Handler {
   const name = stemOf(codegen, registration);
   const args = argumentTypes(codegen, registration);
@@ -129,6 +139,7 @@ function lowerHandler(codegen: Codegen, registration: Registration): Handler {
   const out = resultSlot(codegen, registration);
   const role = { name, args, ...(out && { out: out.element }) };
   const unit = unitOf(codegen, registration.handler, role);
+  checkConnection(codegen, registration, unit);
   if (registration.kind === "watch") {
     connectWatcher(codegen, registration, unit);
   }

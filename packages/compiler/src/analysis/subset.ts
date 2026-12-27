@@ -27,7 +27,7 @@ import { httpType } from "../facts.ts";
 import { resolveBinding } from "../scope.ts";
 import type { Analysis, DiagnosticCode, ValueDeclaration } from "../types.ts";
 import { ownerFunction } from "./callbacks.ts";
-import { resolveRef } from "./refs.ts";
+import { isResponse, resolveRef } from "./refs.ts";
 
 const DYNAMIC_CLASSES = new Set(["Array", "Map", "Set", "WeakMap", "WeakSet"]);
 
@@ -61,8 +61,7 @@ function isValueConstruction(
   if (httpType(analysis.project, node) !== "Response") {
     return name === "Array" && isArrayNode(node.parent.parent);
   }
-  const constructor = resolveRef(analysis, node.expression);
-  return constructor?.kind === "builtin" && constructor.name === "Response";
+  return isResponse(resolveRef(analysis, node.expression));
 }
 
 function checkNew(analysis: Analysis, node: NewExpression): void {

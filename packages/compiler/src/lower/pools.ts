@@ -2,6 +2,7 @@ import { type Node, isArrayLiteralExpression, isCallExpression } from "typescrip
 
 import { arrayHome, isDefaultValue, isSharedSlot } from "../analysis/arrays.ts";
 import { addAll } from "../analysis/length-steps.ts";
+import { routeHandlers } from "../analysis/routes.ts";
 import { calledFunctions } from "../analysis/usage.ts";
 import { abiOf, isManaged, layoutOf, typeName } from "../ctypes.ts";
 import type { ArrayInstance, Codegen, FunctionNode } from "../types.ts";
@@ -29,7 +30,7 @@ function arraysByCore(
   for (const { kind, handler } of model.registrations) {
     addAll(kind === "spawn1" ? core1 : core0, calledFunctions(analysis, handler));
   }
-  for (const node of model.boot) {
+  for (const node of [...model.boot, ...routeHandlers(model.http)]) {
     addAll(core0, calledFunctions(analysis, node));
   }
   const exclusive = locals.filter(({ home }) => core0.has(home) !== core1.has(home));

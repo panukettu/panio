@@ -85,3 +85,22 @@ static panio_poll_t panio_wifi_http(panio_wifi_t *wifi, panio_wifi_http_op_t *op
   }
   return PANIO_POLL_READY;
 }
+
+/* @snippet panio_wifi_start_ap */
+static panio_poll_t panio_wifi_start_ap(panio_wifi_t *wifi, panio_wifi_start_ap_op_t *op,
+                                        const panio_ctx_t *ctx) {
+  if (panio_wifi_begin(wifi, &op->call)) {
+    panio_err_t err = panio_hal_wifi_start_ap_async(op->ssid, op->password, op->channel,
+                                                    ctx->task_id, &op->call.err);
+    if (panio_wifi_waits(wifi, &op->call, err)) return PANIO_POLL_PENDING;
+  }
+  op->result.ok = op->call.err == PANIO_WIFI_OK;
+  if (op->result.ok) {
+    op->result.value.ssid = wifi->ssid_buf;
+    op->result.value.ip = panio_hal_wifi_ap_ip();
+    op->result.value.channel = op->channel == 0 ? 1 : op->channel;
+  } else {
+    op->result.error = panio_wifi_error(op->call.err);
+  }
+  return PANIO_POLL_READY;
+}

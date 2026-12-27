@@ -1,3 +1,5 @@
+import type { HttpServerMethod } from "@0xp/panio/hal";
+
 import {
   BLE_ERROR,
   BOOL,
@@ -9,18 +11,21 @@ import {
   I32,
   SIZE,
   STRING,
+  TCP_ERROR,
   U16,
   U32,
   U8,
   VOID,
   WIFI_ERROR,
   internStruct,
+  pointerTo,
   resultOf,
 } from "../ctypes.ts";
 import type {
   ArrayType,
   CType,
   Field,
+  HttpServerDevice,
   PointerType,
   StructRegistry,
   StructType,
@@ -48,6 +53,7 @@ function bytes(length: number, element: CType = U8): ArrayType {
 }
 
 const DATA = pointer("uint8_t *$");
+const BYTES = pointer("const uint8_t *$");
 const RT = pointer("panio_rt_t *$");
 
 export const CANVAS = struct("canvas", { data: DATA, width: I16, height: I16, mono1: BOOL });
@@ -184,6 +190,14 @@ export function wifiConnection(structs: StructRegistry): StructType {
   ]);
 }
 
+export function accessPoint(structs: StructRegistry): StructType {
+  return internStruct(structs, "record", "WifiAccessPoint", [
+    { name: "ssid", type: STRING },
+    { name: "ip", type: STRING },
+    { name: "channel", type: U8 },
+  ]);
+}
+
 export function httpResponse(structs: StructRegistry): StructType {
   return internStruct(structs, "record", "HttpResponse", [
     { name: "body", type: STRING },
@@ -201,6 +215,16 @@ export function wifiConnectOp(structs: StructRegistry): StructType {
   });
 }
 
+export function wifiStartApOp(structs: StructRegistry): StructType {
+  return struct("wifi_start_ap_op", {
+    result: resultOf(structs, accessPoint(structs)),
+    ssid: STRING,
+    password: STRING,
+    channel: U8,
+    call: WIFI_CALL,
+  });
+}
+
 export function wifiHttpOp(structs: StructRegistry): StructType {
   return struct("wifi_http_op", {
     result: resultOf(structs, httpResponse(structs)),
@@ -209,6 +233,146 @@ export function wifiHttpOp(structs: StructRegistry): StructType {
     content_type: STRING,
     call: WIFI_CALL,
   });
+}
+
+/* ---- HTTP server ---- */
+
+/** In the order of `panio_http_server_method_t`. */
+export const HTTP_METHODS: readonly HttpServerMethod[] = [
+  "GET",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "HEAD",
+  "OPTIONS",
+];
+
+function pointerToConst(target: StructType): PointerType {
+  return { ...pointerTo(target), declaration: `const ${target.name} *$` };
+}
+
+const HTTP_SLICE: CType = { kind: "scalar", name: "slice" };
+
+const HTTP_REQUEST: StructType = {
+  ...struct("http_req", {
+    rx_buf: DATA,
+    rx_cap: U16,
+    rx_len: U16,
+    header_len: U16,
+    content_length: U16,
+    method: ERROR,
+    url: HTTP_SLICE,
+    path: HTTP_SLICE,
+    query: HTTP_SLICE,
+    headers: HTTP_SLICE,
+    body: HTTP_SLICE,
+    connection_close: BOOL,
+    connection_upgrade: BOOL,
+    received: U16,
+    err: TCP_ERROR,
+  }),
+  isExternal: true,
+};
+
+const HTTP_SEND: StructType = {
+  ...struct("http_send", { data: BYTES, remaining: SIZE, flags: U8, err: TCP_ERROR }),
+  isExternal: true,
+};
+
+/** Route parameters and decoded query values. */
+const HTTP_SCRATCH_BYTES = 512;
+const HTTP_HEADER_BYTES = 256;
+/** What the frame of a chunk or a WebSocket message adds to its buffer. */
+const RX_FRAMING_BYTES = 16;
+const TX_FRAMING_BYTES = 10;
+
+/** What only some programs keep for each connection. */
+export interface HttpExtras {
+  readonly hasHeaders: boolean;
+  readonly paramCount: number;
+  readonly frames: readonly Field[];
+}
+
+export function httpConnection(
+  { rxBufferSize, txBufferSize }: HttpServerDevice,
+  { hasHeaders, paramCount, frames }: HttpExtras,
+): StructType {
+  const extras = {
+    ...(hasHeaders && { header_buf: bytes(HTTP_HEADER_BYTES, CHAR) }),
+    ...(paramCount > 0 && { params: bytes(paramCount, HTTP_SLICE) }),
+    ...(frames.length > 0 && { route_frame: { kind: "union", fields: frames } as const }),
+  };
+  return struct("http_conn", {
+    req: HTTP_REQUEST,
+    send: HTTP_SEND,
+    headers: STRING,
+    content_type: STRING,
+    etag: STRING,
+    body: BYTES,
+    body_len: SIZE,
+    err: TCP_ERROR,
+    ...extras,
+    status: U16,
+    scratch_pos: U16,
+    drained: U16,
+    slot: U8,
+    phase: U8,
+    handler: U8,
+    drains: U8,
+    send_flags: U8,
+    active: BOOL,
+    is_started: BOOL,
+    is_gzip: BOOL,
+    cut: BOOL,
+    rx_buf: bytes(rxBufferSize + RX_FRAMING_BYTES),
+    tx_buf: bytes(txBufferSize + TX_FRAMING_BYTES, CHAR),
+    scratch: bytes(HTTP_SCRATCH_BYTES, CHAR),
+  });
+}
+
+export const HTTP_ROUTE = struct("http_route", {
+  segments: pointer("const char *const *$"),
+  allow: STRING,
+  handlers: bytes(HTTP_METHODS.length),
+  segment_count: U8,
+  param_count: U8,
+  is_socket: BOOL,
+});
+
+export const HTTP_ASSET = struct("http_asset", {
+  segments: pointer("const char *const *$"),
+  content_type: STRING,
+  etag: STRING,
+  data: BYTES,
+  len: U32,
+  segment_count: U8,
+  is_directory: BOOL,
+  is_gzip: BOOL,
+});
+
+/** What the server serves, all of it in flash but the connections. */
+export function httpApp(connection: StructType): StructType {
+  return struct("http_app", {
+    conns: pointerTo(connection),
+    routes: pointerToConst(HTTP_ROUTE),
+    assets: pointerToConst(HTTP_ASSET),
+    run: pointer(`panio_poll_t (*$)(${connection.name} *conn, const panio_ctx_t *ctx)`),
+    poll: pointer("panio_poll_fn_t $"),
+    route_count: U16,
+    asset_count: U16,
+    port: U16,
+    rx_cap: U16,
+    conn_count: U8,
+  });
+}
+
+export function httpServer(app: StructType): StructType {
+  return struct("http_server", { app: pointerToConst(app), running: BOOL });
+}
+
+export function httpStartOp(structs: StructRegistry): StructType {
+  return struct("http_start_op", { result: resultOf(structs, VOID) });
 }
 
 export function bleStartOp(structs: StructRegistry): StructType {

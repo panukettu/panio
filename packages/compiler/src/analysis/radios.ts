@@ -99,21 +99,22 @@ function checkApText(analysis: Analysis, node: Node | undefined, field: "SSID" |
   }
 }
 
-function apChannel(analysis: Analysis, node: Node): Node | undefined {
+/** The value of a property in an object literal, or in one that `node` names. */
+export function namedOption(analysis: Analysis, node: Node, name: string): Node | undefined {
   const options = resolveRef(analysis, unalias(analysis.project, node));
   if (options?.kind !== "record") {
     return undefined;
   }
   for (const property of options.node.properties) {
     const entry = entryOf(property);
-    if (entry && optionName(analysis, entry) === "channel") {
+    if (entry && optionName(analysis, entry) === name) {
       return entry.value;
     }
   }
   return undefined;
 }
 
-function optionName(analysis: Analysis, { name }: Entry) {
+export function optionName(analysis: Analysis, { name }: Entry) {
   return isComputedPropertyName(name) ? evaluate(analysis, name.expression) : propertyKey(name);
 }
 
@@ -121,7 +122,7 @@ export function checkStartAp(analysis: Analysis, call: CallExpression): void {
   const [ssid, password, options] = call.arguments;
   checkApText(analysis, ssid, "SSID");
   checkApText(analysis, password, "password");
-  const node = options && apChannel(analysis, options);
+  const node = options && namedOption(analysis, options, "channel");
   const channel = node && evaluate(analysis, node);
   if (
     node &&

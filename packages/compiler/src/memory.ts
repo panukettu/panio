@@ -31,13 +31,21 @@ function rtItems({ hal, cores }: BoardManifest): readonly MemoryBreakdownItem[] 
 }
 
 function halItems(
-  { halOverheadBytes, wifiOverheadBytes = 0, bleOverheadBytes = 0 }: BoardManifest,
-  { wifi, ble }: Features,
+  {
+    halOverheadBytes,
+    wifiOverheadBytes = 0,
+    bleOverheadBytes = 0,
+    httpOverheadBytes,
+  }: BoardManifest,
+  { wifi, ble, http }: Features,
 ): readonly MemoryBreakdownItem[] {
   return [
     { name: "HAL", category: "hal", bytes: halOverheadBytes },
     ...(wifi ? [{ name: "Wi-Fi stack", category: "hal", bytes: wifiOverheadBytes } as const] : []),
     ...(ble ? [{ name: "BLE stack", category: "hal", bytes: bleOverheadBytes } as const] : []),
+    ...(http && httpOverheadBytes !== undefined
+      ? [{ name: "HTTP stack", category: "hal", bytes: httpOverheadBytes } as const]
+      : []),
   ];
 }
 

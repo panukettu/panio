@@ -59,6 +59,7 @@ import type {
   ArrayPointerRef,
   ArrayRef,
   ArraySource,
+  BuiltinRef,
   FunctionNode,
   InstanceRef,
   MemberRef,
@@ -205,11 +206,15 @@ function stateMember(analysis: Analysis, program: NewExpression, name: string): 
   return field === undefined ? { kind: "array", node: created } : pointerTo(field);
 }
 
+export function isResponse(ref: Ref | undefined): ref is BuiltinRef {
+  return ref?.kind === "builtin" && ref.name === "Response";
+}
+
 function objectMember(owner: Ref, name: string): Ref | undefined {
   if (owner.kind === "instance") {
     return instanceMember(owner, name);
   }
-  return owner.kind === "global" || owner.kind === "member"
+  return owner.kind === "global" || owner.kind === "member" || isResponse(owner)
     ? { kind: "member", owner, name }
     : undefined;
 }

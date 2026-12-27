@@ -55,7 +55,7 @@ void panio_hal_arm_alarm_ms(uint32_t target_ms) {
 
 uint32_t panio_hal_irq_save(void) { return irq_depth++; }
 void panio_hal_irq_restore(uint32_t state) { irq_depth = state; }
-void panio_hal_uart_log(const char *msg) { fputs(msg, stderr); }
+void panio_hal_uart_log(const char *msg) { fprintf(stderr, "%s\n", msg); }
 _Noreturn void panio_hal_reset(void) { exit(2); }
 
 static bool nonblocking(int fd) {

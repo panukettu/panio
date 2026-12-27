@@ -41,6 +41,7 @@ import {
   declare,
   headerOf,
   isFlagged,
+  isSlice,
   pointerTo,
   spell,
   typeName,
@@ -201,6 +202,9 @@ export function staticConstant(
     return coerce(scope, node, constantExpr(scope, value), type);
   }
   const name = namedText(scope.codegen, value);
+  if (isSlice(type)) {
+    return `{${name}, ${new TextEncoder().encode(value).length}}`;
+  }
   return isFlagged(type) ? `{${name}, ${value.length}, 0}` : name;
 }
 

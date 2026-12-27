@@ -4,6 +4,7 @@ import {
   isBlock,
   isFunctionDeclaration,
   isIdentifier,
+  isObjectBindingPattern,
   isVariableDeclaration,
 } from "typescript/ast";
 
@@ -43,6 +44,7 @@ import type {
   Analysis,
 } from "../types.ts";
 import { lowerEffect } from "./assignments.ts";
+import { connectionOf, httpParameter, returnsResponse } from "./http.ts";
 import { findUnit, saveUnit } from "./per-unit.ts";
 import { describePointer } from "./pointers.ts";
 import { canSuspend } from "./promises.ts";
@@ -51,9 +53,11 @@ import { returnsArray } from "./results.ts";
 import { placeType } from "./sizes.ts";
 import { lowerBody, lowerReturnValue } from "./statements.ts";
 import { uniqueName, zeroOf } from "./values.ts";
-import { defineLocal } from "./variables.ts";
+import { defineLocal, lowerPattern } from "./variables.ts";
 
 const MAX_STATES = 255;
+
+const CONNECTION_OF_SLOT = "panio_http_conn_t *conn = &g_http_conns[f->slot];";
 
 /* ---- Signatures ---- */
 
@@ -103,6 +107,10 @@ function recordArgument(param: CType | undefined, argument: CType | undefined): 
 
 /** One C function has one element type, so arrays of another one get a copy of the function. */
 function paramType(codegen: Codegen, { node, key, argument }: ParamSource): CType | undefined {
+  const http = httpParameter(codegen.analysis, node);
+  if (http !== undefined) {
+    return http;
+  }
   const fact = codegen.analysis.project.facts.ofNode.get(node.name);
   if (!isPlainName(node) || fact === undefined) {
     return undefined;
@@ -118,17 +126,21 @@ function paramType(codegen: Codegen, { node, key, argument }: ParamSource): CTyp
 function lowerParameter(codegen: Codegen, source: ParamSource): Field {
   const { node } = source;
   const type = paramType(codegen, source) ?? unsupportedParameter(codegen, node) ?? U8;
-  return { name: `v_${cIdentifier(node.name.getText())}`, type };
+  const name = isIdentifier(node.name) ? node.name.text : "param";
+  return { name: `v_${cIdentifier(name)}`, type };
 }
 
 function returnType(codegen: Codegen, node: FunctionNode, key: string): CType {
-  const { project, reporter } = codegen.analysis;
   const returned = returnedArray(codegen.analysis, node);
-  if (returned !== undefined) {
-    return returned.kind === "pointer"
-      ? pointerTo(headerOf(describePointer(codegen, node).element))
-      : VOID;
+  if (returned?.kind === "pointer") {
+    return pointerTo(headerOf(describePointer(codegen, node).element));
   }
+  const isElsewhere = returned !== undefined || returnsResponse(codegen.analysis, node);
+  return isElsewhere ? VOID : valueType(codegen, node, key);
+}
+
+function valueType(codegen: Codegen, node: FunctionNode, key: string): CType {
+  const { project, reporter } = codegen.analysis;
   const fact = project.facts.ofFunction.get(node)?.returns ?? VOID;
   const isAnnotated = node.type !== undefined;
   const type = placeType(codegen, { node, key, fact, isAnnotated });
@@ -193,8 +205,12 @@ function outParam({ analysis: { heap } }: Codegen, element: CType, owner: string
 }
 
 /** Everything that a call of the function passes. */
-export function inputsOf({ params, out }: FunctionUnit): readonly Field[] {
-  return out === undefined ? params : [...params, out.field];
+export function inputsOf({ connection, params, out }: FunctionUnit): readonly Field[] {
+  return [
+    ...(connection ? [connection] : []),
+    ...params.filter(({ type }) => type.kind !== "void"),
+    ...(out ? [out.field] : []),
+  ];
 }
 
 /** The variable for the result of a function that chooses between arrays. */
@@ -227,6 +243,7 @@ function createUnit(
     key,
     cName: isHandler ? role.name : uniqueName(codegen, "fn", name ?? "anonymous"),
     suspends,
+    ...connectionOf(codegen.analysis, node, suspends),
     params,
     arrayParams: arrayParams(codegen, node, params, owner),
     ...(role.out && { out: outParam(codegen, role.out, owner) }),
@@ -242,7 +259,7 @@ function valueParams({ params, node, suspends }: FunctionUnit): ReadonlyMap<Node
   const owner = suspends ? "f->" : "";
   const values = params.flatMap(({ name, type }, index) => {
     const declaration: Node | undefined = node.parameters[index];
-    return declaration && headerElement(type) === undefined
+    return declaration && type.kind !== "void" && headerElement(type) === undefined
       ? [[declaration, { code: `${owner}${name}`, type }] as const]
       : [];
   });
@@ -298,9 +315,22 @@ function ownParameters(scope: FunctionScope, { parameters }: FunctionNode, body:
   }
 }
 
-function lowerBodyOf(scope: FunctionScope, { returns, suspends }: FunctionUnit, body: Node): void {
+/** The context of a route can be taken apart where the function gets it. */
+function unpackParameters(scope: FunctionScope, { parameters }: FunctionNode): void {
+  for (const parameter of parameters) {
+    const passed = scope.locals.get(parameter);
+    if (passed !== undefined && isObjectBindingPattern(parameter.name)) {
+      lowerPattern(scope, parameter.name, () => passed);
+    }
+  }
+}
+
+function lowerBodyOf(scope: FunctionScope, unit: FunctionUnit, body: Node): void {
+  const { node, returns, suspends } = unit;
   if (isBlock(body)) {
     lowerBody(scope, body);
+  } else if (returnsResponse(scope.codegen.analysis, node)) {
+    lowerReturnValue(scope, body);
   } else if (returns.kind === "void" && !suspends && !returnsArray(scope)) {
     lowerEffect(scope, body);
   } else {
@@ -312,6 +342,7 @@ function lowerFunctionBody(scope: FunctionScope, unit: FunctionUnit): void {
   const { body } = unit.node;
   if (body !== undefined) {
     inRegion(scope, "block", body, () => {
+      unpackParameters(scope, unit.node);
       ownParameters(scope, unit.node, body);
       lowerBodyOf(scope, unit, body);
     });
@@ -351,6 +382,7 @@ function lowerSuspending(scope: FunctionScope, unit: FunctionUnit): LoweredFunct
   }
   const body = [
     `${frame.name} *f = raw;`,
+    ...(unit.connection ? [CONNECTION_OF_SLOT, "(void)conn;"] : []),
     ...scope.temporaries,
     ...(scope.suspensions.length === 0 ? ["(void)ctx;"] : []),
     "switch (f->state) {",

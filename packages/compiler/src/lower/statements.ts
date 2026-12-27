@@ -37,6 +37,7 @@ import { returnFromCallback } from "./callbacks.ts";
 import { checkCounter } from "./counters.ts";
 import { lowerAs, lowerCondition } from "./expressions.ts";
 import { lowerForOf } from "./for-of.ts";
+import { lowerResponse, returnsResponse } from "./http.ts";
 import { sharedValue } from "./managed.ts";
 import { isPromiseCall } from "./promises.ts";
 import { dropsFrom, inRegion, testInRegion } from "./regions.ts";
@@ -102,7 +103,19 @@ function lowerResult(scope: FunctionScope, node: Node | undefined): string {
     : givenValue(scope, node, returnedValue(scope, node));
 }
 
+/** The response is in the connection, so the function only ends. */
+function returnResponse(scope: FunctionScope, node: Node): void {
+  lowerResponse(scope, node);
+  const end = scope.unit?.suspends === true ? "return PANIO_POLL_READY;" : "return;";
+  scope.lines.push(...dropsFrom(scope), end);
+}
+
 export function lowerReturnValue(scope: FunctionScope, node: Node | undefined): void {
+  const { codegen, unit } = scope;
+  if (node !== undefined && unit !== undefined && returnsResponse(codegen.analysis, unit.node)) {
+    returnResponse(scope, node);
+    return;
+  }
   const value = lowerResult(scope, node);
   if (scope.unit?.suspends === true) {
     scope.lines.push(

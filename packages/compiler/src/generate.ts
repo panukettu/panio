@@ -5,6 +5,7 @@ import { emitProgram } from "./emit/program.ts";
 import { arrayOf, createElements } from "./lower/arrays.ts";
 import { createScope } from "./lower/functions.ts";
 import { lowerHandlers } from "./lower/handlers.ts";
+import { lowerRoutes } from "./lower/http.ts";
 import { poolArrays } from "./lower/pools.ts";
 import { inRegion } from "./lower/regions.ts";
 import { forgetValues, settle } from "./lower/sizes.ts";
@@ -18,6 +19,7 @@ import type {
   Handler,
   ProgramModel,
   Reporter,
+  RouteHandler,
 } from "./types.ts";
 
 /** What to compile, and the sizes that all passes share. */
@@ -38,6 +40,7 @@ interface Pass {
   readonly codegen: Codegen;
   readonly boot: readonly string[];
   readonly handlers: readonly Handler[];
+  readonly routes: readonly RouteHandler[];
   readonly problems: readonly Problem[];
 }
 
@@ -120,7 +123,8 @@ function runPass(input: Input): Pass {
   const codegen = createCodegen({ ...input, analysis });
   nameTags(codegen);
   const boot = lowerBoot(codegen);
-  return { codegen, boot, handlers: lowerHandlers(codegen), problems };
+  const handlers = lowerHandlers(codegen);
+  return { codegen, boot, handlers, routes: lowerRoutes(codegen), problems };
 }
 
 /**
@@ -151,9 +155,9 @@ function shareRooms(input: Input): Pass {
 export function generate(analyzed: Omit<Input, "inferences" | "pools">): GeneratedProgram {
   const { analysis } = analyzed;
   const pass = shareRooms({ ...analyzed, inferences: new Map(), pools: new Map() });
-  const { codegen, handlers, boot, problems } = pass;
+  const { codegen, handlers, routes, boot, problems } = pass;
   const usage = checkLimits(codegen, handlers);
-  const program = emitProgram(codegen, { handlers, boot, usage });
+  const program = emitProgram(codegen, { handlers, routes, boot, usage });
   for (const { node, code, message, severity } of problems) {
     analysis.reporter[severity](node, code, message);
   }

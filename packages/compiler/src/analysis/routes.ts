@@ -3,6 +3,7 @@ import path from "node:path";
 import { type ApiRoute, createRouteTable, matchRoute } from "@0xp/panio/hal";
 import type { Node, ParameterDeclaration, SourceFile } from "typescript/ast";
 
+import { HTTP_METHODS } from "../drivers/structs.ts";
 import { httpType } from "../facts.ts";
 import { backslashEscape } from "../project.ts";
 import { findExport } from "../scope.ts";
@@ -18,16 +19,7 @@ import type {
 } from "../types.ts";
 import { declarationRef } from "./refs.ts";
 
-const METHODS: readonly RouteMethod[] = [
-  "GET",
-  "POST",
-  "PUT",
-  "PATCH",
-  "DELETE",
-  "HEAD",
-  "OPTIONS",
-  "WS",
-];
+const METHODS: readonly RouteMethod[] = [...HTTP_METHODS, "WS"];
 
 interface RouteModule {
   readonly file: SourceFile;

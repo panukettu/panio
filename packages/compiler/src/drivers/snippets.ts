@@ -10,6 +10,7 @@ import canvas from "./canvas.c" with { type: "text" };
 import ds3231 from "./ds3231.c" with { type: "text" };
 import encoder from "./encoder.c" with { type: "text" };
 import heapStrings from "./heap-strings.c" with { type: "text" };
+import http from "./http.c" with { type: "text" };
 import i2c from "./i2c.c" with { type: "text" };
 import ina219 from "./ina219.c" with { type: "text" };
 import led from "./led.c" with { type: "text" };
@@ -18,6 +19,7 @@ import motor from "./motor.c" with { type: "text" };
 import mpu6050 from "./mpu6050.c" with { type: "text" };
 import neopixel from "./neopixel.c" with { type: "text" };
 import pca9685 from "./pca9685.c" with { type: "text" };
+import slices from "./slices.c" with { type: "text" };
 import ssd1306 from "./ssd1306.c" with { type: "text" };
 import st7789 from "./st7789.c" with { type: "text" };
 import strings from "./strings.c" with { type: "text" };
@@ -40,6 +42,7 @@ const SNIPPETS: readonly CSnippet[] = [
   math,
   text,
   strings,
+  slices,
   array,
   canvas,
   led,
@@ -61,11 +64,12 @@ const SNIPPETS: readonly CSnippet[] = [
   ads1115,
   pca9685,
   wifi,
+  http,
   ble,
 ].flatMap(splitSnippets);
 
 /** Programs that build strings and keep them have other versions of some of the helpers. */
-const STRING_SNIPPETS: readonly CSnippet[] = [math, text, strings, heapStrings].flatMap(
+const STRING_SNIPPETS: readonly CSnippet[] = [math, text, strings, slices, heapStrings].flatMap(
   splitSnippets,
 );
 

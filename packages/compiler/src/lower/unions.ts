@@ -11,6 +11,8 @@ import {
   U16,
   isFlagged,
   isScalar,
+  isSlice,
+  isString,
 } from "../ctypes.ts";
 import type {
   CType,
@@ -177,6 +179,9 @@ function textLength(codegen: Codegen, { type, code, constant }: Expr): Expr | un
   if (isFlagged(type)) {
     return { code: `${code}.length`, type: U16 };
   }
+  if (isSlice(type)) {
+    return { code: `${use(codegen, "panio_slice_length")}(${code})`, type: U16 };
+  }
   if (!isScalar(type, "string")) {
     return undefined;
   }
@@ -255,7 +260,7 @@ function convertRecord(
 /** Whether a driver returned the value, with strings of its own that it uses again later. */
 function isDriverResult(type: CType, target: CType): boolean {
   if (type.kind !== "struct" || target.kind !== "struct") {
-    return isScalar(type, "string") && isFlagged(target);
+    return isString(type) && isString(target) && typeName(type) !== typeName(target);
   }
   return target.fields.some(({ name, type: kept }) => {
     const field = type.fields.find((entry) => entry.name === name);

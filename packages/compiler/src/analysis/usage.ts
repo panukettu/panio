@@ -56,6 +56,7 @@ import {
   arrayName,
   bindingElementRef,
   dynamicField,
+  isResponse,
   propertyKey,
   recordProperty,
   resolveRef,
@@ -181,8 +182,7 @@ function responseFactory(analysis: Analysis, node: Node): boolean {
   if (!member || (member.name !== "stream" && member.name !== "sse")) {
     return false;
   }
-  const owner = resolveRef(analysis, member.owner);
-  return owner?.kind === "builtin" && owner.name === "Response";
+  return isResponse(resolveRef(analysis, member.owner));
 }
 
 export function responseWriter(

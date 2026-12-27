@@ -17,6 +17,7 @@ import {
   intOf,
   intRange,
   isFlagged,
+  isSlice,
   isNumeric,
   isOptional,
   isScalar,
@@ -133,6 +134,19 @@ function flashText(chars: string, { length }: string): string {
   return `(panio_string_t){${chars}, ${length}, 0}`;
 }
 
+function sliceText(value: string): string {
+  const { length } = new TextEncoder().encode(value);
+  return `(panio_http_slice_t){${stringLiteral(value)}, ${length}}`;
+}
+
+function textCode(value: string, type: ScalarType): string {
+  if (isSlice(type)) {
+    return sliceText(value);
+  }
+  const chars = `PANIO_STR(${stringLiteral(value)})`;
+  return isFlagged(type) ? flashText(chars, value) : chars;
+}
+
 export function constantExpr(
   scope: FunctionScope,
   value: Constant,
@@ -146,9 +160,7 @@ export function constantExpr(
   }
   if (typeof value === "string") {
     const { text } = scope.codegen.analysis.project.facts;
-    const chars = `PANIO_STR(${stringLiteral(value)})`;
-    const code = isFlagged(text) ? flashText(chars, value) : chars;
-    return { code, type: text, constant: value };
+    return { code: textCode(value, text), type: text, constant: value };
   }
   if (value.kind === "duration") {
     return {
@@ -240,6 +252,31 @@ export function borrowedText(codegen: Codegen, code: string): string {
   return `${use(codegen, "panio_string_ram")}(${code})`;
 }
 
+/** The characters of any string, which stay where they are. */
+export function sliceOf(codegen: Codegen, { type, code, constant }: Expr): string | undefined {
+  if (isSlice(type)) {
+    return code;
+  }
+  if (typeof constant === "string") {
+    return sliceText(constant);
+  }
+  if (isScalar(type, "symbol")) {
+    const name = `${use(codegen, "panio_symbol_name")}(${code})`;
+    return `${use(codegen, "panio_slice_of")}(${name})`;
+  }
+  if (!isString(type)) {
+    return undefined;
+  }
+  return `${use(codegen, "panio_slice_of")}(${isFlagged(type) ? `${group(code)}.chars` : code})`;
+}
+
+/** Copies the characters of a request, which the next one overwrites. */
+function copySlice(scope: FunctionScope, node: Node, code: string): string {
+  const { codegen } = scope;
+  const copy = `${use(codegen, "panio_slice_copy")}(${code}, ${heapPlace(codegen, node)})`;
+  return ownValue(scope, { code: copy, type: TEXT }).code;
+}
+
 /** Strings of devices are copied if there is a heap, because the devices use the memory again. */
 function toText(
   scope: FunctionScope,
@@ -251,6 +288,9 @@ function toText(
   if (isScalar(type, "symbol")) {
     const name = `${use(codegen, "panio_symbol_name")}(${code})`;
     return `${use(codegen, "panio_string_of")}(${name}, 0)`;
+  }
+  if (isSlice(type)) {
+    return copySlice(scope, node, code);
   }
   if (!isScalar(type, "string")) {
     return undefined;
@@ -271,10 +311,23 @@ export function matchedElement(scope: FunctionScope, node: Node, expr: Expr): Ex
   }
   let code = symbolName(codegen, first);
   for (const literal of others) {
-    const test = isSameValue(codegen, expr.type, expr.code, constantExpr(scope, literal).code);
+    const other = coerce(scope, node, constantExpr(scope, literal), expr.type);
+    const test = isSameValue(codegen, expr.type, expr.code, other);
     code = `(${test} ? ${symbolName(codegen, literal)} : ${code})`;
   }
   return { code, type: SYMBOL };
+}
+
+/** Only strings that do not belong to a request get here, and those end with a NUL. */
+function pointerText(codegen: Codegen, { type, code, constant }: Expr): string | undefined {
+  if (typeof constant === "string") {
+    return `PANIO_STR(${stringLiteral(constant)})`;
+  }
+  if (isSlice(type)) {
+    return `${group(code)}.ptr`;
+  }
+  const isNamed = isScalar(type, "symbol");
+  return isNamed ? `${use(codegen, "panio_symbol_name")}(${code})` : undefined;
 }
 
 function coerceText(
@@ -284,21 +337,20 @@ function coerceText(
   target: ScalarType,
 ): string | undefined {
   const { codegen } = scope;
-  const { type, code, constant } = expr;
   switch (target.name) {
     case "symbol": {
+      const { constant } = expr;
       return typeof constant === "string" ? symbolName(codegen, constant) : undefined;
     }
     case "string": {
-      if (typeof constant === "string") {
-        return `PANIO_STR(${stringLiteral(constant)})`;
-      }
-      const isNamed = isScalar(type, "symbol");
-      return isNamed ? `${use(codegen, "panio_symbol_name")}(${code})` : undefined;
+      return pointerText(codegen, expr);
     }
     case "text":
     case "view": {
       return toText(scope, node, expr, target);
+    }
+    case "slice": {
+      return sliceOf(codegen, expr);
     }
     default: {
       return undefined;
@@ -310,6 +362,9 @@ function coerceText(
 export function isSameValue(codegen: Codegen, type: CType, a: string, b: string): string {
   if (isFlagged(type)) {
     return `${use(codegen, "panio_string_equal")}(${a}, ${b})`;
+  }
+  if (isSlice(type)) {
+    return `${use(codegen, "panio_slice_equal")}(${a}, ${b})`;
   }
   return isScalar(type, "string")
     ? `${use(codegen, "panio_text_equal")}(${a}, ${b})`
@@ -402,10 +457,7 @@ export function zeroOf(codegen: Codegen, type: CType): string {
     const isPlain = type.union === undefined && !holdsPointer(type);
     return isPlain ? `(${type.name}){0}` : zeroStruct(codegen, type);
   }
-  if (isFlagged(type)) {
-    return flashText('PANIO_STR("")', "");
-  }
-  return isScalar(type, "string") ? 'PANIO_STR("")' : "0";
+  return isString(type) && type.kind === "scalar" ? textCode("", type) : "0";
 }
 
 /** Reading a text or an array through a null pointer would crash. */

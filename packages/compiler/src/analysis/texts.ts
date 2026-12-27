@@ -3,6 +3,8 @@ import {
   SyntaxKind,
   isBinaryExpression,
   isCallExpression,
+  isNewExpression,
+  isPropertyAssignment,
   isTemplateExpression,
   isTemplateSpan,
 } from "typescript/ast";
@@ -12,7 +14,7 @@ import { isScalar, isString } from "../ctypes.ts";
 import type { Analysis, TypeFact } from "../types.ts";
 import { arrayCallAt } from "./callbacks.ts";
 import { evaluate } from "./constants.ts";
-import { resolveRef, rootOf } from "./refs.ts";
+import { isResponse, resolveRef, rootOf } from "./refs.ts";
 
 function isText(fact: TypeFact | undefined): boolean {
   return fact !== undefined && (isString(fact) || isScalar(fact, "symbol"));
@@ -43,13 +45,35 @@ function enclosingText(analysis: Analysis, node: Node): Node | undefined {
   return isConcatenation(analysis, parent) ? parent : undefined;
 }
 
-/** Whether a device or the log takes the text right away, so that nothing has to keep it. */
-function isConsumed(analysis: Analysis, node: Node): boolean {
-  const { parent } = outermost(node);
-  if (!isCallExpression(parent)) {
+/** What is around `node`, also if that is in an object literal such as the headers of a response. */
+function consumerOf(node: Node): Node {
+  let { parent } = outermost(node);
+  while (isPropertyAssignment(parent)) {
+    ({ parent } = outermost(parent.parent));
+  }
+  return parent;
+}
+
+/** Whether a response takes the text, which is copied into the buffers of its connection. */
+function isSent(analysis: Analysis, node: Node): boolean {
+  const consumer = consumerOf(node);
+  if (!isCallExpression(consumer) && !isNewExpression(consumer)) {
     return false;
   }
-  const callee = resolveRef(analysis, parent.expression);
+  const callee = resolveRef(analysis, consumer.expression);
+  return isResponse(callee?.kind === "member" ? callee.owner : callee);
+}
+
+/** Whether a device or the log takes the text right away, so that nothing has to keep it. */
+function isConsumed(analysis: Analysis, node: Node): boolean {
+  return isSent(analysis, node) || isShown(analysis, outermost(node).parent);
+}
+
+function isShown(analysis: Analysis, consumer: Node): boolean {
+  if (!isCallExpression(consumer)) {
+    return false;
+  }
+  const callee = resolveRef(analysis, consumer.expression);
   if (callee?.kind === "builtin") {
     return callee.name === "log";
   }

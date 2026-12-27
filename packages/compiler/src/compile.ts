@@ -1,6 +1,7 @@
-import type { Node } from "typescript/ast";
+import { type Node, isNewExpression } from "typescript/ast";
 import type { Program } from "typescript/async";
 
+import { checkBorrowed, escapingTexts, readsRequest } from "./analysis/borrowed.ts";
 import { checkComparators } from "./analysis/comparators.ts";
 import { checkHeld } from "./analysis/held.ts";
 import { analyzeLengths } from "./analysis/lengths.ts";
@@ -17,6 +18,7 @@ import {
 } from "./analysis/pointers.ts";
 import { buildModel } from "./analysis/program.ts";
 import { checkPwm } from "./analysis/pwm.ts";
+import { resolveRef } from "./analysis/refs.ts";
 import { checkReplacements } from "./analysis/replacements.ts";
 import { passedArrays, projectNodes, resizedArrays } from "./analysis/resizes.ts";
 import { checkReturns } from "./analysis/results.ts";
@@ -24,7 +26,7 @@ import { ringArrays } from "./analysis/rings.ts";
 import { checkSubset } from "./analysis/subset.ts";
 import { buildsText, checkTexts, isReadLine } from "./analysis/texts.ts";
 import { analyzeUsage, bindArrays } from "./analysis/usage.ts";
-import { TEXT, VIEW } from "./ctypes.ts";
+import { SLICE, TEXT, VIEW } from "./ctypes.ts";
 import { generate } from "./generate.ts";
 import { reportMemory } from "./memory.ts";
 import { loadProject, withTexts } from "./project.ts";
@@ -78,11 +80,23 @@ function byPosition(a: Diagnostic, b: Diagnostic): number {
   return a.file.localeCompare(b.file) || a.line - b.line || a.col - b.col;
 }
 
-function measure(
-  { project, reporter }: Analysis,
+/** The ESP32 keeps its bootloader and partition table in front of the app. */
+const ESP32_APP_OFFSET = 0x1_00_00;
+
+function checkFlash(
+  { project: { board }, reporter }: Analysis,
   model: ProgramModel,
-  generated: GeneratedProgram,
-): Build {
+  used = 0,
+): void {
+  const limit = board.flashBytes - (board.hal === "esp32" ? ESP32_APP_OFFSET : 0);
+  if (used > limit) {
+    const message = `the static files need ${kilobytes(used)}, but ${board.name} has ${kilobytes(limit)} of flash for the app`;
+    reporter.error(model.node, "FLASH_OVERFLOW", message);
+  }
+}
+
+function measure(analysis: Analysis, model: ProgramModel, generated: GeneratedProgram): Build {
+  const { project, reporter } = analysis;
   const { source, header, features, outline } = generated;
   const memory = reportMemory(project.board, generated);
   if (!memory.fits) {
@@ -90,6 +104,7 @@ function measure(
     const message = `needs ${used} of SRAM, but ${project.board.name} has ${kilobytes(memory.sramLimitBytes)}`;
     reporter.error(model.node, "SRAM_OVERFLOW", message);
   }
+  checkFlash(analysis, model, outline.http?.assetBytes);
   return {
     reports: { memory, report: reportProgram(outline, memory) },
     output: { source, header, features },
@@ -140,7 +155,9 @@ function measureArrays(
 /** Whether the program keeps something that only a heap has room for, and has none. */
 function needsMissingHeap(analysis: Analysis): boolean {
   const nodes = projectNodes(analysis);
-  return ![checkHeld, checkTexts].map((check) => check(analysis, nodes)).every(Boolean);
+  return ![checkHeld, checkTexts, checkBorrowed]
+    .map((check) => check(analysis, nodes))
+    .every(Boolean);
 }
 
 function checkedModel(analysis: Analysis): ProgramModel | undefined {
@@ -198,9 +215,15 @@ function settle(
   }
 }
 
+function isServer(analysis: Analysis, node: Node): boolean {
+  const ref = isNewExpression(node) ? resolveRef(analysis, node) : undefined;
+  return ref?.kind === "instance" && ref.className === "HttpServer";
+}
+
 /**
  * Programs that never build and keep a string do not pay for its length and its owner. On an AVR,
- * literals are in flash, so strings must tell where they are once one arrives in RAM.
+ * literals are in flash, so strings must tell where they are once one arrives in RAM. The texts of a
+ * request have no NUL at their end.
  */
 async function loadTexts(
   session: Session,
@@ -209,8 +232,13 @@ async function loadTexts(
 ): Promise<Project> {
   const analysis = createAnalysis(project, createLog(projectRoot));
   const nodes = projectNodes(analysis);
-  if (heapBytes !== undefined && nodes.some((node) => buildsText(analysis, node))) {
+  const isKept =
+    nodes.some((node) => buildsText(analysis, node)) || escapingTexts(analysis, nodes).length > 0;
+  if (heapBytes !== undefined && isKept) {
     return withTexts(session, project, TEXT);
+  }
+  if (nodes.some((node) => isServer(analysis, node)) && readsRequest(analysis, nodes)) {
+    return withTexts(session, project, SLICE);
   }
   const isReceived = board.hal === "avr" && nodes.some((node) => isReadLine(analysis, node));
   return isReceived ? withTexts(session, project, VIEW) : project;
@@ -223,6 +251,9 @@ function build({ log, analyzed }: Settled): Build | undefined {
     : measure(analyzed.analysis, analyzed.model, generate(analyzed));
 }
 
+/** Problems of a program that is complete, but too big for its board. */
+const OVERFLOWS = new Set<Diagnostic["code"]>(["SRAM_OVERFLOW", "FLASH_OVERFLOW"]);
+
 /** Typechecks, validates and compiles a project to C11. */
 export async function compileProject(options: ProjectOptions): Promise<CompileResult> {
   return withSession(options, async (session) => {
@@ -234,7 +265,7 @@ export async function compileProject(options: ProjectOptions): Promise<CompileRe
     const result = build(settled);
     const diagnostics = settled.log.diagnostics.toSorted(byPosition);
     const isComplete = diagnostics.every(
-      ({ severity, code }) => severity !== "error" || code === "SRAM_OVERFLOW",
+      ({ severity, code }) => severity !== "error" || OVERFLOWS.has(code),
     );
     return {
       diagnostics,

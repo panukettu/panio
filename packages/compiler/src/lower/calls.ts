@@ -57,6 +57,7 @@ import {
 } from "./elements.ts";
 import { lowerAs, lowerExpression } from "./expressions.ts";
 import { unitOf } from "./functions.ts";
+import { connectionArgument, isLookup, requestCall } from "./http.ts";
 import { ownValue } from "./managed.ts";
 import { lowerMath } from "./math.ts";
 import { returnsOptional, lowerArrayCall } from "./methods.ts";
@@ -399,12 +400,16 @@ export function prepareCall(
   const args = values.map((value) => specializingType(scope, value));
   const unit = unitOf(scope.codegen, node, { args, ...(slot && { out: slot.element }) });
   const isStored = runsArrays || computesDefault(scope, call, node);
-  const codes = values.map((value, index) => {
+  const codes = values.flatMap((value, index) => {
     const type = unit.params[index]?.type ?? VOID;
+    if (type.kind === "void") {
+      return [];
+    }
     const code = lowerArgument(scope, value, unit, type);
-    return isStored ? storeArgument(scope, value, type, code) : code;
+    return [isStored ? storeArgument(scope, value, type, code) : code];
   });
-  return { unit, args: slot === undefined ? codes : [...codes, passSlot(scope, unit, slot)] };
+  const room = slot === undefined ? [] : [passSlot(scope, unit, slot)];
+  return { unit, args: [...connectionArgument(scope, call, unit), ...codes, ...room] };
 }
 
 export function callFunction({ unit, args }: PreparedCall): Expr {
@@ -531,6 +536,12 @@ export function lowerCall(scope: FunctionScope, node: CallExpression): Expr {
   const rejected = rejectedCall(scope, node);
   if (rejected !== undefined) {
     return rejected;
+  }
+  const request = isLookup(scope.codegen.analysis, node)
+    ? lowerPresent(scope, node)
+    : requestCall(scope, node);
+  if (request !== undefined) {
+    return request;
   }
   const array = arrayCallAt(scope.codegen.analysis.project, node);
   if (array !== undefined) {

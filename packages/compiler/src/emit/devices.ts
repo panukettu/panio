@@ -277,10 +277,12 @@ function stateOf(
   }
 }
 
+const WIFI_OPERATIONS = ["panio_wifi_connect", "panio_wifi_start_ap", "panio_wifi_http"];
+
 /** Only operations with texts or a response use the buffers. */
 function wifiObjects(device: WifiDevice, { snippets }: Codegen): readonly StaticObject[] {
   const { name, cName, kind } = device;
-  const isUsed = snippets.has("panio_wifi_connect") || snippets.has("panio_wifi_http");
+  const isUsed = WIFI_OPERATIONS.some((operation) => snippets.has(operation));
   const label = `${name} (${kind})`;
   return isUsed ? [{ name: cName, category: "devices", type: wifiStruct(device), label }] : [];
 }

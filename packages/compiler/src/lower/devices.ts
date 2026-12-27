@@ -1,6 +1,14 @@
-import type { CallExpression, Node } from "typescript/ast";
+import {
+  type CallExpression,
+  type Node,
+  type ObjectLiteralExpression,
+  isObjectLiteralExpression,
+} from "typescript/ast";
 
-import { resolveRef } from "../analysis/refs.ts";
+import { evaluate } from "../analysis/constants.ts";
+import { namedOption } from "../analysis/radios.ts";
+import { entryOf, resolveRef } from "../analysis/refs.ts";
+import { unwrap } from "../ast.ts";
 import { I32, U16, VOID } from "../ctypes.ts";
 import { canvasMethod, canvasOf, deviceMethod } from "../drivers/methods.ts";
 import type {
@@ -8,9 +16,11 @@ import type {
   Device,
   Expr,
   FunctionScope,
+  HttpServerDevice,
   InstanceRef,
   MethodSpec,
   ParamSpec,
+  ProgramDevice,
 } from "../types.ts";
 import { lowerAs } from "./expressions.ts";
 import { checkOperandOrder } from "./order.ts";
@@ -25,16 +35,50 @@ function lowerBuffered(scope: FunctionScope, node: Node, device: string, buffer:
   return chars;
 }
 
+/** Whether an object literal is written right here, so that its values run once. */
+export function isWrittenHere(node: Node): boolean {
+  return isObjectLiteralExpression(unwrap(node));
+}
+
+/** Whether an object literal has parts whose names it does not show. */
+export function hasSpread({ properties }: ObjectLiteralExpression): boolean {
+  return properties.some((property) => entryOf(property) === undefined);
+}
+
+/** An option whose name the source knows; one without a value has a fallback. */
+export function lowerOption(
+  scope: FunctionScope,
+  options: Node,
+  { type, name, fallback = "0" }: ParamSpec,
+): string {
+  const { analysis } = scope.codegen;
+  const ref = resolveRef(analysis, options);
+  if (ref?.kind !== "record" || hasSpread(ref.node)) {
+    return fail(scope, options, "write these options as an object literal").code;
+  }
+  const value = namedOption(analysis, options, name);
+  if (value === undefined) {
+    return fallback;
+  }
+  return isWrittenHere(options) || evaluate(analysis, value) !== undefined
+    ? lowerAs(scope, value, type)
+    : fail(scope, value, "write this option in the call").code;
+}
+
 function lowerParam(
   scope: FunctionScope,
   call: CallExpression,
   device: string,
-  { type, name, fallback, buffer }: ParamSpec,
+  spec: ParamSpec,
   index: number,
 ): string {
+  const { type, name, fallback, buffer } = spec;
   const argument = call.arguments[index];
   if (argument === undefined) {
     return fallback ?? fail(scope, call, `\`${name}\` is missing`).code;
+  }
+  if (spec.isOption === true) {
+    return lowerOption(scope, argument, spec);
   }
   return buffer === undefined
     ? lowerAs(scope, argument, type)
@@ -62,6 +106,11 @@ function deviceAt({ codegen }: FunctionScope, { node }: InstanceRef): Device | u
   return codegen.model.devices.get(node);
 }
 
+function serverAt({ codegen }: FunctionScope, { node }: InstanceRef): HttpServerDevice | undefined {
+  const { server } = codegen.model.http;
+  return server?.node === node ? server : undefined;
+}
+
 function unknownMethod(scope: FunctionScope, call: CallExpression): Expr {
   const name = call.expression.getText();
   return fail(scope, call, `\`${name}\` is not a method of a device listed in \`devices\``);
@@ -71,8 +120,8 @@ export function deviceSpec(
   scope: FunctionScope,
   owner: InstanceRef,
   name: string,
-): readonly [Device, MethodSpec] | undefined {
-  const device = deviceAt(scope, owner);
+): readonly [ProgramDevice, MethodSpec] | undefined {
+  const device = deviceAt(scope, owner) ?? serverAt(scope, owner);
   const { structs } = scope.codegen.analysis.project;
   const spec = device && deviceMethod(structs, device, name);
   return device && spec && [device, spec];

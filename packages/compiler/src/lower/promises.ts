@@ -19,8 +19,9 @@ const DEVICE_OPERATIONS: Readonly<Record<string, ReadonlySet<string>>> = {
   INA219: new Set(["read"]),
   ADS1115: new Set(["read"]),
   PCA9685: new Set(["init", "setDuty", "setPulseUs"]),
-  Wifi: new Set(["connect", "disconnect", "httpGet", "httpPost"]),
+  Wifi: new Set(["connect", "disconnect", "startAp", "stopAp", "httpGet", "httpPost"]),
   Ble: new Set(["startAdvertising"]),
+  HttpServer: new Set(["start", "stop"]),
   Channel: new Set(["send", "recv"]),
 };
 

@@ -1,4 +1,13 @@
-import { declare, headerOf, isFlagged, spell, TEXT, TEXT_FIELDS, defineStruct } from "../ctypes.ts";
+import {
+  declare,
+  headerOf,
+  isFlagged,
+  isSlice,
+  spell,
+  TEXT,
+  TEXT_FIELDS,
+  defineStruct,
+} from "../ctypes.ts";
 import { selectSnippets } from "../drivers/snippets.ts";
 import { SSD1306_MIN_TX } from "../drivers/structs.ts";
 import { inputsOf } from "../lower/functions.ts";
@@ -17,7 +26,7 @@ import type {
   GeneratedProgram,
   Handler,
   LoweredFunction,
-  ProgramModel,
+  RouteHandler,
   StaticObject,
   CType,
 } from "../types.ts";
@@ -39,10 +48,12 @@ import { emitDevices } from "./devices.ts";
 import { defineFunction } from "./format.ts";
 import { emitHandlers } from "./handlers.ts";
 import { emitHeap, emptyArrays } from "./heap.ts";
+import { emitHttp, paramCount } from "./http.ts";
 import { emitState } from "./state.ts";
 
 export interface ProgramParts {
   readonly handlers: readonly Handler[];
+  readonly routes: readonly RouteHandler[];
   /** Module-level statements, run after the devices are set up. */
   readonly boot: readonly string[];
   readonly usage: ExecutorSizing;
@@ -172,6 +183,7 @@ function driverSwitches({ model, snippets }: Codegen): readonly string[] {
     ["PANIO_CANVAS_RGB565", kinds.has("ST7789")],
     ["PANIO_ST7789_SHARED_BUS", sharesSpiBus(devices)],
     [`PANIO_SSD1306_MIN_TX ${SSD1306_MIN_TX}`, kinds.has("SSD1306")],
+    [`PANIO_HTTP_PARAMS ${paramCount(model.http)}`, paramCount(model.http) > 0],
   ];
   const defines = switches.flatMap(([name, isOn]) => (isOn ? [`#define ${name}`] : []));
   const events = "PANIO_BUTTON_RELEASE = 0, PANIO_BUTTON_PRESS, PANIO_BUTTON_LONG_PRESS";
@@ -232,9 +244,17 @@ function hasHeaders({ ownership, analysis, counted }: Codegen): boolean {
   return ownership.passedArrays.size > 0 || analysis.resized.size > 0 || counted.size > 0;
 }
 
-function featuresOf({ devices }: ProgramModel): Features {
+/** Texts of a request need the type for them, also if the program has no server. */
+function featuresOf({
+  analysis,
+  model: {
+    devices,
+    http: { server },
+  },
+}: Codegen): Features {
   const kinds = new Set([...devices.values()].map(({ kind }) => kind));
-  return { wifi: kinds.has("Wifi"), ble: kinds.has("Ble"), http: false, ws: false };
+  const http = server !== undefined || isSlice(analysis.project.facts.text);
+  return { wifi: http || kinds.has("Wifi"), ble: kinds.has("Ble"), http, ws: false };
 }
 
 /** Without its flag, `panio_hal.h` leaves the functions of a feature out. */
@@ -302,6 +322,7 @@ function includes(codegen: Codegen, used: ReadonlySet<string>): readonly string[
     "#include <string.h>",
     "",
     '#include "panio_rt.h"',
+    ...(featuresOf(codegen).http ? ['#include "panio_http.h"'] : []),
     ...(usesHeap(codegen) ? ['#include "panio_heap.h"'] : []),
     "",
   ];
@@ -322,7 +343,7 @@ function emitHeader(
     "#ifndef PANIO_GEN_H",
     "#define PANIO_GEN_H",
     "",
-    ...radioChecks(featuresOf(codegen.model)),
+    ...radioChecks(featuresOf(codegen)),
     ...includes(codegen, used),
     ...FLASH_MACROS,
     ...(hasHeaders(codegen) ? HEADER_MACROS : []),
@@ -382,7 +403,12 @@ function bodiesOf(units: readonly CodeUnit[]): readonly string[] {
 
 export function emitProgram(codegen: Codegen, parts: ProgramParts): GeneratedProgram {
   const functions = emitFunctions(codegen);
-  const units = [emitDevices(codegen), functions, ...emitHandlers(codegen, parts.handlers)];
+  const units = [
+    emitDevices(codegen),
+    functions,
+    ...emitHandlers(codegen, parts.handlers),
+    emitHttp(codegen, parts.routes),
+  ];
   const { helpers, regions } = emitHeap(codegen, wordsOf([...bodiesOf(units), ...parts.boot]));
   const entry = emitEntry(codegen, units, parts, regions);
   const lowered = [...units.flatMap((unit) => unit.functions), ...entry];
@@ -391,7 +417,7 @@ export function emitProgram(codegen: Codegen, parts: ProgramParts): GeneratedPro
   const objects = [...regions, ...[state, ...units].flatMap((unit) => unit.statics)];
   const used = wordsWithStatics(wordsOf(code), objects);
   const statics = objects.filter(isReferenced(used));
-  const features = featuresOf(codegen.model);
+  const features = featuresOf(codegen);
   return {
     source: emitSource(codegen, {
       prototypes: units.flatMap((unit) => unit.prototypes),

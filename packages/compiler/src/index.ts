@@ -12,6 +12,7 @@ export type {
   DeviceReport,
   Diagnostic,
   DiagnosticCode,
+  HttpReport,
   LengthOperator,
   LengthProgram,
   LengthStep,

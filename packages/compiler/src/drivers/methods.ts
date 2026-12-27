@@ -2,9 +2,9 @@ import { BOOL, DURATION, F32, I32, STRING, U16, U8, VOID, resultOf } from "../ct
 import type {
   CanvasInfo,
   Device,
-  DeviceKind,
   MethodSpec,
   ParamSpec,
+  ProgramDevice,
   ScalarType,
   StructRegistry,
   StructType,
@@ -34,6 +34,9 @@ import {
   wifiConnectOp,
   wifiConnection,
   wifiHttpOp,
+  wifiStartApOp,
+  accessPoint,
+  httpStartOp,
 } from "./structs.ts";
 
 type Methods = Readonly<Record<string, MethodSpec>>;
@@ -225,6 +228,26 @@ function radioCall(fn: string, returns: MethodSpec["returns"] = VOID): MethodSpe
 const RSSI: ScalarType = { kind: "scalar", name: "i8" };
 const URL: ParamSpec = { name: "url", type: STRING, buffer: "url_buf" };
 
+/** The name and the key of a network, which the HAL reads while it connects. */
+const NETWORK: readonly ParamSpec[] = [
+  { name: "ssid", type: STRING, buffer: "ssid_buf" },
+  { name: "password", type: STRING, buffer: "pass_buf", fallback: '""' },
+];
+
+function accessPointMethods(structs: StructRegistry): Methods {
+  return {
+    startAp: {
+      fn: "panio_wifi_start_ap",
+      params: [...NETWORK, { name: "channel", type: U8, fallback: "0", isOption: true }],
+      returns: resultOf(structs, accessPoint(structs)),
+      op: wifiStartApOp(structs),
+    },
+    stopAp: radioCall("panio_hal_wifi_stop_ap"),
+    isApActive: radioCall("panio_hal_wifi_is_ap_active", BOOL),
+    apIp: radioCall("panio_hal_wifi_ap_ip", STRING),
+  };
+}
+
 function wifiMethods(structs: StructRegistry): Methods {
   const http = {
     fn: "panio_wifi_http",
@@ -234,10 +257,7 @@ function wifiMethods(structs: StructRegistry): Methods {
   return {
     connect: {
       fn: "panio_wifi_connect",
-      params: [
-        { name: "ssid", type: STRING, buffer: "ssid_buf" },
-        { name: "password", type: STRING, buffer: "pass_buf", fallback: '""' },
-      ],
+      params: NETWORK,
       returns: resultOf(structs, wifiConnection(structs)),
       op: wifiConnectOp(structs),
     },
@@ -245,6 +265,7 @@ function wifiMethods(structs: StructRegistry): Methods {
     isConnected: radioCall("panio_hal_wifi_is_connected", BOOL),
     rssi: radioCall("panio_hal_wifi_rssi", RSSI),
     ip: radioCall("panio_hal_wifi_ip", STRING),
+    ...accessPointMethods(structs),
     httpGet: { ...http, params: [URL] },
     httpPost: {
       ...http,
@@ -268,7 +289,18 @@ function bleMethods(structs: StructRegistry): Methods {
   };
 }
 
-const DEVICE_METHODS: Readonly<Record<DeviceKind, (structs: StructRegistry) => Methods>> = {
+function serverMethods(structs: StructRegistry): Methods {
+  return {
+    start: operation(structs, httpStartOp(structs), "panio_http_start"),
+    stop: method("panio_http_stop"),
+    isRunning: method("panio_http_is_running", {}, BOOL),
+    port: radioCall("panio_hal_tcp_port", U16),
+  };
+}
+
+const DEVICE_METHODS: Readonly<
+  Record<ProgramDevice["kind"], (structs: StructRegistry) => Methods>
+> = {
   Led: () => LED_METHODS,
   Button: () => BUTTON_METHODS,
   NeoPixel: () => NEOPIXEL_METHODS,
@@ -289,6 +321,7 @@ const DEVICE_METHODS: Readonly<Record<DeviceKind, (structs: StructRegistry) => M
   PCA9685: pca9685Methods,
   Wifi: wifiMethods,
   Ble: bleMethods,
+  HttpServer: serverMethods,
 };
 
 function own(methods: Methods, name: string): MethodSpec | undefined {
@@ -297,7 +330,7 @@ function own(methods: Methods, name: string): MethodSpec | undefined {
 
 export function deviceMethod(
   structs: StructRegistry,
-  device: Device,
+  device: ProgramDevice,
   name: string,
 ): MethodSpec | undefined {
   if (device.kind === "Led" && name === "setBrightness") {

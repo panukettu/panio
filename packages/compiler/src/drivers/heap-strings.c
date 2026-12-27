@@ -87,3 +87,11 @@ static void panio_string_put(panio_string_t *slot, panio_string_t next, const ch
                              uint16_t line) {
   panio_string_move(slot, panio_string_retain(next, file, line));
 }
+
+/* @snippet panio_slice_copy */
+static panio_string_t panio_slice_copy(panio_http_slice_t slice, const char *file, uint16_t line) {
+  panio_text_t text;
+  panio_text_build(&text, file, line);
+  panio_text_slice(&text, slice);
+  return panio_text_finish(&text);
+}

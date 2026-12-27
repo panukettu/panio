@@ -40,11 +40,13 @@ export const SYMBOL = scalar("symbol");
 export const STRING = scalar("string");
 export const TEXT = scalar("text");
 export const VIEW = scalar("view");
+export const SLICE = scalar("slice");
 export const SIZE = scalar("size");
 export const CHAR = scalar("char");
 export const ERROR = scalar("error");
 export const WIFI_ERROR = scalar("wifi_error");
 export const BLE_ERROR = scalar("ble_error");
+export const TCP_ERROR = scalar("tcp_error");
 
 const SCALAR_NAMES: Readonly<Record<ScalarName, string>> = {
   bool: "bool",
@@ -62,11 +64,13 @@ const SCALAR_NAMES: Readonly<Record<ScalarName, string>> = {
   string: "const char *",
   text: "panio_string_t",
   view: "panio_string_t",
+  slice: "panio_http_slice_t",
   size: "size_t",
   char: "char",
   error: "panio_err_t",
   wifi_error: "panio_wifi_err_t",
   ble_error: "panio_ble_err_t",
+  tcp_error: "panio_tcp_err_t",
 };
 
 const INT_RANGES: Readonly<Record<IntName, readonly [min: number, max: number]>> = {
@@ -142,7 +146,11 @@ export function isFlagged(type: TypeFact): boolean {
 
 /** Whether a value is any string, and not one of a few that the program knows. */
 export function isString(type: TypeFact): boolean {
-  return isScalar(type, "string") || isFlagged(type);
+  return isScalar(type, "string") || isSlice(type) || isFlagged(type);
+}
+
+export function isSlice(type: TypeFact): boolean {
+  return isScalar(type, "slice");
 }
 
 export function isOptional(type: TypeFact | undefined): type is StructType {
@@ -225,11 +233,14 @@ export function defineStruct(type: StructType): readonly string[] {
 
 /* ---- sizeof ---- */
 
+/** Strings that are structs in C. */
+type TextStruct = "text" | "view" | "slice";
+
 function alignUp(offset: number, align: number): number {
   return Math.ceil(offset / align) * align;
 }
 
-function scalarBytes(name: Exclude<ScalarName, "text" | "view">, abi: Abi): number {
+function scalarBytes(name: Exclude<ScalarName, TextStruct>, abi: Abi): number {
   const sizes: Readonly<Record<typeof name, number>> = {
     bool: 1,
     char: 1,
@@ -249,6 +260,7 @@ function scalarBytes(name: Exclude<ScalarName, "text" | "view">, abi: Abi): numb
     error: abi.errorBytes,
     wifi_error: abi.errorBytes,
     ble_error: abi.errorBytes,
+    tcp_error: abi.errorBytes,
   };
   return sizes[name];
 }
@@ -281,12 +293,31 @@ export const TEXT_FIELDS: readonly Field[] = [
   { name: "flags", type: U8 },
 ];
 
+/** `panio_http_slice_t` */
+const SLICE_FIELDS: readonly Field[] = [
+  { name: "ptr", type: STRING },
+  { name: "len", type: U16 },
+];
+
+function fixedLayout(name: ScalarName, abi: Abi): Layout {
+  switch (name) {
+    case "text":
+    case "view": {
+      return structLayout(TEXT_FIELDS, abi);
+    }
+    case "slice": {
+      return structLayout(SLICE_FIELDS, abi);
+    }
+    default: {
+      return plainLayout(scalarBytes(name, abi), abi);
+    }
+  }
+}
+
 export function layoutOf(type: CType, abi: Abi): Layout {
   switch (type.kind) {
     case "scalar": {
-      return type.name === "text" || type.name === "view"
-        ? structLayout(TEXT_FIELDS, abi)
-        : plainLayout(scalarBytes(type.name, abi), abi);
+      return fixedLayout(type.name, abi);
     }
     case "pointer": {
       return plainLayout(abi.pointerBytes, abi);

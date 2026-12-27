@@ -101,6 +101,7 @@ export type DiagnosticCode =
   | "DYNAMIC_DELETE"
   | "EVALUATION_ORDER"
   | "EXCEPTION"
+  | "FLASH_OVERFLOW"
   | "FLOATING_PROMISE"
   | "I2C_ADDRESS_CONFLICT"
   | "INPUT_UNSUPPORTED"
@@ -196,6 +197,17 @@ export interface ChannelReport {
   readonly capacity: number;
 }
 
+export interface HttpReport {
+  readonly routes: number;
+  /** URLs with a static file. */
+  readonly assets: number;
+  /** Flash for the files, each of which counts once. */
+  readonly assetBytes: number;
+  readonly maxConnections: number;
+  readonly rxBufferSize: number;
+  readonly txBufferSize: number;
+}
+
 /** What a program is made of, with the executor slots of the core that needs the most. */
 export interface ProgramReport extends ExecutorSizing {
   /** Cores that run code of the program. */
@@ -203,6 +215,8 @@ export interface ProgramReport extends ExecutorSizing {
   readonly features: Features;
   readonly devices: readonly DeviceReport[];
   readonly channels: readonly ChannelReport[];
+  /** Present in programs with an `HttpServer`. */
+  readonly http?: HttpReport;
   readonly memory: Pick<MemoryReport, "totalSramBytes" | "sramLimitBytes" | "sramPct" | "fits">;
 }
 
@@ -257,11 +271,14 @@ export type ScalarName =
   | "text"
   /** Like `text` without an owner, where only its flags tell RAM and flash apart. */
   | "view"
+  /** Characters without a NUL that can belong to an HTTP request. */
+  | "slice"
   | "size"
   | "char"
   | "error"
   | "wifi_error"
-  | "ble_error";
+  | "ble_error"
+  | "tcp_error";
 
 export interface VoidType {
   readonly kind: "void";
@@ -343,7 +360,7 @@ export interface StructType {
   readonly role: "record" | "result" | "optional" | "header" | "union";
   readonly union?: UnionShape;
   readonly fields: readonly Field[];
-  /** Declared by `panio_hal.h`. */
+  /** Declared by `panio_hal.h` or `panio_http.h`. */
   readonly isExternal?: true;
 }
 
@@ -538,7 +555,7 @@ export interface StateFieldRef {
 
 export interface MemberRef {
   readonly kind: "member";
-  readonly owner: InstanceRef | GlobalRef | MemberRef;
+  readonly owner: InstanceRef | GlobalRef | BuiltinRef | MemberRef;
   readonly name: string;
 }
 
@@ -1309,6 +1326,9 @@ export interface FunctionUnit {
   readonly cName: string;
   /** Compiled to a poll function with a static frame instead of a plain C function. */
   readonly suspends: boolean;
+  /** Set for functions that get a `Request` or return a `Response`. */
+  readonly connection?: Field;
+  /** By parameter; those that the connection stands for are `void`. */
   readonly params: readonly Field[];
   readonly arrayParams: ReadonlyMap<Node, ArrayParam>;
   /** Where a function that returns a new array puts it; the caller has the room for it. */
@@ -1499,6 +1519,8 @@ export interface TextTarget {
   readonly capacity: string;
   /** Flag that is set when the text does not fit. */
   readonly overflow: string;
+  /** Gets the number of bytes. */
+  readonly length?: string;
 }
 
 /** Calls that consume a string, given the C expression of its characters. */
@@ -1523,6 +1545,8 @@ export interface ParamSpec {
   readonly fallback?: string;
   /** Member of the device that holds a copy of the text while the operation runs. */
   readonly buffer?: string;
+  /** Whether the argument is an object with options, one of which has this name. */
+  readonly isOption?: true;
 }
 
 export interface MethodSpec {
@@ -1562,6 +1586,13 @@ export interface Handler {
   readonly unit: FunctionUnit;
   /** Gets the array that the function returns, which nothing looks at. */
   readonly out?: ArrayView;
+}
+
+/** One HTTP method of a route. */
+export interface RouteHandler {
+  readonly route: HandlerRoute;
+  readonly method: HttpServerMethod;
+  readonly unit: FunctionUnit;
 }
 
 /** C code contributed by one part of the program. */

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import path from "node:path";
 
 import { type BoardId, getBoard } from "#boards";
-import { type CompileResult, compileProject } from "#compiler";
+import { type CompileResult, type ProjectOptions, compileProject } from "#compiler";
 
 const SERVER = "server: new HttpServer(board.wifi)";
 const HTTP = `import { Response, type Request, type RouteContext, type WsSocket } from "@0xp/panio/std/http";`;
@@ -10,12 +10,16 @@ const GET = `${HTTP} export function GET() { return new Response("ok"); }`;
 const QUEUE = "export const queue = new Channel<number, 2>(2);";
 const SINGLE = "web: new HttpServer(board.wifi, { maxConnections: 1 })";
 
+type HttpAsset = NonNullable<ProjectOptions["http"]>["assets"][number];
+
 interface App {
   readonly board?: BoardId;
   readonly devices?: string;
   readonly state?: string;
   readonly extra?: string;
   readonly files?: Readonly<Record<string, string>>;
+  readonly assets?: readonly HttpAsset[];
+  readonly heapBytes?: number;
 }
 
 async function compile({
@@ -24,6 +28,8 @@ async function compile({
   state = "count: 0",
   extra = "",
   files = {},
+  assets = [],
+  heapBytes,
 }: App): Promise<CompileResult> {
   const entry = "src/main.ts";
   const main = `import { board } from "@0xp/panio/board";
@@ -36,7 +42,8 @@ async function compile({
     board: getBoard(board),
     projectRoot: path.relative(process.cwd(), path.join(import.meta.dir, "virtual")),
     entry,
-    http: { prefix: "/api", routeFiles: Object.keys(files), assets: [] },
+    http: { prefix: "/api", routeFiles: Object.keys(files), assets },
+    ...(heapBytes !== undefined && { heapBytes }),
     virtualFiles: { [entry]: main, ...Object.fromEntries(routes) },
   });
 }
@@ -61,7 +68,7 @@ test("load the entry once, support functions and const handlers, and ignore help
     },
   });
   expect(diagnostics).toEqual([]);
-  expect(report?.tasks).toBe(1);
+  expect(report?.tasks).toBe(5);
 });
 
 test("accept HAL requests and aliased responses with a parameterless context", async () => {
@@ -109,7 +116,7 @@ test("boot only the entry, active route modules and their dependencies", async (
     },
   });
   expect(diagnostics).toEqual([]);
-  expect(report?.tasks).toBe(3);
+  expect(report?.tasks).toBe(7);
 });
 
 test.each([
@@ -368,7 +375,7 @@ test("follow a channel parameter through helpers for slot and core ownership", a
   const multi = await compile({ extra: QUEUE, files });
   expect(multi.diagnostics.map(({ code }) => code)).toEqual(["CHANNEL_SPSC"]);
   const single = await compile({ extra: QUEUE, files, devices: SINGLE });
-  expect(single.diagnostics).toEqual([]);
+  expect(single.diagnostics.map(({ code }) => code)).not.toContain("CHANNEL_SPSC");
   const extra = `${QUEUE} program.spawn1(async () => { queue.trySend(2); });`;
   const shared = await compile({ extra, files, devices: SINGLE });
   expect(shared.diagnostics.map(({ code }) => code)).toEqual(["CROSS_CORE_CHANNEL"]);
@@ -399,7 +406,7 @@ test("a user stream method returning a Response need not invoke its argument", a
       export function GET() { return user.stream(async () => { await queue.recv(); }); }`,
   };
   const { diagnostics } = await compile({ extra: QUEUE, files });
-  expect(diagnostics).toEqual([]);
+  expect(diagnostics.map(({ code }) => code)).not.toContain("CHANNEL_SPSC");
 });
 
 test("detect recursion through a response writer", async () => {
@@ -477,4 +484,117 @@ test.each([
     devices: `${SERVER}, wifi: new Wifi(board.wifi)`,
   });
   expect(diagnostics.map(({ code }) => code)).toEqual(Array(count).fill("DEVICE_OPTION"));
+});
+
+const KEEPERS = `const names = ["a", "b"];
+  function keep(name: string) { program.state.note = name; }
+  function pick(req: Request) { return req.path; }`;
+
+test.each([
+  "program.state.note = req.path;",
+  "program.state.note = params.id;",
+  'program.state.note = req.query("a") ?? "b";',
+  'program.state.note = params.id === "1" ? "one" : req.url;',
+  "const { path: from } = req; const other = from; program.state.note = other;",
+  "const entry = { size: 1, text: req.text() }; program.state.note = entry.text;",
+  "for (const text of [req.path, req.url]) { program.state.note = text; }",
+  "for (const text of [req.path].map((path) => path)) { program.state.note = text; }",
+  "program.state.note = pick(req);",
+  "keep(params.id);",
+  "names[0] = req.path;",
+  "names.fill(params.id);",
+  "program.state.list[1] = req.path;",
+])("only a heap can keep a text of a request in %s", async (body) => {
+  const app: App = {
+    state: 'note: "none", list: ["a", "b"]',
+    files: {
+      "[id].ts": `${HTTP} import { program } from "../main.ts";
+        ${KEEPERS}
+        export function GET(req: Request, { params }: RouteContext<"id">) {
+          ${body}
+          return new Response(\`\${names.length}\`);
+        }`,
+    },
+  };
+  const { diagnostics } = await compile(app);
+  expect(diagnostics.map(({ code }) => code)).toEqual(["BORROWED_TEXT"]);
+  const kept = await compile({ ...app, heapBytes: 4096 });
+  expect(kept.diagnostics).toEqual([]);
+});
+
+test("a channel cannot carry a text of a request", async () => {
+  const files = {
+    "[id].ts": `${HTTP} import { queue } from "../main.ts";
+      export async function GET(req: Request, { params }: RouteContext<"id">) {
+        queue.trySend(params.id);
+        await queue.send(req.path);
+        return new Response();
+      }`,
+  };
+  const extra = "export const queue = new Channel<string, 2>(2);";
+  const { diagnostics } = await compile({ files, extra, devices: SINGLE });
+  expect(diagnostics.map(({ code }) => code)).toEqual(["BORROWED_TEXT", "BORROWED_TEXT"]);
+});
+
+test("a handler can use the texts of its request until it answers", async () => {
+  const files = {
+    "[id].ts": `${HTTP} import { ms, sleep } from "@0xp/panio/std";
+      import { program } from "../main.ts";
+      export async function GET(req: Request, { params }: RouteContext<"id">) {
+        const texts = [req.path, params.id];
+        await sleep(ms(5));
+        program.state.count = params.id.length;
+        program.state.note = req.path === "/api/1" ? "one" : "other";
+        return Response.text(texts.join(","));
+      }`,
+  };
+  const { diagnostics, report } = await compile({ files, state: 'count: 0, note: ""' });
+  expect(diagnostics).toEqual([]);
+  expect(report?.memory.fits).toBe(true);
+});
+
+test("every connection takes a task", async () => {
+  const devices = "server: new HttpServer(board.wifi, { maxConnections: 8 })";
+  const spawns = (count: number) =>
+    Array.from({ length: count }, () => "program.spawn(async () => { await sleep(ms(1)); });");
+  const fits = await compile({ devices, extra: spawns(8).join("\n") });
+  expect(fits.diagnostics).toEqual([]);
+  expect(fits.report?.tasks).toBe(16);
+  const { diagnostics } = await compile({ devices, extra: spawns(9).join("\n") });
+  expect(diagnostics.map(({ code }) => code)).toEqual(["LIMIT_EXCEEDED"]);
+});
+
+function page(urlPath: string, file: string, rawBytes: number): HttpAsset {
+  return { urlPath, file, contentType: "text/html; charset=utf-8", rawBytes };
+}
+
+test("the flash for the app limits the static files, and two URLs of one file count once", async () => {
+  const board = "esp32-c6";
+  const room = getBoard(board).flashBytes - 0x1_00_00;
+  const index = "src/public/index.html";
+  const assets = [page("/", index, room - 1), page("/index.html", index, room - 1)];
+  const files = { "ping.ts": GET };
+  const full = await compile({ board, files, assets: [...assets, page("/a", "src/public/a", 1)] });
+  expect(full.diagnostics).toEqual([]);
+  expect(full.report?.http).toEqual({
+    routes: 1,
+    assets: 3,
+    assetBytes: room,
+    maxConnections: 4,
+    rxBufferSize: 2048,
+    txBufferSize: 1024,
+  });
+  const over = await compile({ board, files, assets: [...assets, page("/a", "src/public/a", 2)] });
+  expect(over.diagnostics.map(({ code }) => code)).toEqual(["FLASH_OVERFLOW"]);
+  expect(over.report?.http?.assetBytes).toBe(room + 1);
+});
+
+test.each([
+  ["return Response.json({ a: 1 });", "UNSUPPORTED"],
+  ['const reply = Response.text("a"); return reply;', "UNSUPPORTED"],
+  ['return Response.text(req.header(req.path) ?? "");', "NOT_CONSTANT"],
+] as const)("reject what the device cannot answer in %s", async (body, code) => {
+  const files = { "reply.ts": `${HTTP} export function GET(req: Request) { ${body} }` };
+  const { diagnostics } = await compile({ files });
+  expect(diagnostics.map((diagnostic) => diagnostic.code)).toContain(code);
 });

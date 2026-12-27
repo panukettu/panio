@@ -33,7 +33,9 @@ import {
   valueType,
   headerElement,
   isFlagged,
+  isSlice,
   isString,
+  SLICE,
   sizedType,
   typeName,
 } from "../ctypes.ts";
@@ -53,6 +55,7 @@ import { lowerAwait } from "./await.ts";
 import { lowerCall, lowerResultCall } from "./calls.ts";
 import { channelLength, channelOf } from "./channels.ts";
 import { lowerLength, arrayView, headerPointer } from "./elements.ts";
+import { requestProperty } from "./http.ts";
 import { holdValue } from "./managed.ts";
 import { lowerQuotient } from "./math.ts";
 import { COMPARISONS, NUMBER_OPERATORS, commonNumber, compareNumbers, toInt32 } from "./numbers.ts";
@@ -168,7 +171,9 @@ export function memberValue(scope: FunctionScope, ref: Ref | undefined): Expr | 
 
 function lowerProperty(scope: FunctionScope, node: PropertyAccessExpression): Expr {
   const { analysis } = scope.codegen;
-  const known = memberValue(scope, resolveRef(analysis, node));
+  const known =
+    memberValue(scope, resolveRef(analysis, node)) ??
+    requestProperty(scope, node.expression, node.name.text);
   if (known !== undefined) {
     return known;
   }
@@ -237,12 +242,13 @@ function compareTexts(
     return undefined;
   }
   const { text } = scope.codegen.analysis.project.facts;
+  const type = sides.some((side) => isSlice(side.type)) ? SLICE : text;
   const [first = "", second = ""] = sides.map((side) =>
-    isFlagged(text) && isScalar(side.type, "string")
+    isFlagged(type) && isScalar(side.type, "string")
       ? borrowedText(scope.codegen, side.code)
-      : coerce(scope, node, side, text),
+      : coerce(scope, node, side, type),
   );
-  const equal = isSameValue(scope.codegen, text, first, second);
+  const equal = isSameValue(scope.codegen, type, first, second);
   return { code: `${operator === "==" ? "" : "!"}${equal}`, type: BOOL };
 }
 

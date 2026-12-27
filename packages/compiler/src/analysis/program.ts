@@ -15,7 +15,7 @@ import {
 } from "typescript/ast";
 
 import { descendants, isArrayNode, unwrap } from "../ast.ts";
-import { F32, I32, cIdentifier, isIntName } from "../ctypes.ts";
+import { F32, I32, STRING, cIdentifier, isIntName, isSlice } from "../ctypes.ts";
 import type {
   Analysis,
   ButtonEvent,
@@ -83,15 +83,28 @@ export function wholeMs(analysis: Analysis, node: Node, us: number): number | un
 
 /* ---- State ---- */
 
+const STATE_SCALARS: ReadonlySet<string> = new Set([
+  "bool",
+  "f32",
+  "symbol",
+  "string",
+  "text",
+  "view",
+]);
+
+/** The program never keeps a text of a request, so its strings end with a NUL. */
+function storedScalar(type: ScalarType): ScalarType | undefined {
+  if (isSlice(type)) {
+    return STRING;
+  }
+  return isIntName(type.name) || STATE_SCALARS.has(type.name) ? type : undefined;
+}
+
 function stateType(fact: TypeFact | undefined, initial: Constant): ScalarType | undefined {
   if (fact?.kind === "number") {
     return Number.isInteger(initial) ? I32 : F32;
   }
-  const isPrimitive =
-    fact?.kind === "scalar" &&
-    (isIntName(fact.name) ||
-      ["bool", "f32", "symbol", "string", "text", "view"].includes(fact.name));
-  return isPrimitive ? fact : undefined;
+  return fact?.kind === "scalar" ? storedScalar(fact) : undefined;
 }
 
 function buildStateField(analysis: Analysis, property: Node): StateField | undefined {

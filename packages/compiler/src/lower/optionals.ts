@@ -45,6 +45,7 @@ import type {
 } from "../types.ts";
 import { elementAt, lengthOf } from "./elements.ts";
 import { lowerAs, lowerExpression, lowerRead } from "./expressions.ts";
+import { isLookup, lookUp } from "./http.ts";
 import { defineOwned, isThreatened, putValue } from "./managed.ts";
 import { outcomeOf, returnsOptional } from "./methods.ts";
 import { commonNumber } from "./numbers.ts";
@@ -103,7 +104,10 @@ export function returnsWhole(scope: FunctionScope, node: Node): boolean {
 export function mayBeMissing(scope: FunctionScope, node: Node): boolean {
   const target = unwrap(node);
   const isAccess = isElementAccessExpression(target) || isOptionalChain(target);
-  const isCall = returnsOptional(scope, target) || returnsWhole(scope, target);
+  const isCall =
+    returnsOptional(scope, target) ||
+    returnsWhole(scope, target) ||
+    isLookup(scope.codegen.analysis, target);
   return isAccess || isCall || optionalLocal(scope, target) !== undefined;
 }
 
@@ -163,6 +167,12 @@ function chainPart(scope: FunctionScope, node: PropertyAccessExpression): Option
   return { ...owner, value };
 }
 
+function elementValue(scope: FunctionScope, node: ElementAccessExpression): OptionalExpr {
+  return isOptionalChain(node)
+    ? chainElement(scope, node)
+    : (elementAt(scope, node) ?? { value: INVALID });
+}
+
 /** Any expression as a value that may be missing; one that never is has no condition. */
 export function optionalValue(scope: FunctionScope, node: Node): OptionalExpr {
   const target = unwrap(node);
@@ -171,12 +181,13 @@ export function optionalValue(scope: FunctionScope, node: Node): OptionalExpr {
     return { value: constantExpr(scope, constant) };
   }
   if (isElementAccessExpression(target)) {
-    return isOptionalChain(target)
-      ? chainElement(scope, target)
-      : (elementAt(scope, target) ?? { value: INVALID });
+    return elementValue(scope, target);
   }
   if (isPropertyAccessExpression(target) && isOptionalChain(target)) {
     return chainPart(scope, target);
+  }
+  if (isLookup(scope.codegen.analysis, target)) {
+    return lookUp(scope, target);
   }
   return returnsOptional(scope, target) ? outcomeOf(scope, target) : wholeValue(scope, target);
 }

@@ -35,6 +35,7 @@ import { declareArray } from "./arrays.ts";
 import { lowerEffect } from "./assignments.ts";
 import { arrayView, lowerLength, viewOf } from "./elements.ts";
 import { lowerAs, lowerExpression, memberValue } from "./expressions.ts";
+import { requestProperty } from "./http.ts";
 import { defineOwned, putValue } from "./managed.ts";
 import { definePointer, defineHeldName } from "./pointers.ts";
 import { placeType } from "./sizes.ts";
@@ -186,7 +187,13 @@ function elementValue(
   source: () => Expr,
 ): Expr | undefined {
   const ref = bindingElementRef(scope.codegen.analysis, element);
-  return memberValue(scope, ref) ?? fieldValue(scope, element, source());
+  const { parent: declaration } = element.parent;
+  const owner = isVariableDeclaration(declaration) ? declaration.initializer : undefined;
+  return (
+    memberValue(scope, ref) ??
+    (owner && requestProperty(scope, owner, elementKey(element))) ??
+    fieldValue(scope, element, source())
+  );
 }
 
 /** Keeps a value until the statement ends. */

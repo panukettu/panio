@@ -24,7 +24,7 @@ const SIZING: Readonly<Record<HalFamily, ExecutorSizing>> = {
 };
 
 const TABLES = {
-  tasks: "tasks (including async handlers and buttons)",
+  tasks: "tasks (including async handlers, buttons and HTTP connections)",
   watchers: "watched state fields",
   events:
     "event sources (buttons, encoders, distance sensors, radio links and written characteristics)",
@@ -39,6 +39,9 @@ const LISTENED_PINS: Readonly<Partial<Record<DeviceKind, number>>> = {
 };
 
 const MAX_SYMBOLS = 256;
+
+/** A connection keeps the number of its handler in a byte, where 0 stands for none. */
+const MAX_ROUTE_HANDLERS = 255;
 
 function countOf(registrations: readonly Registration[], kind: Registration["kind"]): number {
   return registrations.filter((registration) => registration.kind === kind).length;
@@ -76,12 +79,13 @@ function deviceUsage(codegen: Codegen, core: CoreId): Pick<ExecutorSizing, "task
 
 /** Timers, watchers and handlers run on core 0. */
 function usageOf(codegen: Codegen, handlers: readonly Handler[]): ExecutorSizing {
-  const { registrations } = codegen.model;
+  const { registrations, http } = codegen.model;
+  const connections = http.server?.maxConnections ?? 0;
   const [core0, core1] = [deviceUsage(codegen, 0), deviceUsage(codegen, 1)];
   const watched = registrations.flatMap((entry) => (entry.kind === "watch" ? [entry.field] : []));
   return {
     tasks: Math.max(
-      core0.tasks + handlers.filter(isCore0Task).length,
+      core0.tasks + handlers.filter(isCore0Task).length + connections,
       core1.tasks + countOf(registrations, "spawn1"),
     ),
     watchers: new Set(watched).size,
@@ -92,9 +96,23 @@ function usageOf(codegen: Codegen, handlers: readonly Handler[]): ExecutorSizing
 
 const CODE: DiagnosticCode = "LIMIT_EXCEEDED";
 
+/** Checks what the firmware numbers with a byte. */
+function checkNumbers({ analysis, model, symbols }: Codegen): void {
+  const handlers = model.http.routes.flatMap((route) => [...route.handlers]);
+  const counts = [
+    [symbols.size, MAX_SYMBOLS, "different string values"],
+    [handlers.length, MAX_ROUTE_HANDLERS, "route handlers"],
+  ] as const;
+  for (const [count, max, things] of counts) {
+    if (count > max) {
+      analysis.reporter.error(model.node, CODE, `more than ${max} ${things}`);
+    }
+  }
+}
+
 /** Checks every fixed-size table and returns the capacity the program needs. */
 export function checkLimits(codegen: Codegen, handlers: readonly Handler[]): ExecutorSizing {
-  const { analysis, model, symbols } = codegen;
+  const { analysis, model } = codegen;
   const { project, reporter } = analysis;
   const limits = SIZING[project.board.hal];
   const usage = usageOf(codegen, handlers);
@@ -104,8 +122,6 @@ export function checkLimits(codegen: Codegen, handlers: readonly Handler[]): Exe
       reporter.error(model.node, CODE, message);
     }
   }
-  if (symbols.size > MAX_SYMBOLS) {
-    reporter.error(model.node, CODE, `more than ${MAX_SYMBOLS} different string values`);
-  }
+  checkNumbers(codegen);
   return usage;
 }
