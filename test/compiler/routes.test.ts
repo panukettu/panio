@@ -6,6 +6,7 @@ import { type CompileResult, type ProjectOptions, compileProject } from "#compil
 
 const SERVER = "server: new HttpServer(board.wifi)";
 const HTTP = `import { Response, type Request, type RouteContext, type WsSocket } from "@0xp/panio/std/http";`;
+const WRITERS = `import type { ChunkWriter, SseEvent } from "@0xp/panio/std/http";`;
 const GET = `${HTTP} export function GET() { return new Response("ok"); }`;
 const QUEUE = "export const queue = new Channel<number, 2>(2);";
 const SINGLE = "web: new HttpServer(board.wifi, { maxConnections: 1 })";
@@ -425,6 +426,7 @@ test.each([
   "return Response.stream(async () => { xs.push(1); });",
   "const { sse } = Response; return sse(async () => { xs.push(1); });",
   'return new Response({ kind: "stream", write: async () => { xs.push(1); } });',
+  "const write = async () => { xs.push(1); }; return Response.stream(write);",
 ])("bound array growth on repeated HTTP requests in %s", async (body) => {
   const files = { "list.ts": `${HTTP} const xs = [1]; export function GET() { ${body} }` };
   const { diagnostics } = await compile({ files, devices: SINGLE });
@@ -842,4 +844,87 @@ test("a helper takes its request under a plain name", async () => {
   };
   const { diagnostics } = await compile({ files });
   expect(diagnostics.map(({ code }) => code)).toEqual(["ROUTE_SHAPE"]);
+});
+
+test("a response that is sent in pieces formats its texts without a heap", async () => {
+  const files = {
+    "[id].ts": `${HTTP} ${WRITERS} import { program } from "../main.ts";
+      function next(id: number): SseEvent { return { data: "next", retryMs: id }; }
+      async function pump(out: ChunkWriter, req: Request) { await out.write("path " + req.path); }
+      export function GET(req: Request, { params }: RouteContext<"id">) {
+        const sizes = [1, 2];
+        return Response.stream(async (out) => {
+          await out.write(\`\${params.id} \${sizes.join(",")} \${program.state.count}\`);
+          await out.write(params.id);
+          await pump(out, req);
+        });
+      }
+      export function POST(req: Request, { params }: RouteContext<"id">) {
+        return Response.sse(async (events) => {
+          const event: SseEvent = { data: req.text() };
+          await events.send(event);
+          await events.send({ ...event, id: "2" });
+          await events.send(next(3));
+          await events.send({ data: \`\${params.id}!\`, event: params.id, id: \`\${sizeOf(req)}\` });
+        });
+      }
+      function sizeOf(req: Request) { return req.path.length; }`,
+  };
+  const { diagnostics } = await compile({ files });
+  expect(diagnostics).toEqual([]);
+});
+
+test.each([
+  "return Response.stream(async () => { program.state.note = params.id; });",
+  "return Response.sse(async () => { program.state.note = params.id; });",
+  "async function keep(out: ChunkWriter) { program.state.note = req.path; } return Response.stream(keep);",
+])("only a heap can keep a text of a request behind %s", async (body) => {
+  const app: App = {
+    state: 'note: "none"',
+    files: {
+      "[id].ts": `${HTTP} ${WRITERS} import { program } from "../main.ts";
+        export function GET(req: Request, { params }: RouteContext<"id">) { ${body} }`,
+    },
+  };
+  const { diagnostics } = await compile(app);
+  expect(diagnostics.map(({ code }) => code)).toEqual(["BORROWED_TEXT"]);
+  const kept = await compile({ ...app, heapBytes: 4096 });
+  expect(kept.diagnostics).toEqual([]);
+});
+
+const LIVE = `async function send(out: ChunkWriter, size = 1) { await out.write(\`\${size}\`); }
+  async function feed(): Promise<Response> { return Response.stream((out) => send(out)); }`;
+
+test.each([
+  [
+    'return Response.stream(async ({ write }) => { await write("a"); });',
+    "ROUTE_SHAPE",
+    "like `out`",
+  ],
+  ["return Response.stream(send);", "UNSUPPORTED", "only gets its writer"],
+  ["await feed(); return new Response();", "UNSUPPORTED", "return this response"],
+  ['return Response.stream(async (out) => { out.write("a"); });', "FLOATING_PROMISE", "`await` it"],
+  ["return Response.stream(async () => { GET(); });", "ASYNC_RECURSION", "itself"],
+] as const)(
+  "reject a response in pieces that differs on the device: %s",
+  async (body, code, text) => {
+    const files = {
+      "feed.ts": `${HTTP} ${WRITERS} ${LIVE}
+      export async function GET(): Promise<Response> { ${body} }`,
+    };
+    const { diagnostics } = await compile({ files });
+    const message = expect.stringContaining(text);
+    expect(diagnostics).toEqual([expect.objectContaining({ code, message })]);
+  },
+);
+
+test("a response in pieces cannot call its own handler, which is not async either", async () => {
+  const files = {
+    "feed.ts": `${HTTP}
+      export function GET(): Response {
+        return Response.stream(async (out) => { GET(); await out.write("a"); });
+      }`,
+  };
+  const { diagnostics } = await compile({ files });
+  expect(diagnostics.map(({ code }) => code)).toEqual(["ASYNC_RECURSION"]);
 });

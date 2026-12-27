@@ -1,9 +1,10 @@
 import { type CallExpression, type Node, isCallExpression } from "typescript/ast";
 
 import { resolveRef } from "../analysis/refs.ts";
+import { isWrite, liveBody, returnsResponse } from "../analysis/streams.ts";
 import { returnsPromise } from "../analysis/usage.ts";
 import { containsAwait, ownDescendants, unwrap } from "../ast.ts";
-import type { Analysis, FunctionNode, MemberRef } from "../types.ts";
+import type { Analysis, FunctionNode, MemberRef, Ref } from "../types.ts";
 
 const DEVICE_OPERATIONS: Readonly<Record<string, ReadonlySet<string>>> = {
   NeoPixel: new Set(["show"]),
@@ -29,11 +30,10 @@ function isAsyncMember({ owner, name }: MemberRef): boolean {
   return owner.kind === "instance" && DEVICE_OPERATIONS[owner.className]?.has(name) === true;
 }
 
-export function isPromiseCall(analysis: Analysis, node: Node): node is CallExpression {
-  const callee = isCallExpression(node) ? resolveRef(analysis, node.expression) : undefined;
+function isPromiseFunction(analysis: Analysis, callee: Ref | undefined): boolean {
   switch (callee?.kind) {
     case "function": {
-      return returnsPromise(analysis, callee.node);
+      return returnsPromise(analysis, callee.node) || canSuspend(analysis, callee.node);
     }
     case "builtin": {
       return callee.name === "sleep" || callee.name === "timeout";
@@ -47,16 +47,45 @@ export function isPromiseCall(analysis: Analysis, node: Node): node is CallExpre
   }
 }
 
+export function isPromiseCall(analysis: Analysis, node: Node): node is CallExpression {
+  return (
+    isCallExpression(node) &&
+    (isWrite(analysis.project, node) ||
+      isPromiseFunction(analysis, resolveRef(analysis, node.expression)))
+  );
+}
+
+function isPause(analysis: Analysis, node: Node): boolean {
+  return liveBody(analysis.project, node) !== undefined || isPromiseCall(analysis, node);
+}
+
 /** Whether the code of `node` waits for a promise, also for one that a `return` passes on. */
 export function canPause(analysis: Analysis, node: Node): boolean {
   return (
     containsAwait(node) ||
-    [node, ...ownDescendants(node)].map(unwrap).some((child) => isPromiseCall(analysis, child))
+    [node, ...ownDescendants(node)].map(unwrap).some((child) => isPause(analysis, child))
   );
+}
+
+/** Whether a function that is not `async` can still pause, because it answers piece by piece. */
+function canStream(analysis: Analysis, node: FunctionNode, body: Node): boolean {
+  const { project, resolving } = analysis;
+  if (!returnsResponse(project, node) || resolving.has(body)) {
+    return false;
+  }
+  resolving.add(body);
+  const pauses = canPause(analysis, body);
+  resolving.delete(body);
+  return pauses;
 }
 
 /** Whether a function can pause, and so needs a frame and a poll function. */
 export function canSuspend(analysis: Analysis, node: FunctionNode): boolean {
   const { body } = node;
-  return body !== undefined && returnsPromise(analysis, node) && canPause(analysis, body);
+  if (body === undefined) {
+    return false;
+  }
+  return returnsPromise(analysis, node)
+    ? canPause(analysis, body)
+    : canStream(analysis, node, body);
 }

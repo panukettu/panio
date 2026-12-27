@@ -329,6 +329,9 @@ export function httpConnection(
     active: BOOL,
     is_started: BOOL,
     is_gzip: BOOL,
+    is_chunked: BOOL,
+    is_live: BOOL,
+    send_failed: BOOL,
     cut: BOOL,
     rx_buf: bytes(rxBufferSize + RX_FRAMING_BYTES),
     tx_buf: bytes(txBufferSize + TX_FRAMING_BYTES, CHAR),
@@ -373,11 +376,20 @@ export function httpApp(connection: StructType): StructType {
 }
 
 export function httpServer(app: StructType): StructType {
-  return struct("http_server", { app: pointerToConst(app), running: BOOL });
+  return struct("http_server", { app: pointerToConst(app), running: BOOL, live_streams: U8 });
 }
 
 export function httpStartOp(structs: StructRegistry): StructType {
   return struct("http_start_op", { result: resultOf(structs, VOID) });
+}
+
+/** What `write` and `send` keep while a piece of a response goes out. */
+export function httpWriteOp(structs: StructRegistry): StructType {
+  return struct("http_write_op", {
+    result: resultOf(structs, VOID),
+    is_split: BOOL,
+    is_idle: BOOL,
+  });
 }
 
 export function bleStartOp(structs: StructRegistry): StructType {

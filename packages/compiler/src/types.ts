@@ -420,6 +420,15 @@ export interface SequenceFact {
 
 export type HttpValue = "Request" | "Response" | "ChunkWriter" | "SseWriter" | "WsSocket";
 
+export type LiveKind = "stream" | "sse";
+
+/** The body of a response that lasts as long as `write` runs. */
+export interface LiveBody {
+  readonly kind: LiveKind;
+  /** Absent where the source does not show it. */
+  readonly write: Node | undefined;
+}
+
 export interface UnsupportedFact {
   readonly kind: "unsupported";
   readonly text: string;

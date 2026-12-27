@@ -28,6 +28,7 @@ import {
 } from "typescript/ast";
 
 import { evaluate } from "../analysis/constants.ts";
+import { returnsResponse } from "../analysis/streams.ts";
 import { type NodeHandlers, handle, ownDescendants, unwrap } from "../ast.ts";
 import { VOID, valueType, isManaged } from "../ctypes.ts";
 import type { Captured, FunctionScope } from "../types.ts";
@@ -37,7 +38,7 @@ import { returnFromCallback } from "./callbacks.ts";
 import { checkCounter } from "./counters.ts";
 import { lowerAs, lowerCondition } from "./expressions.ts";
 import { lowerForOf } from "./for-of.ts";
-import { lowerResponse, returnsResponse } from "./http.ts";
+import { lowerResponse } from "./http.ts";
 import { sharedValue } from "./managed.ts";
 import { isPromiseCall } from "./promises.ts";
 import { dropsFrom, inRegion, testInRegion } from "./regions.ts";
@@ -112,7 +113,11 @@ function returnResponse(scope: FunctionScope, node: Node): void {
 
 export function lowerReturnValue(scope: FunctionScope, node: Node | undefined): void {
   const { codegen, unit } = scope;
-  if (node !== undefined && unit !== undefined && returnsResponse(codegen.analysis, unit.node)) {
+  if (
+    node !== undefined &&
+    unit !== undefined &&
+    returnsResponse(codegen.analysis.project, unit.node)
+  ) {
     returnResponse(scope, node);
     return;
   }

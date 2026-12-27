@@ -11,6 +11,7 @@ import {
 import { canBeOnHeap, hasHeapArrays } from "../analysis/pointers.ts";
 import { isReadonlySource } from "../analysis/refs.ts";
 import { returnedArray } from "../analysis/results.ts";
+import { returnsResponse } from "../analysis/streams.ts";
 import { descendants, writtenTarget } from "../ast.ts";
 import {
   I32,
@@ -44,7 +45,7 @@ import type {
   Analysis,
 } from "../types.ts";
 import { lowerEffect } from "./assignments.ts";
-import { connectionOf, httpParameter, returnsResponse } from "./http.ts";
+import { connectionOf, httpParameter } from "./http.ts";
 import { findUnit, saveUnit } from "./per-unit.ts";
 import { describePointer } from "./pointers.ts";
 import { canSuspend } from "./promises.ts";
@@ -135,7 +136,7 @@ function returnType(codegen: Codegen, node: FunctionNode, key: string): CType {
   if (returned?.kind === "pointer") {
     return pointerTo(headerOf(describePointer(codegen, node).element));
   }
-  const isElsewhere = returned !== undefined || returnsResponse(codegen.analysis, node);
+  const isElsewhere = returned !== undefined || returnsResponse(codegen.analysis.project, node);
   return isElsewhere ? VOID : valueType(codegen, node, key);
 }
 
@@ -329,7 +330,7 @@ function lowerBodyOf(scope: FunctionScope, unit: FunctionUnit, body: Node): void
   const { node, returns, suspends } = unit;
   if (isBlock(body)) {
     lowerBody(scope, body);
-  } else if (returnsResponse(scope.codegen.analysis, node)) {
+  } else if (returnsResponse(scope.codegen.analysis.project, node)) {
     lowerReturnValue(scope, body);
   } else if (returns.kind === "void" && !suspends && !returnsArray(scope)) {
     lowerEffect(scope, body);

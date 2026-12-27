@@ -16,6 +16,7 @@ import { arrayCallAt } from "./callbacks.ts";
 import { evaluate } from "./constants.ts";
 import { isWrittenAsJson } from "./json.ts";
 import { isResponse, resolveRef, rootOf } from "./refs.ts";
+import { isPlainRecord, isWrite } from "./streams.ts";
 
 function isText(fact: TypeFact | undefined): boolean {
   return fact !== undefined && (isString(fact) || isScalar(fact, "symbol"));
@@ -65,10 +66,18 @@ function isSent(analysis: Analysis, node: Node): boolean {
   return isResponse(callee?.kind === "member" ? callee.owner : callee);
 }
 
+/** Whether the text goes into a piece of a response, by itself or as a field of an event. */
+function isWritten({ project }: Analysis, node: Node): boolean {
+  const { parent } = outermost(node);
+  const isField = isPropertyAssignment(parent) && isPlainRecord(parent.parent);
+  return isWrite(project, isField ? outermost(parent.parent).parent : parent);
+}
+
 /** Whether a device or the log takes the text right away, so that nothing has to keep it. */
 function isConsumed(analysis: Analysis, node: Node): boolean {
   return (
     isSent(analysis, node) ||
+    isWritten(analysis, node) ||
     isWrittenAsJson(analysis, node) ||
     isShown(analysis, outermost(node).parent)
   );

@@ -11,12 +11,11 @@ import {
   isPartOfTypeNode,
   isPropertyAccessExpression,
   isPropertyAssignment,
-  isVariableDeclaration,
 } from "typescript/ast";
 
 import { descendants, isAsync, isCreatedArray, isFunctionNode, isMemberName } from "../ast.ts";
 import { isManaged } from "../ctypes.ts";
-import { httpType } from "../facts.ts";
+import { canSuspend } from "../lower/promises.ts";
 import { unalias } from "../scope.ts";
 import type {
   Analysis,
@@ -32,6 +31,7 @@ import type {
   FunctionNode,
   FunctionUsage,
   InstanceRef,
+  LiveBody,
   OwnershipModel,
   ProgramDevice,
   ProgramModel,
@@ -52,18 +52,10 @@ import { heldArrays } from "./held.ts";
 import { addAll } from "./length-steps.ts";
 import { pointerBindings } from "./pointers.ts";
 import { checkStartAp, isRadioDevice } from "./radios.ts";
-import {
-  arrayName,
-  bindingElementRef,
-  dynamicField,
-  isResponse,
-  propertyKey,
-  recordProperty,
-  resolveRef,
-  rootOf,
-} from "./refs.ts";
+import { arrayName, bindingElementRef, dynamicField, resolveRef, rootOf } from "./refs.ts";
 import { returnedArray } from "./results.ts";
 import { routeHandlers } from "./routes.ts";
+import { isInvocation, liveBody, memberAccess } from "./streams.ts";
 import { buildsText, isReadLine } from "./texts.ts";
 
 /** A registration, server connection or the boot statements. */
@@ -157,63 +149,25 @@ function namedCallbacks(analysis: Analysis, node: CallExpression): readonly Call
   });
 }
 
-interface MemberAccess {
-  readonly owner: Node;
-  readonly name: string;
-}
-
-function memberAccess(analysis: Analysis, node: Node): MemberAccess | undefined {
-  const member = unalias(analysis.project, node);
-  if (isPropertyAccessExpression(member)) {
-    return { owner: member.expression, name: member.name.text };
-  }
-  if (!isBindingElement(member)) {
-    return undefined;
-  }
-  const source = member.parent.parent;
-  const key = member.propertyName ?? member.name;
-  const name = key && propertyKey(key);
-  const owner = isVariableDeclaration(source) && source.initializer;
-  return owner && name ? { owner, name } : undefined;
-}
-
-function responseFactory(analysis: Analysis, node: Node): boolean {
-  const member = memberAccess(analysis, node);
-  if (!member || (member.name !== "stream" && member.name !== "sse")) {
-    return false;
-  }
-  return isResponse(resolveRef(analysis, member.owner));
-}
-
-export function responseWriter(
+/** An inline function for a response is a part of the function around it. */
+function namedWriter(
   analysis: Analysis,
   node: CallExpression | NewExpression,
-): Node | undefined {
-  const first = node.arguments?.[0];
-  if (!first || httpType(analysis.project, node) !== "Response") {
-    return undefined;
-  }
-  if (isCallExpression(node)) {
-    return responseFactory(analysis, node.expression) ? first : undefined;
-  }
-  const body = resolveRef(analysis, unalias(analysis.project, first));
-  return body?.kind === "record" ? recordProperty(body.node, "write") : undefined;
-}
-
-export function isInvocation(node: Node): node is CallExpression | NewExpression {
-  return isCallExpression(node) || isNewExpression(node);
+  { write }: LiveBody,
+): readonly CallEdge[] {
+  const ref = write && resolveRef(analysis, write);
+  return ref?.kind === "function" && !isInlineCallback(analysis.project, ref.node)
+    ? [{ callee: ref.node, node, arrays: new Map() }]
+    : [];
 }
 
 export function callsAt(
   analysis: Analysis,
   node: CallExpression | NewExpression,
 ): readonly CallEdge[] {
-  const writer = responseWriter(analysis, node);
-  if (writer) {
-    const callback = resolveRef(analysis, writer);
-    return callback?.kind === "function"
-      ? [{ callee: callback.node, node, arrays: new Map() }]
-      : [];
+  const live = liveBody(analysis.project, node);
+  if (live !== undefined) {
+    return namedWriter(analysis, node, live);
   }
   if (isNewExpression(node)) {
     return [];
@@ -271,7 +225,7 @@ function recordInvocation(
 }
 
 function recordParameterUse(analysis: Analysis, draft: UsageDraft, node: CallExpression): void {
-  const member = memberAccess(analysis, node.expression);
+  const member = memberAccess(analysis.project, node.expression);
   const use = member && CHANNEL_METHODS[member.name];
   const channel = use && channelSource(analysis, member.owner);
   if (channel && use) {
@@ -380,16 +334,26 @@ function reachable(
   return found;
 }
 
-/** A frame that contained itself would have no static size. */
-function checkRecursion(analysis: Analysis, usages: ReadonlyMap<FunctionNode, Usage>): void {
-  for (const [node, { calls }] of usages) {
-    const recursive = returnsPromise(analysis, node)
+/** Where functions that `isWanted` accepts call themselves, directly or through others. */
+function recursiveCalls(
+  usages: ReadonlyMap<FunctionNode, Usage>,
+  isWanted: (node: FunctionNode) => boolean,
+): readonly CallEdge[] {
+  return [...usages].flatMap(([node, { calls }]) => {
+    const recursive = isWanted(node)
       ? calls.find(({ callee }) => reachable(usages, [callee]).has(node))
       : undefined;
-    if (recursive !== undefined) {
-      const message = "an async function cannot await itself, directly or through other functions";
-      analysis.reporter.error(recursive.node, "ASYNC_RECURSION", message);
-    }
+    return recursive ?? [];
+  });
+}
+
+/** A frame that contained itself would have no static size. */
+function checkRecursion(analysis: Analysis, usages: ReadonlyMap<FunctionNode, Usage>): void {
+  const awaited = recursiveCalls(usages, (node) => returnsPromise(analysis, node));
+  const live = recursiveCalls(usages, (node) => canSuspend(analysis, node));
+  for (const { node } of awaited.length > 0 ? awaited : live) {
+    const message = "an async function cannot await itself, directly or through other functions";
+    analysis.reporter.error(node, "ASYNC_RECURSION", message);
   }
 }
 

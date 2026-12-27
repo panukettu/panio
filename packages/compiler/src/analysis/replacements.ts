@@ -46,7 +46,8 @@ import { addAll } from "./length-steps.ts";
 import { arrayName, recordProperty, replacedArray, resolveRef } from "./refs.ts";
 import { projectNodes } from "./resizes.ts";
 import { routeHandlers } from "./routes.ts";
-import { arraysFor, callsAt, isInvocation } from "./usage.ts";
+import { isInvocation, isLiveCallback } from "./streams.ts";
+import { arraysFor, callsAt } from "./usage.ts";
 
 /**
  * After `program.state.xs = ...`, JavaScript lets old names keep the old array, and C has only one
@@ -395,22 +396,36 @@ const HANDLERS: NodeHandlers<Walk, Stale> = {
   [SyntaxKind.ContinueStatement]: leave(["loop"], "next"),
 };
 
-/** Walks everything in `node`, and then makes the names of all arrays stale that it replaces. */
-function walkParts(walk: Walk, node: Node): Stale {
-  const { replacements, names } = walk;
-  const stale = follow(walk, children(node), walk.stale);
-  const replaced = replacedAt(replacements, node);
-  if (stale === undefined || replaced.size === 0) {
-    return stale;
-  }
+/** The names of the replaced arrays become stale too. */
+function outdate(
+  { names }: Walk,
+  stale: ReadonlySet<Node>,
+  replaced: ReadonlySet<ArrayNode>,
+): ReadonlySet<Node> {
   const changed = [...names].filter(([, arrays]) => !arrays.isDisjointFrom(replaced));
   return stale.union(new Set(changed.map(([name]) => name)));
 }
 
+/** Walks everything in `node`, and then makes the names of all arrays stale that it replaces. */
+function walkParts(walk: Walk, node: Node): Stale {
+  const stale = follow(walk, children(node), walk.stale);
+  return stale && outdate(walk, stale, replacedAt(walk.replacements, node));
+}
+
+/** The head of a response goes out before the function runs that writes the rest. */
+function walkCallback(walk: Walk, node: FunctionNode): Stale {
+  const { analysis, byHandlers } = walk.replacements;
+  if (!isInlineCallback(analysis.project, node)) {
+    return walk.stale;
+  }
+  const isLive = isLiveCallback(analysis.project, node);
+  const stale = isLive ? outdate(walk, walk.stale, byHandlers) : walk.stale;
+  return repeat({ ...walk, stale }, "callback", [node.body]);
+}
+
 function walkNode(walk: Walk, node: Node): Stale {
   if (isFunctionNode(node)) {
-    const isInline = isInlineCallback(walk.replacements.analysis.project, node);
-    return isInline ? repeat(walk, "callback", [node.body]) : walk.stale;
+    return walkCallback(walk, node);
   }
   const handler = HANDLERS[node.kind];
   return handler === undefined ? walkParts(walk, node) : handler(walk, node);

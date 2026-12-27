@@ -27,10 +27,11 @@ import {
   propertyKey,
   resolveRef,
 } from "../analysis/refs.ts";
-import { contains, isArrayNode, unwrap } from "../ast.ts";
+import { isLiveCallback } from "../analysis/streams.ts";
+import { contains, isArrayNode, isFunctionNode, unwrap } from "../ast.ts";
 import { U16, declare, isManaged } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
-import type { CType, Expr, FunctionScope, TypeFact } from "../types.ts";
+import type { CType, Expr, FunctionScope, Project, TypeFact } from "../types.ts";
 import { declareArray } from "./arrays.ts";
 import { lowerEffect } from "./assignments.ts";
 import { arrayView, lowerLength, viewOf } from "./elements.ts";
@@ -44,6 +45,7 @@ import { INVALID, coerce, fail, localName, zeroOf } from "./values.ts";
 
 const LEXICAL_SCOPES = new Set([
   SyntaxKind.ArrowFunction,
+  SyntaxKind.FunctionDeclaration,
   SyntaxKind.FunctionExpression,
   SyntaxKind.Block,
   SyntaxKind.ForStatement,
@@ -60,10 +62,25 @@ const LOOPS = new Set([
   SyntaxKind.DoStatement,
 ]);
 
-/** Whether `use` can run after the task resumed from `pause`, directly or in the next iteration. */
-function canFollow(use: Node, pause: Node, loops: readonly Node[]): boolean {
-  const isShared = loops.some((loop) => contains(loop, use) && contains(loop, pause));
-  return isShared || use.pos >= pause.end;
+/** A place in the source where the task pauses. */
+interface Pause {
+  readonly node: Node;
+  /** Where the code goes on. */
+  readonly end: number;
+}
+
+/** The head of a response goes out before the function runs that writes the rest. */
+function pauseAt(project: Project, node: Node): readonly Pause[] {
+  if (isAwaitExpression(node)) {
+    return [{ node, end: node.end }];
+  }
+  return isFunctionNode(node) && isLiveCallback(project, node) ? [{ node, end: node.pos }] : [];
+}
+
+/** Whether `use` can run after the task resumed from a pause, directly or in the next iteration. */
+function canFollow(use: Node, { node, end }: Pause, loops: readonly Node[]): boolean {
+  const isShared = loops.some((loop) => contains(loop, use) && contains(loop, node));
+  return isShared || use.pos >= end;
 }
 
 /** C locals are lost when a task pauses, so variables read after an `await` live in the frame. */
@@ -75,7 +92,9 @@ function outlivesAwait({ codegen }: FunctionScope, declaration: Node): boolean {
   }
   const nodes = [owner, ...bodyDescendants(project, owner)];
   const loops = nodes.filter(({ kind }) => LOOPS.has(kind));
-  const pauses = nodes.filter((node) => isAwaitExpression(node) && node.pos >= declaration.end);
+  const pauses = nodes
+    .filter(({ pos }) => pos >= declaration.end)
+    .flatMap((node) => pauseAt(project, node));
   const uses = nodes.filter(isIdentifier).filter((name) => {
     const binding = resolveBinding(project, name);
     return binding?.kind === "declaration" && binding.node === declaration;

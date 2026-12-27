@@ -81,7 +81,8 @@ import { innerSteps, testedSteps } from "./length-steps.ts";
 import { arrayName, resolveRef } from "./refs.ts";
 import { returnedArray } from "./results.ts";
 import { routeHandlers } from "./routes.ts";
-import { fieldSource, responseWriter } from "./usage.ts";
+import { liveBody } from "./streams.ts";
+import { fieldSource } from "./usage.ts";
 
 /** What is known so far about the lengths in a program. */
 export interface Draft {
@@ -390,11 +391,16 @@ function methodSteps(draft: Draft, method: ArrayCall): LengthSteps {
   ];
 }
 
+/** The head of the response goes out first, and other handlers can run until then. */
+function liveSteps(draft: Draft, write: Node): LengthSteps {
+  return [{ kind: "pause" }, ...callbackSteps(draft, write)];
+}
+
 function callSteps(draft: Draft, node: CallExpression | NewExpression): LengthSteps {
   const { analysis } = draft;
-  const writer = responseWriter(analysis, node);
-  if (writer || isNewExpression(node)) {
-    return [...childSteps(draft, node), ...(writer ? callbackSteps(draft, writer) : [])];
+  const live = liveBody(analysis.project, node);
+  if (live !== undefined || isNewExpression(node)) {
+    return [...childSteps(draft, node), ...(live?.write ? liveSteps(draft, live.write) : [])];
   }
   if (filledArray(node) !== undefined) {
     return creationSteps(draft, node);

@@ -6,6 +6,7 @@ import {
 } from "typescript/ast";
 
 import { resolveRef } from "../analysis/refs.ts";
+import { isWrite } from "../analysis/streams.ts";
 import { unwrap } from "../ast.ts";
 import { DURATION, VOID, resultOf, valueType } from "../ctypes.ts";
 import { uartTextFrame } from "../drivers/structs.ts";
@@ -13,7 +14,6 @@ import type {
   CType,
   ChannelInstance,
   Expr,
-  FunctionNode,
   FunctionScope,
   InstanceRef,
   MemberRef,
@@ -28,6 +28,7 @@ import { lowerAs } from "./expressions.ts";
 import { inputsOf } from "./functions.ts";
 import { isAwaitFirst } from "./order.ts";
 import { isPromiseCall } from "./promises.ts";
+import { awaitWrite } from "./streams.ts";
 import { lowerTextInto } from "./text.ts";
 import { INVALID, fail, temporary, use } from "./values.ts";
 
@@ -41,13 +42,13 @@ function suspensionPoint(scope: FunctionScope, node: Node): string {
   return `case ${state}:;`;
 }
 
-function childFrame(scope: FunctionScope, name: string, type: CType): string {
+export function childFrame(scope: FunctionScope, name: string, type: CType): string {
   scope.awaited.set(name, type);
   return `f->await.${name}`;
 }
 
 /** Checks `isPending` now and again after every wake until it is false. */
-function awaitWhile(scope: FunctionScope, node: Node, isPending: string): void {
+export function awaitWhile(scope: FunctionScope, node: Node, isPending: string): void {
   const resume = suspensionPoint(scope, node);
   scope.lines.push("PANIO_FALLTHROUGH;", resume, `if (${isPending}) return PANIO_POLL_PENDING;`);
 }
@@ -64,7 +65,7 @@ function awaitSleep(scope: FunctionScope, call: CallExpression): Expr {
 /** Runs a function that can pause in a frame of its own, inside the frame of the caller. */
 function awaitFrame(
   scope: FunctionScope,
-  call: CallExpression,
+  node: Node,
   { unit, args }: PreparedCall,
   frame: StructType,
 ): Expr {
@@ -74,7 +75,7 @@ function awaitFrame(
     ({ name }, index) => `${child}.${name} = ${args[index] ?? "0"};`,
   );
   scope.lines.push(...copies, `${child}.state = 0;`);
-  awaitWhile(scope, call, `poll_${cName}(&${child}, ctx) == PANIO_POLL_PENDING`);
+  awaitWhile(scope, node, `poll_${cName}(&${child}, ctx) == PANIO_POLL_PENDING`);
   return { code: returns.kind === "void" ? "" : `${child}.ret`, type: valueType(returns) };
 }
 
@@ -89,15 +90,14 @@ function runNow(scope: FunctionScope, { code, type }: Expr): Expr {
   return { code: result, type };
 }
 
-function awaitFunction(scope: FunctionScope, call: CallExpression, node: FunctionNode): Expr {
-  const prepared = prepareCall(scope, call, node);
+export function awaitUnit(scope: FunctionScope, node: Node, prepared: PreparedCall): Expr {
   if (!prepared.unit.suspends) {
     return runNow(scope, calledValue(scope, callFunction(prepared)));
   }
   const { frame } = scope.codegen.functions.get(prepared.unit) ?? {};
   return frame === undefined
     ? INVALID
-    : calledValue(scope, awaitFrame(scope, call, prepared, frame));
+    : calledValue(scope, awaitFrame(scope, node, prepared, frame));
 }
 
 function awaitOperation(
@@ -216,11 +216,10 @@ function awaitMember(scope: FunctionScope, call: CallExpression, { owner, name }
   );
 }
 
-/** Emits the code that waits for `call` and returns where its result is stored. */
-export function awaitCall(scope: FunctionScope, call: CallExpression): Expr {
+function awaitCallee(scope: FunctionScope, call: CallExpression): Expr {
   const callee = resolveRef(scope.codegen.analysis, call.expression);
   if (callee?.kind === "function") {
-    return awaitFunction(scope, call, callee.node);
+    return awaitUnit(scope, call, prepareCall(scope, call, callee.node));
   }
   if (callee?.kind === "member") {
     return awaitMember(scope, call, callee);
@@ -228,6 +227,13 @@ export function awaitCall(scope: FunctionScope, call: CallExpression): Expr {
   return callee?.kind === "builtin" && callee.name === "sleep"
     ? awaitSleep(scope, call)
     : fail(scope, call, `\`${call.expression.getText()}\` cannot be awaited on the device`);
+}
+
+/** Emits the code that waits for `call` and returns where its result is stored. */
+export function awaitCall(scope: FunctionScope, call: CallExpression): Expr {
+  return isWrite(scope.codegen.analysis.project, call)
+    ? awaitWrite(scope, call)
+    : awaitCallee(scope, call);
 }
 
 export function lowerAwait(scope: FunctionScope, node: AwaitExpression): Expr {

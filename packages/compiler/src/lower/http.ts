@@ -14,6 +14,7 @@ import {
 import { evaluate } from "../analysis/constants.ts";
 import { namedOption, optionName } from "../analysis/radios.ts";
 import { entryOf, isResponse, resolveRef } from "../analysis/refs.ts";
+import { isInvocation, isWriter, liveBody, returnsResponse } from "../analysis/streams.ts";
 import { isFunctionNode, unwrap } from "../ast.ts";
 import { SLICE, SYMBOL, U16, U8, VOID, fieldFor, internStruct } from "../ctypes.ts";
 import { HTTP_METHODS } from "../drivers/structs.ts";
@@ -27,6 +28,7 @@ import type {
   FunctionNode,
   FunctionScope,
   FunctionUnit,
+  LiveBody,
   OptionalExpr,
   RouteHandler,
   TextPart,
@@ -39,7 +41,15 @@ import { unitOf } from "./functions.ts";
 import { decodeJson } from "./json-decode.ts";
 import { encodeJson } from "./json-encode.ts";
 import { isPromiseCall } from "./promises.ts";
-import { appendPart, lowerParts, lowerTextInto, textParts } from "./text.ts";
+import { checkDropped, lowerLive, writerCall } from "./streams.ts";
+import {
+  flashPart,
+  formatText,
+  labeledText,
+  lowerParts,
+  lowerTextInto,
+  textParts,
+} from "./text.ts";
 import { INVALID, fail, stringLiteral, symbolName, temporary, ungroup, use } from "./values.ts";
 
 /* ---- Functions ---- */
@@ -48,9 +58,9 @@ function isRequest({ project }: Analysis, node: Node): boolean {
   return httpType(project, node) === "Request";
 }
 
-export function returnsResponse({ project }: Analysis, node: FunctionNode): boolean {
-  const returns = project.facts.ofFunction.get(node)?.returns;
-  return returns?.kind === "unsupported" && returns.http === "Response";
+/** Whether the connection stands for a parameter: for a request, or for the writer of a response. */
+function isConnected({ project }: Analysis, node: Node): boolean {
+  return httpType(project, node) === "Request" || isWriter(project, node);
 }
 
 /** What a function gets that reads a request or answers it; a frame keeps the slot instead. */
@@ -60,8 +70,8 @@ export function connectionOf(
   suspends: boolean,
 ): Pick<FunctionUnit, "connection"> {
   const isUsed =
-    returnsResponse(analysis, node) ||
-    node.parameters.some(({ name }) => isRequest(analysis, name));
+    returnsResponse(analysis.project, node) ||
+    node.parameters.some(({ name }) => isConnected(analysis, name));
   if (!isUsed) {
     return {};
   }
@@ -73,25 +83,27 @@ export function connectionOf(
 
 export function connectionArgument(
   scope: FunctionScope,
-  call: CallExpression,
-  { connection, suspends }: FunctionUnit,
+  call: Node,
+  unit: FunctionUnit,
 ): readonly string[] {
+  const { connection, suspends } = unit;
   if (connection === undefined) {
     return [];
   }
   if (scope.unit?.connection === undefined) {
     fail(scope, call, "only code that a route runs can read a request or answer it");
   }
+  checkDropped(scope, call, unit);
   return [suspends ? "conn->slot" : "conn"];
 }
 
-/** The type of a parameter for a request, which is `void`, or for the context of a route. */
+/** The type of a parameter that the connection stands for, or of the context of a route. */
 export function httpParameter(
   analysis: Analysis,
   { name, parent }: ParameterDeclaration,
 ): CType | undefined {
   const { project } = analysis;
-  if (isRequest(analysis, name)) {
+  if (isConnected(analysis, name)) {
     return VOID;
   }
   const request = isFunctionNode(parent) ? parent.parameters[0] : undefined;
@@ -119,9 +131,13 @@ export function lowerRoutes(codegen: Codegen): readonly RouteHandler[] {
 /* ---- Requests ---- */
 
 /** Only a function that gets a request, or answers one, knows its connection. */
-function checkConnection(scope: FunctionScope, node: Node): void {
+export function checkConnection(
+  scope: FunctionScope,
+  node: Node,
+  name: "request" | "writer" = "request",
+): void {
   if (scope.unit?.connection === undefined) {
-    fail(scope, node, "this function does not get the request; pass it as a parameter");
+    fail(scope, node, `this function does not get the ${name}; pass it as a parameter`);
   }
 }
 
@@ -178,13 +194,18 @@ export function lookUp(scope: FunctionScope, node: CallExpression): OptionalExpr
 }
 
 /** `req.text()` and `req.json<T>()` */
-export function requestCall(scope: FunctionScope, node: CallExpression): Expr | undefined {
+function requestCall(scope: FunctionScope, node: CallExpression): Expr | undefined {
   const method = requestMethod(scope.codegen.analysis, node);
   if (method !== "text" && method !== "json") {
     return undefined;
   }
   checkConnection(scope, node);
   return method === "text" ? { code: "conn->req.body", type: SLICE } : decodeJson(scope, node);
+}
+
+/** A method of a request, or of the writer for a response, that needs no `await` on the device. */
+export function connectionCall(scope: FunctionScope, node: CallExpression): Expr | undefined {
+  return requestCall(scope, node) ?? writerCall(scope, node);
 }
 
 /* ---- Responses ---- */
@@ -196,6 +217,7 @@ interface Header {
 
 /** What a call that creates a response says about it. */
 interface Reply {
+  readonly live?: LiveBody;
   readonly body?: Node | undefined;
   readonly json?: Node | undefined;
   readonly init?: Node | undefined;
@@ -210,6 +232,8 @@ const CONTENT_TYPES: ReadonlyMap<string, string> = new Map([
 ]);
 
 const JSON_TYPE = "application/json";
+const EVENT_TYPE = "text/event-stream";
+const NO_CACHE = "Cache-Control: no-cache\r\n";
 
 const HEADER_NAME = /^[\w!#$%&'*+.^`|~-]+$/u;
 
@@ -237,7 +261,15 @@ function calledReply(analysis: Analysis, node: CallExpression): Reply | undefine
   return contentType === undefined ? undefined : { body: first, init: second, contentType };
 }
 
+function liveReply(live: LiveBody, [, init]: readonly Node[]): Reply {
+  return { live, init, ...(live.kind === "sse" && { contentType: EVENT_TYPE }) };
+}
+
 function replyOf(analysis: Analysis, node: Node): Reply | undefined {
+  const live = liveBody(analysis.project, node);
+  if (live !== undefined && isInvocation(node)) {
+    return liveReply(live, [...(node.arguments ?? [])]);
+  }
   if (isNewExpression(node)) {
     return newReply(analysis, node);
   }
@@ -245,7 +277,7 @@ function replyOf(analysis: Analysis, node: Node): Reply | undefined {
 }
 
 /** The most bytes of a body, and one more for the NUL that ends a text. */
-function bodyCapacity({ codegen: { model } }: FunctionScope): number {
+export function bodyCapacity({ codegen: { model } }: FunctionScope): number {
   return (model.http.server?.txBufferSize ?? 0) + 1;
 }
 
@@ -254,7 +286,7 @@ const SEND_BUFFER = "conn->body = (const uint8_t *)conn->tx_buf;";
 function lowerReplyText(scope: FunctionScope, body: Node): void {
   const { analysis } = scope.codegen;
   if (resolveRef(analysis, body)?.kind === "record") {
-    fail(scope, body, "a response that is sent in pieces is not supported on the device");
+    fail(scope, body, 'write this body as `{ kind: "stream", write }` or `{ kind: "sse", write }`');
     return;
   }
   lowerTextInto(scope, body, {
@@ -315,19 +347,21 @@ function headerLines(
   name: string,
   parts: readonly TextPart[],
 ): readonly string[] {
-  return [
-    `${use(codegen, "panio_text_flash")}(&text, ${stringLiteral(`${name}: `)});`,
-    "{",
-    "const uint16_t start = text.len;",
-    ...parts.flatMap((part) => appendPart(codegen, part)),
-    `${use(codegen, "panio_http_end_header")}(conn, &text, start);`,
-    "}",
-  ];
+  const end = `${use(codegen, "panio_http_end_header")}(conn, &text, start);`;
+  return labeledText(codegen, `${name}: `, parts, end);
 }
 
-/** An `await` can only be in the first value, whose lines run before the text begins. */
-function lowerHeaders(scope: FunctionScope, [first, ...others]: readonly Header[]): void {
+/**
+ * An `await` can only be in the first value, whose lines run before the text begins. The text can
+ * begin with lines that are known already.
+ */
+function lowerHeaders(
+  scope: FunctionScope,
+  [first, ...others]: readonly Header[],
+  known = "",
+): void {
   if (first === undefined) {
+    scope.lines.push(...(known === "" ? [] : [`conn->headers = ${stringLiteral(known)};`]));
     return;
   }
   const lines = [
@@ -339,6 +373,7 @@ function lowerHeaders(scope: FunctionScope, [first, ...others]: readonly Header[
     "{",
     "panio_text_t text;",
     `${begin}(&text, conn->header_buf, sizeof conn->header_buf);`,
+    ...formatText(scope.codegen, flashPart(known)),
     ...lines,
     "if (text.cut) conn->cut = true;",
     "}",
@@ -346,14 +381,16 @@ function lowerHeaders(scope: FunctionScope, [first, ...others]: readonly Header[
   );
 }
 
-function lowerInit(scope: FunctionScope, init: Node, contentType: string | undefined): void {
+function lowerInit(scope: FunctionScope, init: Node, { contentType, live }: Reply): void {
   const status = { name: "status", type: U16, fallback: "200" };
   scope.lines.push(`conn->status = ${lowerOption(scope, init, status)};`);
   const headers = headersOf(scope, init);
-  if (contentType !== undefined && headers.some(({ name }) => name === "content-type")) {
+  const names = new Set(headers.map(({ name }) => name));
+  if (contentType !== undefined && names.has("content-type")) {
     scope.lines.push("conn->content_type = NULL;");
   }
-  lowerHeaders(scope, headers);
+  const isUncached = live?.kind === "sse" && !names.has("cache-control");
+  lowerHeaders(scope, headers, isUncached ? NO_CACHE : "");
 }
 
 function lowerRedirect(scope: FunctionScope, location: Node, status: Node | undefined): void {
@@ -362,19 +399,29 @@ function lowerRedirect(scope: FunctionScope, location: Node, status: Node | unde
   scope.lines.push(`conn->status = ${code};`);
 }
 
-/** Puts what the call says into the connection, which is sent once the handler is done. */
-function lowerReply(scope: FunctionScope, reply: Reply): void {
-  const { init, contentType, location, status } = reply;
-  scope.lines.push(`${use(scope.codegen, "panio_http_answer")}(conn, 200, NULL);`);
-  lowerReplyBody(scope, reply);
+function lowerHead(scope: FunctionScope, reply: Reply): void {
+  const { init, contentType, live } = reply;
   if (contentType !== undefined) {
     scope.lines.push(`conn->content_type = ${stringLiteral(contentType)};`);
   }
   if (init !== undefined) {
-    lowerInit(scope, init, contentType);
+    lowerInit(scope, init, reply);
+  } else if (live?.kind === "sse") {
+    lowerHeaders(scope, [], NO_CACHE);
   }
+}
+
+/** Puts what the call says into the connection, which is sent once the handler is done. */
+function lowerReply(scope: FunctionScope, node: Node, reply: Reply): void {
+  const { live, location, status } = reply;
+  scope.lines.push(`${use(scope.codegen, "panio_http_answer")}(conn, 200, NULL);`);
+  lowerReplyBody(scope, reply);
+  lowerHead(scope, reply);
   if (location !== undefined) {
     lowerRedirect(scope, location, status);
+  }
+  if (live !== undefined) {
+    lowerLive(scope, node, live);
   }
 }
 
@@ -410,7 +457,7 @@ export function lowerResponse(scope: FunctionScope, node: Node): void {
   }
   const reply = replyOf(scope.codegen.analysis, target);
   if (reply !== undefined) {
-    lowerReply(scope, reply);
+    lowerReply(scope, target, reply);
     return;
   }
   const { code } = passedResponse(scope, target);

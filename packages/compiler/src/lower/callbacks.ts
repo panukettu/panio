@@ -12,7 +12,9 @@ import {
 import { type ArrayCall, isInlineCallback } from "../analysis/callbacks.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { returnedArray } from "../analysis/results.ts";
+import { isWriter } from "../analysis/streams.ts";
 import { returnsPromise } from "../analysis/usage.ts";
+import { unwrap } from "../ast.ts";
 import { headerElement, isOptional, valueType } from "../ctypes.ts";
 import type {
   ArrayParam,
@@ -23,6 +25,7 @@ import type {
   FunctionScope,
 } from "../types.ts";
 import { lowerEffect } from "./assignments.ts";
+import { awaitCall } from "./await.ts";
 import { connectArrays, headerPointer, viewOf } from "./elements.ts";
 import { lowerAs, lowerCondition } from "./expressions.ts";
 import { readOnce } from "./for-of.ts";
@@ -31,6 +34,7 @@ import { moveValue, ownValue, putValue } from "./managed.ts";
 import { evaluatedOnce } from "./optionals.ts";
 import { defineHeldName, describePointer, defineNew } from "./pointers.ts";
 import { optionalTruth } from "./presence.ts";
+import { isPromiseCall } from "./promises.ts";
 import { dropsFrom, inRegion } from "./regions.ts";
 import { lowerBody } from "./statements.ts";
 import {
@@ -110,9 +114,18 @@ function clearResult({ codegen, lines }: FunctionScope, result: CallbackResult):
   }
 }
 
+/** A value that nothing needs, which can be a promise that the caller waits for. */
+function lowerPassed(scope: FunctionScope, node: Node): void {
+  if (isPromiseCall(scope.codegen.analysis, node)) {
+    awaitCall(scope, node);
+  } else {
+    lowerEffect(scope, node);
+  }
+}
+
 function storeResult(scope: FunctionScope, node: Node, result: CallbackResult): void {
   if (result.kind === "none") {
-    lowerEffect(scope, node);
+    lowerPassed(scope, unwrap(node));
     return;
   }
   if (result.kind === "test") {
@@ -239,12 +252,14 @@ function runNamed(scope: FunctionScope, run: CallbackRun): void {
 /** Runs a callback for one element: in place if it is written there, otherwise as a function. */
 export function runCallback(scope: FunctionScope, run: CallbackRun): void {
   const { callback, args, result } = run;
-  if (!isInlineCallback(scope.codegen.analysis.project, callback)) {
+  const { project } = scope.codegen.analysis;
+  if (!isInlineCallback(project, callback)) {
     runNamed(scope, run);
     return;
   }
   inRegion(scope, "block", callback, () => {
-    for (const [index, parameter] of [...callback.parameters].entries()) {
+    const parameters = [...callback.parameters].filter(({ name }) => !isWriter(project, name));
+    for (const [index, parameter] of parameters.entries()) {
       defineParameter(scope, parameter, args[index] ?? INVALID);
     }
     const { body } = callback;

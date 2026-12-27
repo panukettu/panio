@@ -57,7 +57,7 @@ import {
 } from "./elements.ts";
 import { lowerAs, lowerExpression } from "./expressions.ts";
 import { unitOf } from "./functions.ts";
-import { connectionArgument, isLookup, requestCall } from "./http.ts";
+import { connectionArgument, connectionCall, isLookup } from "./http.ts";
 import { ownValue } from "./managed.ts";
 import { lowerMath } from "./math.ts";
 import { returnsOptional, lowerArrayCall } from "./methods.ts";
@@ -539,7 +539,7 @@ export function lowerCall(scope: FunctionScope, node: CallExpression): Expr {
   }
   const request = isLookup(scope.codegen.analysis, node)
     ? lowerPresent(scope, node)
-    : requestCall(scope, node);
+    : connectionCall(scope, node);
   if (request !== undefined) {
     return request;
   }

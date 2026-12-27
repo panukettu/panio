@@ -126,6 +126,142 @@ static void panio_http_answer(panio_http_conn_t *conn, uint16_t status, const ch
   conn->body = NULL;
   conn->body_len = 0;
   conn->is_gzip = false;
+  conn->is_chunked = false;
+}
+
+/* @snippet panio_http_is_open */
+static bool panio_http_is_open(const panio_http_conn_t *conn) {
+  return !conn->send_failed && panio_hal_tcp_is_open(conn->slot);
+}
+
+/* @snippet panio_http_is_sending */
+/* Whether the task has to wait for the piece in the buffer. */
+static bool panio_http_is_sending(panio_http_conn_t *conn, const panio_ctx_t *ctx) {
+  if (!panio_http_send_poll(&conn->send, conn->slot, ctx->task_id)) return true;
+  if (conn->send.err != PANIO_TCP_OK) conn->send_failed = true;
+  return false;
+}
+
+/* @snippet panio_http_send_piece */
+static void panio_http_send_piece(panio_http_conn_t *conn, size_t len) {
+  conn->send = (panio_http_send_t){.data = (const uint8_t *)conn->tx_buf, .remaining = len};
+}
+
+/* @snippet panio_http_stream_begin */
+/* Sends the head and returns true if the function of the response has to run. The request stays in
+ * its buffer for that function. One connection is always left for requests that end. */
+static bool panio_http_stream_begin(panio_http_server_t *server, panio_http_conn_t *conn) {
+  uint8_t count = server->app->conn_count;
+  bool has_body = conn->status >= 200 && conn->status != 204 && conn->status != 304;
+  conn->is_chunked = true;
+  if (conn->cut || !has_body || conn->req.method == PANIO_HTTP_SERVER_HEAD) return false;
+  if (count > 1 && server->live_streams >= count - 1) {
+    panio_http_answer(conn, 503, NULL);
+    return false;
+  }
+  size_t len = panio_http_write_status(conn->tx_buf, sizeof conn->tx_buf, conn->status,
+                                       conn->content_type, conn->headers, 0, true, false, NULL);
+  if (len == 0) {
+    conn->cut = true;
+    return false;
+  }
+  server->live_streams++;
+  conn->is_live = true;
+  conn->send_failed = false;
+  panio_http_send_piece(conn, len);
+  return true;
+}
+
+/* @snippet panio_http_stream_end */
+static void panio_http_stream_end(panio_http_conn_t *conn) {
+  bool is_open = panio_http_is_open(conn);
+  panio_http_send_piece(
+      conn, is_open ? panio_http_chunk_end(conn->tx_buf, sizeof conn->tx_buf) : 0);
+}
+
+/* @snippet panio_http_write_begin */
+/* Sends the text, which is in the buffer already, or says why not. */
+static void panio_http_write_begin(panio_http_conn_t *conn, panio_http_write_op_t *op,
+                                   const panio_text_t *text) {
+  size_t len = 0;
+  if (op->is_split) {
+    op->result.error = PANIO_SYM_io_error;
+  } else if (text->cut) {
+    op->result.error = PANIO_SYM_buffer_overflow;
+  } else if (!panio_http_is_open(conn)) {
+    op->result.error = PANIO_SYM_closed;
+  } else {
+    op->result.ok = true;
+    len = panio_http_chunk_write(conn->tx_buf, sizeof conn->tx_buf, conn->tx_buf, text->len);
+  }
+  op->is_idle = len == 0;
+  panio_http_send_piece(conn, len);
+}
+
+/* @snippet panio_http_write */
+/* A write that sends nothing waits a moment, so that no loop can keep the core from idling. */
+static panio_poll_t panio_http_write(panio_http_conn_t *conn, panio_http_write_op_t *op,
+                                     const panio_ctx_t *ctx) {
+  if (op->is_idle) {
+    op->is_idle = false;
+    panio_rt_sleep_ms(ctx->rt, ctx->task_id, 1);
+    return PANIO_POLL_PENDING;
+  }
+  if (panio_http_is_sending(conn, ctx)) return PANIO_POLL_PENDING;
+  if (conn->send.err == PANIO_TCP_OK) return PANIO_POLL_READY;
+  op->result.ok = false;
+  if (conn->send.err == PANIO_TCP_CLOSED) {
+    op->result.error = PANIO_SYM_closed;
+  } else if (conn->send.err == PANIO_TCP_TIMEOUT) {
+    op->result.error = PANIO_SYM_timeout;
+  } else {
+    op->result.error = PANIO_SYM_io_error;
+  }
+  return PANIO_POLL_READY;
+}
+
+/* @snippet panio_http_sse_field */
+/* A line break in a value would begin another field. */
+static void panio_http_sse_field(panio_http_write_op_t *op, panio_text_t *text, uint16_t start) {
+  for (uint16_t i = start; i < text->len; i++) {
+    if (text->chars[i] == '\r' || text->chars[i] == '\n') op->is_split = true;
+  }
+  panio_text_char(text, '\n');
+}
+
+/* @snippet panio_http_sse_data */
+/* Puts every line of the data into a field of its own. The text grows in place, from its end. */
+static void panio_http_sse_data(panio_text_t *text, uint16_t start) {
+  static const char next[] = "\ndata: ";
+  const size_t size = sizeof next - 1;
+  const char *from = text->chars + text->len;
+  size_t len = text->len;
+  for (uint16_t i = start; i < text->len; i++) {
+    bool is_pair = i > start && text->chars[i - 1] == '\r' && text->chars[i] == '\n';
+    bool is_break = text->chars[i] == '\r' || text->chars[i] == '\n';
+    if (is_pair) {
+      len--;
+    } else if (is_break) {
+      len += size - 1;
+    }
+  }
+  if (text->cut || len >= text->cap) {
+    text->cut = true;
+    return;
+  }
+  text->len = (uint16_t)len;
+  for (char *to = text->chars + len; to > from;) {
+    char symbol = *--from;
+    if (symbol != '\r' && symbol != '\n') {
+      *--to = symbol;
+      continue;
+    }
+    if (symbol == '\n' && from > text->chars + start && from[-1] == '\r') from--;
+    to -= size;
+    memcpy(to, next, size);
+  }
+  panio_text_char(text, '\n');
+  panio_text_char(text, '\n');
 }
 
 /* @snippet panio_http_end_header */
@@ -373,7 +509,8 @@ static void panio_http_begin_head(panio_http_conn_t *conn) {
   size_t len = 0;
   if (!conn->cut && conn->status >= 200) {
     len = panio_http_write_status(head, conn->req.rx_cap, conn->status, conn->content_type,
-                                  conn->headers, conn->body_len, false, conn->is_gzip, conn->etag);
+                                  conn->headers, conn->body_len, conn->is_chunked, conn->is_gzip,
+                                  conn->etag);
   }
   if (len == 0) {
     panio_http_answer(conn, 500, NULL);
@@ -413,7 +550,7 @@ static void panio_http_accept(panio_http_conn_t *conn, const panio_ctx_t *ctx) {
   panio_rt_sleep_ms(ctx->rt, ctx->task_id, PANIO_HTTP_RETRY_MS);
 }
 
-static panio_poll_t panio_http_serve(const panio_http_server_t *server, panio_http_conn_t *conn,
+static panio_poll_t panio_http_serve(panio_http_server_t *server, panio_http_conn_t *conn,
                                      const panio_ctx_t *ctx) {
   for (;;) {
     switch (conn->phase) {
@@ -438,8 +575,8 @@ static panio_poll_t panio_http_serve(const panio_http_server_t *server, panio_ht
         break;
       case PANIO_HTTP_RUN:
         if (server->app->run(conn, ctx) == PANIO_POLL_PENDING) return PANIO_POLL_PENDING;
-        conn->phase = PANIO_HTTP_HEAD;
-        panio_http_begin_head(conn);
+        conn->phase = conn->is_live ? PANIO_HTTP_CLOSE : PANIO_HTTP_HEAD;
+        if (!conn->is_live) panio_http_begin_head(conn);
         break;
       case PANIO_HTTP_HEAD:
         if (panio_http_sends(conn, ctx, PANIO_HTTP_BODY)) return PANIO_POLL_PENDING;
@@ -458,6 +595,8 @@ static panio_poll_t panio_http_serve(const panio_http_server_t *server, panio_ht
         break;
       default:
         panio_hal_tcp_close(conn->slot);
+        if (conn->is_live) server->live_streams--;
+        conn->is_live = false;
         conn->phase = PANIO_HTTP_IDLE;
         break;
     }

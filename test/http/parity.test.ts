@@ -170,6 +170,139 @@ const JSON_FILES: Files = {
     }`,
 };
 
+const STREAM_FILES: Files = {
+  "src/api/stream/[name].ts": `${HTTP}
+    import { log, ms, sleep } from "@0xp/panio/std";
+    import type { u8 } from "@0xp/panio/hal";
+    export function GET(req: Request, { params }: RouteContext<"name">) {
+      const mark = req.query("mark") ?? "-";
+      const sizes: u8[] = [3];
+      if (params.name !== "bob") sizes.push(5);
+      let total = 0;
+      return Response.stream(async (out) => {
+        log(\`streaming \${params.name}\`);
+        for (const size of sizes) {
+          total += size;
+          await out.write(\`\${params.name} \${size}\${mark}\\n\`);
+          await sleep(ms(5));
+        }
+        const empty = await out.write("");
+        await out.write(\`\${req.path} \${empty.ok} \${total} \${out.isOpen()}\`);
+      }, { status: 203, headers: { "x-name": params.name } });
+    }
+    export async function PUT(req: Request, { params }: RouteContext<"name">) {
+      await sleep(ms(1));
+      return Response.stream(async (out) => {
+        await sleep(ms(1));
+        await out.write(params.name);
+      });
+    }`,
+  "src/api/stream/late.ts": `${HTTP}
+    import { ms, sleep } from "@0xp/panio/std";
+    export async function GET(req: Request) {
+      const name = req.query("name") ?? "nobody";
+      await sleep(ms(2));
+      const size = name.length;
+      if (size > 5) {
+        return Response.text(\`\${name} is too long\`, { status: 400 });
+      }
+      return Response.stream(async (out) => {
+        await out.write(req.path);
+        for (let i = 0; i < 3; i += 1) {
+          await sleep(ms(1));
+          if (i === 2) return;
+          await out.write(\` \${name}\${i + size}\`);
+        }
+      }, { headers: { "content-type": "text/x-late" } });
+    }`,
+  "src/api/stream/named.ts": `${HTTP}
+    import { ms, sleep } from "@0xp/panio/std";
+    import type { ChunkWriter } from "@0xp/panio/std/http";
+    async function pump(out: ChunkWriter, from: number) {
+      for (let i = from; i > 0; i -= 1) {
+        const sent = await out.write(\`\${i},\`);
+        if (!sent.ok) return;
+        await sleep(ms(1));
+      }
+    }
+    async function countDown(out: ChunkWriter) {
+      await pump(out, 3);
+      await out.write("done");
+    }
+    const { stream } = Response;
+    function reply(req: Request) {
+      const from = req.text().length;
+      return stream(async (out) => pump(out, from), { status: 202 });
+    }
+    export const GET = () => Response.stream(countDown);
+    export const POST = (req: Request) =>
+      new Response({ kind: "stream", write: async (out) => { await pump(out, 2); } }, { status: 201 });
+    export const PUT = (req: Request) =>
+      req.text() === "" ? Response.stream(async () => {}) : reply(req);`,
+  "src/api/stream/fit.ts": `${HTTP}
+    export const POST = (req: Request) =>
+      Response.stream(async (out) => {
+        const sent = await out.write(req.text());
+        const more = await out.write(\`\${req.text()}!\`);
+        await out.write(\`|\${sent.ok ? "sent" : sent.error} \${more.ok ? "sent" : more.error}\`);
+      });`,
+  "src/api/events/all.ts": `${HTTP}
+    export function GET(req: Request) {
+      return Response.sse(async (events) => {
+        await events.send({ event: "begin", id: "1", retryMs: 3000, data: "one\\ntwo\\r\\nthree\\rfour\\n" });
+        await events.send({ data: \`at \${req.path}\\n\${req.method}\`, id: \`\${req.path.length}\` });
+        await events.send({ data: "" });
+        const event = await events.send({ event: "a\\nb", data: "never" });
+        const id = await events.send({ id: \`a\\r\${req.path}\`, data: "never" });
+        await events.send({ data: \`\${event.ok ? "sent" : event.error} \${id.ok ? "sent" : id.error}\` });
+      });
+    }`,
+  "src/api/events/fit.ts": `${HTTP}
+    import type { SseEvent } from "@0xp/panio/std/http";
+    export const POST = (req: Request) =>
+      Response.sse(async (events) => {
+        const id = req.query("id");
+        const event: SseEvent = { data: req.text(), retryMs: 7 };
+        const sent = await events.send({ event: req.query("event") ?? "e", id: id ?? "0", data: req.text() });
+        const again = await events.send(event);
+        const named = await events.send({ ...event, event: "named" });
+        await events.send({
+          data: \`\${sent.ok ? "sent" : sent.error} \${again.ok ? "sent" : again.error} \${named.ok ? "sent" : named.error}\`,
+        });
+      }, { headers: { "Cache-Control": "no-store", "x-id": req.query("id") ?? "none" } });
+    export const PUT = (req: Request) =>
+      new Response({
+        kind: "sse",
+        write: async (events) => {
+          const { ok } = await events.send({ data: req.text() });
+          await events.send({ data: \`\${ok}\` });
+        },
+      }, { status: 201, headers: { "x-size": \`\${req.text().length}\` } });`,
+  "src/api/events/live.ts": `${HTTP}
+    import { log, ms, sleep } from "@0xp/panio/std";
+    export const GET = () =>
+      Response.sse(async (events) => {
+        await events.send({ event: "ready", data: "now" });
+        while (events.isOpen()) {
+          await sleep(ms(2));
+        }
+        const late = await events.send({ data: "late" });
+        log(\`live \${late.ok ? "sent" : late.error}\`);
+      });`,
+  "src/api/events/busy.ts": `${HTTP}
+    import { log } from "@0xp/panio/std";
+    export const GET = () =>
+      Response.stream(async (out) => {
+        await out.write("busy");
+        let rounds = 0;
+        while (out.isOpen()) {
+          await out.write("");
+          rounds += 1;
+        }
+        log(\`busy \${rounds > 0}\`);
+      });`,
+};
+
 const FILES: Files = {
   "panio.config.ts": `import { defineConfig } from "@0xp/panio";
     export default defineConfig({ board: "picow" });`,
@@ -309,6 +442,7 @@ const FILES: Files = {
       return new Response("", { status: 202 });
     }`,
   ...JSON_FILES,
+  ...STREAM_FILES,
   "src/public/index.html": PAGE,
   "src/public/app.css": "body { color: teal }",
   "src/public/sub/index.html": "<h1>Sub</h1>",
@@ -873,6 +1007,153 @@ const STRICT: readonly Exchange[] = [
   },
 ];
 
+const EVENTS = "text/event-stream";
+const FULL = "é".repeat(128);
+
+function events(...frames: readonly (readonly string[])[]): string {
+  return frames.map((lines) => `${lines.join("\n")}\n\n`).join("");
+}
+
+function pieces(size: number, outcome: string): Exchange {
+  const text = "x".repeat(size);
+  return {
+    name: `pieces of ${size} and ${size + 1} bytes`,
+    path: "/api/stream/fit",
+    request: POST(text),
+    status: 200,
+    headers: { "content-type": null },
+    body: `${size > 256 ? "" : text}${size + 1 > 256 ? "" : `${text}!`}|${outcome}`,
+  };
+}
+
+const STREAM_EXCHANGES: readonly Exchange[] = [
+  {
+    name: "a stream that captures what a sync route knows",
+    path: "/api/stream/ann?mark=%2B",
+    status: 203,
+    headers: { "content-type": null, "x-name": "ann", "cache-control": null },
+    body: "ann 3+\nann 5+\n/api/stream/ann true 8 true",
+  },
+  {
+    name: "a stream that captures the parameters of an async route",
+    path: "/api/stream/ann",
+    request: { method: "PUT" },
+    status: 200,
+    body: "ann",
+  },
+  {
+    name: "a stream from an async route",
+    path: "/api/stream/late?name=eve",
+    status: 200,
+    headers: { "content-type": "text/x-late" },
+    body: "/api/stream/late eve3 eve4",
+  },
+  {
+    name: "a text from a route that can also stream",
+    path: "/api/stream/late",
+    status: 400,
+    headers: { "content-type": TEXT, "content-length": "18" },
+    body: "nobody is too long",
+  },
+  {
+    name: "a stream from a named function",
+    path: "/api/stream/named",
+    status: 200,
+    body: "3,2,1,done",
+  },
+  {
+    name: "a stream from an object",
+    path: "/api/stream/named",
+    request: POST(""),
+    status: 201,
+    body: "2,1,",
+  },
+  {
+    name: "a stream from a helper",
+    path: "/api/stream/named",
+    request: { method: "PUT", body: "four" },
+    status: 202,
+    body: "4,3,2,1,",
+  },
+  {
+    name: "a stream without a piece",
+    path: "/api/stream/named",
+    request: { method: "PUT" },
+    status: 200,
+    body: "",
+  },
+  pieces(255, "sent sent"),
+  pieces(256, "sent buffer_overflow"),
+  pieces(257, "buffer_overflow buffer_overflow"),
+  {
+    name: "a piece in UTF-8 that just fits",
+    path: "/api/stream/fit",
+    request: POST(FULL),
+    status: 200,
+    body: `${FULL}|sent buffer_overflow`,
+  },
+  {
+    name: "events with every field, lines and errors",
+    path: "/api/events/all",
+    status: 200,
+    headers: { "content-type": EVENTS, "cache-control": "no-cache" },
+    body: events(
+      [
+        "event: begin",
+        "id: 1",
+        "retry: 3000",
+        "data: one",
+        "data: two",
+        "data: three",
+        "data: four",
+        "data: ",
+      ],
+      ["id: 15", "data: at /api/events/all", "data: GET"],
+      ["data: "],
+      ["data: io_error io_error"],
+    ),
+  },
+  {
+    name: "events that replace a header",
+    path: "/api/events/fit?event=%C3%A4&id=9",
+    request: POST("a\r\n\nπ"),
+    status: 200,
+    headers: { "content-type": EVENTS, "cache-control": "no-store", "x-id": "9" },
+    body: events(
+      ["event: ä", "id: 9", "data: a", "data: ", "data: π"],
+      ["retry: 7", "data: a", "data: ", "data: π"],
+      ["event: named", "retry: 7", "data: a", "data: ", "data: π"],
+      ["data: sent sent sent"],
+    ),
+  },
+  {
+    name: "events that are too long",
+    path: "/api/events/fit?id=9",
+    request: POST(`${"x".repeat(120)}\n${"y".repeat(112)}`),
+    status: 200,
+    headers: { "x-id": "9" },
+    body: events(
+      ["retry: 7", `data: ${"x".repeat(120)}`, `data: ${"y".repeat(112)}`],
+      ["data: buffer_overflow sent buffer_overflow"],
+    ),
+  },
+  ...[248, 249].map((size): Exchange => ({
+    name: `an event with ${size} bytes of data`,
+    path: "/api/events/fit",
+    request: { method: "PUT", body: "z".repeat(size) },
+    status: 201,
+    headers: { "content-type": EVENTS, "cache-control": "no-cache", "x-size": `${size}` },
+    body: events(...(size > 248 ? [] : [[`data: ${"z".repeat(size)}`]]), [`data: ${size === 248}`]),
+  })),
+  {
+    name: "an event whose lines do not fit",
+    path: "/api/events/fit",
+    request: { method: "PUT", body: "\n".repeat(36) },
+    status: 201,
+    body: events(["data: false"]),
+  },
+];
+
 const ENTRIES = [
   { name: "ann", levels: [1, 2], at: { x: 3 }, tags: ["a", "b"] },
   { name: "bob", levels: [] },
@@ -1025,6 +1306,23 @@ async function serverUrl(server: Server, starts: number): Promise<string> {
   return `http://127.0.0.1:${line?.slice("port ".length)}`;
 }
 
+/** With a heap, the firmware logs the parts of a template on lines of their own. */
+const LIVE_ENDS = /^(?:live )?closed$/u;
+
+/** Opens a stream as soon as there is a connection for it, and returns how to leave it. */
+async function openLive(url: string, target = "/api/events/live"): Promise<() => void> {
+  const client = new AbortController();
+  const deadline = performance.now() + LOG_TIMEOUT_MS;
+  let response = await fetch(`${url}${target}`, { signal: client.signal });
+  while (response.status === 503 && performance.now() < deadline) {
+    await Bun.sleep(2);
+    response = await fetch(`${url}${target}`, { signal: client.signal });
+  }
+  expect(response.status).toBe(200);
+  await response.body?.getReader().read();
+  return () => client.abort();
+}
+
 function parsed(text: string): unknown {
   try {
     return JSON.parse(text);
@@ -1040,21 +1338,21 @@ describe.each([
     start: simulate,
     early: "started",
     files: FILES,
-    exchanges: [...EXCHANGES, ...JSON_EXCHANGES],
+    exchanges: [...EXCHANGES, ...JSON_EXCHANGES, ...STREAM_EXCHANGES],
   },
   {
     name: "C11",
     start: runC11,
     early: "no_wifi",
     files: FILES,
-    exchanges: [...EXCHANGES, ...JSON_EXCHANGES, ...STRICT],
+    exchanges: [...EXCHANGES, ...JSON_EXCHANGES, ...STREAM_EXCHANGES, ...STRICT],
   },
   {
     name: "hal-sim that keeps texts",
     start: simulate,
     early: "started",
     files: HEAP_FILES,
-    exchanges: [...EXCHANGES, ...JSON_EXCHANGES, ...NOTES, ...LISTS],
+    exchanges: [...EXCHANGES, ...JSON_EXCHANGES, ...STREAM_EXCHANGES, ...NOTES, ...LISTS],
   },
   {
     name: "C11 with a heap",
@@ -1062,7 +1360,7 @@ describe.each([
     early: "no_wifi",
     files: HEAP_FILES,
     exchanges: [
-      ...[...EXCHANGES, ...JSON_EXCHANGES, ...STRICT],
+      ...[...EXCHANGES, ...JSON_EXCHANGES, ...STREAM_EXCHANGES, ...STRICT],
       ...[...NOTES, ...LISTS, ...STRICT_LISTS],
     ],
   },
@@ -1150,17 +1448,70 @@ describe.each([
     expect(server.logs.slice(begin, begin + 3)).toEqual(["log begins", "", "log ends"]);
   });
 
+  test("streams next to each other keep their own values", async () => {
+    const names = ["ann", "bob"];
+    const replies = await Promise.all(
+      names.map(async (name) => (await fetch(`${url}/api/stream/${name}`)).text()),
+    );
+    expect(replies).toEqual([
+      "ann 3-\nann 5-\n/api/stream/ann true 8 true",
+      "bob 3-\n/api/stream/bob true 3 true",
+    ]);
+  });
+
+  test("HEAD gets the headers of a stream, whose function does not run", async () => {
+    const stream = await fetch(`${url}/api/stream/headless`, { method: "HEAD" });
+    expect([stream.status, stream.headers.get("x-name")]).toEqual([203, "headless"]);
+    const sse = await fetch(`${url}/api/events/all`, { method: "HEAD" });
+    const names = ["content-type", "cache-control"];
+    expect(names.map((name) => sse.headers.get(name))).toEqual([EVENTS, "no-cache"]);
+    await (await fetch(`${url}/api/stream/last`)).text();
+    await logged(server, /^streaming last$|^last$/u);
+    expect(server.logs.filter((line) => line.includes("headless"))).toEqual([]);
+  });
+
+  test("streams leave the last connection to other requests, and give theirs back", async () => {
+    const ended = server.logs.filter((line) => LIVE_ENDS.test(line)).length;
+    const leaveFirst = await openLive(url);
+    const leaveSecond = await openLive(url);
+    const refused = await fetch(`${url}/api/events/live`);
+    expect(refused.status).toBe(503);
+    const head = await fetch(`${url}/api/events/live`, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(await (await fetch(`${url}/api/ping`)).text()).toBe("pong");
+    leaveFirst();
+    await logged(server, LIVE_ENDS, ended + 1);
+    const leaveThird = await openLive(url);
+    expect((await fetch(`${url}/api/stream/named`)).status).toBe(503);
+    leaveSecond();
+    leaveThird();
+    await logged(server, LIVE_ENDS, ended + 3);
+  });
+
+  test("a loop that only sends empty pieces lets others run, and ends with its client", async () => {
+    const leave = await openLive(url, "/api/events/busy");
+    expect(await (await fetch(`${url}/api/ping`)).text()).toBe("pong");
+    leave();
+    await logged(server, /^(?:busy )?true$/u);
+  });
+
   test("a server that was stopped drops its connections and starts again", async () => {
-    const pending = ["dan", "eve"].map(async (name) => fetch(`${url}/api/async-wait?name=${name}`));
-    const dropped = Promise.allSettled(pending);
-    await logged(server, /^(?:dan|eve)$/u, 2);
+    const ended = server.logs.filter((line) => LIVE_ENDS.test(line)).length;
+    await openLive(url);
+    const dropped = Promise.allSettled([fetch(`${url}/api/async-wait?name=dan`)]);
+    await logged(server, /^dan$/u);
     const { status } = await fetch(`${url}/api/restart`, { method: "POST" });
     expect(status).toBe(202);
-    expect((await dropped).map((result) => result.status)).toEqual(["rejected", "rejected"]);
+    expect((await dropped).map((result) => result.status)).toEqual(["rejected"]);
+    await logged(server, LIVE_ENDS, ended + 1);
     url = await serverUrl(server, 2);
     expect(await logged(server, /^stopped/u)).toEqual(["stopped false 0"]);
     const replies = Array.from({ length: 3 }, async () => (await fetch(`${url}/api/ping`)).text());
     expect(await Promise.all(replies)).toEqual(["pong", "pong", "pong"]);
+    const leaves = [await openLive(url), await openLive(url)];
+    for (const leave of leaves) {
+      leave();
+    }
   });
 });
 
@@ -1283,10 +1634,84 @@ test("a heap that only holds what clients send gives it back, also when that doe
   await rm(projectRoot, { recursive: true });
 }, 60_000);
 
+test("streams give back what they keep on the heap, also when the client leaves", async () => {
+  const projectRoot = await createProject({
+    "panio.config.ts": HEAP_FILES["panio.config.ts"] ?? "",
+    "src/main.ts": `import { board } from "@0xp/panio/board";
+      import { HttpServer, Program, Wifi, log } from "@0xp/panio/std";
+      const server = new HttpServer(board.wifi, { port: 0, maxConnections: 2, txBufferSize: 256 });
+      const wifi = new Wifi(board.wifi);
+      export const program = new Program(board, { devices: { server, wifi } });
+      program.spawn(async () => {
+        await wifi.startAp("keeper");
+        await server.start();
+        log(\`port \${server.port()}\`);
+      });`,
+    "src/api/[name].ts": `${HTTP}
+      import { log, ms, sleep } from "@0xp/panio/std";
+      import type { ChunkWriter, SseEvent } from "@0xp/panio/std/http";
+      async function pump(out: ChunkWriter, words: string[], end: string) {
+        for (const word of words) await out.write(\`\${word}\${end}\`);
+      }
+      export function GET(req: Request, { params }: RouteContext<"name">) {
+        const greeting = \`hi \${params.name}\`;
+        const words = [greeting];
+        for (const part of ["a", "b"]) words.push(\`\${part}-\${greeting}\`);
+        return Response.stream(async (out) => {
+          const kept = \`\${greeting}!\`;
+          await pump(out, words, ";");
+          const long = \`\${req.text()}\${kept}\`;
+          words.push(long);
+          const sent = await out.write(long);
+          if (!sent.ok) return;
+          await out.write(kept);
+        }, { headers: { "x-greeting": \`<\${greeting}>\` } });
+      }
+      export function POST(req: Request, { params }: RouteContext<"name">) {
+        const name = \`event-\${params.name}\`;
+        return Response.sse(async (events) => {
+          const event: SseEvent = { event: name, data: \`\${name} \${req.text()}\`, id: "4" };
+          await events.send(event);
+          await events.send({ ...event, data: \`\${name}?\` });
+          while (params.name === "live") {
+            const last = \`\${name}.\`;
+            const { ok } = await events.send({ event: name, data: last });
+            await sleep(ms(1));
+            if (!ok) break;
+          }
+          log("ends");
+        });
+      }`,
+    "probe.c": HEAP_PROBE,
+  });
+  const server = await runC11(projectRoot, [path.join(projectRoot, "probe.c")]);
+  const url = await serverUrl(server, 1);
+  const stream = await fetch(`${url}/api/ann`);
+  expect(stream.headers.get("x-greeting")).toBe("<hi ann>");
+  expect(await stream.text()).toBe("hi ann;a-hi ann;b-hi ann;hi ann!hi ann!");
+  const long = await fetch(`${url}/api/${"n".repeat(120)}`, { method: "HEAD" });
+  expect([long.status, await long.text()]).toEqual([200, ""]);
+  const sse = await fetch(`${url}/api/bob`, POST("x\ny"));
+  expect(await sse.text()).toBe(
+    events(
+      ["event: event-bob", "id: 4", "data: event-bob x", "data: y"],
+      ["event: event-bob", "id: 4", "data: event-bob?"],
+    ),
+  );
+  const client = new AbortController();
+  const live = await fetch(`${url}/api/live`, { ...POST(""), signal: client.signal });
+  await live.body?.getReader().read();
+  expect((await fetch(`${url}/api/ann`)).status).toBe(503);
+  client.abort();
+  await logged(server, /^ends$/u, 2);
+  expect(await server.stop()).toBe(0);
+  await rm(projectRoot, { recursive: true });
+}, 60_000);
+
 const { boards } = await doctor({ projectRoot: ROOT, boards: ["esp32-c6"] });
 
 test.skipIf(boards.some(({ ready }) => !ready))(
-  "the firmware for an ESP32-C6 has the server and JSON, but no heap and no WebSocket",
+  "the firmware for an ESP32-C6 has the server, JSON and streams, but no heap and no WebSocket",
   async () => {
     const projectRoot = await createProject(FILES);
     const result = await build({ projectRoot, board: "esp32-c6" });
@@ -1295,7 +1720,10 @@ test.skipIf(boards.some(({ ready }) => !ready))(
     const elf = Buffer.from(await Bun.file(elfPath).arrayBuffer());
     await rm(projectRoot, { recursive: true });
     console.log(`esp32-c6: flash ${flashBytes} B, sram ${sramBytes} B`);
-    const wanted = ["panio_http_match_route", "panio_json_write_key", "panio_json_finish"];
+    const wanted = [
+      ...["panio_http_match_route", "panio_json_write_key", "panio_json_finish"],
+      ...["panio_http_chunk_write", "panio_http_chunk_end"],
+    ];
     const symbols = [...wanted, "panio_heap", "panio_ws"];
     expect(symbols.filter((symbol) => elf.includes(symbol))).toEqual(wanted);
   },

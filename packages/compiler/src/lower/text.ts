@@ -71,7 +71,7 @@ const STRING_HELPER = "panio_text_string";
 
 const SLICE_HELPER = "panio_text_slice";
 
-function flashPart(text: string): readonly TextValue[] {
+export function flashPart(text: string): readonly TextValue[] {
   const args = `PANIO_STR(${stringLiteral(text)})`;
   return text === "" ? [] : [{ kind: "value", helper: "panio_text_flash", args, isConstant: true }];
 }
@@ -321,13 +321,34 @@ export function appendPart(codegen: Codegen, part: TextPart): readonly string[] 
   return [...(part.setup ?? []), ...lines];
 }
 
+export function formatText(codegen: Codegen, parts: readonly TextPart[]): readonly string[] {
+  return parts.flatMap((part) => appendPart(codegen, part));
+}
+
+/** Adds a text behind a label to the one that is being formatted, and runs `end` to finish it. */
+export function labeledText(
+  codegen: Codegen,
+  label: string,
+  parts: readonly TextPart[],
+  end: string,
+): readonly string[] {
+  return [
+    `${use(codegen, "panio_text_flash")}(&text, ${stringLiteral(label)});`,
+    "{",
+    "const uint16_t start = text.len;",
+    ...formatText(codegen, parts),
+    end,
+    "}",
+  ];
+}
+
 function format(
   { codegen }: FunctionScope,
   parts: readonly TextPart[],
   { chars, capacity }: Omit<TextTarget, "overflow">,
 ): readonly string[] {
   const begin = `${use(codegen, "panio_text_begin")}(&text, ${chars}, ${capacity});`;
-  return ["panio_text_t text;", begin, ...parts.flatMap((part) => appendPart(codegen, part))];
+  return ["panio_text_t text;", begin, ...formatText(codegen, parts)];
 }
 
 /** Builds a string on the heap, which is as long as it has to be. */

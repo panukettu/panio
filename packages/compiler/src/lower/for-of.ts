@@ -7,11 +7,11 @@ import {
   isVariableDeclarationList,
 } from "typescript/ast";
 
-import { containsAwait } from "../ast.ts";
 import { U16, declare, headerElement } from "../ctypes.ts";
 import type { Expr, FunctionScope } from "../types.ts";
 import { arrayView, hasHeader, lengthOf, readElement } from "./elements.ts";
 import { defineHeldName } from "./pointers.ts";
+import { canPause } from "./promises.ts";
 import { inRegion } from "./regions.ts";
 import { lowerLoopBody } from "./statements.ts";
 import { fail, localName } from "./values.ts";
@@ -20,7 +20,7 @@ import { defineFromValue, lowerPattern } from "./variables.ts";
 /** The loop position; it lives in the frame when the task can pause inside the loop. */
 function indexOf(scope: FunctionScope, body: Node): readonly [code: string, start: string] {
   const name = localName(scope, "index");
-  if (scope.unit?.suspends === true && containsAwait(body)) {
+  if (scope.unit?.suspends === true && canPause(scope.codegen.analysis, body)) {
     scope.frameFields.push({ name, type: U16 });
     return [`f->${name}`, `f->${name} = 0`];
   }

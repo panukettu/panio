@@ -20,6 +20,7 @@ import type {
   HandlerRoute,
   HttpProjectInput,
   HttpServerDevice,
+  HttpValue,
   Module,
   RouteMethod,
   RouteModel,
@@ -134,13 +135,24 @@ function checkHandler(
   }
 }
 
-/** The fields of a request are only read from the request itself, also by helpers. */
-function checkRequestNames(analysis: Analysis): void {
+/** Parameters that the connection stands for, with a name for each. */
+const CONNECTED: Partial<Record<HttpValue, string>> = {
+  Request: "req",
+  ChunkWriter: "out",
+  SseWriter: "events",
+};
+
+/** Requests and writers are only used by their own name, also by helpers. */
+function checkConnectedNames(analysis: Analysis): void {
   const { project, reporter } = analysis;
   for (const node of projectNodes(analysis)) {
-    const isParameter = isParameterDeclaration(node) && isFunctionNode(node.parent);
-    if (isParameter && !isIdentifier(node.name) && httpType(project, node.name) === "Request") {
-      reporter.error(node, "ROUTE_SHAPE", "a `Request` parameter needs a plain name, like `req`");
+    const isPattern =
+      isParameterDeclaration(node) && isFunctionNode(node.parent) && !isIdentifier(node.name);
+    const type = isPattern ? httpType(project, node.name) : undefined;
+    const example = type && CONNECTED[type];
+    if (example !== undefined) {
+      const message = `a \`${type}\` parameter needs a plain name, like \`${example}\``;
+      reporter.error(node, "ROUTE_SHAPE", message);
     }
   }
 }
@@ -194,7 +206,7 @@ function collectRoutes(
   const escape = backslashEscape(routeFiles);
   const routes = table.routes.map((route) => literalRoute(route, escape));
   checkAssets(analysis, modules, routes, assets);
-  checkRequestNames(analysis);
+  checkConnectedNames(analysis);
   return routes.flatMap((route) => {
     const source = modules.get(route.file);
     if (!source) {

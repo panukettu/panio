@@ -9,6 +9,7 @@ import {
 
 import { children, filledArray, isFunctionNode, outermost } from "../ast.ts";
 import type { FunctionNode, Project } from "../types.ts";
+import { isLiveCallback } from "./streams.ts";
 
 /** A call of a method on an array: `xs.find(isHot)`. */
 export interface ArrayCall {
@@ -35,16 +36,16 @@ export function arrayCallAt({ facts }: Project, node: Node): ArrayCall | undefin
   return facts.arrays.has(receiver) ? { call: node, receiver, method: name.text } : undefined;
 }
 
-/** Whether `node` is a function written as the argument of an array method, which runs in place. */
+/** Whether `node` is a function that runs in place, for an array method or a response. */
 export function isInlineCallback(project: Project, node: Node): node is FunctionNode {
   if (!isFunctionNode(node)) {
     return false;
   }
   const { parent } = outermost(node);
-  return arrayCallAt(project, parent) !== undefined;
+  return arrayCallAt(project, parent) !== undefined || isLiveCallback(project, node);
 }
 
-/** Everything that runs as part of `root`: inline array callbacks too, but no other functions. */
+/** Everything that runs as part of `root`: inline callbacks too, but no other functions. */
 export function bodyDescendants(project: Project, root: Node): readonly Node[] {
   return children(root).flatMap((child) =>
     isFunctionNode(child) && !isInlineCallback(project, child)
