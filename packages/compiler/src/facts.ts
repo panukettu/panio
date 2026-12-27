@@ -25,6 +25,7 @@ import {
   type Symbol as TsSymbol,
   type Type,
   TypeFlags,
+  isClassOrInterfaceType,
 } from "typescript/async";
 
 import { descendants, isArrayNode, isFunctionNode, isMemberName, isOptionalChain } from "./ast.ts";
@@ -49,8 +50,10 @@ import type {
   Field,
   FunctionFact,
   FunctionNode,
+  HttpValue,
   Module,
   NumberFact,
+  Project,
   ScalarName,
   SequenceFact,
   StructRegistry,
@@ -96,6 +99,33 @@ const PRIMITIVE_FACTS: readonly (readonly [TypeFlags, TypeFact])[] = [
 ];
 
 const ANONYMOUS_NAMES = new Set(["__type", "__object"]);
+
+const HTTP_VALUES: ReadonlyMap<string, HttpValue> = new Map([
+  ["ServerRequest", "Request"],
+  ["Request", "Request"],
+  ["ServerReply", "Response"],
+  ["Response", "Response"],
+  ["ChunkWriter", "ChunkWriter"],
+  ["SseWriter", "SseWriter"],
+  ["WsSocket", "WsSocket"],
+]);
+
+function httpValue(type: Type, symbol: TsSymbol): HttpValue | undefined {
+  const value = HTTP_VALUES.get(symbol.name);
+  if (value === undefined || !isClassOrInterfaceType(type)) {
+    return undefined;
+  }
+  const panio = symbol.declarations.some(
+    ({ path }) =>
+      path.endsWith("/packages/hal/src/types.ts") || path.endsWith("/packages/std/src/http.ts"),
+  );
+  return panio ? value : undefined;
+}
+
+export function httpType({ facts }: Project, node: Node): HttpValue | undefined {
+  const fact = facts.ofNode.get(node);
+  return fact?.kind === "unsupported" ? fact.http : undefined;
+}
 
 async function unsupported({ checker }: Conversion, type: Type): Promise<TypeFact> {
   return { kind: "unsupported", text: await checker.typeToString(type) };
@@ -299,6 +329,10 @@ async function convertData(
   type: Type,
   symbol: TsSymbol,
 ): Promise<TypeFact> {
+  const http = httpValue(type, symbol);
+  if (http !== undefined) {
+    return { kind: "unsupported", text: symbol.name, http };
+  }
   const alias = await type.getAliasSymbol();
   if (!isData(symbol, alias?.name)) {
     return unsupported(conversion, type);
@@ -438,16 +472,45 @@ async function matchedStrings(
   );
 }
 
+async function routeParams(checker: Checker, type: Type): Promise<readonly string[] | undefined> {
+  const params = await type.getProperty("params");
+  if (params === undefined) {
+    return undefined;
+  }
+  const record = await checker.getTypeOfSymbol(params);
+  if (!record.isObjectType() || (await record.getStringIndexType()) !== undefined) {
+    return undefined;
+  }
+  const properties = await record.getProperties();
+  const types = await checker.getTypeOfSymbol(properties);
+  return types.every(({ flags }) => (flags & TypeFlags.String) !== 0)
+    ? properties.map(({ name }) => name)
+    : undefined;
+}
+
+function isContextName({ parent }: Node, type: Type): boolean {
+  return (
+    isParameterDeclaration(parent) &&
+    isFunctionNode(parent.parent) &&
+    parent.parent.parameters[1] === parent &&
+    type.isObjectType()
+  );
+}
+
 async function nodeFacts(
   conversion: Conversion,
   nodes: readonly Node[],
-): Promise<Pick<TypeFacts, "ofNode" | "matchedStrings">> {
+): Promise<Pick<TypeFacts, "ofNode" | "matchedStrings" | "routeParams">> {
   const names = nodes.flatMap((node) => [typedName(node) ?? [], typedValues(node)].flat());
   const types = await conversion.checker.getTypeAtLocation(names);
   const matches = new Map<Node, readonly string[]>();
+  const contexts = new Map<Node, readonly string[] | undefined>();
   const facts = await Promise.all(
     types.map(async (type, index) => {
       const node = names[index];
+      if (node && isContextName(node, type)) {
+        contexts.set(node, await routeParams(conversion.checker, type));
+      }
       const literals =
         node && isCallExpression(node) ? await matchedStrings(conversion.checker, node, type) : [];
       if (node && literals.length > 0) {
@@ -457,7 +520,7 @@ async function nodeFacts(
     }),
   );
   const ofNode = new Map(names.map((name, index) => [name, facts[index] ?? VOID]));
-  return { ofNode, matchedStrings: matches };
+  return { ofNode, matchedStrings: matches, routeParams: withoutGaps(contexts) };
 }
 
 function callReceiver(node: Node): Node | undefined {

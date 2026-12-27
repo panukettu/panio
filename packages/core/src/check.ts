@@ -10,8 +10,7 @@ export async function check(
 ): Promise<CoreCheckResult> {
   const project = await openProject(options);
   await writeBoardDts(project.root, project.board, onEvent);
-  const { virtualFiles = {} } = options;
-  const result = await checkProject({ ...compilerOptions(project), virtualFiles });
+  const result = await checkProject(await compilerOptions(project, options));
   emitAnalysis(project, result, onEvent);
   const ok = result.diagnostics.every(({ severity }) => severity !== "error");
   return { ok, board: project.board.id, ...result };

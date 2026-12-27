@@ -1,4 +1,12 @@
-import type { BleCharSpec, BusKind, NeoPixelOrder, PinDefinition } from "@0xp/panio/hal";
+import type {
+  ApiRoute,
+  BleCharSpec,
+  BusKind,
+  HttpServerConfig,
+  HttpServerMethod,
+  NeoPixelOrder,
+  PinDefinition,
+} from "@0xp/panio/hal";
 import type {
   ArrayLiteralExpression,
   ArrowFunction,
@@ -29,6 +37,25 @@ export interface ApiOptions {
   readonly prefix: string;
 }
 
+export interface HttpAsset {
+  readonly urlPath: string;
+  /** Relative to the project root. */
+  readonly file: string;
+  readonly contentType: string;
+  readonly rawBytes: number;
+  /** Only builds need the representation sent on the wire. */
+  readonly bytes?: Uint8Array<ArrayBuffer>;
+  readonly encoding?: "gzip" | "identity";
+  readonly etag?: string;
+}
+
+export interface HttpProjectInput {
+  readonly prefix: string;
+  /** Relative to api.path. */
+  readonly routeFiles: readonly string[];
+  readonly assets: readonly HttpAsset[];
+}
+
 export interface ProjectOptions {
   readonly board: BoardManifest;
   /** Entry module, relative to `projectRoot`. */
@@ -37,6 +64,7 @@ export interface ProjectOptions {
   /** Size of the heap for arrays that need one; they are errors when absent. */
   readonly heapBytes?: number;
   readonly api?: ApiOptions;
+  readonly http?: HttpProjectInput;
   /** File contents by path relative to `projectRoot`; they shadow files on disk. */
   readonly virtualFiles?: Readonly<Record<string, string>>;
 }
@@ -371,9 +399,13 @@ export interface SequenceFact {
   readonly isReadonly: boolean;
 }
 
+export type HttpValue = "Request" | "Response" | "ChunkWriter" | "SseWriter" | "WsSocket";
+
 export interface UnsupportedFact {
   readonly kind: "unsupported";
   readonly text: string;
+  /** Connection-owned values have no standalone C layout. */
+  readonly http?: HttpValue;
 }
 
 export type TypeFact =
@@ -392,6 +424,8 @@ export interface FunctionFact {
 
 export interface TypeFacts {
   readonly ofNode: ReadonlyMap<Node, TypeFact>;
+  /** Keys of the second argument's params object, before C name mangling. */
+  readonly routeParams: ReadonlyMap<Node, readonly string[]>;
   /** String literals that a successful `find` or `filter` predicate guarantees. */
   readonly matchedStrings: ReadonlyMap<Node, readonly string[]>;
   readonly ofFunction: ReadonlyMap<Node, FunctionFact>;
@@ -423,6 +457,10 @@ export interface Project {
   readonly root: string;
   /** Absolute path of the entry module, a key of `modules`. */
   readonly entry: string;
+  readonly routeRoot: string;
+  /** Canonical module paths, including candidates that may only export helpers. */
+  readonly routes: readonly string[];
+  readonly http: HttpProjectInput | undefined;
   /** In evaluation order: imported modules come before their importers. */
   readonly modules: ReadonlyMap<string, Module>;
   readonly facts: TypeFacts;
@@ -867,6 +905,10 @@ export interface WifiDevice extends DeviceBase {
   readonly urlBytes: number;
 }
 
+export interface HttpServerDevice extends DeviceBase, HttpServerConfig {
+  readonly kind: "HttpServer";
+}
+
 export interface BleChar extends BleCharSpec {
   readonly name: string;
 }
@@ -902,6 +944,9 @@ export type Device =
   | RadioDevice;
 
 export type DeviceKind = Device["kind"];
+
+/** The HTTP server uses the shared Wi-Fi radio and has its own route table. */
+export type ProgramDevice = Device | HttpServerDevice;
 
 export type ButtonEvent = "press" | "release" | "change" | "longPress";
 
@@ -968,10 +1013,24 @@ export type Registration =
   | WatchRegistration
   | SpawnRegistration;
 
+export type RouteMethod = HttpServerMethod | "WS";
+
+export interface HandlerRoute extends ApiRoute {
+  readonly handlers: ReadonlyMap<RouteMethod, FunctionNode>;
+}
+
+export interface RouteModel {
+  readonly routes: readonly HandlerRoute[];
+  readonly assets: readonly HttpAsset[];
+  readonly hasWebSockets: boolean;
+  readonly server: HttpServerDevice | undefined;
+}
+
 export interface ProgramModel {
   readonly node: NewExpression;
   readonly state: ReadonlyMap<string, StateField>;
   readonly devices: ReadonlyMap<NewExpression, Device>;
+  readonly http: RouteModel;
   readonly registrations: readonly Registration[];
   /** Module-level statements that run once during init, in evaluation order. */
   readonly boot: readonly Node[];
@@ -1006,7 +1065,7 @@ export interface CallEdge {
 export interface FunctionUsage {
   readonly calls: readonly CallEdge[];
   readonly state: ReadonlyMap<string, Node>;
-  readonly devices: ReadonlyMap<Device, Node>;
+  readonly devices: ReadonlyMap<ProgramDevice, Node>;
   readonly channels: readonly ChannelUse[];
   readonly arrays: ReadonlyMap<ArraySource, ArrayUse>;
   /** Strings that the function builds. */
@@ -1016,7 +1075,7 @@ export interface FunctionUsage {
 export interface OwnershipModel {
   /** State fields touched by core 1. */
   readonly sharedState: ReadonlySet<string>;
-  readonly core1Devices: ReadonlySet<Device>;
+  readonly core1Devices: ReadonlySet<ProgramDevice>;
   /** Arrays that a function or a watcher gets as an argument. */
   readonly passedArrays: ReadonlySet<ArrayNode>;
 }

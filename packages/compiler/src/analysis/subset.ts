@@ -23,6 +23,7 @@ import {
   isArrayNode,
   isConst,
 } from "../ast.ts";
+import { httpType } from "../facts.ts";
 import { resolveBinding } from "../scope.ts";
 import type { Analysis, DiagnosticCode, ValueDeclaration } from "../types.ts";
 import { ownerFunction } from "./callbacks.ts";
@@ -52,16 +53,28 @@ function checkDynamicCode(analysis: Analysis, node: CallExpression | NewExpressi
   }
 }
 
+function isValueConstruction(
+  analysis: Analysis,
+  node: NewExpression,
+  name: string | undefined,
+): boolean {
+  if (httpType(analysis.project, node) !== "Response") {
+    return name === "Array" && isArrayNode(node.parent.parent);
+  }
+  const constructor = resolveRef(analysis, node.expression);
+  return constructor?.kind === "builtin" && constructor.name === "Response";
+}
+
 function checkNew(analysis: Analysis, node: NewExpression): void {
   checkDynamicCode(analysis, node);
   const name = globalName(analysis, node.expression);
-  if (name === "Array" && isArrayNode(node.parent.parent)) {
+  if (isValueConstruction(analysis, node, name)) {
     return;
   }
   if (name !== undefined && DYNAMIC_CLASSES.has(name)) {
     const message = `\`new ${name}\` allocates on the heap; all memory must be static`;
     analysis.reporter.error(node, "DYNAMIC_ALLOC", message);
-  } else if (name === undefined && enclosingFunction(node) !== undefined) {
+  } else if ((name === undefined || name === "Response") && enclosingFunction(node) !== undefined) {
     const message = "objects are allocated once; create this one at module level";
     analysis.reporter.error(node, "DYNAMIC_ALLOC", message);
   }

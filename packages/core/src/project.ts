@@ -8,6 +8,7 @@ import {
   generateBoardDts,
 } from "#compiler";
 
+import { type DiscoveryOptions, discoverApi } from "./api.ts";
 import { loadConfig } from "./config.ts";
 import type { EventSink, Project, ProjectOptions } from "./types.ts";
 
@@ -38,13 +39,19 @@ export async function writeBoardDts(
   }
 }
 
-export function compilerOptions({ root, config, board }: Project): CompilerOptions {
+export async function compilerOptions(
+  project: Project,
+  options: DiscoveryOptions,
+): Promise<CompilerOptions> {
+  const { root, config, board } = project;
   const heapBytes = config.memory?.heap;
   return {
     board,
     entry: config.entry,
     projectRoot: root,
     api: config.api,
+    http: await discoverApi(project, options),
+    ...(options.virtualFiles && { virtualFiles: options.virtualFiles }),
     ...(heapBytes !== undefined && { heapBytes }),
   };
 }

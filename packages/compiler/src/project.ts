@@ -75,21 +75,46 @@ async function loadModule(loader: Loader, fileName: string): Promise<string | un
   return file.fileName;
 }
 
-/** Loads the entry module and everything it imports. */
+function routeRoot({ projectRoot, api }: ProjectOptions): string {
+  return path.resolve(projectRoot, api?.path ?? "src/api");
+}
+
+export function routePaths(options: ProjectOptions): readonly string[] {
+  const root = routeRoot(options);
+  return (options.http?.routeFiles ?? []).map((file) => path.resolve(root, file));
+}
+
+async function loadRoutes(loader: Loader, options: ProjectOptions): Promise<string[]> {
+  const routes: string[] = [];
+  for (const file of routePaths(options)) {
+    const canonical = await loadModule(loader, file);
+    if (canonical !== undefined) {
+      routes.push(canonical);
+    }
+  }
+  return routes;
+}
+
+/** Loads the entry and route roots in one module graph. */
 export async function loadProject(
   { program, checker }: Session,
-  { board, entry, projectRoot }: ProjectOptions,
+  options: ProjectOptions,
   reporter: Reporter,
 ): Promise<Project> {
+  const { board, entry, projectRoot, http } = options;
   const loader: Loader = { program, reporter, visited: new Set(), modules: new Map() };
   const requested = path.resolve(projectRoot, entry);
   const entryPath = (await loadModule(loader, requested)) ?? requested;
+  const routes = await loadRoutes(loader, options);
   const structs = new Map();
   const facts = await collectFacts(checker, loader.modules.values(), structs, STRING);
   return {
     board,
     root: path.resolve(projectRoot),
     entry: entryPath,
+    routeRoot: routeRoot(options),
+    routes,
+    http,
     modules: loader.modules,
     facts,
     structs,

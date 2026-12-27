@@ -135,7 +135,8 @@ export async function build(
   const project = await openProject(options);
   const sources = await fingerprint(project.root);
   await writeBoardDts(project.root, project.board, onEvent);
-  const { output, ...result } = await compileProject(compilerOptions(project));
+  const input = await compilerOptions(project, { includeBytes: true });
+  const { output, ...result } = await compileProject(input);
   emitAnalysis(project, result, onEvent);
   const analysis = { ...result, board: project.board.id };
   const firmware =

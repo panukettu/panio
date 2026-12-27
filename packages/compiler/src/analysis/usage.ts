@@ -12,6 +12,7 @@ import {
 
 import { descendants, isAsync, isCreatedArray, isFunctionNode, isMemberName } from "../ast.ts";
 import { isManaged } from "../ctypes.ts";
+import { httpType } from "../facts.ts";
 import type {
   Analysis,
   ArrayBindings,
@@ -23,10 +24,10 @@ import type {
   CallEdge,
   ChannelUse,
   CoreId,
-  Device,
   FunctionNode,
   FunctionUsage,
   OwnershipModel,
+  ProgramDevice,
   ProgramModel,
   Ref,
   Registration,
@@ -49,7 +50,7 @@ import { arrayName, bindingElementRef, dynamicField, resolveRef, rootOf } from "
 import { returnedArray } from "./results.ts";
 import { buildsText, isReadLine } from "./texts.ts";
 
-/** One independently scheduled piece of code: a registration, or the boot statements. */
+/** A registration, server connection or the boot statements. */
 interface Root {
   readonly core: CoreId;
   readonly usages: readonly FunctionUsage[];
@@ -59,7 +60,7 @@ interface Root {
 interface UsageDraft {
   readonly calls: CallEdge[];
   readonly state: Map<string, Node>;
-  readonly devices: Map<Device, Node>;
+  readonly devices: Map<ProgramDevice, Node>;
   readonly channels: ChannelUse[];
   readonly arrays: Map<ArraySource, ArrayUse>;
   readonly texts: Node[];
@@ -84,7 +85,11 @@ function recordRef(model: ProgramModel, draft: UsageDraft, ref: Ref, node: Node)
     draft.state.set(ref.name, node);
   }
   const root = rootOf(ref);
-  const device = root.kind === "instance" ? model.devices.get(root.node) : undefined;
+  if (root.kind !== "instance") {
+    return;
+  }
+  const { server } = model.http;
+  const device = server?.node === root.node ? server : model.devices.get(root.node);
   if (device !== undefined) {
     draft.devices.set(device, node);
   }
@@ -116,7 +121,7 @@ function heldArguments({ project }: Analysis, { parameters }: FunctionNode): Cal
   );
 }
 
-/** An array method calls the functions that it gets by name. */
+/** Callbacks invoked outside the caller's own body. */
 function namedCallbacks(analysis: Analysis, node: CallExpression): readonly CallEdge[] {
   const { project } = analysis;
   return [...node.arguments].flatMap((argument) => {
@@ -126,8 +131,17 @@ function namedCallbacks(analysis: Analysis, node: CallExpression): readonly Call
   });
 }
 
+function streamsResponse({ project }: Analysis, node: CallExpression): boolean {
+  const { expression } = node;
+  return (
+    isPropertyAccessExpression(expression) &&
+    (expression.name.text === "stream" || expression.name.text === "sse") &&
+    httpType(project, node) === "Response"
+  );
+}
+
 export function callsAt(analysis: Analysis, node: CallExpression): readonly CallEdge[] {
-  if (arrayCallAt(analysis.project, node) !== undefined) {
+  if (arrayCallAt(analysis.project, node) !== undefined || streamsResponse(analysis, node)) {
     return namedCallbacks(analysis, node);
   }
   const ref = resolveRef(analysis, node.expression);
@@ -300,37 +314,72 @@ export function fieldSource(analysis: Analysis, array: ArrayNode): ArraySource {
   return dynamicField(analysis, array) ?? array;
 }
 
+function follow(
+  usages: ReadonlyMap<FunctionNode, FunctionUsage>,
+  start: readonly FunctionNode[],
+): FunctionUsage[] {
+  return [...reachable(usages, start)].flatMap((node) => usages.get(node) ?? []);
+}
+
+function routeRoots(
+  { reporter }: Analysis,
+  { http }: ProgramModel,
+  usages: ReadonlyMap<FunctionNode, FunctionUsage>,
+): Root[] {
+  const handlers = http.routes.flatMap(({ handlers: methods }) => [...methods.values()]);
+  if (handlers.length === 0) {
+    return [];
+  }
+  // A single connection runs one handler at a time. Other slots can run any of the same code.
+  const used = follow(usages, handlers);
+  if (http.server && http.server.maxConnections > 1) {
+    for (const { node, side } of used.flatMap(({ channels }) => channels)) {
+      const message = `multiple HTTP connections can act as the ${side} of this channel. Set maxConnections to 1`;
+      reporter.error(node, "CHANNEL_SPSC", message);
+    }
+  }
+  return [{ core: 0, usages: used }];
+}
+
 function buildRoots(
   analysis: Analysis,
   model: ProgramModel,
   usages: ReadonlyMap<FunctionNode, FunctionUsage>,
   boot: FunctionUsage,
 ): readonly Root[] {
-  const follow = (start: readonly FunctionNode[]): FunctionUsage[] =>
-    [...reachable(usages, start)].flatMap((node) => usages.get(node) ?? []);
   const registered = model.registrations.map((registration): Root => ({
     core: registration.kind === "spawn1" ? 1 : 0,
-    usages: [...follow([registration.handler]), triggerUsage(analysis, registration, boot)],
+    usages: [...follow(usages, [registration.handler]), triggerUsage(analysis, registration, boot)],
   }));
-  const booted = [boot, ...follow(boot.calls.map(({ callee }) => callee))];
-  return [...registered, { core: 0, usages: booted, isBoot: true }];
+  const booted = [
+    boot,
+    ...follow(
+      usages,
+      boot.calls.map(({ callee }) => callee),
+    ),
+  ];
+  return [
+    ...registered,
+    ...routeRoots(analysis, model, usages),
+    { core: 0, usages: booted, isBoot: true },
+  ];
 }
 
 /* ---- Cross-core ownership ---- */
 
-function devicesOn(roots: readonly Root[], core: CoreId): ReadonlyMap<Device, Node> {
+function devicesOn(roots: readonly Root[], core: CoreId): ReadonlyMap<ProgramDevice, Node> {
   const onCore = roots.filter((root) => root.core === core).flatMap(({ usages }) => usages);
   return new Map(onCore.flatMap(({ devices }) => [...devices]));
 }
 
-function busOf(device: Device): BusRef | undefined {
+function busOf(device: ProgramDevice): BusRef | undefined {
   if ("i2c" in device) {
     return device.i2c.bus;
   }
   return "bus" in device ? device.bus : undefined;
 }
 
-function sharesHardware(a: Device, b: Device): boolean {
+function sharesHardware(a: ProgramDevice, b: ProgramDevice): boolean {
   const first = busOf(a);
   const second = busOf(b);
   const isSameBus = first !== undefined && first.bus === second?.bus && first.id === second.id;
@@ -339,7 +388,7 @@ function sharesHardware(a: Device, b: Device): boolean {
 }
 
 /** Why `device` cannot belong to core 1, given the devices of core 0. */
-function core1Conflict(device: Device, core0: Iterable<Device>): string | undefined {
+function core1Conflict(device: ProgramDevice, core0: Iterable<ProgramDevice>): string | undefined {
   if (isRadioDevice(device)) {
     return "radio devices must be used on core 0; pass data to core 1 via a Channel";
   }
@@ -353,7 +402,7 @@ function core1Conflict(device: Device, core0: Iterable<Device>): string | undefi
 }
 
 /** Interrupts are routed to the core that set a peripheral up, so one core must own it. */
-function checkDevices({ reporter }: Analysis, roots: readonly Root[]): ReadonlySet<Device> {
+function checkDevices({ reporter }: Analysis, roots: readonly Root[]): ReadonlySet<ProgramDevice> {
   const core0 = devicesOn(roots, 0);
   const core1 = devicesOn(roots, 1);
   for (const [device, node] of core1) {

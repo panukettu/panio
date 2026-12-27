@@ -7,6 +7,8 @@ import type {
   BleDevice,
   BoundChar,
   Device,
+  HttpServerDevice,
+  ProgramDevice,
   RadioDevice,
   RadioKind,
   Ref,
@@ -40,8 +42,8 @@ const MAX_VALUE_BYTES = 1024;
 const MAX_NAME_BYTES = 29;
 const VALUE_TYPES: readonly BleValueType[] = ["bool", "u32", "i32", "f32", "text"];
 
-export function isRadioDevice(device: Device): device is RadioDevice {
-  return device.kind === "Wifi" || device.kind === "Ble";
+export function isRadioDevice(device: ProgramDevice): device is RadioDevice | HttpServerDevice {
+  return device.kind === "Wifi" || device.kind === "Ble" || device.kind === "HttpServer";
 }
 
 function checkRadio(context: DeviceContext, radio: RadioKind): void {
@@ -67,6 +69,19 @@ export function buildWifi(context: DeviceContext): Device {
     rxBytes: intOption(context, { ...size, key: "rxBufferSize", fallback: 512 }),
     txBytes: intOption(context, { ...size, key: "txBufferSize", fallback: 256 }),
     urlBytes: intOption(context, { ...size, key: "urlBufferSize", fallback: 256 }),
+  };
+}
+
+export function buildHttpServer(context: DeviceContext): HttpServerDevice {
+  checkRadio(context, "wifi");
+  const buffer = { min: 256, max: 65_535 };
+  return {
+    ...deviceBase(context, []),
+    kind: "HttpServer",
+    port: intOption(context, { key: "port", min: 0, max: 65_535, fallback: 80 }),
+    maxConnections: intOption(context, { key: "maxConnections", min: 1, max: 8, fallback: 4 }),
+    rxBufferSize: intOption(context, { ...buffer, key: "rxBufferSize", fallback: 2048 }),
+    txBufferSize: intOption(context, { ...buffer, key: "txBufferSize", fallback: 1024 }),
   };
 }
 
@@ -163,11 +178,11 @@ export function buildBle(context: DeviceContext): Device {
   };
 }
 
-export function checkSingleRadios({ reporter }: Analysis, devices: readonly Device[]): void {
-  for (const kind of ["Wifi", "Ble"]) {
+export function checkSingleRadios({ reporter }: Analysis, devices: readonly ProgramDevice[]): void {
+  for (const kind of ["Wifi", "Ble", "HttpServer"]) {
     const [, ...extra] = devices.filter((device) => device.kind === kind);
     for (const { node } of extra) {
-      const message = `a board has one radio, so a program has at most one \`${kind}\` device`;
+      const message = `a program has at most one \`${kind}\` device`;
       reporter.error(node, "PROGRAM_SHAPE", message);
     }
   }

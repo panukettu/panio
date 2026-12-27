@@ -22,6 +22,7 @@ import type {
   EventOrigin,
   FunctionNode,
   LinkEvent,
+  ProgramDevice,
   ProgramModel,
   Ref,
   Registration,
@@ -42,6 +43,7 @@ import {
   resolveInstance,
   resolveRef,
 } from "./refs.ts";
+import { buildRoutes } from "./routes.ts";
 
 type Draft = Omit<ProgramModel, "registrations" | "boot">;
 type Registrar = (
@@ -141,7 +143,7 @@ function buildState(
 
 /* ---- Devices ---- */
 
-function buildDeviceEntry(analysis: Analysis, property: Node): Device | undefined {
+function buildDeviceEntry(analysis: Analysis, property: Node): ProgramDevice | undefined {
   const entry = entryOf(property);
   const name = entry && propertyKey(entry.name);
   const ref = entry && resolveRef(analysis, entry.value);
@@ -153,15 +155,18 @@ function buildDeviceEntry(analysis: Analysis, property: Node): Device | undefine
   return buildDevice(analysis, name, ref.className, ref.node);
 }
 
-function buildDevices(
-  analysis: Analysis,
-  literal: ObjectLiteralExpression | undefined,
-): ReadonlyMap<NewExpression, Device> {
+function buildDevices(analysis: Analysis, node: NewExpression): Pick<Draft, "devices" | "http"> {
+  const literal = programConfig(analysis, node, "devices");
   const devices = (literal?.properties ?? [])
     .map((property) => buildDeviceEntry(analysis, property))
     .filter((device) => device !== undefined);
   checkSingleRadios(analysis, devices);
-  return new Map(devices.map((device) => [device.node, device]));
+  const server = devices.find((device) => device.kind === "HttpServer");
+  const drivers = devices.filter((device) => device.kind !== "HttpServer");
+  return {
+    devices: new Map(drivers.map((device) => [device.node, device])),
+    http: buildRoutes(analysis, node, server),
+  };
 }
 
 /* ---- Registrations ---- */
@@ -377,7 +382,7 @@ export function buildModel(analysis: Analysis): ProgramModel | undefined {
   const model: Draft = {
     node,
     state: buildState(analysis, programConfig(analysis, node, "state")),
-    devices: buildDevices(analysis, programConfig(analysis, node, "devices")),
+    ...buildDevices(analysis, node),
   };
   return { ...model, ...buildStatements(analysis, model) };
 }

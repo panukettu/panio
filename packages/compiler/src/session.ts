@@ -11,6 +11,7 @@ import {
 import { createFileSystemLayer } from "typescript/fs";
 
 import { generateBoardDts } from "./board-dts.ts";
+import { routePaths } from "./project.ts";
 import { resolveTsserverPath } from "./tsgo.ts";
 import type { ProjectOptions, Session } from "./types.ts";
 
@@ -37,7 +38,7 @@ const COMPILER_OPTIONS = {
 function fileLayer(options: ProjectOptions, boardDts: string): [string, string][] {
   const { board, projectRoot, virtualFiles = {} } = options;
   const files = Object.entries(virtualFiles).map(([name, text]): [string, string] => [
-    path.join(projectRoot, name),
+    path.resolve(projectRoot, name),
     text,
   ]);
   return [...files, [boardDts, generateBoardDts(board)]];
@@ -48,11 +49,12 @@ async function analyzeSnapshot<T>(
   options: ProjectOptions,
   use: (session: Session) => Promise<T>,
 ): Promise<T> {
-  const entry = path.join(options.projectRoot, options.entry);
-  const boardDts = path.join(options.projectRoot, ".panio/board.d.ts");
+  const entry = path.resolve(options.projectRoot, options.entry);
+  const boardDts = path.resolve(options.projectRoot, ".panio/board.d.ts");
+  const rootFiles = [entry, ...routePaths(options), boardDts];
   const snapshot = await api.createSnapshot({
     fileSystem: createFileSystemLayer(fileLayer(options, boardDts)),
-    createPrograms: [{ rootFiles: [entry, boardDts], compilerOptions: COMPILER_OPTIONS }],
+    createPrograms: [{ rootFiles, compilerOptions: COMPILER_OPTIONS }],
   });
   try {
     const [program] = snapshot.operation.createdPrograms;

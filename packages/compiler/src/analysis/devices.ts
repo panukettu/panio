@@ -9,6 +9,7 @@ import type {
   PinClaim,
   PinPull,
   PinRole,
+  ProgramDevice,
 } from "../types.ts";
 import {
   type DeviceContext,
@@ -24,10 +25,10 @@ import {
   numberChoice,
   option,
 } from "./options.ts";
-import { buildBle, buildWifi } from "./radios.ts";
+import { buildBle, buildHttpServer, buildWifi } from "./radios.ts";
 import { resolveRef } from "./refs.ts";
 
-type DeviceBuilder = (context: DeviceContext) => Device | undefined;
+type DeviceBuilder = (context: DeviceContext) => ProgramDevice | undefined;
 
 const MAX_U16 = 0xff_ff;
 const MAX_BAUD = 5_000_000;
@@ -402,6 +403,7 @@ const BUILDERS: Readonly<Record<string, DeviceBuilder>> = {
   ADS1115: buildAds1115,
   PCA9685: buildPca9685,
   Wifi: buildWifi,
+  HttpServer: buildHttpServer,
   Ble: buildBle,
 };
 
@@ -417,7 +419,7 @@ export function buildDevice(
   name: string,
   className: string,
   node: NewExpression,
-): Device | undefined {
+): ProgramDevice | undefined {
   const builder = BUILDERS[className];
   if (builder === undefined) {
     const message = `\`${className}\` is not a device from @0xp/panio/std`;
