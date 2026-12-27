@@ -6,6 +6,7 @@ import {
 } from "typescript/ast";
 
 import { resolveRef } from "../analysis/refs.ts";
+import { isSocketWait } from "../analysis/sockets.ts";
 import { isWrite } from "../analysis/streams.ts";
 import { unwrap } from "../ast.ts";
 import { DURATION, VOID, resultOf, valueType } from "../ctypes.ts";
@@ -28,6 +29,7 @@ import { lowerAs } from "./expressions.ts";
 import { inputsOf } from "./functions.ts";
 import { isAwaitFirst } from "./order.ts";
 import { isPromiseCall } from "./promises.ts";
+import { awaitSocket } from "./sockets.ts";
 import { awaitWrite } from "./streams.ts";
 import { lowerTextInto } from "./text.ts";
 import { INVALID, fail, temporary, use } from "./values.ts";
@@ -231,9 +233,11 @@ function awaitCallee(scope: FunctionScope, call: CallExpression): Expr {
 
 /** Emits the code that waits for `call` and returns where its result is stored. */
 export function awaitCall(scope: FunctionScope, call: CallExpression): Expr {
-  return isWrite(scope.codegen.analysis.project, call)
-    ? awaitWrite(scope, call)
-    : awaitCallee(scope, call);
+  const { project } = scope.codegen.analysis;
+  if (isSocketWait(project, call)) {
+    return awaitSocket(scope, call);
+  }
+  return isWrite(project, call) ? awaitWrite(scope, call) : awaitCallee(scope, call);
 }
 
 export function lowerAwait(scope: FunctionScope, node: AwaitExpression): Expr {

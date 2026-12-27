@@ -140,9 +140,10 @@ const CONNECTED: Partial<Record<HttpValue, string>> = {
   Request: "req",
   ChunkWriter: "out",
   SseWriter: "events",
+  WsSocket: "socket",
 };
 
-/** Requests and writers are only used by their own name, also by helpers. */
+/** Requests, writers and WebSockets are only used by their own name, also by helpers. */
 function checkConnectedNames(analysis: Analysis): void {
   const { project, reporter } = analysis;
   for (const node of projectNodes(analysis)) {

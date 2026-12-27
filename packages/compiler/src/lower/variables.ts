@@ -29,7 +29,7 @@ import {
 } from "../analysis/refs.ts";
 import { isLiveCallback } from "../analysis/streams.ts";
 import { contains, isArrayNode, isFunctionNode, unwrap } from "../ast.ts";
-import { U16, declare, isManaged } from "../ctypes.ts";
+import { U16, countsUsers, declare } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, Expr, FunctionScope, Project, TypeFact } from "../types.ts";
 import { declareArray } from "./arrays.ts";
@@ -131,7 +131,7 @@ export function defineLocal(
   type: CType,
   value: string,
 ): void {
-  const define = isManaged(type) ? ownLocal : storeLocal;
+  const define = countsUsers(scope.codegen.analysis, type) ? ownLocal : storeLocal;
   scope.locals.set(name.parent, { code: define(scope, name, type, value), type });
 }
 
@@ -228,7 +228,7 @@ function sharedSource(scope: FunctionScope, value: Node): () => Expr {
   return () => {
     if (source === undefined) {
       const { code, type } = lowerExpression(scope, value);
-      if (isManaged(type)) {
+      if (countsUsers(scope.codegen.analysis, type)) {
         source = { code: storeOwned(scope, value, type, code), type };
         return source;
       }

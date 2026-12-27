@@ -10,16 +10,21 @@ import {
   I16,
   I32,
   SIZE,
+  SLICE,
   STRING,
+  SYMBOL,
   TCP_ERROR,
   U16,
   U32,
   U8,
   VOID,
   WIFI_ERROR,
+  arrayPointer,
+  headerOf,
   internStruct,
   pointerTo,
   resultOf,
+  unionOf,
 } from "../ctypes.ts";
 import type {
   ArrayType,
@@ -27,6 +32,7 @@ import type {
   Field,
   HttpServerDevice,
   PointerType,
+  ScalarType,
   StructRegistry,
   StructType,
   UartDevice,
@@ -253,8 +259,6 @@ function pointerToConst(target: StructType): PointerType {
   return { ...pointerTo(target), declaration: `const ${target.name} *$` };
 }
 
-const HTTP_SLICE: CType = { kind: "scalar", name: "slice" };
-
 const HTTP_REQUEST: StructType = {
   ...struct("http_req", {
     rx_buf: DATA,
@@ -263,11 +267,11 @@ const HTTP_REQUEST: StructType = {
     header_len: U16,
     content_length: U16,
     method: ERROR,
-    url: HTTP_SLICE,
-    path: HTTP_SLICE,
-    query: HTTP_SLICE,
-    headers: HTTP_SLICE,
-    body: HTTP_SLICE,
+    url: SLICE,
+    path: SLICE,
+    query: SLICE,
+    headers: SLICE,
+    body: SLICE,
     connection_close: BOOL,
     connection_upgrade: BOOL,
     received: U16,
@@ -278,6 +282,22 @@ const HTTP_REQUEST: StructType = {
 
 const HTTP_SEND: StructType = {
   ...struct("http_send", { data: BYTES, remaining: SIZE, flags: U8, err: TCP_ERROR }),
+  isExternal: true,
+};
+
+const WS: StructType = {
+  ...struct("ws", {
+    data: DATA,
+    cap: SIZE,
+    len: SIZE,
+    reply: bytes(127),
+    reply_len: U8,
+    header: bytes(14),
+    used: U8,
+    fragment: U8,
+    frame_len: SIZE,
+    offset: SIZE,
+  }),
   isExternal: true,
 };
 
@@ -294,13 +314,21 @@ const STREAM_HEAD_BYTES = 384;
 export interface HttpExtras {
   readonly hasHeaders: boolean;
   readonly paramCount: number;
+  readonly hasSockets: boolean;
+  /** Set where binary messages stay in the buffer, which they need a header for. */
+  readonly borrowsBytes: boolean;
   readonly frames: readonly Field[];
 }
 
-function extraFields({ hasHeaders, paramCount, frames }: HttpExtras) {
+const SOCKET_FIELDS = { ws: WS, ws_pos: U16, ws_size: U16, ws_delivered: BOOL };
+
+function extraFields(extras: HttpExtras) {
+  const { hasHeaders, paramCount, hasSockets, borrowsBytes, frames } = extras;
   return {
+    ...(hasSockets && SOCKET_FIELDS),
+    ...(borrowsBytes && { ws_bin_hdr: headerOf(U8) }),
     ...(hasHeaders && { header_buf: bytes(HTTP_HEADER_BYTES, CHAR) }),
-    ...(paramCount > 0 && { params: bytes(paramCount, HTTP_SLICE) }),
+    ...(paramCount > 0 && { params: bytes(paramCount, SLICE) }),
     ...(frames.length > 0 && { route_frame: { kind: "union", fields: frames } as const }),
   };
 }
@@ -347,7 +375,8 @@ export const HTTP_ROUTE = struct("http_route", {
   handlers: bytes(HTTP_METHODS.length),
   segment_count: U8,
   param_count: U8,
-  is_socket: BOOL,
+  /** The handler for WebSockets, or 0. */
+  socket: U8,
 });
 
 export const HTTP_ASSET = struct("http_asset", {
@@ -391,6 +420,31 @@ export function httpWriteOp(structs: StructRegistry): StructType {
     result: resultOf(structs, VOID),
     is_split: BOOL,
     is_idle: BOOL,
+  });
+}
+
+/** `WsMessage`, whose text and bytes belong to the connection unless the program has a heap. */
+function wsMessage(structs: StructRegistry, text: ScalarType): StructType {
+  const variants = [
+    { tags: ["text"], data: text },
+    { tags: ["binary"], data: arrayPointer(U8) },
+  ].map(({ tags, data }) => {
+    const fields = fieldsOf({ data, kind: SYMBOL });
+    return { tags, record: internStruct(structs, "record", "WsMessage", fields) };
+  });
+  return unionOf(structs, "union_WsMessage", { tag: "kind", variants });
+}
+
+/** What `receive` keeps while it waits for the rest of a message. */
+export function httpWsReceiveOp(structs: StructRegistry, text: ScalarType): StructType {
+  return struct("http_ws_receive_op", {
+    result: resultOf(structs, wsMessage(structs, text)),
+    deadline_ms: U32,
+    step: U8,
+    has_deadline: BOOL,
+    has_read: BOOL,
+    is_idle: BOOL,
+    is_text: BOOL,
   });
 }
 

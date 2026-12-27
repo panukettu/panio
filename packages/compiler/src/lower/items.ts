@@ -8,7 +8,7 @@ import {
 import { isInlined } from "../analysis/arrays.ts";
 import { evaluate } from "../analysis/constants.ts";
 import { unwrap } from "../ast.ts";
-import { U16, U32, valueType, isManaged } from "../ctypes.ts";
+import { U16, U32, countsUsers, valueType } from "../ctypes.ts";
 import { positionOf } from "../reporter.ts";
 import type { ArrayView, Codegen, FunctionScope } from "../types.ts";
 import { namedText } from "./arrays.ts";
@@ -114,7 +114,7 @@ export function discardElements(
   { at, count }: Readonly<Record<"at" | "count", string>>,
 ): readonly string[] {
   const { codegen } = scope;
-  if (!isManaged(array.element)) {
+  if (!countsUsers(codegen.analysis, array.element)) {
     return [];
   }
   if (headOf(array) === undefined) {

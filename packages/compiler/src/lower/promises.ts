@@ -1,6 +1,7 @@
 import { type CallExpression, type Node, isCallExpression } from "typescript/ast";
 
 import { resolveRef } from "../analysis/refs.ts";
+import { isSocketWait } from "../analysis/sockets.ts";
 import { isWrite, liveBody, returnsResponse } from "../analysis/streams.ts";
 import { returnsPromise } from "../analysis/usage.ts";
 import { containsAwait, ownDescendants, unwrap } from "../ast.ts";
@@ -51,6 +52,7 @@ export function isPromiseCall(analysis: Analysis, node: Node): node is CallExpre
   return (
     isCallExpression(node) &&
     (isWrite(analysis.project, node) ||
+      isSocketWait(analysis.project, node) ||
       isPromiseFunction(analysis, resolveRef(analysis, node.expression)))
   );
 }

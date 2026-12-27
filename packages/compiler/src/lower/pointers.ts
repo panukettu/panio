@@ -37,18 +37,10 @@ import { arrayView, headerPointer } from "./elements.ts";
 import { lowerCondition } from "./expressions.ts";
 import { declaredName } from "./functions.ts";
 import { heapPlace } from "./items.ts";
-import {
-  defineOwned,
-  heapCall,
-  isThreatened,
-  putValue,
-  regionFor,
-  runsUserCode,
-  useOf,
-} from "./managed.ts";
+import { defineOwned, heapCall, keepArray, regionFor, runsUserCode, useOf } from "./managed.ts";
 import { lowerPresent } from "./optionals.ts";
 import { checkedElement, inferredType, sizedElement } from "./sizes.ts";
-import { capture, coerce, fail, temporary, ungroup, uniqueName } from "./values.ts";
+import { capture, coerce, fail, ungroup, uniqueName } from "./values.ts";
 
 /** What a variable points to. */
 export type Pointer = Omit<ArrayParam, "storage" | "code">;
@@ -307,15 +299,11 @@ export function heldView(scope: FunctionScope, node: Expression): ArrayParam | u
   if (element === undefined) {
     return undefined;
   }
-  const isCounted = isThreatened(scope, node);
-  const name = isCounted
-    ? defineOwned(scope, "statement", { name: "array", type, isCounted })
-    : temporary(scope, "array", type);
-  const stored = { node, type, value: ungroup(value) };
-  lines.push(isCounted ? `${putValue(codegen, name, stored)};` : `${name} = ${stored.value};`);
+  const { code, store } = keepArray(scope, { node, type, value: ungroup(value) });
+  lines.push(`${store};`);
   const { isReadonly, isHeap, isObserved } = describePointer(codegen, node);
   const array = { name: node.getText(), element, isReadonly, isHeap, isObserved };
-  return { ...array, storage: "param", code: name };
+  return { ...array, storage: "param", code };
 }
 
 /** `test ? xs : ys` */

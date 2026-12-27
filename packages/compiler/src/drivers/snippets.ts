@@ -27,6 +27,7 @@ import text from "./text.c" with { type: "text" };
 import uart from "./uart.c" with { type: "text" };
 import ultrasonic from "./ultrasonic.c" with { type: "text" };
 import wifi from "./wifi.c" with { type: "text" };
+import ws from "./ws.c" with { type: "text" };
 
 const MARKER = /^\/\* @snippet (?<name>\w+) \*\/\n/mu;
 
@@ -65,6 +66,7 @@ const SNIPPETS: readonly CSnippet[] = [
   pca9685,
   wifi,
   http,
+  ws,
   ble,
 ].flatMap(splitSnippets);
 

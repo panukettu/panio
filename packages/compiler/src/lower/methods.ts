@@ -7,7 +7,7 @@ import {
   arrayCallAt,
 } from "../analysis/callbacks.ts";
 import { evaluate } from "../analysis/constants.ts";
-import { BOOL, I32, U16, VOID, isNumeric, isScalar, valueType, isManaged } from "../ctypes.ts";
+import { BOOL, I32, U16, VOID, countsUsers, isNumeric, isScalar, valueType } from "../ctypes.ts";
 import type {
   ArrayView,
   CallbackResult,
@@ -99,7 +99,7 @@ export function keptElement(
   { element }: ArrayView,
 ): (source: Expr) => Expr {
   const type = valueType(element);
-  const isCounted = isManaged(type);
+  const isCounted = countsUsers(scope.codegen.analysis, type);
   const code = isCounted
     ? defineOwned(scope, "statement", { name: "element", type, isCounted })
     : temporary(scope, "element", type);

@@ -30,7 +30,7 @@ import {
 import { evaluate } from "../analysis/constants.ts";
 import { returnsResponse } from "../analysis/streams.ts";
 import { type NodeHandlers, handle, ownDescendants, unwrap } from "../ast.ts";
-import { VOID, valueType, isManaged } from "../ctypes.ts";
+import { VOID, countsUsers, valueType } from "../ctypes.ts";
 import type { Captured, FunctionScope } from "../types.ts";
 import { lowerEffect } from "./assignments.ts";
 import { awaitCall } from "./await.ts";
@@ -86,7 +86,10 @@ function givenValue({ codegen, unit }: FunctionScope, node: Node, value: string)
 function keptValue(scope: FunctionScope, value: string): string {
   const { returns = VOID } = scope.unit ?? {};
   const drops = dropsFrom(scope);
-  if (drops.length === 0 || (KEPT_VALUE.test(value) && !isManaged(returns))) {
+  if (
+    drops.length === 0 ||
+    (KEPT_VALUE.test(value) && !countsUsers(scope.codegen.analysis, returns))
+  ) {
     scope.lines.push(...drops);
     return value;
   }

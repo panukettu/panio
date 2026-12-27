@@ -184,7 +184,8 @@ function sharesSpiBus(devices: readonly Device[]): boolean {
   return new Set(buses).size < buses.length;
 }
 
-function driverSwitches({ model, snippets }: Codegen): readonly string[] {
+function driverSwitches(codegen: Codegen): readonly string[] {
+  const { model, snippets } = codegen;
   const devices = [...model.devices.values()];
   const kinds = new Set(devices.map(({ kind }) => kind));
   const switches: readonly (readonly [string, boolean])[] = [
@@ -194,6 +195,7 @@ function driverSwitches({ model, snippets }: Codegen): readonly string[] {
     ["PANIO_ST7789_SHARED_BUS", sharesSpiBus(devices)],
     [`PANIO_SSD1306_MIN_TX ${SSD1306_MIN_TX}`, kinds.has("SSD1306")],
     [`PANIO_HTTP_PARAMS ${paramCount(model.http)}`, paramCount(model.http) > 0],
+    ["PANIO_HTTP_SOCKETS", featuresOf(codegen).ws],
   ];
   const defines = switches.flatMap(([name, isOn]) => (isOn ? [`#define ${name}`] : []));
   const events = "PANIO_BUTTON_RELEASE = 0, PANIO_BUTTON_PRESS, PANIO_BUTTON_LONG_PRESS";
@@ -251,7 +253,9 @@ function usesHeap(codegen: Codegen): boolean {
 }
 
 function hasHeaders({ ownership, analysis, counted }: Codegen): boolean {
-  return ownership.passedArrays.size > 0 || analysis.resized.size > 0 || counted.size > 0;
+  const { resized, project } = analysis;
+  const isReceived = project.facts.receives.size > 0;
+  return ownership.passedArrays.size > 0 || resized.size > 0 || counted.size > 0 || isReceived;
 }
 
 /** Texts of a request need the type for them, also if the program has no server. */
@@ -259,12 +263,13 @@ function featuresOf({
   analysis,
   model: {
     devices,
-    http: { server },
+    http: { server, hasWebSockets },
   },
 }: Codegen): Features {
   const kinds = new Set([...devices.values()].map(({ kind }) => kind));
   const http = server !== undefined || isSlice(analysis.project.facts.text);
-  return { wifi: http || kinds.has("Wifi"), ble: kinds.has("Ble"), http, ws: false };
+  const ws = server !== undefined && hasWebSockets;
+  return { wifi: http || kinds.has("Wifi"), ble: kinds.has("Ble"), http, ws };
 }
 
 /** Without its flag, `panio_hal.h` leaves the functions of a feature out. */
@@ -329,12 +334,14 @@ function usesLibm({ snippets }: Codegen, used: ReadonlySet<string>): boolean {
 const JSON_TYPES = ["panio_json_writer_t", "panio_json_scanner_t"];
 
 function includes(codegen: Codegen, used: ReadonlySet<string>): readonly string[] {
+  const { http, ws } = featuresOf(codegen);
   return [
     ...(usesLibm(codegen, used) ? ["#include <math.h>"] : []),
     "#include <string.h>",
     "",
     '#include "panio_rt.h"',
-    ...(featuresOf(codegen).http ? ['#include "panio_http.h"'] : []),
+    ...(http ? ['#include "panio_http.h"'] : []),
+    ...(ws ? ['#include "panio_ws.h"'] : []),
     ...(codegen.json.size > 0 || JSON_TYPES.some((name) => used.has(name))
       ? ['#include "panio_json.h"']
       : []),

@@ -227,6 +227,15 @@ function isServer(analysis: Analysis, node: Node): boolean {
   return ref?.kind === "instance" && ref.className === "HttpServer";
 }
 
+/** Whether the program keeps strings that it does not have from the start, if it has a heap. */
+function keepsTexts(analysis: Analysis, nodes: readonly Node[]): boolean {
+  return (
+    analysis.project.facts.receives.size > 0 ||
+    nodes.some((node) => buildsText(analysis, node) || isTextJson(analysis, node)) ||
+    escapingTexts(analysis, nodes).length > 0
+  );
+}
+
 /**
  * Programs that never build and keep a string do not pay for its length and its owner. On an AVR,
  * literals are in flash, so strings must tell where they are once one arrives in RAM. The texts of a
@@ -239,10 +248,7 @@ async function loadTexts(
 ): Promise<Project> {
   const analysis = createAnalysis(project, createLog(projectRoot));
   const nodes = projectNodes(analysis);
-  const isKept =
-    nodes.some((node) => buildsText(analysis, node) || isTextJson(analysis, node)) ||
-    escapingTexts(analysis, nodes).length > 0;
-  if (heapBytes !== undefined && isKept) {
+  if (heapBytes !== undefined && keepsTexts(analysis, nodes)) {
     return withTexts(session, project, TEXT);
   }
   if (nodes.some((node) => isServer(analysis, node)) && readsRequest(analysis, nodes)) {

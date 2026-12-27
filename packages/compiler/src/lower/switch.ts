@@ -10,7 +10,7 @@ import {
 } from "typescript/ast";
 
 import { isPure } from "../analysis/constants.ts";
-import { BOOL, declare, isManaged } from "../ctypes.ts";
+import { BOOL, countsUsers, declare } from "../ctypes.ts";
 import type { Expr, FunctionScope, CType } from "../types.ts";
 import { compareValues, lowerExpression } from "./expressions.ts";
 import { defineOwned, putValue } from "./managed.ts";
@@ -127,7 +127,7 @@ function lowerCases(
 
 /** A string has to stay until the last `case` is compared with it. */
 function subjectVariable(scope: FunctionScope, type: CType): string {
-  return isManaged(type)
+  return countsUsers(scope.codegen.analysis, type)
     ? defineOwned(scope, "block", { name: "subject", type, isCounted: true })
     : localName(scope, "subject");
 }
@@ -138,7 +138,7 @@ function storeSubject(
   { type, code }: Expr,
   value: string,
 ): readonly string[] {
-  return isManaged(type)
+  return countsUsers(codegen.analysis, type)
     ? [`${putValue(codegen, code, { node, type, value })};`]
     : [`${declare(type, code)} = ${value};`, `(void)${code};`];
 }

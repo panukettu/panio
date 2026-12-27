@@ -975,3 +975,87 @@ test("a response in pieces cannot call its own handler, which is not async eithe
   const { diagnostics } = await compile({ files });
   expect(diagnostics.map(({ code }) => code)).toEqual(["ASYNC_RECURSION"]);
 });
+
+function socketApp(body: string, state = "count: 0"): App {
+  return {
+    state,
+    extra: "export const queue = new Channel<string, 2>(2);",
+    files: {
+      "echo.ts": `${HTTP} import { program, queue } from "../main.ts";
+        const names = ["nobody"];
+        const kept: (readonly number[])[] = [];
+        async function next(socket: WsSocket) { const got = await socket.receive(); return got.ok; }
+        async function late(socket: WsSocket, text: string) { await next(socket); await socket.send(text); }
+        export async function WS(socket: WsSocket) {
+          let last = "none";
+          while (true) {
+            const msg = await socket.receive();
+            if (!msg.ok) return;
+            ${body}
+          }
+        }`,
+    },
+  };
+}
+
+async function socketCodes(app: App): Promise<readonly string[]> {
+  const { diagnostics } = await compile(app);
+  return [...new Set(diagnostics.map(({ code }) => code))];
+}
+
+const IF_TEXT = 'if (msg.value.kind === "text")';
+const IF_BYTES = 'if (msg.value.kind === "binary")';
+
+test.each([
+  [`${IF_TEXT} program.state.note = msg.value.data;`, 'note: "none"', "BORROWED_TEXT"],
+  [`${IF_TEXT} names[0] = msg.value.data;`, undefined, "BORROWED_TEXT"],
+  [
+    `${IF_BYTES} program.state.bytes = msg.value.data;`,
+    "bytes: [1] as readonly number[]",
+    "DYNAMIC_ALLOC",
+  ],
+  [`${IF_BYTES} program.state.bytes = [...msg.value.data];`, "bytes: [1]", "DYNAMIC_ALLOC"],
+  [`${IF_BYTES} kept.push(msg.value.data);`, undefined, "DYNAMIC_ALLOC"],
+])("only a heap can keep what a WebSocket got: %s", async (body, state, code) => {
+  const app = socketApp(body, state);
+  expect(await socketCodes(app)).toEqual([code]);
+  expect(await socketCodes({ ...app, heapBytes: 4096 })).toEqual([]);
+});
+
+test("a message cannot go to the other core, with or without a heap", async () => {
+  const app = socketApp(`${IF_TEXT} queue.trySend(msg.value.data);`);
+  expect(await socketCodes(app)).toEqual(["BORROWED_TEXT"]);
+  expect(await socketCodes({ ...app, heapBytes: 4096 })).toEqual(["UNSUPPORTED"]);
+});
+
+test.each([
+  `const old = msg.value; await next(socket); if (old.kind === "text") await socket.send(old.data);`,
+  `${IF_BYTES} { const { data } = msg.value; await next(socket); await socket.sendBytes(data); }`,
+  `${IF_BYTES} for (const byte of msg.value.data) { program.state.count += byte; await next(socket); }`,
+  `${IF_TEXT} await late(socket, msg.value.data);`,
+  `await socket.send(last); ${IF_TEXT} last = msg.value.data;`,
+])("only a heap has room for a message besides the next one: %s", async (body) => {
+  const app = socketApp(body);
+  expect(await socketCodes(app)).toEqual(["BORROWED_TEXT"]);
+  expect(await socketCodes({ ...app, heapBytes: 4096 })).toEqual([]);
+});
+
+test.each([
+  `${IF_TEXT} { last = msg.value.data; await socket.send(last); }`,
+  `${IF_BYTES} program.state.bytes = msg.value.data.slice(0, 8);`,
+  `${IF_BYTES} { const size = msg.value.data.length; await next(socket); await socket.send(\`\${size}\`); }`,
+  `${IF_TEXT} { if (msg.value.data === "skip") { await next(socket); } else { await socket.send(msg.value.data); } }`,
+  `let more = await socket.receive(); while (more.ok) { more = await socket.receive(); }`,
+])("a WebSocket needs no heap for %s", async (body) => {
+  expect(await socketCodes(socketApp(body, "count: 0, bytes: [1]"))).toEqual([]);
+});
+
+test("only programs with a WebSocket route contain any code for one", async () => {
+  const { output: plain } = await compile({ files: { "info.ts": GET } });
+  const { output: live } = await compile(
+    socketApp(`${IF_TEXT} await socket.send(msg.value.data);`),
+  );
+  expect(plain?.features).toMatchObject({ http: true, ws: false });
+  expect(`${plain?.header}${plain?.source}`).not.toContain("panio_ws");
+  expect(live?.features).toMatchObject({ http: true, ws: true });
+});

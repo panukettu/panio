@@ -32,23 +32,25 @@ import {
   enclosingFunction,
   handle,
   isArrayNode,
+  isCreatedArray,
   isFunctionNode,
   unwrap,
 } from "../ast.ts";
-import { headerElement, isSlice, isString } from "../ctypes.ts";
+import { headerElement, isManaged, isSlice, isString } from "../ctypes.ts";
 import { httpType } from "../facts.ts";
 import { resolveBinding } from "../scope.ts";
 import type { Analysis, ArraySource, FunctionNode, TypeFact } from "../types.ts";
 import { arrayHome, arraySource, changeAt } from "./arrays.ts";
 import { type ArrayCall, arrayCallAt } from "./callbacks.ts";
 import { entryOf, propertyKey, resolveRef } from "./refs.ts";
+import { isRouteInput } from "./sockets.ts";
 import { arraysFor } from "./usage.ts";
 
 /**
- * Where a text can be: a variable, an array, the result of a function, the request itself, or
- * something that lives longer than the request.
+ * Where a text can be: a variable, an array, the result of a function, the request itself, the last
+ * message of a WebSocket, or something that lives longer than those.
  */
-type Place = Node | "request" | "static";
+type Place = Node | "message" | "request" | "static";
 
 /** What each parameter of a function gets from one call. */
 type PassedTexts = ReadonlyMap<Place, readonly Place[]>;
@@ -92,6 +94,11 @@ function holdsText(fact: TypeFact): boolean {
       return isString(fact) || fact.kind === "unsupported";
     }
   }
+}
+
+/** Whether a value can hold a text, or the bytes of a message. */
+function holdsBorrowed(fact: TypeFact): boolean {
+  return holdsText(fact) || (fact.kind === "struct" && isManaged(fact));
 }
 
 /* ---- Places ---- */
@@ -224,14 +231,24 @@ function elementSources(analysis: Analysis, node: Node): readonly Place[] {
   return array === undefined || isParameterDeclaration(array) ? [] : arrayPlaces(analysis, array);
 }
 
+/** Whether `node` is an array that it does not create, such as the bytes of a message. */
+function isNamedArray(analysis: Analysis, node: Node): boolean {
+  const array = arraySource(resolveRef(analysis, node));
+  return array !== undefined && !isCreatedArray(array);
+}
+
 /** Where the texts in the value of an expression come from; those that it builds are new. */
 function sourcesOf(analysis: Analysis, node: Node): readonly Place[] {
   const target = unwrap(node);
   if (isRequestText(analysis, target)) {
     return ["request"];
   }
-  const fact = analysis.project.facts.ofNode.get(target);
-  if (fact !== undefined && !holdsText(fact)) {
+  const { facts } = analysis.project;
+  if (facts.receives.has(target)) {
+    return ["message"];
+  }
+  const fact = facts.ofNode.get(target);
+  if (fact !== undefined && !holdsBorrowed(fact) && !isNamedArray(analysis, target)) {
     return [];
   }
   return [
@@ -273,7 +290,7 @@ function bindingFlows(analysis: Analysis, node: Node): readonly TextFlow[] {
     return [];
   }
   const fact = node.name && analysis.project.facts.ofNode.get(node.name);
-  if (fact !== undefined && !holdsText(fact)) {
+  if (fact !== undefined && fact.kind !== "sequence" && !holdsBorrowed(fact)) {
     return [];
   }
   const from = isRequestField(analysis, node) ? "request" : node.parent.parent;
@@ -285,11 +302,11 @@ function parameterFlows({ project }: Analysis, node: Node): readonly TextFlow[] 
   if (!isParameterDeclaration(node) || !isFunctionNode(node.parent)) {
     return [];
   }
-  const [request] = node.parent.parameters;
+  const [first] = node.parent.parameters;
   const isContext =
     project.facts.routeParams.has(node.name) &&
-    request !== undefined &&
-    httpType(project, request.name) === "Request";
+    first !== undefined &&
+    isRouteInput(project, first.name);
   return isContext ? [{ to: [node], node, from: ["request"] }] : [];
 }
 
@@ -400,7 +417,7 @@ function textFlows(analysis: Analysis, nodes: readonly Node[]): readonly TextFlo
 /* ---- Origins ---- */
 
 function isOrigin(place: Place): boolean {
-  return place === "request" || (place !== "static" && isParameterDeclaration(place));
+  return typeof place === "string" ? place !== "static" : isParameterDeclaration(place);
 }
 
 function originsAt(origins: Origins, places: readonly Place[]): readonly Place[] {
@@ -439,9 +456,13 @@ function findOrigins(flows: readonly TextFlow[]): Origins {
   return origins;
 }
 
-/** The request, and every parameter that gets a text of it from some call. */
-function borrowedOrigins(flows: readonly TextFlow[], origins: Origins): ReadonlySet<Place> {
-  const borrowed = new Set<Place>(["request"]);
+/** What does not last, and every parameter that gets a text of it from some call. */
+function borrowedOrigins(
+  flows: readonly TextFlow[],
+  origins: Origins,
+  sources: readonly Place[] = ["message", "request"],
+): ReadonlySet<Place> {
+  const borrowed = new Set<Place>(sources);
   const passed = flows.flatMap((entry) => [...(entry.passed ?? [])]);
   let size = 0;
   while (size !== borrowed.size) {
@@ -456,18 +477,19 @@ function borrowedOrigins(flows: readonly TextFlow[], origins: Origins): Readonly
   return borrowed;
 }
 
-/** Whether the program looks at any text of a request. */
+/** Whether the program looks at any text of a client. */
 export function readsRequest(analysis: Analysis, nodes: readonly Node[]): boolean {
   return nodes.some(
     (node) =>
       isRequestText(analysis, node) ||
+      analysis.project.facts.receives.has(node) ||
       [...bindingFlows(analysis, node), ...parameterFlows(analysis, node)].some(({ from }) =>
         from.includes("request"),
       ),
   );
 }
 
-/** The expressions with a text of a request that go where they outlive it. */
+/** The expressions with something of a request or a message that go where they outlive it. */
 export function escapingTexts(analysis: Analysis, nodes: readonly Node[]): readonly Node[] {
   if (!readsRequest(analysis, nodes)) {
     return [];
@@ -481,17 +503,31 @@ export function escapingTexts(analysis: Analysis, nodes: readonly Node[]): reado
     .map(({ node }) => node);
 }
 
+/** Finds out which expressions have something of the last message of a WebSocket in them. */
+export function messageReads(analysis: Analysis, nodes: readonly Node[]): (node: Node) => boolean {
+  const flows = textFlows(analysis, nodes);
+  const origins = findOrigins(flows);
+  const borrowed = borrowedOrigins(flows, origins, ["message"]);
+  return (node) =>
+    originsAt(origins, sourcesOf(analysis, node)).some((origin) => borrowed.has(origin));
+}
+
+function reportEscape({ project, reporter }: Analysis, node: Node, isSent: boolean): void {
+  const fact = project.facts.ofNode.get(unwrap(isSpreadElement(node) ? node.expression : node));
+  const owner = project.facts.receives.size > 0 ? "its request or message" : "the request";
+  const advice = isSent
+    ? "send a number, a boolean or a literal instead"
+    : "set `memory.heap` in panio.config.ts to keep a copy";
+  const message = `\`${node.getText()}\` belongs to ${owner}, which does not last; ${advice}`;
+  const isText = fact === undefined || holdsText(fact);
+  reporter.error(node, isText ? "BORROWED_TEXT" : "DYNAMIC_ALLOC", message);
+}
+
 /** Without a heap, a text of a request is gone when its connection gets the next one. */
 export function checkBorrowed(analysis: Analysis, nodes: readonly Node[]): boolean {
-  const { project, reporter } = analysis;
-  const escaping = isSlice(project.facts.text) ? escapingTexts(analysis, nodes) : [];
+  const escaping = isSlice(analysis.project.facts.text) ? escapingTexts(analysis, nodes) : [];
   for (const node of new Set(escaping)) {
-    const isSent = isCallExpression(node.parent) && isSend(analysis, node.parent);
-    const advice = isSent
-      ? "send a number, a boolean or a literal instead"
-      : "set `memory.heap` in panio.config.ts to keep a copy";
-    const message = `\`${node.getText()}\` belongs to the request, which does not last; ${advice}`;
-    reporter.error(node, "BORROWED_TEXT", message);
+    reportEscape(analysis, node, isCallExpression(node.parent) && isSend(analysis, node.parent));
   }
   return escaping.length === 0;
 }

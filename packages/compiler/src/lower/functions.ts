@@ -20,13 +20,13 @@ import {
   bare,
   byAlignment,
   cIdentifier,
+  countsUsers,
   headerElement,
   headerOf,
   pointerTo,
   sizedType,
   typeName,
   withLog,
-  isManaged,
 } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type {
@@ -308,7 +308,7 @@ function ownParameters(scope: FunctionScope, { parameters }: FunctionNode, body:
     if (
       passed !== undefined &&
       isIdentifier(name) &&
-      isManaged(passed.type) &&
+      countsUsers(scope.codegen.analysis, passed.type) &&
       isReassigned(scope.codegen.analysis, body, parameter)
     ) {
       defineLocal(scope, name, passed.type, passed.code);

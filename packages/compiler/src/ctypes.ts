@@ -2,6 +2,7 @@ import type { HalFamily } from "@0xp/panio/hal";
 
 import type {
   Abi,
+  Analysis,
   CType,
   Field,
   IntName,
@@ -569,6 +570,11 @@ export function isManaged(type: CType): boolean {
       return type.kind === "scalar" && type.name === "text";
     }
   }
+}
+
+/** Whether the program counts the users of what a value holds; without a heap, it borrows that. */
+export function countsUsers({ heap }: Pick<Analysis, "heap">, type: CType): boolean {
+  return heap !== undefined && isManaged(type);
 }
 
 /** The C type of a fact; a plain `number` defaults to `i32`. */

@@ -41,6 +41,7 @@ import {
 import { resolveBinding } from "../scope.ts";
 import type { Analysis, ArrayNode, FunctionNode, ProgramModel } from "../types.ts";
 import { arraySource } from "./arrays.ts";
+import { messageReads } from "./borrowed.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback, ownerFunction } from "./callbacks.ts";
 import { addAll } from "./length-steps.ts";
 import { arrayName, recordProperty, replacedArray, resolveRef } from "./refs.ts";
@@ -49,23 +50,35 @@ import { routeHandlers } from "./routes.ts";
 import { isInvocation, isLiveCallback, liveBody } from "./streams.ts";
 import { arraysFor, callsAt } from "./usage.ts";
 
+/** The array of a state field, or the last message of a WebSocket. */
+type Replaced = ArrayNode | "message";
+
 /**
  * After `program.state.xs = ...`, JavaScript lets old names keep the old array, and C has only one
- * place for both. So nothing may hold the array of a field while the field is replaced.
+ * place for both. So nothing may hold the array of a field while the field is replaced. Without a
+ * heap, there also is only one place for the messages of a WebSocket.
  */
 interface Replacements {
   readonly analysis: Analysis;
-  readonly byRoot: Map<Node, ReadonlySet<ArrayNode>>;
-  /** The arrays of all fields that some code replaces. */
-  readonly all: ReadonlySet<ArrayNode>;
-  /** Those that some handler replaces, and so any `await` can. */
-  readonly byHandlers: ReadonlySet<ArrayNode>;
+  readonly byRoot: Map<Node, ReadonlySet<Replaced>>;
+  /** Everything that some code replaces. */
+  readonly all: ReadonlySet<Replaced>;
+  /** The arrays that some handler replaces, and so any `await` can. */
+  readonly byHandlers: ReadonlySet<Replaced>;
+  readonly isMessage: (node: Node) => boolean;
 }
 
-const NONE: ReadonlySet<ArrayNode> = new Set();
+const NONE: ReadonlySet<Replaced> = new Set();
 
-function replacedIn(analysis: Analysis, nodes: readonly Node[]): readonly ArrayNode[] {
-  return nodes.flatMap((node) => replacedArray(analysis, node) ?? []);
+function replacedBySelf(analysis: Analysis, node: Node): readonly Replaced[] {
+  const { project, heap } = analysis;
+  const isReceived = heap === undefined && project.facts.receives.has(node);
+  const replaced = isReceived ? "message" : replacedArray(analysis, node);
+  return replaced === undefined ? [] : [replaced];
+}
+
+function replacedIn(analysis: Analysis, nodes: readonly Node[]): readonly Replaced[] {
+  return nodes.flatMap((node) => replacedBySelf(analysis, node));
 }
 
 function omittedDefaults(analysis: Analysis, call: CallExpression): readonly Node[] {
@@ -84,8 +97,8 @@ function callParts(analysis: Analysis, call: CallExpression | NewExpression): re
 }
 
 /** Replacements in a body or default initializer, including calls through other functions. */
-function reachableReplacements(analysis: Analysis, root: Node): ReadonlySet<ArrayNode> {
-  const result = new Set<ArrayNode>();
+function reachableReplacements(analysis: Analysis, root: Node): ReadonlySet<Replaced> {
+  const result = new Set<Replaced>();
   const roots = new Set([root]);
   for (const part of roots) {
     const nodes = [part, ...bodyDescendants(analysis.project, part)];
@@ -103,7 +116,7 @@ function reachableReplacements(analysis: Analysis, root: Node): ReadonlySet<Arra
 function replacedBy(
   { analysis, byRoot }: Pick<Replacements, "analysis" | "byRoot">,
   root: Node,
-): ReadonlySet<ArrayNode> {
+): ReadonlySet<Replaced> {
   const known = byRoot.get(root);
   if (known !== undefined) {
     return known;
@@ -113,29 +126,35 @@ function replacedBy(
   return result;
 }
 
-/** The arrays that `node` itself replaces, after everything in it was evaluated. */
-function replacedAt(replacements: Replacements, node: Node): ReadonlySet<ArrayNode> {
+/** What `node` itself replaces, after everything in it was evaluated. */
+function replacedAt(replacements: Replacements, node: Node): ReadonlySet<Replaced> {
   const { analysis, byHandlers } = replacements;
   if (isAwaitExpression(node)) {
     return byHandlers;
   }
   if (isInvocation(node)) {
-    const parts = callParts(analysis, node);
-    return new Set(parts.flatMap((part) => [...replacedBy(replacements, part)]));
+    const inner = callParts(analysis, node).flatMap((part) => [...replacedBy(replacements, part)]);
+    return new Set([...replacedBySelf(analysis, node), ...inner]);
   }
-  const replaced = replacedArray(analysis, node);
-  return replaced === undefined ? NONE : new Set([replaced]);
+  return new Set(replacedBySelf(analysis, node));
 }
 
-/** The replaceable arrays that an expression can stand for. */
-function heldBy({ analysis, all }: Replacements, node: Node): ReadonlySet<ArrayNode> {
+/** What an expression can stand for, or have a part of, that some code replaces. */
+function heldBy({ analysis, all, isMessage }: Replacements, node: Node): ReadonlySet<Replaced> {
   const source = arraySource(resolveRef(analysis, isSpreadElement(node) ? node.expression : node));
   const arrays = source === undefined ? [] : arraysFor(analysis.bindings, source);
-  return new Set(arrays.filter((array) => all.has(array)));
+  const held = arrays.filter((array) => all.has(array));
+  return new Set(isMessage(node) ? [...held, "message"] : held);
+}
+
+function reportMessage({ reporter }: Analysis, node: Node): void {
+  const message =
+    "the next `receive` replaces the message that this still uses; use it before that, or set `memory.heap` in panio.config.ts";
+  reporter.error(node, "BORROWED_TEXT", message);
 }
 
 /** With a heap, the field gets a pointer, so that the old array can live on without it. */
-function report({ analysis }: Replacements, node: Node, arrays: ReadonlySet<ArrayNode>): void {
+function reportArray({ analysis }: Replacements, node: Node, arrays: ReadonlySet<ArrayNode>): void {
   if (analysis.heap !== undefined) {
     addAll(
       analysis.heap.fields,
@@ -147,6 +166,14 @@ function report({ analysis }: Replacements, node: Node, arrays: ReadonlySet<Arra
   const name = array === undefined ? "xs" : arrayName(analysis, array);
   const message = `\`program.state.${name}\` can be replaced while this still uses the old array; read \`program.state.${name}\` again afterwards, or set \`memory.heap\` in panio.config.ts`;
   analysis.reporter.error(node, "ARRAY_REPLACED", message);
+}
+
+function report(replacements: Replacements, node: Node, held: ReadonlySet<Replaced>): void {
+  if (held.has("message")) {
+    reportMessage(replacements.analysis, node);
+  } else {
+    reportArray(replacements, node, new Set([...held].filter((item) => item !== "message")));
+  }
 }
 
 /* ---- Expressions and loops that are not done with an array ---- */
@@ -209,7 +236,7 @@ function checkHolds(replacements: Replacements, node: Node): void {
 
 /* ---- Names ---- */
 
-/** Names whose array was replaced since they got it; `undefined` where no code can run. */
+/** Names whose value was replaced since they got it; `undefined` where no code can run. */
 type Stale = ReadonlySet<Node> | undefined;
 
 /** What `break`, `continue` or the `return` of a callback leaves. */
@@ -223,8 +250,8 @@ interface Target {
 
 interface Walk {
   readonly replacements: Replacements;
-  /** The replaceable arrays behind each name. */
-  readonly names: ReadonlyMap<Node, ReadonlySet<ArrayNode>>;
+  /** What is behind each name that some code replaces. */
+  readonly names: ReadonlyMap<Node, ReadonlySet<Replaced>>;
   readonly targets: Target[];
   readonly stale: ReadonlySet<Node>;
 }
@@ -245,12 +272,25 @@ function declarationOf(analysis: Analysis, node: Identifier): Node | undefined {
   return binding?.kind === "declaration" ? binding.node : undefined;
 }
 
+/** The `msg.value.data` that the name `msg` is a part of. */
+function readValue(node: Node): Node {
+  const outer = outermost(node);
+  const { parent } = outer;
+  const isOwner = isPropertyAccessExpression(parent) && parent.expression === outer;
+  return isOwner ? readValue(parent) : node;
+}
+
+/** The parts of a message that do not refer to it, such as its kind, stay as they are. */
+function isOutdated({ isMessage }: Replacements, node: Node, held: ReadonlySet<Replaced>): boolean {
+  return !held.has("message") || isMessage(readValue(node));
+}
+
 function walkName(walk: Walk, node: Identifier): Stale {
   const { replacements, names, stale } = walk;
   const declaration = declarationOf(replacements.analysis, node);
-  const arrays = declaration && names.get(declaration);
-  if (declaration !== undefined && arrays !== undefined && stale.has(declaration)) {
-    report(replacements, node, arrays);
+  const held = declaration && stale.has(declaration) ? names.get(declaration) : undefined;
+  if (held !== undefined && isOutdated(replacements, node, held)) {
+    report(replacements, node, held);
   }
   return stale;
 }
@@ -297,6 +337,12 @@ function walkBranches(walk: Walk, test: Node, yes: Node | undefined, no: Node | 
   return stale && join(follow(walk, [yes], stale), follow(walk, [no], stale));
 }
 
+/** A variable gets a value that is not stale. */
+function walkAssignment(walk: Walk, target: Identifier, value: Node): Stale {
+  const declaration = declarationOf(walk.replacements.analysis, target);
+  return follow(walk, [value], walk.stale)?.difference(new Set([declaration]));
+}
+
 const SHORT_CIRCUITS = new Set([
   SyntaxKind.AmpersandAmpersandToken,
   SyntaxKind.BarBarToken,
@@ -305,6 +351,9 @@ const SHORT_CIRCUITS = new Set([
 
 function walkBinary(walk: Walk, node: BinaryExpression): Stale {
   const { left, operatorToken, right } = node;
+  if (operatorToken.kind === SyntaxKind.EqualsToken && isIdentifier(left)) {
+    return walkAssignment(walk, left, right);
+  }
   return SHORT_CIRCUITS.has(operatorToken.kind)
     ? walkBranches(walk, left, right, undefined)
     : walkParts(walk, node);
@@ -361,9 +410,9 @@ function walkFor(walk: Walk, node: ForStatement): Stale {
   return stale && repeat({ ...walk, stale }, "loop", [condition, statement], incrementor);
 }
 
-function walkForOf(walk: Walk, { expression, statement }: ForOfStatement): Stale {
+function walkForOf(walk: Walk, { initializer, expression, statement }: ForOfStatement): Stale {
   const stale = follow(walk, [expression], walk.stale);
-  return stale && repeat({ ...walk, stale }, "loop", [statement]);
+  return stale && repeat({ ...walk, stale }, "loop", [initializer, statement]);
 }
 
 const HANDLERS: NodeHandlers<Walk, Stale> = {
@@ -396,13 +445,13 @@ const HANDLERS: NodeHandlers<Walk, Stale> = {
   [SyntaxKind.ContinueStatement]: leave(["loop"], "next"),
 };
 
-/** The names of the replaced arrays become stale too. */
+/** The names of what was replaced become stale too. */
 function outdate(
   { names }: Walk,
   stale: ReadonlySet<Node>,
-  replaced: ReadonlySet<ArrayNode>,
+  replaced: ReadonlySet<Replaced>,
 ): ReadonlySet<Node> {
-  const changed = [...names].filter(([, arrays]) => !arrays.isDisjointFrom(replaced));
+  const changed = [...names].filter(([, held]) => !held.isDisjointFrom(replaced));
   return stale.union(new Set(changed.map(([name]) => name)));
 }
 
@@ -416,7 +465,7 @@ function partsOf({ project }: Analysis, node: Node): readonly Node[] {
   return [...parts.filter((part) => part !== body), ...(body ? [body] : [])];
 }
 
-/** Walks everything in `node`, and then makes the names of all arrays stale that it replaces. */
+/** Walks everything in `node`, and then makes the names of all that it replaces stale. */
 function walkParts(walk: Walk, node: Node): Stale {
   const stale = follow(walk, partsOf(walk.replacements.analysis, node), walk.stale);
   return stale && outdate(walk, stale, replacedAt(walk.replacements, node));
@@ -444,11 +493,11 @@ function walkNode(walk: Walk, node: Node): Stale {
 function namesIn(
   replacements: Replacements,
   nodes: readonly Node[],
-): ReadonlyMap<Node, ReadonlySet<ArrayNode>> {
+): ReadonlyMap<Node, ReadonlySet<Replaced>> {
   const entries = nodes.filter(isIdentifier).flatMap((node) => {
     const declaration = declarationOf(replacements.analysis, node);
-    const arrays = heldBy(replacements, isMemberName(node) ? node.parent : node);
-    return declaration === undefined || arrays.size === 0 ? [] : [[declaration, arrays] as const];
+    const held = heldBy(replacements, isMemberName(node) ? node.parent : node);
+    return declaration === undefined || held.size === 0 ? [] : [[declaration, held] as const];
   });
   return new Map(entries);
 }
@@ -472,14 +521,16 @@ function findReplacements(
   { registrations, http }: ProgramModel,
   nodes: readonly Node[],
 ): Replacements {
-  const byRoot = new Map<Node, ReadonlySet<ArrayNode>>();
+  const byRoot = new Map<Node, ReadonlySet<Replaced>>();
   const handlers = [...registrations.map(({ handler }) => handler), ...routeHandlers(http)];
   const byHandlers = handlers.flatMap((handler) => [...replacedBy({ analysis, byRoot }, handler)]);
+  const all = new Set(replacedIn(analysis, nodes));
   return {
     analysis,
     byRoot,
-    all: new Set(replacedIn(analysis, nodes)),
-    byHandlers: new Set(byHandlers),
+    all,
+    byHandlers: new Set(byHandlers.filter((item) => item !== "message")),
+    isMessage: all.has("message") ? messageReads(analysis, nodes) : () => false,
   };
 }
 

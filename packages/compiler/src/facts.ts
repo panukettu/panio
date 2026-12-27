@@ -607,13 +607,22 @@ async function arrayReceivers(
   return new Set(receivers.filter((_, index) => isArray[index]));
 }
 
-/** The calls of `req.json`. */
-function jsonCalls(nodes: readonly Node[], { ofNode }: Pick<TypeFacts, "ofNode">): readonly Node[] {
+/** A method of one of the types for HTTP. */
+interface HttpMethod {
+  readonly owner: HttpValue;
+  readonly method: string;
+}
+
+function httpCalls(
+  nodes: readonly Node[],
+  { ofNode }: Pick<TypeFacts, "ofNode">,
+  { owner, method }: HttpMethod,
+): readonly Node[] {
   return nodes.filter((node) => {
     const receiver = callReceiver(node);
     const fact = receiver && ofNode.get(unwrap(receiver));
-    const isRequest = fact?.kind === "unsupported" && fact.http === "Request";
-    return isRequest && isCallExpression(node) && isNamed(node.expression, "json");
+    const isOwner = fact?.kind === "unsupported" && fact.http === owner;
+    return isOwner && isCallExpression(node) && isNamed(node.expression, method);
   });
 }
 
@@ -637,8 +646,16 @@ export async function collectFacts(
     Promise.all(functions.map(async (node) => functionFact(conversion, node))),
   ]);
   const ofFunction = new Map(functions.map((node, index) => [node, returns[index]]));
-  const json = await jsonSchemas(conversion, jsonCalls(nodes, values));
-  return { ...values, arrays, ofFunction: withoutGaps(ofFunction), json, text };
+  const read = httpCalls(nodes, values, { owner: "Request", method: "json" });
+  const receives = httpCalls(nodes, values, { owner: "WsSocket", method: "receive" });
+  return {
+    ...values,
+    arrays,
+    ofFunction: withoutGaps(ofFunction),
+    json: await jsonSchemas(conversion, read),
+    receives: new Set(receives),
+    text,
+  };
 }
 
 function withoutGaps<K, V>(entries: ReadonlyMap<K, V | undefined>): ReadonlyMap<K, V> {

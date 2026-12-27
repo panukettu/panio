@@ -99,7 +99,7 @@ function routeRow(route: HandlerRoute, index: number, handlers: readonly RouteHa
     handlers: `{${numbers.join(", ")}}`,
     segment_count: segments.length,
     param_count: paramNames(route).length,
-    is_socket: route.handlers.has("WS"),
+    socket: handlerNumber(handlers, route, "WS"),
   });
 }
 
@@ -180,30 +180,60 @@ function handlerInputs({ route, unit }: RouteHandler): readonly (readonly [Field
   ]);
 }
 
-/** Starts the handler on the first poll; its frame stays in the connection until it is done. */
-function pollHandler(handler: RouteHandler): readonly string[] {
-  const { cName } = handler.unit;
-  const frame = `conn->route_frame.${cName}`;
+/** How a handler starts and goes on; its frame stays in the connection until it is done. */
+interface HandlerRun {
+  readonly start: readonly string[];
+  /** Runs until the task has to wait, for which it returns. */
+  readonly run: string;
+}
+
+function handlerRun(handler: RouteHandler): HandlerRun {
+  const { cName, suspends } = handler.unit;
   const inputs = handlerInputs(handler);
+  if (!suspends) {
+    return { start: [], run: `${cName}(${inputs.map(([, code]) => code).join(", ")});` };
+  }
+  const frame = `conn->route_frame.${cName}`;
+  return {
+    start: [
+      ...inputs.map(([{ name }, code]) => `${frame}.${name} = ${code};`),
+      `${frame}.state = 0;`,
+    ],
+    run: `if (poll_${cName}(&${frame}, ctx) == PANIO_POLL_PENDING) return PANIO_POLL_PENDING;`,
+  };
+}
+
+/** Answers on the first poll before the handler of a WebSocket runs, and says goodbye after it. */
+function runSocket(codegen: Codegen, handler: RouteHandler): readonly string[] {
+  const { start, run } = handlerRun(handler);
+  const server = codegen.model.http.server?.cName ?? "";
+  const begin = `${use(codegen, "panio_http_ws_begin")}(&${server}, conn)`;
   return [
     "if (!conn->is_started) {",
+    `if (!conn->is_live && !${begin}) return PANIO_POLL_READY;`,
+    `if (${use(codegen, "panio_http_is_sending")}(conn, ctx)) return PANIO_POLL_PENDING;`,
     "conn->is_started = true;",
-    ...inputs.map(([{ name }, code]) => `${frame}.${name} = ${code};`),
-    `${frame}.state = 0;`,
+    ...start,
     "}",
-    `return poll_${cName}(&${frame}, ctx);`,
+    run,
+    `${use(codegen, "panio_http_ws_end")}(conn);`,
+    "return PANIO_POLL_READY;",
   ];
 }
 
-function callHandler(handler: RouteHandler): readonly string[] {
-  const args = handlerInputs(handler).map(([, code]) => code);
-  return [`${handler.unit.cName}(${args.join(", ")});`, "return PANIO_POLL_READY;"];
+function runHandler(codegen: Codegen, handler: RouteHandler): readonly string[] {
+  if (handler.method === "WS") {
+    return runSocket(codegen, handler);
+  }
+  const { start, run } = handlerRun(handler);
+  const begin = ["if (!conn->is_started) {", "conn->is_started = true;", ...start, "}"];
+  return [...(start.length === 0 ? [] : begin), run, "return PANIO_POLL_READY;"];
 }
 
-function runHandlers(handlers: readonly RouteHandler[]): readonly string[] {
+function runHandlers(codegen: Codegen, handlers: readonly RouteHandler[]): readonly string[] {
   const cases = handlers.flatMap((handler, index) => [
     `case ${index + 1}:`,
-    ...(handler.unit.suspends ? pollHandler(handler) : callHandler(handler)),
+    ...runHandler(codegen, handler),
   ]);
   return defineFunction(`static ${RUN}`, [
     "(void)ctx;",
@@ -262,6 +292,8 @@ function serverObjects(
   const connection = httpConnection(server, {
     hasHeaders: codegen.snippets.has("panio_http_end_header"),
     paramCount: paramCount(http),
+    hasSockets: http.hasWebSockets,
+    borrowsBytes: codegen.snippets.has("panio_http_ws_borrow"),
     frames: handlerFrames(codegen, handlers),
   });
   const app = httpApp(connection);
@@ -300,7 +332,7 @@ export function emitHttp(codegen: Codegen, handlers: readonly RouteHandler[]): C
     ],
     prototypes: [...(handlers.length === 0 ? [] : [`static ${RUN};`]), `static ${POLL};`],
     functions: [
-      ...(handlers.length === 0 ? [] : runHandlers(handlers)),
+      ...(handlers.length === 0 ? [] : runHandlers(codegen, handlers)),
       ...defineFunction(`static ${POLL}`, [serve]),
     ],
     init: { 0: [`(void)&${server.cName};`], 1: [] },

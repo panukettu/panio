@@ -2,7 +2,7 @@ import { arraySource } from "../analysis/arrays.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { isReplacedAfter } from "../analysis/reuse.ts";
 import { isArrayPointer } from "../ast.ts";
-import { BOOL, U16, isManaged, typeName } from "../ctypes.ts";
+import { BOOL, U16, countsUsers, typeName } from "../ctypes.ts";
 import type { ArrayView, CallbackResult, FunctionScope } from "../types.ts";
 import { fillElements, restart } from "./arrays.ts";
 import { callbackOf, runCallback } from "./callbacks.ts";
@@ -93,7 +93,7 @@ function markReused(scope: FunctionScope, array: ArrayView, isReused: string): v
 /** The callback can take elements out of an array on the heap, for which the new one has zeros. */
 function clearMissing(scope: FunctionScope, { array, call }: MethodCall, out: ArrayView): void {
   const isShrinking = array.storage === "param" && array.isHeap;
-  if (!isShrinking && !isManaged(out.element)) {
+  if (!isShrinking && !countsUsers(scope.codegen.analysis, out.element)) {
     return;
   }
   const length = lengthOf(out);
@@ -171,7 +171,7 @@ export function filter(scope: FunctionScope, method: MethodCall, out: ArrayView)
       when(scope, isReused, () => moveKept(scope, { array, index, count }));
       when(scope, negated(isReused), () => appendItem(scope, call, out, item));
     });
-    if (isManaged(array.element)) {
+    if (countsUsers(scope.codegen.analysis, array.element)) {
       when(scope, isReused, () => dropOther(scope, array, index, isMatch));
     }
   });

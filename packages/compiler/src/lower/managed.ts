@@ -14,6 +14,7 @@ import { contains, isFunctionNode, writtenTarget } from "../ast.ts";
 import {
   arrayPointer,
   bare,
+  countsUsers,
   declare,
   describeType,
   headerElement,
@@ -94,7 +95,7 @@ export interface Storing {
 
 /** The value for a place that has none yet, which becomes one more user of what it holds. */
 export function sharedValue(codegen: Codegen, { node, type, value }: Storing): string {
-  return isManaged(type)
+  return countsUsers(codegen.analysis, type)
     ? countCall(codegen, "retain", type, [value, heapPlace(codegen, node)])
     : value;
 }
@@ -102,14 +103,14 @@ export function sharedValue(codegen: Codegen, { node, type, value }: Storing): s
 /** Stores a value in a place, which gives back what it held before. */
 export function putValue(codegen: Codegen, place: string, storing: Storing): string {
   const { node, type, value } = storing;
-  return isManaged(type)
+  return countsUsers(codegen.analysis, type)
     ? countCall(codegen, "put", type, [`&${place}`, value, heapPlace(codegen, node)])
     : `${place} = ${value}`;
 }
 
 /** Stores a value that the place takes over from whoever has it now. */
 export function moveValue(codegen: Codegen, place: string, type: CType, value: string): string {
-  return isManaged(type)
+  return countsUsers(codegen.analysis, type)
     ? countCall(codegen, "move", type, [`&${place}`, value])
     : `${place} = ${value}`;
 }
@@ -176,7 +177,7 @@ export function defineOwned(
 
 /** A variable for a part of a statement, which owns what it holds until the statement ends. */
 export function statementVariable(scope: FunctionScope, name: string, type: CType): string {
-  return isManaged(type)
+  return countsUsers(scope.codegen.analysis, type)
     ? defineOwned(scope, "statement", { name, type, isCounted: true })
     : temporary(scope, name, type);
 }
@@ -192,7 +193,7 @@ export function storeValue(scope: FunctionScope, name: string, storing: Storing)
 /** Keeps the value of a call, which nothing else gives back, until the statement ends. */
 export function ownValue(scope: FunctionScope, expr: Expr): Expr {
   const { code, type } = expr;
-  if (!isManaged(type)) {
+  if (!countsUsers(scope.codegen.analysis, type)) {
     return expr;
   }
   const kept = defineOwned(scope, "statement", { name: "made", type, isCounted: true });
@@ -257,10 +258,29 @@ export function isThreatened({ codegen: { analysis } }: FunctionScope, node: Nod
   });
 }
 
+interface KeptArray {
+  readonly code: string;
+  /** The expression that puts the array in the variable. */
+  readonly store: string;
+}
+
+/** A variable for the array that a place holds, for as long as the statement needs it. */
+export function keepArray(scope: FunctionScope, storing: Storing): KeptArray {
+  const { codegen } = scope;
+  const { node, type, value } = storing;
+  if (!isThreatened(scope, node)) {
+    const code = temporary(scope, "array", type);
+    return { code, store: `${code} = ${value}` };
+  }
+  const isCounted = countsUsers(codegen.analysis, type);
+  const code = defineOwned(scope, "statement", { name: "array", type, isCounted });
+  return { code, store: putValue(codegen, code, storing) };
+}
+
 /** Makes sure that what a place held is still there when the statement uses it. */
 export function holdValue(scope: FunctionScope, node: Node, expr: Expr): Expr {
   const { type, code } = expr;
-  if (!isManaged(type) || !isThreatened(scope, node)) {
+  if (!countsUsers(scope.codegen.analysis, type) || !isThreatened(scope, node)) {
     return expr;
   }
   const { codegen } = scope;

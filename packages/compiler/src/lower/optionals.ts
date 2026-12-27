@@ -55,7 +55,7 @@ import {
   memberValue,
 } from "./expressions.ts";
 import { isLookup, lookUp } from "./http.ts";
-import { defineOwned, isThreatened, putValue } from "./managed.ts";
+import { keepArray } from "./managed.ts";
 import { outcomeOf, returnsOptional } from "./methods.ts";
 import { commonNumber } from "./numbers.ts";
 import { isUndefined } from "./presence.ts";
@@ -190,21 +190,15 @@ function chainArray(
   { expression }: ElementAccessExpression | PropertyAccessExpression,
   { isPresent = "true", value }: OptionalExpr,
 ): { readonly array: ArrayParam; readonly isPresent: string } | undefined {
-  const { codegen } = scope;
   const element = headerElement(value.type);
   if (element === undefined) {
     return undefined;
   }
-  const { type, code } = value;
-  const isCounted = isThreatened(scope, expression);
-  const name = isCounted
-    ? defineOwned(scope, "statement", { name: "array", type, isCounted })
-    : temporary(scope, "array", type);
-  const stored = { node: expression, type, value: code };
-  const store = isCounted ? putValue(codegen, name, stored) : `${name} = ${code}`;
+  const { type } = value;
+  const { code, store } = keepArray(scope, { node: expression, type, value: value.code });
   const flags = { isReadonly: true, isHeap: true, isObserved: false };
   return {
-    array: { ...flags, name: expression.getText(), element, storage: "param", code: name },
+    array: { ...flags, name: expression.getText(), element, storage: "param", code },
     isPresent: `(${isPresent} && (${store}, true))`,
   };
 }

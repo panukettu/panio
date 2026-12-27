@@ -5,7 +5,7 @@ import { type ArrayCall, isInlineCallback } from "../analysis/callbacks.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { canBeSame } from "../analysis/resizes.ts";
 import { isArrayPointer, unwrap } from "../ast.ts";
-import { BOOL, I32, U16, VOID, declare, valueType, isManaged } from "../ctypes.ts";
+import { BOOL, I32, U16, VOID, countsUsers, declare, valueType } from "../ctypes.ts";
 import type {
   ArrayView,
   CallbackResult,
@@ -118,8 +118,11 @@ function heldElement(
   { call, array }: MethodCall,
   callback: FunctionNode,
 ): (source: Expr) => Expr {
-  const isNamed = !isInlineCallback(scope.codegen.analysis.project, callback);
-  return isNamed && isManaged(array.element) ? keptElement(scope, call, array) : (source) => source;
+  const { analysis } = scope.codegen;
+  const isNamed = !isInlineCallback(analysis.project, callback);
+  return isNamed && countsUsers(analysis, array.element)
+    ? keptElement(scope, call, array)
+    : (source) => source;
 }
 
 /** How many elements `xs.filter(f)` finds. */

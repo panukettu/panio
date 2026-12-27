@@ -149,11 +149,13 @@ function regionOf({ bytes }: HeapPlan): StaticObject {
   };
 }
 
-const TEXT_BUILDERS = new Set([
+/** The helpers for texts and messages that put something on the heap. */
+const COPIERS = new Set([
   "panio_text_build",
   "panio_string_copy",
   "panio_slice_copy",
   "panio_http_json_text",
+  "panio_http_ws_copy",
 ]);
 
 const ALLOCATION = /\bpanio_heap_(?:try_)?alloc\(/u;
@@ -162,7 +164,7 @@ export function emitHeap(codegen: Codegen, used: ReadonlySet<string>): HeapParts
   const { heap: plan } = codegen.analysis;
   const helpers = usedHelpers(codegen, used);
   const allocates =
-    [...TEXT_BUILDERS].some((name) => used.has(name)) ||
+    [...COPIERS].some((name) => used.has(name)) ||
     helpers.some(({ code }) => ALLOCATION.test(code));
   return { helpers, regions: plan && allocates ? [regionOf(plan)] : [] };
 }

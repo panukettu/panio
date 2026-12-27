@@ -14,6 +14,7 @@ import {
 import { evaluate } from "../analysis/constants.ts";
 import { namedOption, optionName } from "../analysis/radios.ts";
 import { entryOf, isResponse, resolveRef } from "../analysis/refs.ts";
+import { isRouteInput, isSocket } from "../analysis/sockets.ts";
 import { isInvocation, isWriter, liveBody, returnsResponse } from "../analysis/streams.ts";
 import { isFunctionNode, unwrap } from "../ast.ts";
 import { SLICE, SYMBOL, U16, U8, VOID, fieldFor, internStruct } from "../ctypes.ts";
@@ -41,6 +42,7 @@ import { unitOf } from "./functions.ts";
 import { decodeJson } from "./json-decode.ts";
 import { encodeJson } from "./json-encode.ts";
 import { isPromiseCall } from "./promises.ts";
+import { socketCall } from "./sockets.ts";
 import { checkDropped, lowerLive, writerCall } from "./streams.ts";
 import {
   flashPart,
@@ -58,9 +60,10 @@ function isRequest({ project }: Analysis, node: Node): boolean {
   return httpType(project, node) === "Request";
 }
 
-/** Whether the connection stands for a parameter: for a request, or for the writer of a response. */
-function isConnected({ project }: Analysis, node: Node): boolean {
-  return httpType(project, node) === "Request" || isWriter(project, node);
+/** Whether the connection stands for a parameter: a request, a WebSocket, or a writer. */
+function isConnected(analysis: Analysis, node: Node): boolean {
+  const { project } = analysis;
+  return isRequest(analysis, node) || isSocket(project, node) || isWriter(project, node);
 }
 
 /** What a function gets that reads a request or answers it; a frame keeps the slot instead. */
@@ -106,9 +109,9 @@ export function httpParameter(
   if (isConnected(analysis, name)) {
     return VOID;
   }
-  const request = isFunctionNode(parent) ? parent.parameters[0] : undefined;
+  const first = isFunctionNode(parent) ? parent.parameters[0] : undefined;
   const names = project.facts.routeParams.get(name);
-  if (names === undefined || request === undefined || !isRequest(analysis, request.name)) {
+  if (names === undefined || first === undefined || !isRouteInput(project, first.name)) {
     return undefined;
   }
   const fields = names.map((param) => fieldFor(param, SLICE));
@@ -122,19 +125,21 @@ export function lowerRoutes(codegen: Codegen): readonly RouteHandler[] {
   const { routes, server } = codegen.model.http;
   const served = server === undefined ? [] : routes;
   return served.flatMap((route) =>
-    [...route.handlers].flatMap(([method, handler]) =>
-      method === "WS" ? [] : [{ route, method, unit: unitOf(codegen, handler) }],
-    ),
+    [...route.handlers].map(([method, handler]) => ({
+      route,
+      method,
+      unit: unitOf(codegen, handler),
+    })),
   );
 }
 
 /* ---- Requests ---- */
 
-/** Only a function that gets a request, or answers one, knows its connection. */
+/** Only a function that gets something of a connection, or answers a request, knows it. */
 export function checkConnection(
   scope: FunctionScope,
   node: Node,
-  name: "request" | "writer" = "request",
+  name: "request" | "socket" | "writer" = "request",
 ): void {
   if (scope.unit?.connection === undefined) {
     fail(scope, node, `this function does not get the ${name}; pass it as a parameter`);
@@ -203,9 +208,9 @@ function requestCall(scope: FunctionScope, node: CallExpression): Expr | undefin
   return method === "text" ? { code: "conn->req.body", type: SLICE } : decodeJson(scope, node);
 }
 
-/** A method of a request, or of the writer for a response, that needs no `await` on the device. */
+/** A method of a request, a WebSocket or a writer that needs no `await` on the device. */
 export function connectionCall(scope: FunctionScope, node: CallExpression): Expr | undefined {
-  return requestCall(scope, node) ?? writerCall(scope, node);
+  return requestCall(scope, node) ?? writerCall(scope, node) ?? socketCall(scope, node);
 }
 
 /* ---- Responses ---- */

@@ -16,6 +16,7 @@ import { arrayCallAt } from "./callbacks.ts";
 import { evaluate } from "./constants.ts";
 import { isWrittenAsJson } from "./json.ts";
 import { isResponse, resolveRef, rootOf } from "./refs.ts";
+import { socketMethod } from "./sockets.ts";
 import { isPlainRecord, isWrite } from "./streams.ts";
 
 function isText(fact: TypeFact | undefined): boolean {
@@ -66,9 +67,12 @@ function isSent(analysis: Analysis, node: Node): boolean {
   return isResponse(callee?.kind === "member" ? callee.owner : callee);
 }
 
-/** Whether the text goes into a piece of a response, by itself or as a field of an event. */
+/** Whether the text goes into a message or a piece of a response, also as a field of an event. */
 function isWritten({ project }: Analysis, node: Node): boolean {
   const { parent } = outermost(node);
+  if (socketMethod(project, parent) === "send") {
+    return true;
+  }
   const isField = isPropertyAssignment(parent) && isPlainRecord(parent.parent);
   return isWrite(project, isField ? outermost(parent.parent).parent : parent);
 }

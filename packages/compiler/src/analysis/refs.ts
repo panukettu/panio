@@ -292,13 +292,16 @@ function namedRef(
   return isPointer ? pointerTo(node) : ref;
 }
 
+/** Whether `node` can read an array out of a value; without a heap, only messages hold one. */
+function canReadHeld({ project, heap }: Analysis, node: Node): boolean {
+  const isField = isPropertyAccessExpression(node) || isBindingElement(node);
+  return heap !== undefined || (isField && project.facts.receives.size > 0);
+}
+
 /** A name for an array that comes out of another value, such as the variable of a `for` loop. */
-function heldName(
-  { project, heap }: Analysis,
-  node: BindingElement | VariableDeclaration,
-): Ref | undefined {
-  const isArray = project.facts.ofNode.get(node.name ?? node)?.kind === "sequence";
-  return isArray && heap !== undefined ? pointerTo(node) : undefined;
+function heldName(analysis: Analysis, node: BindingElement | VariableDeclaration): Ref | undefined {
+  const isArray = analysis.project.facts.ofNode.get(node.name ?? node)?.kind === "sequence";
+  return isArray && canReadHeld(analysis, node) ? pointerTo(node) : undefined;
 }
 
 /** Whether a variable can get another array, which needs a heap. */
@@ -456,12 +459,11 @@ const REFS: NodeHandlers<Analysis, Ref | undefined> = {
 
 /** What an expression stands for, without running it. */
 export function resolveRef(analysis: Analysis, node: Node): Ref | undefined {
-  const { project, heap } = analysis;
   const target = unwrap(node);
   const resolve = REFS[target.kind];
   const ref = resolve === undefined ? literalRef(target) : resolve(analysis, target);
-  const isRead = ref === undefined && heap !== undefined && isExpression(target);
-  return isRead && isArrayValue(project, target) ? pointerTo(target) : ref;
+  const isRead = ref === undefined && isExpression(target) && canReadHeld(analysis, target);
+  return isRead && isArrayValue(analysis.project, target) ? pointerTo(target) : ref;
 }
 
 /** The variable, property or parameter that an array was created for; other arrays have no name. */

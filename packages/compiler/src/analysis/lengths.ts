@@ -548,11 +548,22 @@ function boundMessage(analysis: Analysis, node: Node): string {
   return "cannot limit the length of this array: it can hold all elements of one that gets longer every time. Copy a part such as `xs.slice(-32)`, check the length first, or set `memory.heap` in panio.config.ts";
 }
 
-function reportProblem(analysis: Analysis, { step, isTooLong }: LengthProblem): void {
-  const { node } = step;
-  if (node !== undefined && isTooLong) {
+/** Without a heap, only the bytes of a message have a length that nobody knows. */
+function isMessage({ analysis, arrays }: Draft, { from }: LengthProblem): boolean {
+  const open = arrays.get(undefined);
+  return analysis.heap === undefined && open !== undefined && from.includes(open);
+}
+
+function reportProblem(draft: Draft, problem: LengthProblem): void {
+  const { analysis } = draft;
+  const { node } = problem.step;
+  if (node !== undefined && problem.isTooLong) {
     const message = `this array can get more than ${MAX_ELEMENTS} elements here, the most that an array can have`;
     analysis.reporter.error(node, "LIMIT_EXCEEDED", message);
+  } else if (node !== undefined && isMessage(draft, problem)) {
+    const message =
+      "a message can have any length, so only a heap has room for all of it. Copy a part such as `data.slice(0, 32)`, or set `memory.heap` in panio.config.ts";
+    analysis.reporter.error(node, "DYNAMIC_ALLOC", message);
   } else if (node !== undefined) {
     analysis.reporter.error(node, "ARRAY_UNBOUNDED", boundMessage(analysis, node));
   }
@@ -616,7 +627,7 @@ export function analyzeLengths(
     reportConflict(draft, conflict);
   }
   for (const problem of causesOf(problems)) {
-    reportProblem(analysis, problem);
+    reportProblem(draft, problem);
   }
   return new Map(
     [...draft.arrays].flatMap(([node, index]) => (node ? [[node, limits[index] ?? 0]] : [])),

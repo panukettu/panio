@@ -461,6 +461,8 @@ export interface TypeFacts {
   readonly ofFunction: ReadonlyMap<Node, FunctionFact>;
   /** What each `req.json<T>()` expects, or nothing if no JSON can be a `T`. */
   readonly json: ReadonlyMap<Node, JsonSchema | undefined>;
+  /** Each `socket.receive()`. */
+  readonly receives: ReadonlySet<Node>;
   /** Expressions with a method call on them whose type is a JavaScript array. */
   readonly arrays: ReadonlySet<Node>;
   /** What every `string` of the program is. */
@@ -1656,7 +1658,7 @@ export interface Handler {
 /** One HTTP method of a route. */
 export interface RouteHandler {
   readonly route: HandlerRoute;
-  readonly method: HttpServerMethod;
+  readonly method: RouteMethod;
   readonly unit: FunctionUnit;
 }
 

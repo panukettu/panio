@@ -147,15 +147,34 @@ static void panio_http_send_piece(panio_http_conn_t *conn, size_t len) {
   conn->send = (panio_http_send_t){.data = (const uint8_t *)conn->tx_buf, .remaining = len};
 }
 
+/* @snippet panio_http_is_full */
+/* One connection is always left for requests that end. */
+static bool panio_http_is_full(const panio_http_server_t *server) {
+  uint8_t count = server->app->conn_count;
+  return count > 1 && server->live_streams >= count - 1;
+}
+
+/* @snippet panio_http_drain */
+#define PANIO_HTTP_DRAIN_MS 100
+#define PANIO_HTTP_DRAINS 16
+
+/* Closing with unread data would reset the connection before the client reads the answer. */
+static bool panio_http_drain(panio_http_conn_t *conn, const panio_ctx_t *ctx) {
+  if (conn->drains == 0) return false;
+  conn->drains--;
+  return panio_hal_tcp_recv_async(conn->slot, (uint8_t *)conn->tx_buf, sizeof conn->tx_buf,
+                                  PANIO_HTTP_DRAIN_MS, &conn->drained, ctx->task_id,
+                                  &conn->err) == PANIO_OK;
+}
+
 /* @snippet panio_http_stream_begin */
 /* Sends the head and returns true if the function of the response has to run. The request stays in
- * its buffer for that function. One connection is always left for requests that end. */
+ * its buffer for that function. */
 static bool panio_http_stream_begin(panio_http_server_t *server, panio_http_conn_t *conn) {
-  uint8_t count = server->app->conn_count;
   bool has_body = conn->status >= 200 && conn->status != 204 && conn->status != 304;
   conn->is_chunked = true;
   if (conn->cut || !has_body || conn->req.method == PANIO_HTTP_SERVER_HEAD) return false;
-  if (count > 1 && server->live_streams >= count - 1) {
+  if (panio_http_is_full(server)) {
     panio_http_answer(conn, 503, NULL);
     return false;
   }
@@ -386,8 +405,6 @@ enum {
 
 #define PANIO_HTTP_REQUEST_MS 5000
 #define PANIO_HTTP_RETRY_MS 100
-#define PANIO_HTTP_DRAIN_MS 100
-#define PANIO_HTTP_DRAINS 16
 
 static bool panio_http_has_etag(const panio_http_conn_t *conn, const char *etag) {
   panio_http_slice_t list;
@@ -432,15 +449,30 @@ static void panio_http_send_asset(panio_http_conn_t *conn, const panio_http_asse
   }
 }
 
+#ifdef PANIO_HTTP_SOCKETS
+static bool panio_http_is_upgrade(const panio_http_req_t *req) {
+  panio_http_slice_t protocols;
+  return req->method == PANIO_HTTP_SERVER_GET && req->connection_upgrade &&
+         panio_http_req_header(req, "Upgrade", &protocols.ptr, &protocols.len) &&
+         panio_http_header_has_token(protocols, "websocket");
+}
+#endif
+
 /* Whether the route has a handler for the method; if not, the answer says why. */
 static bool panio_http_select(panio_http_conn_t *conn, const panio_http_route_t *route) {
   panio_http_server_method_t method = conn->req.method;
+#ifdef PANIO_HTTP_SOCKETS
+  if (route->socket != 0 && panio_http_is_upgrade(&conn->req)) {
+    conn->handler = route->socket;
+    return true;
+  }
+#endif
   conn->handler = route->handlers[method];
   if (conn->handler == 0 && method == PANIO_HTTP_SERVER_HEAD) {
     conn->handler = route->handlers[PANIO_HTTP_SERVER_GET];
   }
   if (conn->handler != 0) return true;
-  if (route->is_socket && method == PANIO_HTTP_SERVER_GET) {
+  if (route->socket != 0 && method == PANIO_HTTP_SERVER_GET) {
     panio_http_answer(conn, 426, "Upgrade: websocket\r\n");
   } else {
     panio_http_answer(conn, 405, route->allow);
@@ -530,14 +562,6 @@ static void panio_http_begin_body(panio_http_conn_t *conn) {
       .data = conn->body, .remaining = conn->body_len, .flags = conn->send_flags};
 }
 
-/* Closing with unread data would reset the connection before the client reads the answer. */
-static bool panio_http_drain(panio_http_conn_t *conn, const panio_ctx_t *ctx) {
-  if (conn->drains == 0) return false;
-  conn->drains--;
-  return panio_hal_tcp_recv_async(conn->slot, conn->rx_buf, conn->req.rx_cap, PANIO_HTTP_DRAIN_MS,
-                                  &conn->drained, ctx->task_id, &conn->err) == PANIO_OK;
-}
-
 /* Sends what is left; the next phase is phase, or the end if the client is gone. */
 static bool panio_http_sends(panio_http_conn_t *conn, const panio_ctx_t *ctx, uint8_t phase) {
   if (!panio_http_send_poll(&conn->send, conn->slot, ctx->task_id)) return true;
@@ -577,7 +601,7 @@ static panio_poll_t panio_http_serve(panio_http_server_t *server, panio_http_con
         break;
       case PANIO_HTTP_RUN:
         if (server->app->run(conn, ctx) == PANIO_POLL_PENDING) return PANIO_POLL_PENDING;
-        conn->phase = conn->is_live ? PANIO_HTTP_CLOSE : PANIO_HTTP_HEAD;
+        conn->phase = conn->is_live ? PANIO_HTTP_BODY : PANIO_HTTP_HEAD;
         if (!conn->is_live) panio_http_begin_head(conn);
         break;
       case PANIO_HTTP_HEAD:
