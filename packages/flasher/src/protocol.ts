@@ -90,15 +90,16 @@ function decodePort(value: unknown): DetectedPort {
     manufacturer: nullable(fields, "manufacturer", text),
     product: nullable(fields, "product", text),
     serialNumber: nullable(fields, "serialNumber", text),
-    boardHints: list(fields, "boardHints").map(decodeBoardId),
+    boardHints: decodeBoardHints(fields),
   };
 }
 
-function decodeBoardId(value: unknown): BoardId {
-  if (typeof value !== "string" || !isBoardId(value)) {
-    throw new TypeError("expected known board ids");
+function decodeBoardHints(fields: EventFields): readonly BoardId[] {
+  const hints = list(fields, "boardHints");
+  if (!hints.every((hint) => typeof hint === "string")) {
+    throw new TypeError('"boardHints" must contain only strings');
   }
-  return value;
+  return hints.filter(isBoardId);
 }
 
 function isEventType(type: string): type is FlasherEventType {

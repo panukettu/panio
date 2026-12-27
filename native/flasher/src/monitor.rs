@@ -57,7 +57,7 @@ pub fn run(
 
 fn open(request: &MonitorRequest) -> Result<Port, Error> {
     let mut port = serial::open(&request.port, request.baud.unwrap_or(DEFAULT_BAUD), READ_TIMEOUT)?;
-    if detect::waits_for_dtr(&request.port) {
+    if detect::usb_id(&request.port).is_some_and(detect::waits_for_dtr) {
         port.write_data_terminal_ready(true)?;
     }
     Ok(port)

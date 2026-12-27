@@ -10,7 +10,7 @@ interface Command {
   readonly artifact?: string;
   readonly port?: string | null;
   readonly baud?: number | null;
-  readonly flashBytes?: number;
+  readonly flashBytes?: number | null;
   readonly verify?: boolean;
   readonly reconnect?: boolean;
 }
@@ -26,6 +26,10 @@ const FIELDS: Record<string, { required: string[]; optional: string[] }> = {
   version: { required: [], optional: [] },
 };
 
+const hintOverride = process.env["FAKE_FLASHER_BOARD_HINTS"];
+const serialHints: unknown[] = hintOverride
+  ? JSON.parse(hintOverride)
+  : ["esp32-s3", "esp32-c3", "esp32-c6", "esp32-c5"];
 const PORTS = [
   {
     port: "/dev/cu.usbmodem101",
@@ -35,7 +39,7 @@ const PORTS = [
     manufacturer: "Espressif",
     product: "USB JTAG/serial debug unit",
     serialNumber: "AA:BB",
-    boardHints: ["esp32-s3", "esp32-c3", "esp32-c6", "esp32-c5"],
+    boardHints: serialHints,
   },
   {
     port: "/Volumes/RPI-RP2",

@@ -96,11 +96,14 @@ pub fn usb_id(name: &str) -> Option<(u16, u16)> {
     usb_info(name).map(|usb| (usb.vid, usb.pid))
 }
 
-/// Native-USB firmware withholds output until DTR is raised. On UART bridges and ESP USB-JTAG
-/// the same line drives the boot strap, so only these vendors qualify.
-pub fn waits_for_dtr(name: &str) -> bool {
-    usb_id(name)
-        .is_some_and(|(vid, _)| matches!(vid, VID_RASPBERRY_PI | VID_ARDUINO | VID_ARDUINO_ORG))
+/// Native-USB firmware can wait for DTR. On UART bridges and ESP USB-JTAG it drives the boot strap.
+pub fn waits_for_dtr(id: (u16, u16)) -> bool {
+    matches!(
+        id,
+        (VID_RASPBERRY_PI | VID_ARDUINO | VID_ARDUINO_ORG, _)
+            | (VID_ADAFRUIT, 0x80F1 | 0x80F2)
+            | (VID_SEEED, 0x0056)
+    )
 }
 
 pub fn is_caterina(name: &str) -> bool {
@@ -127,15 +130,26 @@ fn board_hints(vid: u16, pid: u16) -> &'static [Board] {
     use Board::*;
     match (vid, pid) {
         (VID_SEEED, 0x0056) => &[XiaoEsp32S3],
-        (VID_ADAFRUIT, 0x80F1) => &[FeatherRp2040],
+        (VID_ADAFRUIT, 0x80F1 | 0x80F2) => &[FeatherRp2040],
+        (VID_RASPBERRY_PI, 0x1002 | 0x1003) => &[PicoLipo],
         (VID_RASPBERRY_PI, 0x0003 | 0x000A) => {
             &[Pico, Picow, PicoLipo, MakerPiPicoMiniW, FeatherRp2040, WsRp2040Round]
         }
         (VID_RASPBERRY_PI, 0x0009 | 0x000F) => &[Pico2, Pico2w, BeetleRp2350],
         // Picoprobe and Debug Probe are programmers, not targets.
         (VID_RASPBERRY_PI, 0x0004 | 0x000C) => &[],
-        (VID_RASPBERRY_PI, _) => &[Pico, Picow, Pico2, Pico2w],
-        ESP_USB_JTAG => &[
+        (VID_RASPBERRY_PI, _) => &[
+            Pico,
+            Picow,
+            Pico2,
+            Pico2w,
+            PicoLipo,
+            MakerPiPicoMiniW,
+            FeatherRp2040,
+            WsRp2040Round,
+            BeetleRp2350,
+        ],
+        (VID_ESPRESSIF, _) => &[
             Esp32S3,
             Esp32C3,
             Esp32C6,
@@ -146,11 +160,9 @@ fn board_hints(vid: u16, pid: u16) -> &'static [Board] {
             XiaoEsp32S3,
             Esp32S3N16R8,
         ],
-        (VID_ESPRESSIF, _) => &[Esp32S3, Esp32C3, Esp32C6, Esp32C5],
-        (VID_WCH, 0x55D3 | 0x7523) => {
+        (VID_SILABS | VID_WCH | VID_FTDI, _) => {
             &[Esp32S3, Esp32C3, Esp32C6, Esp32C5, ArduinoNano, Esp32S3N16R8]
         }
-        (VID_SILABS | VID_WCH | VID_FTDI, _) => &[Esp32S3, Esp32C3, Esp32C6, Esp32C5, ArduinoNano],
         (VID_ARDUINO | VID_ARDUINO_ORG, 0x0037 | 0x0237 | 0x8037 | 0x8237) => &[ArduinoMicro],
         MEDBG => &[ArduinoUnoV2],
         _ => &[],
@@ -241,8 +253,25 @@ mod tests {
     fn board_specific_ids_give_a_single_hint() {
         assert_eq!(hints(0x2886, 0x0056), ["xiao-esp32-s3"]);
         assert_eq!(hints(0x239A, 0x80F1), ["feather-rp2040"]);
+        assert_eq!(hints(0x239A, 0x80F2), ["feather-rp2040"]);
+        assert_eq!(hints(0x2E8A, 0x1002), ["pico-lipo"]);
+        assert_eq!(hints(0x2E8A, 0x1003), ["pico-lipo"]);
         assert_eq!(hints(0x2341, 0x8037), ["arduino-micro"]);
         assert_eq!(hints(0x03EB, 0x2145), ["arduino-uno-v2"]);
+    }
+
+    #[test]
+    fn monitor_raises_dtr_only_for_known_native_usb_devices() {
+        assert!(waits_for_dtr((0x2E8A, 0x1002)));
+        assert!(waits_for_dtr((0x2341, 0x8037)));
+        assert!(waits_for_dtr((0x2A03, 0x8037)));
+        assert!(waits_for_dtr((0x239A, 0x80F1)));
+        assert!(waits_for_dtr((0x239A, 0x80F2)));
+        assert!(waits_for_dtr((0x2886, 0x0056)));
+        assert!(!waits_for_dtr((0x239A, 0xFFFF)));
+        assert!(!waits_for_dtr((0x2886, 0xFFFF)));
+        assert!(!waits_for_dtr((0x10C4, 0xEA60)));
+        assert!(!waits_for_dtr(ESP_USB_JTAG));
     }
 
     #[test]
@@ -261,9 +290,20 @@ mod tests {
                 "esp32-s3-n16r8"
             ]
         );
-        for pid in [0x55D3, 0x7523] {
+        assert_eq!(hints(0x303A, 0xFFFF), hints(0x303A, 0x1001));
+    }
+
+    #[test]
+    fn uart_bridges_include_the_s3_n16r8() {
+        for (vid, pid) in [
+            (0x10C4, 0xEA60),
+            (0x1A86, 0x55D4),
+            (0x1A86, 0x55D3),
+            (0x1A86, 0x7523),
+            (0x0403, 0x6001),
+        ] {
             assert_eq!(
-                hints(0x1A86, pid),
+                hints(vid, pid),
                 ["esp32-s3", "esp32-c3", "esp32-c6", "esp32-c5", "arduino-nano", "esp32-s3-n16r8"]
             );
         }
@@ -286,5 +326,19 @@ mod tests {
         }
         assert_eq!(hints(0x2E8A, 0x000F), ["pico2", "pico2w", "beetle-rp2350"]);
         assert!(hints(0x2E8A, 0x000C).is_empty());
+        assert_eq!(
+            hints(0x2E8A, 0xFFFF),
+            [
+                "pico",
+                "picow",
+                "pico2",
+                "pico2w",
+                "pico-lipo",
+                "maker-pi-pico-mini-w",
+                "feather-rp2040",
+                "ws-rp2040-round",
+                "beetle-rp2350"
+            ]
+        );
     }
 }

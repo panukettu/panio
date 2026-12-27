@@ -105,7 +105,7 @@ type Port = {
 - Lines end at `\n`; one preceding `\r` is dropped. Unfinished text is emitted at 4096 bytes and on disconnect or stop. Invalid UTF-8 becomes U+FFFD.
 - With `reconnect`, the port is reopened by name every 250 ms, which also covers the gap left by a flash. Only a first open that fails with `OPEN_FAILED` ends the command.
 - Without `reconnect`, a missing port is `PORT_NOT_FOUND`, and a disconnect ends the monitor with `ok: true`.
-- DTR is raised for Raspberry Pi and Arduino USB ids only. On other boards it can drive the reset circuit.
+- The monitor raises DTR for Raspberry Pi and Arduino USB IDs, the Adafruit Feather RP2040 (`239a:80f1`, `239a:80f2`) and the Seeed XIAO ESP32-S3 (`2886:0056`). On other boards DTR can drive the reset circuit.
 
 ## Flash protocols
 
@@ -124,6 +124,8 @@ type Port = {
 
 ### ESP flash capacity
 
-`flashBytes` (`--flash-bytes` on the CLI) sets both the merged image size limit and the capacity sent to the ROM in `SPI_SET_PARAMS`. Supply a power of two in bytes from 1 MiB to 128 MiB inclusive. Invalid ESP capacities return `PROTOCOL_ERROR` before the flasher reads the image or opens a port. Other protocols ignore this field.
+`flashBytes` (`--flash-bytes` on the CLI) sets the full flash capacity sent to the ROM in `SPI_SET_PARAMS`. Supply a power of two in bytes from 1 MiB to 128 MiB inclusive. Invalid ESP capacities return `PROTOCOL_ERROR` before the flasher reads the image or opens a port. Other protocols ignore this field.
 
 If omitted or `null`, the capacity defaults to 16 MiB for `esp32-s3-n16r8`, 8 MiB for `esp32-s3` and `xiao-esp32-s3`, and 4 MiB for all ESP32-C3, C6 and C5 boards.
+
+Without a flasher stub, ROM write addresses wrap at 16 MiB. The flasher rejects merged images larger than the configured capacity or 16 MiB, whichever is smaller, with `INVALID_ARTIFACT` before opening a port.

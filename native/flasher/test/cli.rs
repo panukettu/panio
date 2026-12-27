@@ -233,12 +233,19 @@ fn flash_bytes_can_lower_or_raise_the_s3_image_limit() {
     assert_eq!(error["code"], "INVALID_ARTIFACT", "{error}");
     assert_eq!(error["message"], "image is 4194308 bytes, flash holds 4194304");
 
-    let large = esp_image("over-8m.bin", 9, (8 << 20) + 4);
+    let large = esp_image("16m.bin", 9, 16 << 20);
     let mut flasher = Flasher::spawn();
-    let request = json!({
+    let mut request = json!({
         "cmd": "flash", "board": "esp32-s3", "protocol": "espflash", "artifact": large,
-        "flashBytes": 16 << 20, "port": "/dev/missing"
+        "flashBytes": null, "port": "/dev/missing"
     });
+    flasher.send(&request.to_string());
+    let error = flasher.event();
+    assert_eq!(error["code"], "INVALID_ARTIFACT", "{error}");
+    assert_eq!(error["message"], "image is 16777216 bytes, flash holds 8388608");
+    flasher.expect_done(false);
+
+    request["flashBytes"] = json!(16 << 20);
     flasher.send(&request.to_string());
     assert_eq!(flasher.event()["stage"], "reset");
     assert_eq!(flasher.event()["code"], "PORT_NOT_FOUND");
@@ -246,9 +253,24 @@ fn flash_bytes_can_lower_or_raise_the_s3_image_limit() {
 }
 
 #[test]
+fn esp_rom_rejects_images_over_16_mib_even_on_larger_flash() {
+    let artifact = esp_image("over-16m.bin", 9, (16 << 20) + 4);
+    let mut flasher = Flasher::spawn();
+    let request = json!({
+        "cmd": "flash", "board": "esp32-s3", "protocol": "espflash", "artifact": artifact,
+        "flashBytes": 32 << 20, "port": "/dev/missing"
+    });
+    flasher.send(&request.to_string());
+    let error = flasher.event();
+    assert_eq!(error["code"], "INVALID_ARTIFACT", "{error}");
+    assert_eq!(error["message"], "image is 16777220 bytes, ROM write limit is 16777216");
+    flasher.expect_done(false);
+}
+
+#[test]
 fn rejects_invalid_esp_flash_sizes_before_reading_the_image() {
     let mut flasher = Flasher::spawn();
-    for bytes in [0, 1 << 19, 3 << 20, 1_u32 << 31] {
+    for bytes in [0, 1 << 19, 3 << 20, 256 << 20, 1_u32 << 31] {
         let command = json!({
             "cmd": "flash", "board": "esp32-s3", "protocol": "espflash", "artifact": "/missing",
             "flashBytes": bytes
@@ -394,7 +416,18 @@ fn answers_every_bad_command_and_stays_alive() {
 
 #[test]
 fn usage_errors_exit_with_2() {
-    for arguments in [&[][..], &["explode"], &["monitor"], &["monitor", "--port"]] {
+    let bad_size = [
+        "flash",
+        "--board",
+        "esp32-s3",
+        "--protocol",
+        "espflash",
+        "--artifact",
+        "/missing",
+        "--flash-bytes",
+        "large",
+    ];
+    for arguments in [&[][..], &["explode"], &["monitor"], &["monitor", "--port"], &bad_size] {
         let output = run(Command::new(BINARY).args(arguments));
         assert_eq!(output.status.code(), Some(2), "{arguments:?}");
         assert_eq!(events(&output)[0]["code"], "PROTOCOL_ERROR");

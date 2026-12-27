@@ -102,6 +102,29 @@ describe("version and detect", () => {
     expect(await client.detect("esp32-c3")).toMatchObject({ ok: true, value: [{ port: PORT }] });
     expect(await client.detect("arduino-micro")).toEqual({ ok: true, value: [] });
   });
+
+  test.each([
+    [
+      ["esp32-s3", "future-board", "esp32-c3"],
+      ["esp32-s3", "esp32-c3"],
+    ],
+    [["future-board"], []],
+  ])("detect keeps the port and known board hints from %p", async (hints, known) => {
+    const env = { ...options.env, FAKE_FLASHER_BOARD_HINTS: JSON.stringify(hints) };
+    expect(await detectPorts(undefined, { ...options, env })).toMatchObject({
+      ok: true,
+      value: [{ port: PORT, boardHints: known }, { kind: "uf2_volume" }],
+    });
+  });
+
+  test("detect rejects non-string board hints", async () => {
+    const hints = ["esp32-c3", 42];
+    const env = { ...options.env, FAKE_FLASHER_BOARD_HINTS: JSON.stringify(hints) };
+    expect(await detectPorts("esp32-c3", { ...options, env })).toMatchObject({
+      ok: false,
+      code: "PROTOCOL_ERROR",
+    });
+  });
 });
 
 describe("flash", () => {

@@ -28,6 +28,7 @@ const SPI_FLASH_MD5: u8 = 0x13;
 const GET_SECURITY_INFO: u8 = 0x14;
 
 const ROM_BAUD: u32 = 115_200;
+const ROM_WRITE_LIMIT: u32 = 16 << 20;
 const DEFAULT_BAUD: u32 = 460_800;
 const BLOCK_BYTES: usize = 0x400;
 const ERASED: u8 = 0xFF;
@@ -191,11 +192,12 @@ fn load_image(chip: &EspChip, path: &Path) -> Result<Vec<u8>, Error> {
         )));
     }
     image.resize(image.len().next_multiple_of(4), ERASED);
-    if image.len() > chip.flash_bytes as usize {
+    let limit = chip.flash_bytes.min(ROM_WRITE_LIMIT);
+    if image.len() > limit as usize {
+        let reason = if limit < chip.flash_bytes { "ROM write limit is" } else { "flash holds" };
         return Err(Error::InvalidArtifact(format!(
-            "image is {} bytes, flash holds {}",
-            image.len(),
-            chip.flash_bytes
+            "image is {} bytes, {reason} {limit}",
+            image.len()
         )));
     }
     Ok(image)
@@ -661,13 +663,13 @@ mod tests {
     #[test]
     fn syncs_through_boot_noise_and_writes_a_verified_image() {
         let mut rom = Rom::new(FakeRom::new());
-        let chip = ESP32_C3.with_flash_bytes(Some(8 << 20)).unwrap();
+        let chip = ESP32_C3.with_flash_bytes(Some(32 << 20)).unwrap();
         rom.sync().unwrap();
         rom.expect_chip(&chip).unwrap();
         let reporter = &mut Reporter::new(|_| {});
         rom.write_image(chip.flash_bytes, &image(), reporter).unwrap();
         rom.verify_image(&image(), reporter).unwrap();
-        assert_eq!(rom.link.flash_bytes, 8 << 20);
+        assert_eq!(rom.link.flash_bytes, 32 << 20);
         assert_eq!(rom.link.flash[..image().len()], image());
     }
 

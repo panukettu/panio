@@ -30,7 +30,7 @@ export interface FlashCommand {
   readonly artifact: string;
   readonly port?: string | null;
   readonly baud?: number | null;
-  readonly flashBytes?: number;
+  readonly flashBytes?: number | null;
   readonly verify?: boolean;
 }
 
@@ -73,7 +73,7 @@ export interface DetectedPort {
   readonly manufacturer: string | null;
   readonly product: string | null;
   readonly serialNumber: string | null;
-  /** Every board the USB id could be; empty when unknown. */
+  /** Board hints recognized by the local board registry, in detection order. */
   readonly boardHints: readonly BoardId[];
 }
 
