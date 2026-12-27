@@ -1,4 +1,4 @@
-/* Wi-Fi station and HTTP client over esp_wifi and esp_http_client.
+/* Wi-Fi station, access point and HTTP client over esp_wifi and esp_http_client.
  *
  * Driver events arrive in the system event task, requests run in a worker task. A lost link stays
  * lost until the next connect. */
@@ -21,6 +21,10 @@
 #include "freertos/task.h"
 
 #define CONNECT_TIMEOUT_US 30000000
+#define AP_STATIONS 4
+#define MAX_CHANNEL 13
+#define MIN_WPA_PASSWORD 8
+#define MAX_WPA_PASSWORD 63
 #define HTTP_TIMEOUT_MS 10000
 #define HTTP_STACK 8192
 #define HTTP_PRIORITY 1 /* the executors' own: a TLS handshake computes for up to seconds */
@@ -29,7 +33,7 @@
 
 enum {
   IDLE = 0,
-  STARTING = 1, /* connect: the radio is about to start */
+  STARTING = 1, /* connect: the station is about to start */
   JOINING = 2,  /* connect: waiting for the access point, then for an address */
   REQUESTING = 4
 };
@@ -65,6 +69,28 @@ static bool finish(uint8_t phases, panio_wifi_err_t err) {
   return pending;
 }
 
+/* ---- Radio ---- */
+
+enum { UNTRIED = 0, READY, FAILED };
+
+static struct {
+  uint8_t driver; /* UNTRIED, READY or FAILED */
+  uint8_t wanted; /* WIFI_MODE_STA and WIFI_MODE_AP are independent bits */
+} radio;
+
+/* The radio stops with the last interface; until then the other one keeps its links. */
+static void switch_off(wifi_mode_t interface) {
+  radio.wanted &= (uint8_t)~interface;
+  if (radio.wanted == WIFI_MODE_NULL) esp_wifi_stop();
+  else esp_wifi_set_mode((wifi_mode_t)radio.wanted);
+}
+
+/* Configuring an interface that did not come on fails. */
+static void switch_on(wifi_mode_t interface) {
+  radio.wanted |= (uint8_t)interface;
+  esp_wifi_set_mode((wifi_mode_t)radio.wanted);
+}
+
 /* ---- Station ---- */
 
 static volatile uint32_t address; /* 0 while disconnected */
@@ -94,21 +120,18 @@ static panio_wifi_err_t join_error(uint8_t reason) {
   }
 }
 
-/* Returns false when the connect has timed out or was cancelled. */
-static bool start_joining(void) {
+static void start_joining(void) {
   uint32_t irq = panio_hal_irq_save();
-  bool starting = operation.phase == STARTING;
-  if (starting) operation.phase = JOINING;
+  if (operation.phase == STARTING) operation.phase = JOINING;
   panio_hal_irq_restore(irq);
-  return starting;
 }
 
-/* A connect restarts the radio, so whatever is still queued from the previous link precedes
+/* A connect restarts the station, so whatever is still queued from the previous link precedes
  * WIFI_EVENT_STA_START and cannot be mistaken for the outcome of the new attempt. */
 static void on_wifi_event(void *context, esp_event_base_t base, int32_t id, void *data) {
   (void)context, (void)base;
-  if (id == WIFI_EVENT_STA_START && start_joining()) {
-    if (esp_wifi_connect() != ESP_OK) finish(JOINING, PANIO_WIFI_IO_ERROR);
+  if (id == WIFI_EVENT_STA_START) {
+    start_joining();
   } else if (id == WIFI_EVENT_STA_STOP) {
     set_address(0);
   } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
@@ -125,15 +148,15 @@ static void on_got_ip(void *context, esp_event_base_t base, int32_t id, void *da
 
 static void on_deadline(void *context) {
   (void)context;
-  if (finish(STARTING | JOINING, PANIO_WIFI_TIMEOUT)) esp_wifi_stop();
+  if (finish(STARTING | JOINING, PANIO_WIFI_TIMEOUT)) switch_off(WIFI_MODE_STA);
 }
 
 static bool init_driver(void) {
+  if (panio_esp32_nvs_init() != ESP_OK || esp_netif_init() != ESP_OK) return false;
+  if (panio_esp32_event_loop_init() != ESP_OK) return false;
+  esp_netif_create_default_wifi_sta(); /* aborts when it fails */
   wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
-  return panio_esp32_nvs_init() == ESP_OK && esp_netif_init() == ESP_OK &&
-         panio_esp32_event_loop_init() == ESP_OK && esp_netif_create_default_wifi_sta() != NULL &&
-         esp_wifi_init(&config) == ESP_OK && esp_wifi_set_storage(WIFI_STORAGE_RAM) == ESP_OK &&
-         esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK;
+  return esp_wifi_init(&config) == ESP_OK && esp_wifi_set_storage(WIFI_STORAGE_RAM) == ESP_OK;
 }
 
 static bool init_events(void) {
@@ -143,17 +166,14 @@ static bool init_events(void) {
          esp_timer_create(&timer, &deadline) == ESP_OK;
 }
 
-static bool station_ready(void) {
-  static bool attempted, ready;
-  if (!attempted) {
-    attempted = true;
-    ready = init_driver() && init_events();
-  }
-  return ready;
+static bool radio_ready(void) {
+  if (radio.driver == UNTRIED) radio.driver = init_driver() && init_events() ? READY : FAILED;
+  return radio.driver == READY;
 }
 
-static esp_err_t restart_radio(const char *ssid, size_t ssid_len, const char *password,
-                               size_t password_len) {
+/* Next to a running access point the station starts at once, but takes no configuration before. */
+static esp_err_t restart_station(const char *ssid, size_t ssid_len, const char *password,
+                                 size_t password_len) {
   wifi_config_t config = {.sta = {
                               .threshold.authmode =
                                   password_len > 0 ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN,
@@ -161,9 +181,11 @@ static esp_err_t restart_radio(const char *ssid, size_t ssid_len, const char *pa
                           }};
   memcpy(config.sta.ssid, ssid, ssid_len);
   memcpy(config.sta.password, password, password_len);
-  esp_wifi_stop();
+  switch_off(WIFI_MODE_STA);
+  switch_on(WIFI_MODE_STA);
   esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &config);
-  return err == ESP_OK ? esp_wifi_start() : err;
+  if (err == ESP_OK) err = esp_wifi_start();
+  return err == ESP_OK ? esp_wifi_connect() : err;
 }
 
 panio_err_t panio_hal_wifi_connect_async(const char *ssid, const char *password, uint8_t task_id,
@@ -174,18 +196,17 @@ panio_err_t panio_hal_wifi_connect_async(const char *ssid, const char *password,
   if (ssid_len > sizeof((wifi_sta_config_t *)0)->ssid) return PANIO_ERR_INVALID;
   if (password_len > sizeof((wifi_sta_config_t *)0)->password) return PANIO_ERR_INVALID;
   if (operation.phase != IDLE) return PANIO_ERR_BUSY;
-  if (!station_ready()) return PANIO_ERR_BUS;
-  esp_timer_stop(deadline);
+  if (!radio_ready()) return PANIO_ERR_BUS;
   begin(STARTING, task_id, out_err);
   esp_timer_start_once(deadline, CONNECT_TIMEOUT_US);
-  if (restart_radio(ssid, ssid_len, password, password_len) != ESP_OK)
-    finish(STARTING, PANIO_WIFI_IO_ERROR);
+  if (restart_station(ssid, ssid_len, password, password_len) != ESP_OK)
+    finish(STARTING | JOINING, PANIO_WIFI_IO_ERROR);
   return PANIO_OK;
 }
 
 void panio_hal_wifi_disconnect(void) {
   finish(STARTING | JOINING, PANIO_WIFI_DISCONNECTED);
-  esp_wifi_stop();
+  switch_off(WIFI_MODE_STA);
 }
 
 bool panio_hal_wifi_is_connected(void) { return address != 0; }
@@ -200,6 +221,64 @@ const char *panio_hal_wifi_ip(void) {
   esp_ip4_addr_t ip = {.addr = address};
   return esp_ip4addr_ntoa(&ip, text, sizeof text);
 }
+
+/* ---- Access point ---- */
+
+static esp_netif_t *ap_netif; /* also runs the DHCP server */
+
+static bool access_point_ready(void) {
+  if (ap_netif == NULL && radio_ready()) ap_netif = esp_netif_create_default_wifi_ap();
+  return ap_netif != NULL;
+}
+
+static esp_err_t start_access_point(const char *ssid, const char *password, uint8_t channel) {
+  size_t password_len = strlen(password);
+  wifi_config_t config = {.ap = {
+                              .ssid_len = (uint8_t)strlen(ssid),
+                              .channel = channel != 0 ? channel : 1,
+                              .authmode = password_len > 0 ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN,
+                              .max_connection = AP_STATIONS,
+                          }};
+  memcpy(config.ap.ssid, ssid, config.ap.ssid_len);
+  memcpy(config.ap.password, password, password_len);
+  switch_on(WIFI_MODE_AP);
+  esp_err_t err = esp_wifi_set_config(WIFI_IF_AP, &config);
+  return err == ESP_OK ? esp_wifi_start() : err;
+}
+
+/* The driver starts an access point before it returns, so the operation never stays in flight. */
+panio_err_t panio_hal_wifi_start_ap_async(const char *ssid, const char *password, uint8_t channel,
+                                          uint8_t task_id, panio_wifi_err_t *out_err) {
+  size_t ssid_len = strlen(ssid);
+  size_t password_len = strlen(password);
+  if (!panio_esp32_on_radio_core() || channel > MAX_CHANNEL) return PANIO_ERR_INVALID;
+  if (ssid_len == 0 || ssid_len > sizeof((wifi_ap_config_t *)0)->ssid) return PANIO_ERR_INVALID;
+  if (password_len > 0 && password_len < MIN_WPA_PASSWORD) return PANIO_ERR_INVALID;
+  if (password_len > MAX_WPA_PASSWORD) return PANIO_ERR_INVALID;
+  if (operation.phase != IDLE) return PANIO_ERR_BUSY;
+  if (!access_point_ready()) return PANIO_ERR_BUS;
+  bool started = start_access_point(ssid, password, channel) == ESP_OK;
+  if (!started) switch_off(WIFI_MODE_AP);
+  *out_err = started ? PANIO_WIFI_OK : PANIO_WIFI_IO_ERROR;
+  panio_esp32_push(0, (panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = task_id});
+  return PANIO_OK;
+}
+
+void panio_hal_wifi_stop_ap(void) { switch_off(WIFI_MODE_AP); }
+
+bool panio_hal_wifi_is_ap_active(void) { return (radio.wanted & WIFI_MODE_AP) != 0; }
+
+const char *panio_hal_wifi_ap_ip(void) {
+  static char text[16];
+  esp_netif_ip_info_t info = {0};
+  if (panio_hal_wifi_is_ap_active()) esp_netif_get_ip_info(ap_netif, &info);
+  return esp_ip4addr_ntoa(&info.ip, text, sizeof text);
+}
+
+/* ---- TCP server ---- */
+
+/* May precede every other use of the radio. Creates lwIP's lock. */
+esp_err_t panio_esp32_netif_init(void) { return esp_netif_init(); }
 
 /* ---- HTTP client ---- */
 

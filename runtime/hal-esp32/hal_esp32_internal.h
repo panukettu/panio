@@ -14,6 +14,9 @@ void panio_esp32_push(uint8_t core, panio_isr_event_t event);
 esp_err_t panio_esp32_nvs_init(void);
 esp_err_t panio_esp32_event_loop_init(void);
 
+/* Starts lwIP, with the same guarantee. Only with Wi-Fi. */
+esp_err_t panio_esp32_netif_init(void);
+
 /* Radio operations complete on core 0, so a task on core 1 could never wait for one. */
 static inline bool panio_esp32_on_radio_core(void) {
 #if PANIO_CORES > 1

@@ -1,4 +1,4 @@
-/* Wi-Fi station and HTTP client over the CYW43 driver and lwIP's raw TCP API.
+/* Wi-Fi station, access point and HTTP client over the CYW43 driver and lwIP's raw TCP API.
  *
  * lwIP, the driver and the workers below run in the SDK's background context: a low-priority
  * interrupt on core 0. Calls from the executor hold its lock. */
@@ -14,6 +14,7 @@
 #include "lwip/def.h"
 #include "lwip/dns.h"
 #include "lwip/tcp.h"
+#include "panio_dhcp.h"
 #include "pico/cyw43_arch.h"
 
 #define LINK_POLL_MS 100
@@ -21,6 +22,11 @@
 #define SCANS 3 /* a scan can miss an access point that is there */
 #define MAX_SSID 32
 #define MAX_PASSWORD 64
+
+#define AP_TIMEOUT_MS 5000
+#define MAX_CHANNEL 13
+#define MIN_AP_PASSWORD 8
+#define MAX_AP_PASSWORD 63
 
 #define HTTP_TIMEOUT_MS 10000 /* without any progress */
 #define MAX_HOST 128
@@ -30,7 +36,7 @@
 
 /* ---- The operation in flight ---- */
 
-typedef enum { IDLE = 0, STARTING, JOINING, REQUESTING } phase_t;
+typedef enum { IDLE = 0, STARTING, JOINING, REQUESTING, STARTING_AP } phase_t;
 
 static struct {
   volatile phase_t phase;
@@ -416,6 +422,90 @@ const char *panio_hal_wifi_ip(void) {
   static char text[16];
   ip4_addr_t address = {0};
   if (station.linked) address = *netif_ip4_addr(&cyw43_state.netif[CYW43_ITF_STA]);
+  return ip4addr_ntoa_r(&address, text, sizeof text);
+}
+
+/* ---- Access point ---- */
+
+static absolute_time_t ap_deadline;
+
+/* The drivers of older Pico SDKs leave the network interface behind. */
+static void shut_down_ap(void) {
+  if ((cyw43_state.itf_state & 1u << CYW43_ITF_AP) == 0) return;
+  panio_dhcp_stop();
+  cyw43_arch_disable_ap_mode();
+  cyw43_cb_tcpip_deinit(&cyw43_state, CYW43_ITF_AP);
+}
+
+/* A new configuration needs a stopped access point. A new interface becomes the default one, which
+ * must stay the station's while that has a link. */
+static bool set_up_ap(const char *ssid, const char *password, uint8_t channel) {
+  shut_down_ap();
+  cyw43_wifi_ap_set_channel(&cyw43_state, channel != 0 ? channel : 1);
+  cyw43_arch_enable_ap_mode(ssid, password[0] != '\0' ? password : NULL, CYW43_AUTH_WPA2_AES_PSK);
+  if (station.linked) netif_set_default(&cyw43_state.netif[CYW43_ITF_STA]);
+  if (panio_dhcp_start(&cyw43_state.netif[CYW43_ITF_AP])) return true;
+  shut_down_ap();
+  return false;
+}
+
+static void poll_ap(async_context_t *context, async_at_time_worker_t *worker) {
+  if (operation.phase != STARTING_AP) return;
+  if (panio_hal_wifi_is_ap_active()) {
+    finish(PANIO_WIFI_OK);
+  } else if (time_reached(ap_deadline)) {
+    shut_down_ap();
+    finish(PANIO_WIFI_TIMEOUT);
+  } else {
+    async_context_add_at_time_worker_in_ms(context, worker, LINK_POLL_MS);
+  }
+}
+
+static async_at_time_worker_t ap_poll = {.do_work = poll_ap};
+
+/* The driver itself accepts a password that is too short for WPA2. */
+static bool is_valid_ap(const char *ssid, const char *password, uint8_t channel) {
+  size_t ssid_len = strlen(ssid);
+  size_t password_len = strlen(password);
+  if (ssid_len == 0 || ssid_len > MAX_SSID || channel > MAX_CHANNEL) return false;
+  return password_len == 0 || (password_len >= MIN_AP_PASSWORD && password_len <= MAX_AP_PASSWORD);
+}
+
+panio_err_t panio_hal_wifi_start_ap_async(const char *ssid, const char *password, uint8_t channel,
+                                          uint8_t task_id, panio_wifi_err_t *out_err) {
+  if (get_core_num() != 0 || !is_valid_ap(ssid, password, channel)) return PANIO_ERR_INVALID;
+  if (operation.phase != IDLE) return PANIO_ERR_BUSY;
+  if (!panio_rp2_cyw43_init()) return PANIO_ERR_BUS;
+  async_context_t *context = cyw43_arch_async_context();
+  cyw43_arch_lwip_begin();
+  bool ready = set_up_ap(ssid, password, channel);
+  if (ready) {
+    begin(STARTING_AP, task_id, out_err);
+    ap_deadline = make_timeout_time_ms(AP_TIMEOUT_MS);
+    async_context_remove_at_time_worker(context, &ap_poll);
+    async_context_add_at_time_worker_in_ms(context, &ap_poll, 0);
+  }
+  cyw43_arch_lwip_end();
+  return ready ? PANIO_OK : PANIO_ERR_BUS;
+}
+
+void panio_hal_wifi_stop_ap(void) {
+  if (!panio_rp2_cyw43_init()) return;
+  cyw43_arch_lwip_begin();
+  if (operation.phase == STARTING_AP) finish(PANIO_WIFI_DISCONNECTED);
+  shut_down_ap();
+  cyw43_arch_lwip_end();
+}
+
+/* cyw43_wifi_link_status knows the station only. */
+bool panio_hal_wifi_is_ap_active(void) {
+  return cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_AP) == CYW43_LINK_UP;
+}
+
+const char *panio_hal_wifi_ap_ip(void) {
+  static char text[16];
+  ip4_addr_t address = {0};
+  if (panio_hal_wifi_is_ap_active()) address = *netif_ip4_addr(&cyw43_state.netif[CYW43_ITF_AP]);
   return ip4addr_ntoa_r(&address, text, sizeof text);
 }
 
