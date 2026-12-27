@@ -105,7 +105,7 @@ export class HttpServer implements HalDevice {
     requireInteger("port", port, 0, 65_535);
     requireInteger("maxConnections", maxConnections, 1, 8);
     requireInteger("rxBufferSize", rxBufferSize, 256, 65_535);
-    requireInteger("txBufferSize", txBufferSize, 256, 65_535);
+    requireInteger("txBufferSize", txBufferSize, 256, 65_534);
     this.radio = radio;
     this.#config = { port, maxConnections, rxBufferSize, txBufferSize };
   }

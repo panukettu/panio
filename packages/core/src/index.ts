@@ -79,6 +79,7 @@ export type {
   DeviceReport,
   Diagnostic,
   DiagnosticCode,
+  HttpReport,
   MemoryBreakdownItem,
   ArrayReport,
   ArrayStorage,

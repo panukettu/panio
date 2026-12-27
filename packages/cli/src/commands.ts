@@ -1,6 +1,8 @@
 import {
   BOARD_IDS,
   ConfigError,
+  type CoreBuildResult,
+  type CoreCheckResult,
   type CoreDoctorReport,
   build,
   check,
@@ -14,9 +16,17 @@ import {
 } from "@0xp/panio";
 
 import { formatBoard, formatBoardList } from "./boards.ts";
+import { formatHttp } from "./events.ts";
 import { runInitCommand } from "./init-flow.ts";
 import { formatPorts } from "./ports.ts";
-import type { CommandContext, CommandHandler, CommandName, ExitCodes, Outcome } from "./types.ts";
+import type {
+  CommandContext,
+  CommandHandler,
+  CommandName,
+  ExitCodes,
+  Outcome,
+  Output,
+} from "./types.ts";
 
 export const EXIT_OK = 0;
 export const EXIT_FAILURE = 1;
@@ -31,6 +41,14 @@ const INIT_EXIT_CODES: ExitCodes = {
 
 function exitCode({ ok }: Outcome): number {
   return ok ? EXIT_OK : EXIT_FAILURE;
+}
+
+function printAnalysis(result: CoreCheckResult | CoreBuildResult, output: Output): number {
+  const http = result.report?.http;
+  if (http !== undefined) {
+    output.print([], () => formatHttp(http));
+  }
+  return exitCode(result);
 }
 
 function printBoards({ options: { board }, output }: CommandContext): number {
@@ -93,8 +111,10 @@ const HANDLERS: Readonly<Record<CommandName, CommandHandler>> = {
   init: async (context) => runInitCommand(context, INIT_EXIT_CODES),
   boards: async (context) => printBoards(context),
   ports: printPorts,
-  check: async ({ options, onEvent }) => exitCode(await check(options, onEvent)),
-  build: async ({ options, onEvent }) => exitCode(await build(options, onEvent)),
+  check: async ({ options, onEvent, output }) =>
+    printAnalysis(await check(options, onEvent), output),
+  build: async ({ options, onEvent, output }) =>
+    printAnalysis(await build(options, onEvent), output),
   flash: async ({ options, onEvent }) => exitCode(await flash(options, onEvent)),
   monitor: runMonitor,
   dev: async ({ options, onEvent }) => {

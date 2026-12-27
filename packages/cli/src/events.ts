@@ -4,6 +4,7 @@ import {
   type BoardId,
   type BuildResult,
   type Diagnostic,
+  type HttpReport,
   type MemoryReport,
   type SerialDataEvent,
   describeBoard,
@@ -50,6 +51,18 @@ function formatMemory(report: MemoryReport): Lines {
   const { totalSramBytes, sramLimitBytes, sramPct } = report;
   const estimate = `${totalSramBytes} of ${sramLimitBytes} B (${formatPercent(sramPct)})`;
   return [`SRAM estimate: ${estimate}`, ...formatArrays(report)];
+}
+
+function countLabel(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+export function formatHttp(report: HttpReport): Lines {
+  const { routes, assets, assetBytes, maxConnections, rxBufferSize, txBufferSize } = report;
+  const files = `${countLabel(assets, "asset")} (${formatBytes(assetBytes)})`;
+  const limit = `max ${countLabel(maxConnections, "connection")}`;
+  const buffers = `RX ${rxBufferSize} B, TX ${txBufferSize} B`;
+  return [`HTTP: ${countLabel(routes, "route")}, ${files}, ${limit}, ${buffers}`];
 }
 
 function usageRow(name: string, used: number, limit: number): Lines {

@@ -299,6 +299,7 @@ describe("init and check", () => {
     const checked = await run(["check"], { cwd });
     expect(checked).toMatchObject({ code: 0, stderr: "" });
     expect(checked.stdout).toMatch(/^SRAM estimate: \d+ of 270336 B \(\d\.\d%\)$/mu);
+    expect(checked.stdout).not.toContain("HTTP:");
     const main = path.join(cwd, "src/main.ts");
     const source = await Bun.file(main).text();
     const table = "const steps = [2, 3, 5] as const;\nfor (const step of steps) log(`${step}`);\n";
@@ -460,6 +461,42 @@ describe("init and check", () => {
       expect(invalid).toMatchObject({ code: 1, stderr: "" });
       expect(records(invalid.stdout)).toMatchObject([{ type: "error", code: "CONFIG_INVALID" }]);
     },
+  );
+});
+
+async function createHttpProject(): Promise<string> {
+  const cwd = await createProject("picow");
+  const main = `import { board } from "@0xp/panio/board";
+    import { Program } from "@0xp/panio/std";
+    import { HttpServer } from "@0xp/panio/std/http";
+    const server = new HttpServer(board.wifi, {
+      maxConnections: 3, rxBufferSize: 4096, txBufferSize: 512
+    });
+    export const program = new Program(board, { devices: { server } });`;
+  const route = `import { Response } from "@0xp/panio/std/http";
+    export function GET() { return new Response("ok"); }`;
+  await Bun.write(path.join(cwd, "src/main.ts"), main);
+  await Bun.write(path.join(cwd, "src/api/ping.ts"), route);
+  return cwd;
+}
+
+test("check and build summarize HTTP routes, assets and server limits", async () => {
+  const cwd = await createHttpProject();
+  const index = path.join(cwd, "src/public/index.html");
+  await Bun.write(index, "a".repeat(1536));
+
+  const checked = await run(["check"], { cwd });
+  expect(checked.code).toBe(0);
+  expect(checked.stdout).toContain(
+    "HTTP: 1 route, 2 assets (1.5 KB), max 3 connections, RX 4096 B, TX 512 B\n",
+  );
+  const json = await run(["check", "--json"], { cwd });
+  expect(typesOf(json.stdout)).toEqual(["diagnostics", "memory_report"]);
+
+  await Bun.write(index, "home");
+  const built = await run(["build"], { cwd, search: NO_TOOLCHAINS });
+  expect(built.stdout).toContain(
+    "HTTP: 1 route, 2 assets (4 B), max 3 connections, RX 4096 B, TX 512 B\n",
   );
 });
 
