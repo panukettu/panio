@@ -2,7 +2,7 @@ import { hz } from "@0xp/panio/hal";
 
 import { ESP32_BASE, ESP32_S3, RISCV_BASE, matrixPins } from "./esp32.ts";
 import { definePins, labelPins, range } from "./layout.ts";
-import { PICO, PICO_2, PICO_W, slices } from "./rp2.ts";
+import { PICO, PICO_2, PICO_W, RP2040_BUSES, RP2350_BUSES, rp2Buses, slices } from "./rp2.ts";
 import type { BoardManifest, PinMap } from "./types.ts";
 
 const ESP_USB = [ESP32_BASE.usb[0]] as const;
@@ -114,61 +114,47 @@ export const ESP32_S3_N16R8: BoardManifest = {
   name: "ESP32-S3 N16R8",
   flashBytes: 16_777_216,
   psramBytes: 8_388_608,
-  usb: [...ESP_USB, { vid: 0x1a_86, pid: 0x55_d3 }, { vid: 0x1a_86, pid: 0x75_23 }],
+  usb: [
+    ...ESP32_BASE.usb,
+    { vid: 0x1a_86, pid: 0x55_d3 },
+    { vid: 0x1a_86, pid: 0x55_d4 },
+    { vid: 0x1a_86, pid: 0x75_23 },
+  ],
   pinAliases: { LED: 48, RGB_LED: 48 },
 };
 
-function exposed(gpio: readonly number[], routes: readonly number[]): readonly number[] {
-  return routes.filter((id) => gpio.includes(id));
-}
-
-function rp2Buses({ i2c, spi, uart }: PinMap["buses"], gpio: readonly number[]): PinMap["buses"] {
-  return {
-    i2c: i2c.map(({ id, pins }) => ({
-      id,
-      pins: {
-        i2c_sda: exposed(gpio, pins.i2c_sda),
-        i2c_scl: exposed(gpio, pins.i2c_scl),
-      },
-    })),
-    spi: spi.map(({ id, pins }) => ({
-      id,
-      pins: {
-        spi_mosi: exposed(gpio, pins.spi_mosi),
-        spi_miso: exposed(gpio, pins.spi_miso),
-        spi_sck: exposed(gpio, pins.spi_sck),
-        spi_cs: exposed(gpio, pins.spi_cs),
-      },
-    })),
-    uart: uart.map(({ id, pins }) => ({
-      id,
-      pins: {
-        uart_tx: exposed(gpio, pins.uart_tx),
-        uart_rx: exposed(gpio, pins.uart_rx),
-      },
-    })),
-  };
-}
-
-function rp2Pins(base: BoardManifest, gpio: readonly number[], led: number): PinMap {
+function rp2Pins(
+  buses: PinMap["buses"],
+  gpio: readonly number[],
+  led: number,
+  onboardInputs: readonly number[] = [],
+): PinMap {
+  const routable = gpio.filter((id) => !onboardInputs.includes(id));
   return definePins({
     labels: gpio.map((id) => ({ id, name: `GP${id}` })),
-    pwm: slices(gpio),
-    functions: { gpio, adc: exposed(gpio, [26, 27, 28, 29]), neopixel: gpio, led: [led] },
-    buses: rp2Buses(base.buses, gpio),
+    pwm: slices(routable),
+    functions: {
+      gpio,
+      adc: gpio.filter((id) => id >= 26 && id <= 29),
+      neopixel: routable,
+      led: [led],
+    },
+    buses: rp2Buses(buses, routable),
   });
 }
 
-const FULL_RP2040 = { ...PICO, ...rp2Pins(PICO, range(0, 29), 25), phase: 2 } as const;
+const BANK0 = range(0, 29);
 
 export const PICO_LIPO: BoardManifest = {
-  ...FULL_RP2040,
+  ...PICO,
+  ...rp2Pins(RP2040_BUSES, BANK0, 25, [23, 24, 29]),
   id: "pico-lipo",
   name: "Pimoroni Pico LiPo 16MB",
+  phase: 2,
   sdkBoard: "pimoroni_picolipo_16mb",
   flashBytes: 16_777_216,
-  usb: [...PICO.usb, { vid: 0x2e_8a, pid: 0x10_02 }, { vid: 0x2e_8a, pid: 0x10_03 }],
-  pinAliases: { LED: 25, SDA: 4, SCL: 5, USER_SW: 23, BAT_SENSE: 29 },
+  usb: [...PICO.usb, { vid: 0x2e_8a, pid: 0x10_03 }],
+  pinAliases: { LED: 25, SDA: 4, SCL: 5, USER_SW: 23, VBUS_DETECT: 24, BAT_SENSE: 29 },
 };
 
 export const MAKER_PI_PICO_MINI_W: BoardManifest = {
@@ -185,7 +171,7 @@ const FEATHER_GPIO = [
 
 export const FEATHER_RP2040: BoardManifest = {
   ...PICO,
-  ...rp2Pins(PICO, FEATHER_GPIO, 13),
+  ...rp2Pins(RP2040_BUSES, FEATHER_GPIO, 13, [4]),
   id: "feather-rp2040",
   name: "Adafruit Feather RP2040",
   phase: 2,
@@ -213,7 +199,7 @@ export const FEATHER_RP2040: BoardManifest = {
 
 export const BEETLE_RP2350: BoardManifest = {
   ...PICO_2,
-  ...rp2Pins(PICO_2, [0, 1, 4, 5, 8, 9, 16, 18, 19, 25, 26, 27], 25),
+  ...rp2Pins(RP2350_BUSES, [0, 1, 4, 5, 8, 9, 16, 18, 19, 25, 26, 27], 25),
   id: "beetle-rp2350",
   name: "DFRobot Beetle RP2350",
   sdkBoard: "pico2",
@@ -233,9 +219,11 @@ export const BEETLE_RP2350: BoardManifest = {
 };
 
 export const WS_RP2040_ROUND: BoardManifest = {
-  ...FULL_RP2040,
+  ...PICO,
+  ...rp2Pins(RP2040_BUSES, BANK0, 25),
   id: "ws-rp2040-round",
   name: "Waveshare RP2040 LCD 1.28",
+  phase: 2,
   sdkBoard: "waveshare_rp2040_lcd_1.28",
   pinAliases: {
     LED: 25,

@@ -1,6 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, expectTypeOf, test } from "bun:test";
 
-import type { BoardId } from "@0xp/panio/hal";
+import type { BoardId, UartBusRef } from "@0xp/panio/hal";
+import { createSimBoard } from "@0xp/panio/hal-sim";
 
 import {
   BOARDS,
@@ -28,7 +29,7 @@ function busRoutes(board: BoardManifest): BusRoute[] {
   return Object.entries(board.buses).flatMap(([kind, buses]) =>
     buses.flatMap(({ id, pins }) =>
       Object.entries(pins).flatMap(([signal, pinIds]: [string, readonly number[]]) =>
-        pinIds.map((pinId) => ({ route: `${kind}${id}.${signal}=${pinId}`, signal, pinId })),
+        pinIds.map((pinId) => ({ route: `${kind}${id}.${signal}`, signal, pinId })),
       ),
     ),
   );
@@ -191,6 +192,16 @@ describe("hardware facts", () => {
 });
 
 describe("ESP32 variants", () => {
+  test("N16R8 supports native USB, CP210x and WCH bridges", () => {
+    expect(getBoard("esp32-s3-n16r8").usb).toEqual([
+      { vid: 0x303a, pid: 0x1001 },
+      { vid: 0x10c4, pid: 0xea60 },
+      { vid: 0x1a86, pid: 0x55d3 },
+      { vid: 0x1a86, pid: 0x55d4 },
+      { vid: 0x1a86, pid: 0x7523 },
+    ]);
+  });
+
   test("N16R8 reports separate PSRAM without changing the S3 SRAM or pins", () => {
     const board = getBoard("esp32-s3-n16r8");
     expect(board.psramBytes).toBe(8_388_608);
@@ -237,8 +248,8 @@ describe("RP2 variants", () => {
   test("RP2 USB identities distinguish RP2350 CDC and Pico LiPo devices", () => {
     expect(getBoard("beetle-rp2350").usb).toEqual(getBoard("pico2").usb);
     expect(getBoard("pico-lipo").usb).toEqual([
-      ...getBoard("pico").usb,
-      { vid: 0x2e8a, pid: 0x1002 },
+      { vid: 0x2e8a, pid: 0x0003 },
+      { vid: 0x2e8a, pid: 0x000a },
       { vid: 0x2e8a, pid: 0x1003 },
     ]);
   });
@@ -252,23 +263,71 @@ describe("RP2 variants", () => {
 });
 
 test.each([
+  ["feather-rp2040", 24, ["i2c0.i2c_sda", "spi1.spi_miso", "uart1.uart_tx"]],
+  ["feather-rp2040", 25, ["i2c0.i2c_scl", "spi1.spi_cs", "uart1.uart_rx"]],
+  ["feather-rp2040", 29, ["i2c0.i2c_scl", "spi1.spi_cs", "uart0.uart_rx"]],
+  ["ws-rp2040-round", 22, ["i2c1.i2c_sda", "spi0.spi_sck"]],
+  ["ws-rp2040-round", 23, ["i2c1.i2c_scl", "spi0.spi_mosi"]],
+  ["beetle-rp2350", 25, ["i2c0.i2c_scl", "spi1.spi_cs", "uart1.uart_rx"]],
+] as const)("%s routes GP%i to the correct bus signals", (id, pin, expected) => {
+  const routes = busRoutes(getBoard(id)).filter(({ pinId }) => pinId === pin);
+  expect(routes.map(({ route }) => route).toSorted()).toEqual([...expected]);
+});
+
+test.each([
+  ["pico-lipo", "USER_SW", 23, ["gpio"]],
+  ["pico-lipo", "VBUS_DETECT", 24, ["gpio"]],
+  ["pico-lipo", "BAT_SENSE", 29, ["gpio", "adc"]],
+  ["feather-rp2040", "BUTTON", 4, ["gpio"]],
+] as const)("%s limits %s to its input capabilities", (id, alias, pin, caps) => {
+  const board = getBoard(id);
+  expect(getPinByName(board, alias)).toEqual({
+    id: pin,
+    name: `GP${pin}`,
+    capabilities: [...caps],
+  });
+  expect(busRoutes(board).some(({ pinId }) => pinId === pin)).toBe(false);
+});
+
+test.each([
   [
     "feather-rp2040",
-    "pico",
     [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 16, 18, 19, 20, 24, 25, 26, 27, 28, 29],
   ],
-  ["beetle-rp2350", "pico2", [0, 1, 4, 5, 8, 9, 16, 18, 19, 25, 26, 27]],
-] as const)("%s limits PWM, ADC and bus routes to its exposed pins", (id, base, exposed) => {
+  ["beetle-rp2350", [0, 1, 4, 5, 8, 9, 16, 18, 19, 25, 26, 27]],
+] as const)("%s limits PWM and ADC to its exposed pins", (id, exposed) => {
   const board = getBoard(id);
   const ids: readonly number[] = exposed;
   expect(board.pins.map((pin) => pin.id)).toEqual([...ids]);
-  expect(Object.keys(board.pwm.pins).map(Number)).toEqual([...ids]);
+  const pwm = id === "feather-rp2040" ? ids.filter((pin) => pin !== 4) : ids;
+  expect(Object.keys(board.pwm.pins).map(Number)).toEqual([...pwm]);
   const analog = board.pins.filter((pin) => pin.capabilities.includes("adc"));
   expect(analog.map((pin) => pin.id)).toEqual(ids.filter((pin) => pin >= 26));
-  expect(busRoutes(board)).toEqual(
-    busRoutes(getBoard(base)).filter(({ pinId }) => ids.includes(pinId)),
-  );
 });
+
+test.each([
+  "esp32-c3",
+  "esp32-c3-supermini",
+  "esp32-c3-oled",
+  "esp32-c5",
+  "esp32-c6",
+  "esp32-c6-supermini",
+] as const)("%s has two typed simulator UARTs", (id) => {
+  const { board } = createSimBoard(id);
+  expectTypeOf(board.uart1).toEqualTypeOf<UartBusRef<1>>();
+  expectTypeOf(board.uart2).toEqualTypeOf<undefined>();
+  expect(board.uart1.id).toBe(1);
+  expect(board.uart2).toBeUndefined();
+});
+
+test.each(["esp32-s3", "xiao-esp32-s3", "esp32-s3-n16r8"] as const)(
+  "%s has three typed simulator UARTs",
+  (id) => {
+    const { board } = createSimBoard(id);
+    expectTypeOf(board.uart2).toEqualTypeOf<UartBusRef<2>>();
+    expect(board.uart2.id).toBe(2);
+  },
+);
 
 describe("PWM resources", () => {
   test("Uno v2 D3 and D6 require the TCA0 DIV64 clock shared by D5, D9 and D10", () => {

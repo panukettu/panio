@@ -29,7 +29,18 @@ import type {
 
 import type { RunnerListener } from "./worker-protocol.ts";
 
-type DualCoreBoardId =
+type Esp32S3BoardId = "esp32-s3" | "xiao-esp32-s3" | "esp32-s3-n16r8";
+
+type Esp32BoardId =
+  | Esp32S3BoardId
+  | "esp32-c3"
+  | "esp32-c3-supermini"
+  | "esp32-c3-oled"
+  | "esp32-c6"
+  | "esp32-c6-supermini"
+  | "esp32-c5";
+
+type Rp2BoardId =
   | "pico"
   | "picow"
   | "pico2"
@@ -38,26 +49,21 @@ type DualCoreBoardId =
   | "maker-pi-pico-mini-w"
   | "feather-rp2040"
   | "beetle-rp2350"
-  | "ws-rp2040-round"
-  | "esp32-s3"
-  | "xiao-esp32-s3"
-  | "esp32-s3-n16r8";
+  | "ws-rp2040-round";
 
-type RadioBoardId =
-  | "picow"
-  | "pico2w"
-  | "maker-pi-pico-mini-w"
-  | "esp32-s3"
-  | "xiao-esp32-s3"
-  | "esp32-s3-n16r8"
-  | "esp32-c3"
-  | "esp32-c3-supermini"
-  | "esp32-c3-oled"
-  | "esp32-c6"
-  | "esp32-c6-supermini"
-  | "esp32-c5";
+type DualCoreBoardId = Rp2BoardId | Esp32S3BoardId;
+type RadioBoardId = "picow" | "pico2w" | "maker-pi-pico-mini-w" | Esp32BoardId;
 
 export type CoresOf<Id extends BoardId> = Id extends DualCoreBoardId ? 2 : 1;
+
+type BoardsWithCores<Cores extends 1 | 2> = Cores extends 2
+  ? DualCoreBoardId
+  : Exclude<BoardId, DualCoreBoardId>;
+
+interface UartsOf<Id extends BoardId> {
+  readonly uart1: Id extends Rp2BoardId | Esp32BoardId ? UartBusRef<1> : undefined;
+  readonly uart2: Id extends Esp32S3BoardId ? UartBusRef<2> : undefined;
+}
 
 /** Absent on boards without the radio. */
 export interface RadioRefs {
@@ -65,24 +71,22 @@ export interface RadioRefs {
   readonly ble?: BleRef;
 }
 
-export type RadiosOf<Id extends BoardId> = Id extends RadioBoardId
-  ? Required<RadioRefs>
-  : RadioRefs;
+/** Simulation intersects these board-specific references with the shared SimBoard. */
+export type RadiosOf<Id extends BoardId> = UartsOf<Id> &
+  (Id extends RadioBoardId ? Required<RadioRefs> : RadioRefs);
 
-/** Every dual-core board has the bus; the single-core ones differ. */
-type DualCoreBus<Cores extends 1 | 2, Ref, Otherwise> = Cores extends 2 ? Ref : Otherwise;
+type DualCoreBus<Cores extends 1 | 2, Ref> = Cores extends 2 ? Ref : undefined;
 
 /** Typed with every capability; `caps` holds the ones the board gives it. */
 export type SimPin = Pin;
 
-export interface SimBoard<Cores extends 1 | 2 = 1 | 2> extends BoardHandle<Cores>, RadioRefs {
+export interface SimBoard<Cores extends 1 | 2 = 1 | 2>
+  extends BoardHandle<Cores>, RadioRefs, UartsOf<BoardsWithCores<Cores>> {
   readonly i2c0: I2cBusRef<0>;
-  readonly i2c1: DualCoreBus<Cores, I2cBusRef<1>, undefined>;
+  readonly i2c1: DualCoreBus<Cores, I2cBusRef<1>>;
   readonly spi0: SpiBusRef<0>;
-  readonly spi1: DualCoreBus<Cores, SpiBusRef<1>, undefined>;
+  readonly spi1: DualCoreBus<Cores, SpiBusRef<1>>;
   readonly uart0: UartBusRef<0>;
-  readonly uart1: DualCoreBus<Cores, UartBusRef<1>, UartBusRef<1> | undefined>;
-  readonly uart2: UartBusRef<2> | undefined;
   /** By name and alias. */
   readonly pins: Readonly<Record<string, SimPin>>;
 }

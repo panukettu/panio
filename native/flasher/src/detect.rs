@@ -131,7 +131,8 @@ fn board_hints(vid: u16, pid: u16) -> &'static [Board] {
     match (vid, pid) {
         (VID_SEEED, 0x0056) => &[XiaoEsp32S3],
         (VID_ADAFRUIT, 0x80F1 | 0x80F2) => &[FeatherRp2040],
-        (VID_RASPBERRY_PI, 0x1002 | 0x1003) => &[PicoLipo],
+        (VID_RASPBERRY_PI, 0x1002) => &[], // 4 MiB Pico LiPo
+        (VID_RASPBERRY_PI, 0x1003) => &[PicoLipo],
         (VID_RASPBERRY_PI, 0x0003 | 0x000A) => {
             &[Pico, Picow, PicoLipo, MakerPiPicoMiniW, FeatherRp2040, WsRp2040Round]
         }
@@ -254,10 +255,14 @@ mod tests {
         assert_eq!(hints(0x2886, 0x0056), ["xiao-esp32-s3"]);
         assert_eq!(hints(0x239A, 0x80F1), ["feather-rp2040"]);
         assert_eq!(hints(0x239A, 0x80F2), ["feather-rp2040"]);
-        assert_eq!(hints(0x2E8A, 0x1002), ["pico-lipo"]);
-        assert_eq!(hints(0x2E8A, 0x1003), ["pico-lipo"]);
         assert_eq!(hints(0x2341, 0x8037), ["arduino-micro"]);
         assert_eq!(hints(0x03EB, 0x2145), ["arduino-uno-v2"]);
+    }
+
+    #[test]
+    fn only_the_16_mib_pico_lipo_is_a_supported_target() {
+        assert!(hints(0x2E8A, 0x1002).is_empty());
+        assert_eq!(hints(0x2E8A, 0x1003), ["pico-lipo"]);
     }
 
     #[test]

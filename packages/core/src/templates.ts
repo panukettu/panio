@@ -9,9 +9,12 @@ export interface TemplateInfo {
   readonly label: string;
 }
 
-interface I2cPins {
+interface OledConfig {
+  readonly bus: number;
   readonly sda: string;
   readonly scl: string;
+  readonly width: number;
+  readonly height: number;
 }
 
 interface SpiDisplayPins {
@@ -67,17 +70,34 @@ function pickGpioPin(board: BoardManifest, used: ReadonlySet<number>): string {
   return pinName(board, pickFrom(gpios, used, reservedPins(board)));
 }
 
-function pickI2cPins(board: BoardManifest): I2cPins {
-  const [i2c0] = board.buses.i2c;
-  if (i2c0 === undefined) {
-    throw new Error(`${board.id} has no I2C bus`);
+function displayBus({ buses, pinAliases, id }: BoardManifest) {
+  const sda = pinAliases["OLED_SDA"] ?? pinAliases["SDA"];
+  const scl = pinAliases["OLED_SCL"] ?? pinAliases["SCL"];
+  const preferred = buses.i2c.find(
+    ({ pins }) =>
+      sda !== undefined &&
+      scl !== undefined &&
+      pins.i2c_sda.includes(sda) &&
+      pins.i2c_scl.includes(scl),
+  );
+  const bus = preferred ?? buses.i2c[0];
+  if (bus === undefined) {
+    throw new Error(`${id} has no I2C bus`);
+  }
+  return bus;
+}
+
+function oledConfig(board: BoardManifest): OledConfig {
+  const { id: bus, pins } = displayBus(board);
+  if (board.pinAliases["OLED_SDA"] !== undefined && board.pinAliases["OLED_SCL"] !== undefined) {
+    return { bus, sda: "OLED_SDA", scl: "OLED_SCL", width: 72, height: 40 };
   }
   const avoid = reservedPins(board);
   const used = new Set<number>();
-  const sdaId = pickFrom(i2c0.pins.i2c_sda, used, avoid);
+  const sdaId = pickFrom(pins.i2c_sda, used, avoid);
   used.add(sdaId);
-  const sclId = pickFrom(i2c0.pins.i2c_scl, used, avoid);
-  return { sda: pinName(board, sdaId), scl: pinName(board, sclId) };
+  const sclId = pickFrom(pins.i2c_scl, used, avoid);
+  return { bus, sda: pinName(board, sdaId), scl: pinName(board, sclId), width: 128, height: 64 };
 }
 
 function pickSpiPins(board: BoardManifest): SpiDisplayPins {
@@ -191,7 +211,7 @@ function buttonSource(board: BoardManifest): string {
 }
 
 function ssd1306Source(board: BoardManifest): string {
-  const { sda, scl } = pickI2cPins(board);
+  const { bus, sda, scl, width, height } = oledConfig(board);
   return [
     `import { board } from "@0xp/panio/board";`,
     `import { Program, log } from "@0xp/panio/std/core";`,
@@ -199,11 +219,11 @@ function ssd1306Source(board: BoardManifest): string {
     ``,
     `const program = new Program(board, {`,
     `  devices: {`,
-    `    oled: new SSD1306(board.i2c0, {`,
+    `    oled: new SSD1306(board.i2c${bus}, {`,
     `      sda: board.pins.${sda},`,
     `      scl: board.pins.${scl},`,
-    `      width: 128,`,
-    `      height: 64,`,
+    `      width: ${width},`,
+    `      height: ${height},`,
     `    }),`,
     `  },`,
     `});`,
@@ -216,7 +236,7 @@ function ssd1306Source(board: BoardManifest): string {
     `    return;`,
     `  }`,
     `  oled.canvas.clear();`,
-    `  oled.canvas.text(8, 28, "Hello world!");`,
+    `  oled.canvas.text(${width === 72 ? 0 : 8}, ${height / 2 - 4}, "Hello world!");`,
     `  await oled.flush();`,
     `  log("Hello from ${board.name}");`,
     `});`,

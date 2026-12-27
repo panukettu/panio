@@ -25,6 +25,8 @@ import {
   loadConfig,
   monitor,
 } from "@0xp/panio";
+import { startSimProject } from "@0xp/panio/hal-sim";
+import { Canvas } from "@0xp/panio/std/gfx";
 
 import { buildFirmware } from "#builder";
 
@@ -273,6 +275,17 @@ describe("loadConfig", () => {
 
 /* ---- init and check ---- */
 
+async function starterDisplay(projectRoot: string) {
+  const sim = await startSimProject({ projectRoot, clock: "stepped", watch: false });
+  try {
+    await sim.send({ type: "step", ms: 200 });
+    const snapshot = await sim.snapshot();
+    return snapshot.displays[0];
+  } finally {
+    await sim.stop();
+  }
+}
+
 describe("initProject", () => {
   test.each([...BOARD_IDS])(
     "scaffolds a project that typechecks and passes check: %s",
@@ -316,6 +329,30 @@ describe("initProject", () => {
       const tested = Bun.spawnSync([process.execPath, "test"], { cwd: root });
       expect({ code: tested.exitCode, stderr: tested.stderr.toString() }).toMatchObject({
         code: 0,
+      });
+    },
+  );
+
+  test.each([
+    ["esp32-c3-oled", "i2c0", "OLED_SDA", "OLED_SCL", [72, 40], [0, 16]],
+    ["feather-rp2040", "i2c1", "GP2", "GP3", [128, 64], [8, 28]],
+  ] as const)(
+    "SSD1306 starter uses the display wiring on %s",
+    async (board, bus, sda, scl, [width, height], [x, y]) => {
+      const root = await createProject();
+      await initProject({ projectRoot: root, board, template: "ssd1306" });
+      const source = await Bun.file(path.join(root, "src/main.ts")).text();
+      expect(source).toContain(`sda: board.pins.${sda},`);
+      expect(source).toContain(`scl: board.pins.${scl},`);
+      expect(await check({ projectRoot: root })).toMatchObject({ ok: true, diagnostics: [] });
+      const greeting = new Canvas(width, height, "mono1");
+      greeting.text(x, y, "Hello world!");
+      expect(await starterDisplay(root)).toMatchObject({
+        deviceId: `${bus}:0x3c`,
+        width,
+        height,
+        displayOn: true,
+        pixels: [...greeting.raw()],
       });
     },
   );
