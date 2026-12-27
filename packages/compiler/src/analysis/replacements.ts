@@ -46,7 +46,7 @@ import { addAll } from "./length-steps.ts";
 import { arrayName, recordProperty, replacedArray, resolveRef } from "./refs.ts";
 import { projectNodes } from "./resizes.ts";
 import { routeHandlers } from "./routes.ts";
-import { isInvocation, isLiveCallback } from "./streams.ts";
+import { isInvocation, isLiveCallback, liveBody } from "./streams.ts";
 import { arraysFor, callsAt } from "./usage.ts";
 
 /**
@@ -406,9 +406,19 @@ function outdate(
   return stale.union(new Set(changed.map(([name]) => name)));
 }
 
+/** The function of a response runs after everything else in the call that creates it. */
+function partsOf({ project }: Analysis, node: Node): readonly Node[] {
+  const parts = children(node);
+  if (!isInvocation(node) || liveBody(project, node) === undefined) {
+    return parts;
+  }
+  const [body] = node.arguments ?? [];
+  return [...parts.filter((part) => part !== body), ...(body ? [body] : [])];
+}
+
 /** Walks everything in `node`, and then makes the names of all arrays stale that it replaces. */
 function walkParts(walk: Walk, node: Node): Stale {
-  const stale = follow(walk, children(node), walk.stale);
+  const stale = follow(walk, partsOf(walk.replacements.analysis, node), walk.stale);
   return stale && outdate(walk, stale, replacedAt(walk.replacements, node));
 }
 

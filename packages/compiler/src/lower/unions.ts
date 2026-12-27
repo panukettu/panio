@@ -118,6 +118,34 @@ function variantField(
   return common && { code: `${place}.${common.name}`, type: common.type };
 }
 
+/** A record that a value can be, by the names of its fields. */
+export interface HeldRecord {
+  /** C condition for being that one, if there are others. */
+  readonly test?: string;
+  readonly fields: ReadonlyMap<string, Expr>;
+}
+
+/** Every record that the value at `place` can be; only the fields of the one it is can be read. */
+export function heldRecords(
+  codegen: Codegen,
+  type: StructType,
+  place: string,
+): readonly HeldRecord[] {
+  if (type.union === undefined) {
+    const fields = type.fields.map(
+      ({ name, type: held }) => [name, { code: `${place}.${name}`, type: held }] as const,
+    );
+    return [{ fields: new Map(fields) }];
+  }
+  return type.union.variants.map((variant) => {
+    const fields = variant.record.fields.flatMap(({ name }) => {
+      const field = variantField(type, variant, place, name);
+      return field === undefined ? [] : [[name, field] as const];
+    });
+    return { test: variantTest(codegen, place, variant), fields: new Map(fields) };
+  });
+}
+
 /** The parts of a union that belong to its layout, and not to the source. */
 const RESERVED: ReadonlySet<string> = new Set([TAG, "as"]);
 

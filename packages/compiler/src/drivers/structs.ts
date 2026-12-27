@@ -287,6 +287,8 @@ const HTTP_HEADER_BYTES = 256;
 /** What the frame of a chunk or a WebSocket message adds to its buffer. */
 const RX_FRAMING_BYTES = 16;
 const TX_FRAMING_BYTES = 10;
+/** The longest head of a stream and its NUL: status 431, an event stream and full headers. */
+const STREAM_HEAD_BYTES = 384;
 
 /** What only some programs keep for each connection. */
 export interface HttpExtras {
@@ -334,7 +336,7 @@ export function httpConnection(
     send_failed: BOOL,
     cut: BOOL,
     rx_buf: bytes(rxBufferSize + RX_FRAMING_BYTES),
-    tx_buf: bytes(txBufferSize + TX_FRAMING_BYTES, CHAR),
+    tx_buf: bytes(Math.max(txBufferSize + TX_FRAMING_BYTES, STREAM_HEAD_BYTES), CHAR),
     scratch: bytes(HTTP_SCRATCH_BYTES, CHAR),
   });
 }

@@ -2,7 +2,8 @@
 
 /* @snippet panio_text_t */
 /* Formats into chars, which hold cap bytes including the NUL. Without a place in the source for
- * running out of memory, anything past that is cut off; with one, chars are on the heap and grow. */
+ * running out of memory, anything past that is cut off; with one, chars are on the heap and grow.
+ * cut_break tells whether a line break was cut off. */
 typedef struct {
   char *chars;
   const char *file;
@@ -10,6 +11,7 @@ typedef struct {
   uint16_t cap;
   uint16_t len;
   bool cut;
+  bool cut_break;
 } panio_text_t;
 
 /* @snippet panio_text_begin */
@@ -23,6 +25,7 @@ static void panio_text_char(panio_text_t *text, char symbol) {
   if (text->len + 1u >= text->cap) {
     if (text->file == NULL) {
       text->cut = true;
+      if (symbol == '\r' || symbol == '\n') text->cut_break = true;
       return;
     }
     text->chars = panio_heap_grow_array(text->chars, &text->cap, (uint16_t)(text->len + 2u), 1,

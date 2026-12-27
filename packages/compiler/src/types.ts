@@ -1479,6 +1479,8 @@ export interface Local {
 /** What an inlined callback does with the value it returns. */
 export type CallbackResult =
   | { readonly kind: "none" }
+  /** Nothing needs the value, but it can be a promise that the function around it waits for. */
+  | { readonly kind: "awaited" }
   /** Whether the value is true. */
   | { readonly kind: "test"; readonly code: string }
   | { readonly kind: "value"; readonly code: string; readonly type: CType };

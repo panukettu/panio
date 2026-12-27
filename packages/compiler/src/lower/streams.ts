@@ -11,7 +11,7 @@ import { bodyDescendants, isInlineCallback } from "../analysis/callbacks.ts";
 import { entryOf, propertyKey, resolveRef } from "../analysis/refs.ts";
 import { isPlainRecord, liveBody, returnsResponse, writerMethod } from "../analysis/streams.ts";
 import { calledFunctions } from "../analysis/usage.ts";
-import { isBranch, outermost, unwrap } from "../ast.ts";
+import { enclosingFunction, isBranch, outermost, unwrap } from "../ast.ts";
 import {
   BOOL,
   U32,
@@ -26,6 +26,7 @@ import {
 import { httpWriteOp } from "../drivers/structs.ts";
 import type {
   Analysis,
+  Codegen,
   Expr,
   FunctionNode,
   FunctionScope,
@@ -43,8 +44,8 @@ import { bodyCapacity, checkConnection, connectionArgument } from "./http.ts";
 import { storeValue } from "./managed.ts";
 import { checkOperandOrder } from "./order.ts";
 import { formatText, labeledText, lowerParts, textParts, valuePart } from "./text.ts";
-import { fieldOf } from "./unions.ts";
-import { fail, use } from "./values.ts";
+import { heldRecords } from "./unions.ts";
+import { capture, coerce, fail, ungroup, use } from "./values.ts";
 
 /* ---- Responses ---- */
 
@@ -71,7 +72,7 @@ function writeFunction(
 function runWriter(scope: FunctionScope, node: Node, callback: FunctionNode): void {
   const { codegen } = scope;
   if (isInlineCallback(codegen.analysis.project, callback)) {
-    runCallback(scope, { callback, node, args: [], result: { kind: "none" } });
+    runCallback(scope, { callback, node, args: [], result: { kind: "awaited" } });
     return;
   }
   const unit = unitOf(codegen, callback);
@@ -95,14 +96,19 @@ export function lowerLive(scope: FunctionScope, node: Node, body: LiveBody): voi
   scope.lines.push("}");
 }
 
-/** Whether the function around `node` returns its value. */
-function isReturned(node: Node): boolean {
+/** Whether the function around `node` answers with its value, which no inline callback does. */
+function isAnswer(project: Project, node: Node): boolean {
   let value = outermost(node);
   while (isAwaitExpression(value.parent) || isBranch(value)) {
     value = outermost(value.parent);
   }
   const { parent } = value;
-  return isReturnStatement(parent) || (isArrowFunction(parent) && parent.body === value);
+  const isReturned =
+    isReturnStatement(parent) || (isArrowFunction(parent) && parent.body === value);
+  const home = enclosingFunction(value);
+  const canAnswer =
+    home !== undefined && !isInlineCallback(project, home) && returnsResponse(project, home);
+  return isReturned && canAnswer;
 }
 
 function canAnswerLive(analysis: Analysis, node: FunctionNode): boolean {
@@ -119,9 +125,9 @@ export function checkDropped(
   { node, suspends }: FunctionUnit,
 ): void {
   const { analysis } = scope.codegen;
-  const isLive =
-    suspends && returnsResponse(analysis.project, node) && canAnswerLive(analysis, node);
-  if (isLive && !isReturned(call)) {
+  const { project } = analysis;
+  const isLive = suspends && returnsResponse(project, node) && canAnswerLive(analysis, node);
+  if (isLive && !isAnswer(project, call)) {
     fail(scope, call, "return this response right here; a stream begins where it is created");
   }
 }
@@ -136,13 +142,36 @@ interface EventValue {
 
 type EventValues = ReadonlyMap<string, EventValue>;
 
+/** An event that a value can be. */
+interface HeldEvent {
+  /** C condition for being that one, if there are others. */
+  readonly test?: string;
+  readonly values: EventValues;
+}
+
+const RETRY = "retryMs";
+
 /** The fields of an event and their names on the wire, in the order in which they are sent. */
 const EVENT_FIELDS: ReadonlyMap<string, string> = new Map([
   ["event", "event"],
   ["id", "id"],
-  ["retryMs", "retry"],
+  [RETRY, "retry"],
   ["data", "data"],
 ]);
+
+function linesIf(test: string | undefined, lines: readonly string[]): readonly string[] {
+  return test === undefined ? lines : [`if (${test}) {`, ...lines, "}"];
+}
+
+function literalParts(scope: FunctionScope, name: string, value: Node): readonly TextPart[] {
+  if (name !== RETRY) {
+    return textParts(scope, value);
+  }
+  const { setup, value: part } = capture(scope, () =>
+    valuePart(scope, value, { code: lowerAs(scope, value, U32), type: U32 }),
+  );
+  return [{ ...part, setup }];
+}
 
 function literalValues(scope: FunctionScope, node: ObjectLiteralExpression): EventValues {
   const entries = node.properties
@@ -157,16 +186,24 @@ function literalValues(scope: FunctionScope, node: ObjectLiteralExpression): Eve
       entries.map(([, value]) => value),
     );
   }
-  return new Map(entries.map(([name, value]) => [name, { parts: textParts(scope, value) }]));
+  return new Map(
+    entries.map(([name, value]) => [name, { parts: literalParts(scope, name, value) }]),
+  );
 }
 
-function heldValue(scope: FunctionScope, node: Node, { code, type }: Expr): EventValue {
-  return isOptional(type)
-    ? {
-        isPresent: `${code}.some`,
-        parts: [valuePart(scope, node, { code: `${code}.value`, type: optionalPlace(type) })],
-      }
-    : { parts: [valuePart(scope, node, { code, type })] };
+function heldValue(
+  scope: FunctionScope,
+  node: Node,
+  name: string,
+  { code, type }: Expr,
+): EventValue {
+  if (isOptional(type)) {
+    const held = { code: `${code}.value`, type: optionalPlace(type) };
+    return { ...heldValue(scope, node, name, held), isPresent: `${code}.some` };
+  }
+  const value =
+    name === RETRY ? { code: coerce(scope, node, { code, type }, U32), type: U32 } : { code, type };
+  return { parts: [valuePart(scope, node, value)] };
 }
 
 /** `SseEvent`, which types an object literal that spreads another event. */
@@ -175,28 +212,27 @@ function eventType({ facts: { text }, structs }: Project): StructType {
     { name: "data", type: text },
     { name: "event", type: optionalOf(structs, text) },
     { name: "id", type: optionalOf(structs, text) },
-    { name: "retryMs", type: optionalOf(structs, U32) },
+    { name: RETRY, type: optionalOf(structs, U32) },
   ]);
 }
 
-function structValues(scope: FunctionScope, node: Node): EventValues {
-  const { project } = scope.codegen.analysis;
+function heldEvents(scope: FunctionScope, node: Node): readonly HeldEvent[] {
+  const { codegen } = scope;
+  const { project } = codegen.analysis;
   const fact = project.facts.ofNode.get(unwrap(node));
-  const type = (fact && sizedType(fact)) ?? eventType(project);
+  const known = fact && sizedType(fact);
+  const type = known?.kind === "struct" ? known : eventType(project);
   const value = lowerAs(scope, node, type);
-  const event = { code: storeValue(scope, "event", { node, type, value }), type };
-  return new Map(
-    [...EVENT_FIELDS.keys()].flatMap((name) => {
-      const field = fieldOf(scope, event, name, node);
-      return field === undefined ? [] : [[name, heldValue(scope, node, field)] as const];
-    }),
-  );
+  const place = storeValue(scope, "event", { node, type, value });
+  return heldRecords(codegen, type, place).map(({ fields, ...held }) => {
+    const values = [...fields]
+      .filter(([name]) => EVENT_FIELDS.has(name))
+      .map(([name, field]) => [name, heldValue(scope, node, name, field)] as const);
+    return { ...held, values: new Map(values) };
+  });
 }
 
-function eventLines(scope: FunctionScope, node: Node, op: string): readonly string[] {
-  const { codegen } = scope;
-  const event = unwrap(node);
-  const values = isPlainRecord(event) ? literalValues(scope, event) : structValues(scope, node);
+function fieldLines(codegen: Codegen, values: EventValues): readonly string[] {
   return [...EVENT_FIELDS].flatMap(([name, label]) => {
     const { isPresent, parts } = values.get(name) ?? {};
     if (parts === undefined) {
@@ -205,15 +241,28 @@ function eventLines(scope: FunctionScope, node: Node, op: string): readonly stri
     const end =
       name === "data"
         ? `${use(codegen, "panio_http_sse_data")}(&text, start);`
-        : `${use(codegen, "panio_http_sse_field")}(&${op}, &text, start);`;
+        : `${use(codegen, "panio_http_sse_field")}(&op, &text, start);`;
     const lines = labeledText(codegen, `${label}: `, parts, end);
-    return isPresent === undefined ? lines : [`if (${isPresent}) {`, ...lines, "}"];
+    return linesIf(isPresent, lines);
   });
+}
+
+function eventLines(scope: FunctionScope, node: Node): readonly string[] {
+  const event = unwrap(node);
+  const events = isPlainRecord(event)
+    ? [{ values: literalValues(scope, event) }]
+    : heldEvents(scope, node);
+  return events.flatMap(({ test, values }: HeldEvent) =>
+    linesIf(test && ungroup(test), fieldLines(scope.codegen, values)),
+  );
 }
 
 /* ---- Writers ---- */
 
-/** `out.write(text)` and `events.send(event)`, which format right into the buffer that is sent. */
+/**
+ * `out.write(text)` and `events.send(event)`, which format right into the buffer that is sent. The
+ * operation shares its memory with what the text waited for, and so only gets it after the text.
+ */
 export function awaitWrite(scope: FunctionScope, call: CallExpression): Expr {
   const { codegen } = scope;
   const { project } = codegen.analysis;
@@ -223,16 +272,15 @@ export function awaitWrite(scope: FunctionScope, call: CallExpression): Expr {
   const type = httpWriteOp(structs);
   const op = childFrame(scope, "http_write", type);
   const isEvent = writerMethod(project, call) === "send";
-  const lines = isEvent
-    ? eventLines(scope, value, op)
-    : formatText(codegen, lowerParts(scope, value));
+  const lines = isEvent ? eventLines(scope, value) : formatText(codegen, lowerParts(scope, value));
   scope.lines.push(
     "{",
     "panio_text_t text;",
-    `${op} = (${type.name}){0};`,
+    `${type.name} op = {0};`,
     `${use(codegen, "panio_text_begin")}(&text, conn->tx_buf, ${bodyCapacity(scope)});`,
     ...lines,
-    `${use(codegen, "panio_http_write_begin")}(conn, &${op}, &text);`,
+    `${use(codegen, "panio_http_write_begin")}(conn, &op, &text);`,
+    `${op} = op;`,
     "}",
   );
   awaitWhile(

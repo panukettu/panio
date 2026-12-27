@@ -239,6 +239,18 @@ const STREAM_FILES: Files = {
       new Response({ kind: "stream", write: async (out) => { await pump(out, 2); } }, { status: 201 });
     export const PUT = (req: Request) =>
       req.text() === "" ? Response.stream(async () => {}) : reply(req);`,
+  "src/api/stream/awaited.ts": `${HTTP}
+    import { ms, sleep } from "@0xp/panio/std";
+    import type { ChunkWriter } from "@0xp/panio/std/http";
+    async function word() { await sleep(ms(1)); return "word"; }
+    async function template(out: ChunkWriter) { return out.write(\`\${await word()};\`); }
+    async function whole(out: ChunkWriter) { return out.write(await word()); }
+    export const GET = () =>
+      Response.stream(async (out) => {
+        const first = await template(out);
+        const second = await whole(out);
+        await out.write(\`|\${first.ok} \${second.ok}\`);
+      });`,
   "src/api/stream/fit.ts": `${HTTP}
     export const POST = (req: Request) =>
       Response.stream(async (out) => {
@@ -278,6 +290,26 @@ const STREAM_FILES: Files = {
           await events.send({ data: \`\${ok}\` });
         },
       }, { status: 201, headers: { "x-size": \`\${req.text().length}\` } });`,
+  "src/api/events/union.ts": `${HTTP}
+    import type { u32 } from "@0xp/panio/hal";
+    type Notice =
+      | { event: "retry"; data: string; retryMs: u32 }
+      | { event: "msg"; data: string; id: string };
+    function noticeOf(isRetry: boolean): Notice {
+      return isRetry
+        ? { event: "retry", data: "later", retryMs: 3_000_000_000 }
+        : { event: "msg", data: "now", id: "7" };
+    }
+    export const GET = () =>
+      Response.sse(async (events) => {
+        for (const isRetry of [true, false]) await events.send(noticeOf(isRetry));
+      });`,
+  "src/api/events/head.ts": `${HTTP}
+    export const POST = (req: Request) =>
+      Response.sse(async (events) => { await events.send({ data: "sent" }); }, {
+        status: 431,
+        headers: { "x-fill": req.text() },
+      });`,
   "src/api/events/live.ts": `${HTTP}
     import { log, ms, sleep } from "@0xp/panio/std";
     export const GET = () =>
@@ -1010,6 +1042,9 @@ const STRICT: readonly Exchange[] = [
 const EVENTS = "text/event-stream";
 const FULL = "é".repeat(128);
 
+/** Fills the 255 bytes for headers, next to `Cache-Control: no-cache`. */
+const LONGEST_FILL = 255 - "Cache-Control: no-cache\r\nx-fill: \r\n".length;
+
 function events(...frames: readonly (readonly string[])[]): string {
   return frames.map((lines) => `${lines.join("\n")}\n\n`).join("");
 }
@@ -1082,6 +1117,12 @@ const STREAM_EXCHANGES: readonly Exchange[] = [
     status: 200,
     body: "",
   },
+  {
+    name: "a stream whose writes are returned with texts that they wait for",
+    path: "/api/stream/awaited",
+    status: 200,
+    body: "word;word|true true",
+  },
   pieces(255, "sent sent"),
   pieces(256, "sent buffer_overflow"),
   pieces(257, "buffer_overflow buffer_overflow"),
@@ -1137,6 +1178,37 @@ const STREAM_EXCHANGES: readonly Exchange[] = [
       ["data: buffer_overflow sent buffer_overflow"],
     ),
   },
+  {
+    name: "events that are one of several variants",
+    path: "/api/events/union",
+    status: 200,
+    body: events(
+      ["event: retry", "retry: 3000000000", "data: later"],
+      ["event: msg", "id: 7", "data: now"],
+    ),
+  },
+  ...[150, LONGEST_FILL].map((size): Exchange => ({
+    name: `events behind a header with ${size} bytes`,
+    path: "/api/events/head",
+    request: POST("h".repeat(size)),
+    status: 431,
+    headers: { "content-type": EVENTS, "x-fill": "h".repeat(size) },
+    body: events(["data: sent"]),
+  })),
+  ...[
+    { end: "%0A", error: "io_error" },
+    { end: "a", error: "buffer_overflow" },
+  ].map(({ end, error }): Exchange => ({
+    name: `an event whose name is cut off before ${end}`,
+    path: `/api/events/fit?event=${"a".repeat(250)}${end}`,
+    request: POST("x"),
+    status: 200,
+    body: events(
+      ["retry: 7", "data: x"],
+      ["event: named", "retry: 7", "data: x"],
+      [`data: ${error} sent sent`],
+    ),
+  })),
   ...[248, 249].map((size): Exchange => ({
     name: `an event with ${size} bytes of data`,
     path: "/api/events/fit",

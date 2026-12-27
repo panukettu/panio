@@ -460,6 +460,31 @@ test("a route can replace a state array while a task waits", async () => {
   expect(diagnostics.map(({ code }) => code)).toContain("ARRAY_REPLACED");
 });
 
+const SIZE = "`${xs.length}`";
+
+test.each([
+  [
+    `Response.stream(async (out) => { await out.write("a"); }, { headers: { "x-a": ${SIZE} } })`,
+    [],
+  ],
+  [
+    `new Response({ kind: "stream", write: async (out) => { await out.write("a"); } }, { headers: { "x-a": ${SIZE} } })`,
+    [],
+  ],
+  [
+    `Response.stream(async (out) => { await out.write(${SIZE}); }, { status: 201 })`,
+    ["ARRAY_REPLACED"],
+  ],
+])("only what runs behind the head can find an array replaced: %s", async (reply, codes) => {
+  const files = {
+    "xs.ts": `${HTTP} import { program } from "../main.ts";
+      export function PUT() { program.state.xs = [2]; return new Response(); }
+      export function GET() { const xs = program.state.xs; return ${reply}; }`,
+  };
+  const { diagnostics } = await compile({ files, state: "xs: [1]" });
+  expect(diagnostics.map(({ code }): string => code)).toEqual(codes);
+});
+
 test("computed HTTP option names cannot bypass validation", async () => {
   const devices = 'web: new HttpServer(board.wifi, { ["port"]: -2, ["maxConnections"]: 0 })';
   const { diagnostics } = await compile({ devices });
@@ -893,7 +918,8 @@ test.each([
 });
 
 const LIVE = `async function send(out: ChunkWriter, size = 1) { await out.write(\`\${size}\`); }
-  async function feed(): Promise<Response> { return Response.stream((out) => send(out)); }`;
+  async function feed(): Promise<Response> { return Response.stream((out) => send(out)); }
+  function live() { return Response.stream((out) => send(out)); }`;
 
 test.each([
   [
@@ -903,6 +929,14 @@ test.each([
   ],
   ["return Response.stream(send);", "UNSUPPORTED", "only gets its writer"],
   ["await feed(); return new Response();", "UNSUPPORTED", "return this response"],
+  ["return Response.stream(async () => live() as never);", "UNSUPPORTED", "return this response"],
+  ["[1].forEach(live); return new Response();", "UNSUPPORTED", "return this response"],
+  ["[1].forEach(() => live()); return new Response();", "FLOATING_PROMISE", "`await` it"],
+  [
+    "return Response.stream(async (out) => { [1].forEach((): unknown => send(out)); });",
+    "FLOATING_PROMISE",
+    "`await` it",
+  ],
   ['return Response.stream(async (out) => { out.write("a"); });', "FLOATING_PROMISE", "`await` it"],
   ["return Response.stream(async () => { GET(); });", "ASYNC_RECURSION", "itself"],
 ] as const)(
@@ -917,6 +951,19 @@ test.each([
     expect(diagnostics).toEqual([expect.objectContaining({ code, message })]);
   },
 );
+
+test.each([
+  ['{ ["data"]: "hello" }', "UNSUPPORTED"],
+  ['{ data: "hello", retryMs: -5 }', "NUMBER_RANGE"],
+  ['{ data: "hello", retryMs: 1.5 }', "LOSSY_NUMBER"],
+])("reject the event %s, whose value the device cannot send", async (event, code) => {
+  const files = {
+    "events.ts": `${HTTP}
+      export const GET = () => Response.sse(async (events) => { await events.send(${event}); });`,
+  };
+  const { diagnostics } = await compile({ files });
+  expect(diagnostics.map((diagnostic): string => diagnostic.code)).toContain(code);
+});
 
 test("a response in pieces cannot call its own handler, which is not async either", async () => {
   const files = {

@@ -221,12 +221,14 @@ static panio_poll_t panio_http_write(panio_http_conn_t *conn, panio_http_write_o
 }
 
 /* @snippet panio_http_sse_field */
-/* A line break in a value would begin another field. */
+/* A line break in a value would begin another field, also one that was cut off. */
 static void panio_http_sse_field(panio_http_write_op_t *op, panio_text_t *text, uint16_t start) {
+  if (text->cut_break) op->is_split = true;
   for (uint16_t i = start; i < text->len; i++) {
     if (text->chars[i] == '\r' || text->chars[i] == '\n') op->is_split = true;
   }
   panio_text_char(text, '\n');
+  text->cut_break = false;
 }
 
 /* @snippet panio_http_sse_data */

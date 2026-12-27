@@ -1,11 +1,12 @@
 /* @snippet panio_text_t */
 /* Formats into chars, which hold cap bytes including the NUL; anything past that is cut off. With
- * a cap of 0 chars stay untouched. */
+ * a cap of 0 chars stay untouched. cut_break tells whether a line break was cut off. */
 typedef struct {
   char *chars;
   uint16_t cap;
   uint16_t len;
   bool cut;
+  bool cut_break;
 } panio_text_t;
 
 /* @snippet panio_text_begin */
@@ -18,6 +19,7 @@ static void panio_text_begin(panio_text_t *text, char *chars, uint16_t cap) {
 static void panio_text_char(panio_text_t *text, char symbol) {
   if (text->len + 1u >= text->cap) {
     text->cut = true;
+    if (symbol == '\r' || symbol == '\n') text->cut_break = true;
     return;
   }
   text->chars[text->len] = symbol;

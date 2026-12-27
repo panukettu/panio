@@ -120,12 +120,14 @@ export function writerMethod(project: Project, node: Node): string | undefined {
   return isMethod ? callee.name.text : undefined;
 }
 
-/** Whether an object literal shows all its fields. */
+function isNamedEntry(property: Node): boolean {
+  const entry = entryOf(property);
+  return entry !== undefined && propertyKey(entry.name) !== undefined;
+}
+
+/** Whether an object literal shows all its fields by name. */
 export function isPlainRecord(node: Node): node is ObjectLiteralExpression {
-  return (
-    isObjectLiteralExpression(node) &&
-    node.properties.every((property) => entryOf(property) !== undefined)
-  );
+  return isObjectLiteralExpression(node) && node.properties.every(isNamedEntry);
 }
 
 /** Whether `node` sends a piece of a response, for which the task has to wait. */

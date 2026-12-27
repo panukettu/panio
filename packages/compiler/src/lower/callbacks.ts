@@ -30,6 +30,7 @@ import { connectArrays, headerPointer, viewOf } from "./elements.ts";
 import { lowerAs, lowerCondition } from "./expressions.ts";
 import { readOnce } from "./for-of.ts";
 import { unitOf } from "./functions.ts";
+import { connectionArgument } from "./http.ts";
 import { moveValue, ownValue, putValue } from "./managed.ts";
 import { evaluatedOnce } from "./optionals.ts";
 import { defineHeldName, describePointer, defineNew } from "./pointers.ts";
@@ -114,8 +115,8 @@ function clearResult({ codegen, lines }: FunctionScope, result: CallbackResult):
   }
 }
 
-/** A value that nothing needs, which can be a promise that the caller waits for. */
-function lowerPassed(scope: FunctionScope, node: Node): void {
+/** A value that nothing needs but its promise, if it is one. */
+function lowerAwaited(scope: FunctionScope, node: Node): void {
   if (isPromiseCall(scope.codegen.analysis, node)) {
     awaitCall(scope, node);
   } else {
@@ -125,7 +126,11 @@ function lowerPassed(scope: FunctionScope, node: Node): void {
 
 function storeResult(scope: FunctionScope, node: Node, result: CallbackResult): void {
   if (result.kind === "none") {
-    lowerPassed(scope, unwrap(node));
+    lowerEffect(scope, node);
+    return;
+  }
+  if (result.kind === "awaited") {
+    lowerAwaited(scope, unwrap(node));
     return;
   }
   if (result.kind === "test") {
@@ -188,9 +193,10 @@ function callNamed(
 ): Expr {
   const role = { args: args.map(({ type }) => type), ...(out && { out: out.element }) };
   const unit = unitOf(scope.codegen, callback, role);
-  const values = unit.params.map(({ type }, index) =>
-    coerce(scope, node, args[index] ?? INVALID, type),
-  );
+  const values = [
+    ...connectionArgument(scope, node, unit),
+    ...unit.params.map(({ type }, index) => coerce(scope, node, args[index] ?? INVALID, type)),
+  ];
   if (out !== undefined && unit.out !== undefined) {
     connectArrays(scope, out, unit.out.array);
     values.push(out.code);
@@ -231,7 +237,8 @@ function runNamed(scope: FunctionScope, run: CallbackRun): void {
   const { node, result } = run;
   const value = resultOfCall(scope, run);
   switch (result.kind) {
-    case "none": {
+    case "none":
+    case "awaited": {
       const isVoid = value.type.kind === "void";
       scope.lines.push(isVoid ? `${value.code};` : `(void)${group(value.code)};`);
       break;
