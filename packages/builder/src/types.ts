@@ -116,10 +116,14 @@ export interface BoardFlags {
   readonly link: readonly string[];
 }
 
-/** Radio stacks to compile and link. What is left out costs neither flash nor SRAM. */
+/** Radio stacks and servers to compile and link. What is left out costs neither flash nor SRAM. */
 export interface BuildFeatures {
   readonly wifi?: boolean;
   readonly ble?: boolean;
+  /** HTTP server; needs `wifi`. */
+  readonly http?: boolean;
+  /** WebSocket upgrades; needs `http`. */
+  readonly ws?: boolean;
 }
 
 interface BaseBuildOptions {

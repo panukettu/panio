@@ -155,6 +155,7 @@ describe("loadConfig", () => {
       board: "arduino-nano",
       entry: "src/main.ts",
       serial: { baud: 115_200 },
+      api: { path: "src/api", static: "src/public", prefix: "/api" },
       targets: ["arduino-nano"],
     });
 
@@ -169,6 +170,7 @@ describe("loadConfig", () => {
       board: "pico",
       entry: "src/app.ts",
       serial: { baud: 115_200 },
+      api: { path: "src/api", static: "src/public", prefix: "/api" },
       targets: ["pico", "esp32-c3"],
     });
   });
@@ -180,6 +182,17 @@ describe("loadConfig", () => {
     expect(await loadConfig(root)).toMatchObject({ memory: { heap: 65_536 } });
   });
 
+  test("normalizes the directories of the web server and accepts an empty prefix", async () => {
+    const root = await createProject({
+      "panio.config.ts": configFor(
+        "picow",
+        `api: { path: "src/./routes/", static: "src//www/site", prefix: "" }`,
+      ),
+    });
+    const { api } = await loadConfig(root);
+    expect(api).toEqual({ path: "src/routes", static: "src/www/site", prefix: "" });
+  });
+
   test.each([
     ["an unknown board", `{ "board": "uno" }`, `"board" is "uno", expected one of pico, `],
     ["an unknown target", `{ "board": "pico", "targets": ["uno"] }`, `"targets[0]" is "uno"`],
@@ -189,6 +202,29 @@ describe("loadConfig", () => {
     ["an empty heap", `{ "board": "pico", "memory": { "heap": 0 } }`, `"memory.heap" is 0`],
     ["half a byte", `{ "board": "pico", "memory": { "heap": 1.5 } }`, `"memory.heap" is 1.5`],
     ["a heap in text", `{ "board": "pico", "memory": { "heap": "1" } }`, `"memory.heap" is "1"`],
+    ["an api in text", `{ "board": "pico", "api": "src/api" }`, `"api" must be an object`],
+    ["routes outside src/", `{ "board": "pico", "api": { "path": "api" } }`, `"api.path" is "api"`],
+    ["routes in src/ itself", `{ "board": "pico", "api": { "path": "src/" } }`, `"api.path" is`],
+    [
+      "files behind ..",
+      `{ "board": "pico", "api": { "static": "src/a/../www" } }`,
+      `"api.static" is "src/a/../www", expected a directory under src/`,
+    ],
+    [
+      "files among the routes",
+      `{ "board": "pico", "api": { "static": "src/api/files" } }`,
+      `"api.path" and "api.static" overlap: src/api and src/api/files`,
+    ],
+    [
+      "a prefix that ends with a slash",
+      `{ "board": "pico", "api": { "prefix": "/api/" } }`,
+      `"api.prefix" is "/api/"`,
+    ],
+    [
+      "a relative prefix",
+      `{ "board": "pico", "api": { "prefix": "api" } }`,
+      `"api.prefix" is "api"`,
+    ],
     ["malformed JSON", `{ "board": `, "panio.config.json: "],
   ])("rejects %s", async (_, json, message) => {
     const root = await createProject({ "panio.config.json": json });
@@ -707,6 +743,9 @@ testOn("arduino-nano")(
     expect(await flashAgain()).toBe(false);
     await write(root, { "src/unrelated.ts": "export const x = 1;\n" });
     expect(await flashAgain()).toBe(true);
+    await write(root, { "src/public/index.html": "<h1>panio</h1>" });
+    expect(await flashAgain()).toBe(true);
+    expect(await flashAgain()).toBe(false);
     await rm(artifactPath);
     expect(await flashAgain()).toBe(true);
 

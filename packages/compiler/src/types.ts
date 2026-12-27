@@ -22,6 +22,13 @@ import type { BoardManifest, PwmPin } from "#boards";
 
 /* ---- Public API ---- */
 
+/** Where the route modules and static files are, relative to `projectRoot`, and their URL prefix. */
+export interface ApiOptions {
+  readonly path: string;
+  readonly static: string;
+  readonly prefix: string;
+}
+
 export interface ProjectOptions {
   readonly board: BoardManifest;
   /** Entry module, relative to `projectRoot`. */
@@ -29,6 +36,7 @@ export interface ProjectOptions {
   readonly projectRoot: string;
   /** Size of the heap for arrays that need one; they are errors when absent. */
   readonly heapBytes?: number;
+  readonly api?: ApiOptions;
   /** File contents by path relative to `projectRoot`; they shadow files on disk. */
   readonly virtualFiles?: Readonly<Record<string, string>>;
 }
@@ -52,6 +60,7 @@ export type DiagnosticCode =
   | "ASYNC_RECURSION"
   | "AWAIT_POSITION"
   | "BLOCKING_LOOP"
+  | "BORROWED_TEXT"
   | "BUS_PIN"
   | "CHANNEL_SPSC"
   | "CROSS_CORE_ARRAY"
@@ -77,6 +86,8 @@ export type DiagnosticCode =
   | "PIN_CONFLICT"
   | "PROGRAM_SHAPE"
   | "PWM_CONFLICT"
+  | "ROUTE_CONFLICT"
+  | "ROUTE_SHAPE"
   | "SINGLE_CORE"
   | "SRAM_OVERFLOW"
   | "STATE_TYPE"
@@ -179,8 +190,8 @@ export interface CheckResult {
 
 export type RadioKind = "wifi" | "ble";
 
-/** Radio stacks the firmware needs: `PANIO_USE_WIFI` and `PANIO_USE_BLE`. */
-export type Features = Readonly<Record<RadioKind, boolean>>;
+/** What the firmware needs: `PANIO_USE_WIFI`, `PANIO_USE_BLE`, `PANIO_USE_HTTP` and `PANIO_USE_WS`. */
+export type Features = Readonly<Record<RadioKind | "http" | "ws", boolean>>;
 
 export interface CompileOutput {
   /** `app.c` */
@@ -410,6 +421,8 @@ export interface Module {
 export interface Project {
   readonly board: BoardManifest;
   readonly root: string;
+  /** Absolute path of the entry module, a key of `modules`. */
+  readonly entry: string;
   /** In evaluation order: imported modules come before their importers. */
   readonly modules: ReadonlyMap<string, Module>;
   readonly facts: TypeFacts;

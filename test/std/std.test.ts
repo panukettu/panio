@@ -38,6 +38,13 @@ import { PCA9685 } from "@0xp/panio/std/drivers/pca9685";
 import { SSD1306 } from "@0xp/panio/std/drivers/ssd1306";
 import { ST7789 } from "@0xp/panio/std/drivers/st7789";
 import { Canvas, type PixelFormat, rgb565 } from "@0xp/panio/std/gfx";
+import {
+  HttpServer,
+  type HttpServerOptions,
+  type Request,
+  Response,
+  type RouteContext,
+} from "@0xp/panio/std/http";
 import { Button, type ButtonOptions } from "@0xp/panio/std/input";
 import { Led, NeoPixel } from "@0xp/panio/std/led";
 import { Motor, Servo } from "@0xp/panio/std/motor";
@@ -468,6 +475,8 @@ test("std and its subpaths expose the same helpers, peripherals and drivers", ()
     INA219,
     MPU6050,
     PCA9685,
+    HttpServer,
+    Response,
   });
 });
 
@@ -1013,7 +1022,7 @@ describe("BME280", () => {
 });
 
 /** The same board without radios, like every wired board. */
-function wiredHal({ wifi: _wifi, ble: _ble, ...wired }: Hal): Hal {
+function wiredHal({ wifi: _wifi, ble: _ble, httpServer: _httpServer, ...wired }: Hal): Hal {
   return wired;
 }
 
@@ -1088,8 +1097,125 @@ describe("Wifi", () => {
     wifi.attachHal(wiredHal(mock.hal));
     expect(await wifi.connect("home")).toEqual(err("io_error"));
     expect(await wifi.httpGet("http://a")).toEqual(err("io_error"));
+    expect(await wifi.startAp("panio")).toEqual(err("io_error"));
+    await wifi.stopAp();
+    expect([wifi.isApActive(), wifi.apIp()]).toEqual([false, "0.0.0.0"]);
     await wifi.disconnect();
     expect([wifi.isConnected(), wifi.rssi(), wifi.ip()]).toEqual([false, 0, "0.0.0.0"]);
+  });
+
+  test("runs an access point next to the station link", async () => {
+    const { mock, program, wifi } = attach();
+    expect([wifi.isApActive(), wifi.apIp()]).toEqual([false, "0.0.0.0"]);
+    await wifi.connect("home");
+    expect(await wifi.startAp("panio", "12345678", { channel: 6 })).toEqual(
+      ok({ ssid: "panio", ip: "192.168.4.1", channel: 6 }),
+    );
+    expect([wifi.isApActive(), wifi.apIp(), wifi.isConnected()]).toEqual([
+      true,
+      "192.168.4.1",
+      true,
+    ]);
+    await wifi.stopAp();
+    expect([wifi.isApActive(), wifi.apIp(), wifi.isConnected()]).toEqual([false, "0.0.0.0", true]);
+    await wifi.startAp("open");
+    expect(mock.wifi.apStarts).toEqual([
+      { ssid: "panio", password: "12345678", channel: 6 },
+      { ssid: "open", password: "", channel: 1 },
+    ]);
+    program.stop();
+  });
+});
+
+describe("HttpServer", () => {
+  function attach(options?: HttpServerOptions) {
+    const { mock, board } = boot();
+    const server = new HttpServer(board.wifi, options);
+    const program = new Program(board, { devices: { server } });
+    return { mock, program, server };
+  }
+
+  test("starts once with its defaults, and stops", async () => {
+    const { mock, program, server } = attach();
+    expect([server.isRunning(), server.port()]).toEqual([false, 0]);
+    expect(await server.start()).toEqual(ok(undefined));
+    expect(mock.httpServer.config).toEqual({
+      port: 80,
+      maxConnections: 4,
+      rxBufferSize: 2048,
+      txBufferSize: 1024,
+    });
+    expect([server.isRunning(), server.port()]).toEqual([true, 80]);
+    expect(await server.start()).toEqual(err("already_running"));
+    await server.stop();
+    expect([server.isRunning(), server.port()]).toEqual([false, 0]);
+    program.stop();
+  });
+
+  test("passes its options on and returns errors, also without a radio", async () => {
+    const options = { port: 8080, maxConnections: 2, rxBufferSize: 512, txBufferSize: 256 };
+    const { mock, program, server } = attach(options);
+    mock.httpServer.fault = "bind_failed";
+    expect(await server.start()).toEqual(err("bind_failed"));
+    mock.httpServer.fault = undefined;
+    await server.start();
+    expect(mock.httpServer.config).toEqual(options);
+    program.stop();
+
+    server.attachHal(wiredHal(mock.hal));
+    expect(await server.start()).toEqual(err("no_wifi"));
+    await server.stop();
+    expect([server.isRunning(), server.port()]).toEqual([false, 0]);
+  });
+});
+
+describe("Response", () => {
+  test("carries a status, lowercase headers and a body", () => {
+    expect({ ...new Response() }).toEqual({ status: 200, headers: {}, body: "" });
+    const created = new Response("done", { status: 201, headers: { "X-Id": "7" } });
+    expect({ ...created }).toEqual({ status: 201, headers: { "x-id": "7" }, body: "done" });
+  });
+
+  test("sets the content type unless the program does", () => {
+    const replies = [
+      Response.text("hi"),
+      Response.html("<p>hi</p>"),
+      Response.json({ on: true, level: 3 }, { status: 202 }),
+      Response.json("hi", { headers: { "Content-Type": "application/problem+json" } }),
+    ];
+    expect(replies.map(({ status, headers, body }) => [status, headers, body])).toEqual([
+      [200, { "content-type": "text/plain; charset=utf-8" }, "hi"],
+      [200, { "content-type": "text/html; charset=utf-8" }, "<p>hi</p>"],
+      [202, { "content-type": "application/json" }, `{"on":true,"level":3}`],
+      [200, { "content-type": "application/problem+json" }, `"hi"`],
+    ]);
+  });
+
+  test("redirects with 302 by default", () => {
+    const replies = [Response.redirect("/login"), Response.redirect("/new", 308)];
+    expect(replies.map(({ status, headers }) => [status, headers])).toEqual([
+      [302, { location: "/login" }],
+      [308, { location: "/new" }],
+    ]);
+  });
+
+  test("hands the writer of a stream or event source to the program", async () => {
+    const sent: unknown[] = [];
+    const isOpen = () => true;
+    const stream = Response.stream(async (writer) => void (await writer.write("part")));
+    const sse = Response.sse(async (writer) => void (await writer.send({ data: "1", id: "a" })));
+    if (typeof stream.body === "string" || stream.body.kind !== "stream") throw new Error("body");
+    if (typeof sse.body === "string" || sse.body.kind !== "sse") throw new Error("body");
+    await stream.body.write({ isOpen, write: async (chunk) => ok(void sent.push(chunk)) });
+    await sse.body.write({ isOpen, send: async (event) => ok(void sent.push(event)) });
+    expect(sent).toEqual(["part", { data: "1", id: "a" }]);
+    expect(sse.headers).toEqual({ "content-type": "text/event-stream" });
+  });
+
+  test("route handlers get typed parameters", () => {
+    const handler = (_request: Request, { params }: RouteContext<"id">) => Response.text(params.id);
+    expectTypeOf(handler).parameter(1).toEqualTypeOf<RouteContext<"id">>();
+    expectTypeOf<RouteContext["params"]>().toEqualTypeOf<Readonly<Record<never, string>>>();
   });
 });
 

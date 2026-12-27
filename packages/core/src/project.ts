@@ -11,7 +11,7 @@ import {
 import { loadConfig } from "./config.ts";
 import type { EventSink, Project, ProjectOptions } from "./types.ts";
 
-const SOURCE_PATTERNS = ["panio.config.{ts,json}", "src/**/*.ts"];
+const SOURCE_PATTERNS = ["panio.config.{ts,json}", "src/**/*"];
 
 export async function openProject({ projectRoot, board }: ProjectOptions): Promise<Project> {
   const root = path.resolve(projectRoot);
@@ -44,6 +44,7 @@ export function compilerOptions({ root, config, board }: Project): CompilerOptio
     board,
     entry: config.entry,
     projectRoot: root,
+    api: config.api,
     ...(heapBytes !== undefined && { heapBytes }),
   };
 }

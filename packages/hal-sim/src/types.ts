@@ -17,6 +17,7 @@ import type {
   Result,
   SpiBusRef,
   UartBusRef,
+  WifiAccessPoint,
   WifiError,
   WifiRef,
 } from "@0xp/panio/hal";
@@ -362,9 +363,11 @@ export interface WifiState {
   readonly ip: string;
   readonly rssi: number;
   readonly routes: readonly WifiRoute[];
+  /** Absent while the access point is stopped. */
+  readonly ap?: WifiAccessPoint;
 }
 
-/** Also emitted when the signal or a route changes. */
+/** Also emitted when the signal, a route or the access point changes. */
 export interface WifiStateEvent extends WifiState {
   readonly type: "wifi_state";
 }

@@ -198,6 +198,36 @@ export interface WifiOptions {
   readonly urlBufferSize?: number;
 }
 
+export interface WifiApOptions {
+  /** 1 to 13; 1 by default. */
+  readonly channel?: number;
+}
+
+/** Capacities of the static buffers are per connection. */
+export interface HttpServerOptions {
+  /** 80 by default. */
+  readonly port?: number;
+  /** 1 to 8; 4 by default. */
+  readonly maxConnections?: number;
+  /** 2048 by default. */
+  readonly rxBufferSize?: number;
+  /** 1024 by default. */
+  readonly txBufferSize?: number;
+}
+
+export interface ResponseInit {
+  /** 200 by default. */
+  readonly status?: number;
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+export type RedirectStatus = 301 | 302 | 303 | 307 | 308;
+
+/** Second argument of a route handler; `Params` are the names of its `[name]` segments. */
+export interface RouteContext<Params extends string = never> {
+  readonly params: Readonly<Record<Params, string>>;
+}
+
 export interface BleCharConfig<T extends BleValueType = BleValueType> {
   readonly uuid: string;
   readonly type: T;

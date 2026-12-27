@@ -17,8 +17,10 @@ import type { ResolvedPanioConfig } from "./define-config.ts";
 import type { TemplateId } from "./templates.ts";
 
 export type {
+  ApiConfig,
   MemoryConfig,
   PanioConfig,
+  ResolvedApiConfig,
   ResolvedPanioConfig,
   SerialConfig,
 } from "./define-config.ts";

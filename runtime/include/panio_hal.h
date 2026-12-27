@@ -188,6 +188,45 @@ panio_err_t panio_hal_wifi_http_async(panio_http_method_t method, const char *ur
                                       const char *content_type, char *rx_buf, uint16_t rx_cap,
                                       uint16_t *out_status, uint16_t *out_len, uint8_t task_id,
                                       panio_wifi_err_t *out_err);
+
+/* Empty password starts an open AP; otherwise 8..63 UTF-8 bytes (WPA2-PSK).
+ * channel 0 picks default (1); valid range 1..13. */
+panio_err_t panio_hal_wifi_start_ap_async(const char *ssid, const char *password, uint8_t channel,
+                                          uint8_t task_id, panio_wifi_err_t *out_err);
+void panio_hal_wifi_stop_ap(void);
+bool panio_hal_wifi_is_ap_active(void);
+/* Static NUL-terminated "x.x.x.x"; "0.0.0.0" while AP is stopped. */
+const char *panio_hal_wifi_ap_ip(void);
+#endif
+
+/* ---- TCP server (HTTP / WebSocket) ---- */
+
+#if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
+#define PANIO_TCP_MAX_SLOTS 8
+#define PANIO_TCP_NO_TIMEOUT UINT32_MAX
+
+#define PANIO_TCP_SEND_COPY 0u
+#define PANIO_TCP_SEND_STATIC (1u << 0)
+#define PANIO_TCP_SEND_MORE (1u << 1)
+
+typedef enum {
+  PANIO_TCP_OK = 0,
+  PANIO_TCP_CLOSED,
+  PANIO_TCP_TIMEOUT,
+  PANIO_TCP_IO_ERROR
+} panio_tcp_err_t;
+
+panio_err_t panio_hal_tcp_listen(uint16_t port, uint8_t max_conns);
+void panio_hal_tcp_stop(void);
+uint16_t panio_hal_tcp_port(void);
+
+panio_err_t panio_hal_tcp_accept_async(uint8_t slot, uint8_t task_id, panio_tcp_err_t *out_err);
+panio_err_t panio_hal_tcp_recv_async(uint8_t slot, uint8_t *buf, uint16_t cap, uint32_t timeout_ms,
+                                     uint16_t *out_len, uint8_t task_id, panio_tcp_err_t *out_err);
+panio_err_t panio_hal_tcp_send_async(uint8_t slot, const uint8_t *data, uint16_t len, uint8_t flags,
+                                     uint8_t task_id, panio_tcp_err_t *out_err);
+void panio_hal_tcp_close(uint8_t slot);
+bool panio_hal_tcp_is_open(uint8_t slot);
 #endif
 
 /* ---- BLE GATT server ----

@@ -17,4 +17,5 @@ export {
   us,
 } from "./primitives.ts";
 export { err, isErr, isOk, ok } from "./result.ts";
+export { createRouteTable, matchRoute } from "./routes.ts";
 export type * from "./types.ts";

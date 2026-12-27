@@ -35,7 +35,8 @@ function hardwareDefines(board: BoardManifest): readonly string[] {
       return board.wireless.length > 0 ? ["-DPANIO_BOARD_CYW43=1"] : [];
     }
     case "esp32": {
-      return [`-DPANIO_ESP32_RGB_LED_PIN=${board.pinAliases["LED"]}`];
+      const { rgbLedPin } = board;
+      return rgbLedPin === undefined ? [] : [`-DPANIO_ESP32_RGB_LED_PIN=${rgbLedPin}`];
     }
     default: {
       return board.hal satisfies never;
@@ -43,17 +44,35 @@ function hardwareDefines(board: BoardManifest): readonly string[] {
   }
 }
 
+/** Adds what the requested features need themselves. */
+export function normalizeFeatures({
+  wifi = false,
+  ble = false,
+  http = false,
+  ws = false,
+}: BuildFeatures): Required<BuildFeatures> {
+  const needsHttp = http || ws;
+  return { wifi: wifi || needsHttp, ble, http: needsHttp, ws };
+}
+
 /** Fails when a feature needs a radio that the board does not have. */
 export function requireRadios({ name, wireless }: BoardManifest, features: BuildFeatures): void {
+  const needed = normalizeFeatures(features);
   for (const radio of ["wifi", "ble"] as const) {
-    if (features[radio] === true && !wireless.includes(radio)) {
+    if (needed[radio] && !wireless.includes(radio)) {
       throw new Error(`${name} has no ${radio} radio`);
     }
   }
 }
 
-function radioDefines({ wifi = false, ble = false }: BuildFeatures): readonly string[] {
-  return [...(wifi ? ["-DPANIO_USE_WIFI=1"] : []), ...(ble ? ["-DPANIO_USE_BLE=1"] : [])];
+function radioDefines(features: BuildFeatures): readonly string[] {
+  const { wifi, ble, http, ws } = normalizeFeatures(features);
+  return [
+    ...(wifi ? ["-DPANIO_USE_WIFI=1"] : []),
+    ...(ble ? ["-DPANIO_USE_BLE=1"] : []),
+    ...(http ? ["-DPANIO_USE_HTTP=1"] : []),
+    ...(ws ? ["-DPANIO_USE_WS=1"] : []),
+  ];
 }
 
 function riscvArch({ mcu }: BoardManifest): string {

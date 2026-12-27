@@ -234,12 +234,17 @@ function hasHeaders({ ownership, analysis, counted }: Codegen): boolean {
 
 function featuresOf({ devices }: ProgramModel): Features {
   const kinds = new Set([...devices.values()].map(({ kind }) => kind));
-  return { wifi: kinds.has("Wifi"), ble: kinds.has("Ble") };
+  return { wifi: kinds.has("Wifi"), ble: kinds.has("Ble"), http: false, ws: false };
 }
 
-/** Without its flag, `panio_hal.h` leaves the functions of a radio out. */
-function radioChecks({ wifi, ble }: Features): readonly string[] {
-  const flags = [...(wifi ? ["PANIO_USE_WIFI"] : []), ...(ble ? ["PANIO_USE_BLE"] : [])];
+/** Without its flag, `panio_hal.h` leaves the functions of a feature out. */
+function radioChecks({ wifi, ble, http, ws }: Features): readonly string[] {
+  const flags = [
+    ...(wifi ? ["PANIO_USE_WIFI"] : []),
+    ...(ble ? ["PANIO_USE_BLE"] : []),
+    ...(http ? ["PANIO_USE_HTTP"] : []),
+    ...(ws ? ["PANIO_USE_WS"] : []),
+  ];
   return flags.flatMap((flag) => [
     `#if !defined(${flag}) || !${flag}`,
     `#error "this program needs the runtime and app.c compiled with -D${flag}=1"`,

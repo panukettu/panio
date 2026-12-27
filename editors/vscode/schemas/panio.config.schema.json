@@ -57,6 +57,31 @@
         }
       }
     },
+    "api": {
+      "type": "object",
+      "description": "Where the web server finds its routes and files",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Directory of the route modules, under src/",
+          "pattern": "^src/.+$",
+          "default": "src/api"
+        },
+        "static": {
+          "type": "string",
+          "description": "Directory of the static files, under src/",
+          "pattern": "^src/.+$",
+          "default": "src/public"
+        },
+        "prefix": {
+          "type": "string",
+          "description": "URL path that the routes start with, or an empty string",
+          "pattern": "^(/[A-Za-z0-9_.~-]+)*$",
+          "default": "/api"
+        }
+      }
+    },
     "targets": {
       "type": "array",
       "description": "Other boards the project is built for",

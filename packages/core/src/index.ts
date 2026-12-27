@@ -10,6 +10,7 @@ export { monitor } from "./monitor.ts";
 export { listPorts } from "./ports.ts";
 export { DEFAULT_TEMPLATE, TEMPLATES, TEMPLATE_IDS, isTemplateId } from "./templates.ts";
 export type {
+  ApiConfig,
   BuildOptions,
   BuildTarget,
   CheckOptions,
@@ -44,6 +45,7 @@ export type {
   PanioConfig,
   PanioEvent,
   ProjectOptions,
+  ResolvedApiConfig,
   ResolvedPanioConfig,
   SerialConfig,
   TemplateId,

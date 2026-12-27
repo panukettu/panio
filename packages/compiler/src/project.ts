@@ -82,10 +82,18 @@ export async function loadProject(
   reporter: Reporter,
 ): Promise<Project> {
   const loader: Loader = { program, reporter, visited: new Set(), modules: new Map() };
-  await loadModule(loader, path.join(projectRoot, entry));
+  const entryPath = path.join(projectRoot, entry);
+  await loadModule(loader, entryPath);
   const structs = new Map();
   const facts = await collectFacts(checker, loader.modules.values(), structs, STRING);
-  return { board, root: projectRoot, modules: loader.modules, facts, structs };
+  return {
+    board,
+    root: projectRoot,
+    entry: entryPath,
+    modules: loader.modules,
+    facts,
+    structs,
+  };
 }
 
 /** The same project, whose strings have the type `text`. */

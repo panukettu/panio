@@ -2,11 +2,13 @@ import {
   type HttpRequest,
   type HttpResponse,
   type Result,
+  type WifiAccessPoint,
   type WifiConnection,
   type WifiError,
   type WifiHal,
   asI8,
   asU16,
+  asU8,
   createEventSource,
   err,
   ok,
@@ -24,12 +26,27 @@ import type {
 } from "./types.ts";
 
 const EXCHANGE_CAPACITY = 50;
+const AP_IP = "192.168.4.1";
 const DEFAULTS: WifiSetup = {
   ip: "192.168.4.2",
   rssi: -48,
   joinError: undefined,
   allowRealFetch: false,
 };
+
+function byteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+function isWithin(value: number, min: number, max: number): boolean {
+  return value >= min && value <= max;
+}
+
+/** The limits of `panio_hal_wifi_start_ap_async`, where channel 0 stands for the default. */
+function isValidAp(ssid: string, password: string, channel: number): boolean {
+  const isPasswordValid = password === "" || isWithin(byteLength(password), 8, 63);
+  return isPasswordValid && isWithin(byteLength(ssid), 1, 32) && isWithin(channel, 0, 13);
+}
 
 async function fetchReal({ method, url, body, contentType }: HttpRequest): Promise<WifiReply> {
   try {
@@ -48,7 +65,7 @@ function receive(reply: WifiReply, maxResponseBytes: number): Result<HttpRespons
   if (typeof reply === "string") {
     return err(reply);
   }
-  const { length } = new TextEncoder().encode(reply.body);
+  const length = byteLength(reply.body);
   return length > maxResponseBytes
     ? err("buffer_overflow")
     : ok({ status: asU16(reply.status), body: reply.body, length });
@@ -66,6 +83,8 @@ export class VirtualWifi {
   #setup: WifiSetup;
   /** Set while the link is up. */
   #ssid: string | undefined;
+  /** Set while the access point is active. */
+  #ap: WifiAccessPoint | undefined;
   /** A `connect` or a request is running. */
   #busy = false;
 
@@ -84,6 +103,10 @@ export class VirtualWifi {
       rssi: () => (this.#isUp() ? asI8(this.#setup.rssi) : 0),
       ip: () => (this.#isUp() ? this.#setup.ip : "0.0.0.0"),
       http: async (request) => this.#http(request),
+      startAp: async (ssid, password = "", channel = 0) => this.#startAp(ssid, password, channel),
+      stopAp: async () => this.#stopAp(),
+      isApActive: () => this.#ap !== undefined,
+      apIp: () => this.#ap?.ip ?? "0.0.0.0",
       connected: this.#connected.source,
       disconnected: this.#disconnected.source,
     };
@@ -122,6 +145,7 @@ export class VirtualWifi {
       ip: this.#setup.ip,
       rssi: asI8(this.#setup.rssi),
       routes: [...this.#routes.values()],
+      ...(this.#ap && { ap: this.#ap }),
     };
   }
 
@@ -155,6 +179,26 @@ export class VirtualWifi {
     this.#report();
     void this.#connected.emit();
     return ok(connection);
+  }
+
+  /** Replaces a running access point. */
+  #startAp(ssid: string, password: string, channel: number): Result<WifiAccessPoint, WifiError> {
+    if (this.#busy) {
+      return err("busy");
+    }
+    if (!isValidAp(ssid, password, channel)) {
+      return err("io_error");
+    }
+    this.#ap = { ssid, ip: AP_IP, channel: asU8(channel === 0 ? 1 : channel) };
+    this.#report();
+    return ok(this.#ap);
+  }
+
+  #stopAp(): void {
+    if (this.#ap !== undefined) {
+      this.#ap = undefined;
+      this.#report();
+    }
   }
 
   async #http(request: HttpRequest): Promise<Result<HttpResponse, WifiError>> {

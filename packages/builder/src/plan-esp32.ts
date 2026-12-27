@@ -5,7 +5,7 @@ import { type BoardId, getBoard } from "#boards";
 import { requirePackage } from "./cache.ts";
 import { parseElf32 } from "./elf.ts";
 import { buildPartitionTable, elfToEspImage, packEsp32MergedImage } from "./esp-image.ts";
-import { COMMON_FLAGS, boardFlags } from "./flags.ts";
+import { COMMON_FLAGS, boardFlags, normalizeFeatures } from "./flags.ts";
 import { SDKS, TOOLCHAINS } from "./registry.ts";
 import { halFiles, runtimeIncludes } from "./runtime.ts";
 import type {
@@ -149,6 +149,7 @@ interface Esp32Context {
   readonly cpu: readonly string[];
   readonly defines: readonly string[];
   readonly components: readonly ComponentSet[];
+  readonly features: BuildFeatures;
 }
 
 function componentSets({ wifi = false, ble = false }: BuildFeatures): readonly ComponentSet[] {
@@ -184,7 +185,8 @@ async function halSources(
         ...context.cpu,
         ...context.defines,
         ...HAL_DEFINES,
-        ...runtimeIncludes(runtimeDir),
+        ...runtimeIncludes(runtimeDir, context.features),
+        `-I${path.join(runtimeDir, "hal-esp32")}`,
         ...system.map((directory) => `-isystem${directory}`),
       ],
     },
@@ -258,15 +260,16 @@ function createContext(board: BoardId, sdk: string, features: BuildFeatures): Es
   const { cpu, defines } = boardFlags(manifest, features);
   const { flashBytes, mcu } = manifest;
   const components = componentSets(features);
-  return { board, flashBytes, chipDir: path.join(sdk, mcu), cpu, defines, components };
+  return { board, flashBytes, chipDir: path.join(sdk, mcu), cpu, defines, components, features };
 }
 
 export async function planEsp32({
   board,
-  features = {},
+  features: requested = {},
   runtimeDir,
   search,
 }: PlanContext): Promise<BuildPlan> {
+  const features = normalizeFeatures(requested);
   const { toolPrefix, version, id } = TOOLCHAINS[getBoard(board).toolchain];
   const [toolchain, sdk, { inputs, sources }] = await Promise.all([
     requirePackage(id, search),
@@ -278,7 +281,7 @@ export async function planEsp32({
   return {
     compiler: path.join(toolchain, "bin", `${toolPrefix}gcc`),
     archiver: path.join(toolchain, "bin", `${toolPrefix}gcc-ar`),
-    appFlags: [...shared, ...runtimeIncludes(runtimeDir)],
+    appFlags: [...shared, ...runtimeIncludes(runtimeDir, features)],
     hashedFiles: inputs,
     hashedText: [version, toolchain, SDKS["esp-idf"].version, sdk, ...shared, ...HAL_DEFINES],
     halSources: async () => halSources(context, runtimeDir, sources),

@@ -14,6 +14,9 @@ import {
   type Hal,
   type HttpRequest,
   type HttpResponse,
+  type HttpServerConfig,
+  type HttpServerError,
+  type HttpServerHal,
   type I2cBusRef,
   type I2cConfig,
   type I2cError,
@@ -23,6 +26,7 @@ import {
   type SpiBusRef,
   type SpiConfig,
   type SpiError,
+  type WifiAccessPoint,
   type WifiConnection,
   type WifiError,
   type WifiHal,
@@ -33,6 +37,7 @@ import {
   createPin,
   createWifiRef,
   err,
+  asU8,
   ok,
 } from "@0xp/panio/hal";
 
@@ -69,6 +74,10 @@ interface WifiJoin {
   readonly password: string;
 }
 
+interface WifiApStart extends WifiJoin {
+  readonly channel: number;
+}
+
 interface BleNotification {
   readonly id: number;
   readonly value: BleValue;
@@ -87,12 +96,14 @@ async function settle(): Promise<void> {
 class MockWifi {
   readonly joins: WifiJoin[] = [];
   readonly requests: HttpRequest[] = [];
+  readonly apStarts: WifiApStart[] = [];
   fault: WifiError | undefined;
   reply: HttpResponse = { status: 200, body: "ok", length: 2 };
   readonly hal: WifiHal;
   readonly #connected = createEventSource("mock.wifi.connected");
   readonly #disconnected = createEventSource("mock.wifi.disconnected");
   #online = false;
+  #ap: WifiAccessPoint | undefined;
 
   constructor() {
     this.hal = {
@@ -102,6 +113,13 @@ class MockWifi {
       rssi: () => (this.#online ? -50 : 0),
       ip: () => (this.#online ? "192.168.4.2" : "0.0.0.0"),
       http: async (request) => this.#http(request),
+      startAp: async (ssid, password = "", channel = 1) =>
+        this.#startAp({ ssid, password, channel }),
+      stopAp: async () => {
+        this.#ap = undefined;
+      },
+      isApActive: () => this.#ap !== undefined,
+      apIp: () => this.#ap?.ip ?? "0.0.0.0",
       connected: this.#connected.source,
       disconnected: this.#disconnected.source,
     };
@@ -123,12 +141,53 @@ class MockWifi {
     return ok({ ip: this.hal.ip(), rssi: this.hal.rssi() });
   }
 
+  #startAp(start: WifiApStart): Result<WifiAccessPoint, WifiError> {
+    this.apStarts.push(start);
+    if (this.fault !== undefined) {
+      return err(this.fault);
+    }
+    this.#ap = { ssid: start.ssid, ip: "192.168.4.1", channel: asU8(start.channel) };
+    return ok(this.#ap);
+  }
+
   #http(request: HttpRequest): Result<HttpResponse, WifiError> {
     this.requests.push(request);
     if (this.fault !== undefined) {
       return err(this.fault);
     }
     return this.reply.length > request.maxResponseBytes ? err("buffer_overflow") : ok(this.reply);
+  }
+}
+
+class MockHttpServer {
+  fault: HttpServerError | undefined;
+  readonly hal: HttpServerHal;
+  #config: HttpServerConfig | undefined;
+
+  constructor() {
+    this.hal = {
+      start: async (config) => this.#start(config),
+      stop: async () => {
+        this.#config = undefined;
+      },
+      isRunning: () => this.#config !== undefined,
+      port: () => this.#config?.port ?? 0,
+    };
+  }
+
+  get config(): HttpServerConfig | undefined {
+    return this.#config;
+  }
+
+  #start(config: HttpServerConfig): Result<void, HttpServerError> {
+    if (this.fault !== undefined) {
+      return err(this.fault);
+    }
+    if (this.#config !== undefined) {
+      return err("already_running");
+    }
+    this.#config = config;
+    return ok(undefined);
   }
 }
 
@@ -201,6 +260,7 @@ export class MockHal {
   readonly neopixelWrites: NeoPixelWrite[] = [];
   readonly wifi = new MockWifi();
   readonly ble = new MockBle();
+  readonly httpServer = new MockHttpServer();
   i2cFault: I2cError | undefined;
   spiFault: SpiError | undefined;
   readonly hal: Hal;
@@ -271,6 +331,7 @@ export class MockHal {
       },
       wifi: this.wifi.hal,
       ble: this.ble.hal,
+      httpServer: this.httpServer.hal,
     };
   }
 

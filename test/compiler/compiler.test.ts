@@ -2039,18 +2039,32 @@ describe("Static Panio TS", () => {
     expect(await build([tft])).toEqual({
       codes: [],
       hal: 12_288,
-      features: { wifi: false, ble: false },
+      features: { wifi: false, ble: false, http: false, ws: false },
     });
     expect(await build([tft, wifi])).toEqual({
       codes: [],
       hal: 12_288 + 49_152,
-      features: { wifi: true, ble: false },
+      features: { wifi: true, ble: false, http: false, ws: false },
     });
     expect(await build([tft, wifi, `ble: ${bleDevice(led)}`])).toEqual({
       codes: ["SRAM_OVERFLOW"],
       hal: 12_288 + 49_152 + 32_768,
       features: undefined,
     });
+  });
+
+  test("finds names behind modules that re-export each other", async () => {
+    const { diagnostics, output } = await compile("pico", {
+      "main.ts": `${PRELUDE}
+        import { period } from "./a.ts";
+        const program = new Program(board);
+        program.every(ms(period), () => log("tick"));`,
+      "a.ts": `export * from "./b.ts";\nexport * from "./c.ts";\n`,
+      "b.ts": `export * from "./a.ts";\nexport const other = 1;\n`,
+      "c.ts": "export const period = 250;\n",
+    });
+    expect(diagnostics).toEqual([]);
+    expect(output?.source).toContain("250");
   });
 });
 
@@ -2094,7 +2108,7 @@ test("reports the devices, channels and executor slots of a program", async () =
     watchers: 1,
     events: 3,
     timers: 1,
-    features: { wifi: false, ble: false },
+    features: { wifi: false, ble: false, http: false, ws: false },
     devices: [
       { name: "btn", kind: "Button", core: 0, pins: ["GP15"] },
       { name: "knob", kind: "RotaryEncoder", core: 0, pins: ["GP12", "GP13"] },

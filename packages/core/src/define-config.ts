@@ -10,6 +10,18 @@ export interface MemoryConfig {
   readonly heap?: number;
 }
 
+/** Where the web server finds its routes and files. */
+export interface ApiConfig {
+  /** Directory of the route modules, under `src/`. Default: `"src/api"`. */
+  readonly path?: string;
+  /** Directory of the static files, under `src/`. Default: `"src/public"`. */
+  readonly static?: string;
+  /** URL path that the routes start with, or `""`. Default: `"/api"`. */
+  readonly prefix?: string;
+}
+
+export type ResolvedApiConfig = Required<ApiConfig>;
+
 export interface PanioConfig {
   readonly board: BoardId;
   /** Entry module under `src/`. Default: `"src/main.ts"`. */
@@ -17,6 +29,7 @@ export interface PanioConfig {
   readonly serial?: SerialConfig;
   /** Without a `heap`, every array has to have a size at compile time. */
   readonly memory?: MemoryConfig;
+  readonly api?: ApiConfig;
   /** Other boards the project is built for. */
   readonly targets?: readonly BoardId[];
 }
@@ -26,6 +39,7 @@ export interface ResolvedPanioConfig {
   readonly entry: string;
   readonly serial: Required<SerialConfig>;
   readonly memory?: MemoryConfig;
+  readonly api: ResolvedApiConfig;
   /** Every configured board, `board` first. */
   readonly targets: readonly BoardId[];
 }

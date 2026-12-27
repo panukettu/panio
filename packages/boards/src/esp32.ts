@@ -76,6 +76,7 @@ export const ESP32_C3: BoardManifest = {
   sramBytes: 409_600,
   wireless: ["wifi", "ble"],
   pinAliases: { LED: 8 },
+  rgbLedPin: 8,
 };
 
 export const ESP32_C5: BoardManifest = {
@@ -97,6 +98,7 @@ export const ESP32_C5: BoardManifest = {
   usb: [...ESP32_BASE.usb, { vid: 0x1a_86, pid: 0x55_d4 }],
   wireless: ["wifi", "ble", "zigbee", "thread"],
   pinAliases: { LED: 27 },
+  rgbLedPin: 27,
 };
 
 export const ESP32_C6: BoardManifest = {
@@ -116,6 +118,7 @@ export const ESP32_C6: BoardManifest = {
   sramBytes: 524_288,
   wireless: ["wifi", "ble", "zigbee", "thread"],
   pinAliases: { LED: 8 },
+  rgbLedPin: 8,
 };
 
 export const ESP32_S3: BoardManifest = {
@@ -141,4 +144,5 @@ export const ESP32_S3: BoardManifest = {
   toolchain: "xtensa-esp32s3-elf-gcc",
   wireless: ["wifi", "ble"],
   pinAliases: { LED: 48 },
+  rgbLedPin: 48,
 };

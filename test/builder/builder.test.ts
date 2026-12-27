@@ -398,8 +398,55 @@ test.each(BOARD_IDS.filter((id) => !RADIO_BOARDS.includes(id)))(
       const build = buildFirmware({ ...options, features: { [radio]: true } });
       await expect(build).rejects.toThrow(`${name} has no ${radio} radio`);
     }
+    for (const server of ["http", "ws"] as const) {
+      const build = buildFirmware({ ...options, features: { [server]: true } });
+      await expect(build).rejects.toThrow(`${name} has no wifi radio`);
+    }
   },
 );
+
+test("the web server is compiled only when asked for", async () => {
+  const runtimeDir = path.join(workDir, "server-runtime");
+  await cp(path.join(ROOT, "runtime"), runtimeDir, { recursive: true });
+  await Bun.write(path.join(runtimeDir, "http/panio_http.h"), "#define SERVER 7\n");
+  await Bun.write(path.join(runtimeDir, "http/panio_http.c"), "int panio_http;\n");
+  await Bun.write(path.join(runtimeDir, "http/panio_ws.c"), "int panio_ws;\n");
+  const outDir = path.join(workDir, "server-host");
+  const appSource = path.join(outDir, "app.c");
+  await Bun.write(
+    appSource,
+    `#include "panio_hal.h"
+#if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
+#include "panio_http.h"
+int main(void) { return SERVER + PANIO_TCP_OK; }
+#else
+int main(void) { return 0; }
+#endif
+`,
+  );
+  const serverFiles = async (features: BuildFeatures) => {
+    const events: BuildEvent[] = [];
+    const { elfPath } = await buildFirmware({
+      board: "picow",
+      target: "host",
+      features,
+      appSource,
+      outDir,
+      runtimeDir,
+      halSources: [MOCK_HAL],
+      onEvent: (event) => events.push(event),
+    });
+    const names = compiledFiles(events).filter((name) => /^panio_(?:http|ws)\.c$/u.test(name));
+    return { names: names.toSorted(), exitCode: Bun.spawnSync([elfPath]).exitCode };
+  };
+  expect(await serverFiles({})).toEqual({ names: [], exitCode: 0 });
+  expect(await serverFiles({ wifi: true })).toEqual({ names: [], exitCode: 0 });
+  expect(await serverFiles({ http: true })).toEqual({ names: ["panio_http.c"], exitCode: 7 });
+  expect(await serverFiles({ ws: true })).toEqual({
+    names: ["panio_http.c", "panio_ws.c"],
+    exitCode: 7,
+  });
+}, 30_000);
 
 /* ---- Math library ---- */
 
@@ -717,6 +764,8 @@ test.each([
   [{ wifi: true }, ["-DPANIO_USE_WIFI=1"]],
   [{ ble: true }, ["-DPANIO_USE_BLE=1"]],
   [{ wifi: true, ble: true }, ["-DPANIO_USE_WIFI=1", "-DPANIO_USE_BLE=1"]],
+  [{ http: true }, ["-DPANIO_USE_WIFI=1", "-DPANIO_USE_HTTP=1"]],
+  [{ ws: true, http: false }, ["-DPANIO_USE_WIFI=1", "-DPANIO_USE_HTTP=1", "-DPANIO_USE_WS=1"]],
 ])("radio flags for %j", (features, added) => {
   const board = getBoard("picow");
   const { defines } = boardFlags(board, features);

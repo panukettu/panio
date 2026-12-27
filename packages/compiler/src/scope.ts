@@ -137,36 +137,39 @@ function resolveSpecifier(
   module: Module,
   specifier: Node | undefined,
   name: string,
+  visited: Set<string>,
 ): Binding | undefined {
   if (specifier !== undefined && isStringLiteral(specifier) && isPanioModule(specifier.text)) {
     return { kind: "panio", module: specifier.text, name };
   }
   const target = project.modules.get(importedModule(module, specifier) ?? "");
-  return target && findExport(project, target, name);
+  return target && findExport(project, target, name, visited);
 }
 
 function resolveDeclaration(
   project: Project,
   module: Module,
   node: LexicalDeclaration | undefined,
+  visited = new Set<string>(),
 ): Binding | undefined {
   if (node?.kind !== SyntaxKind.ImportSpecifier) {
     return node && { kind: "declaration", node };
   }
-  return resolveImport(project, module, node);
+  return resolveImport(project, module, node, visited);
 }
 
 function resolveImport(
   project: Project,
   module: Module,
   node: ImportSpecifier,
+  visited: Set<string>,
 ): Binding | undefined {
   let declaration: Node = node;
   while (!isImportDeclaration(declaration)) {
     declaration = declaration.parent;
   }
   const { text } = node.propertyName ?? node.name;
-  return resolveSpecifier(project, module, declaration.moduleSpecifier, text);
+  return resolveSpecifier(project, module, declaration.moduleSpecifier, text, visited);
 }
 
 function findReExport(
@@ -174,13 +177,14 @@ function findReExport(
   module: Module,
   statement: Statement,
   name: string,
+  visited: Set<string>,
 ): Binding | undefined {
   if (!isExportDeclaration(statement)) {
     return undefined;
   }
   const { exportClause, moduleSpecifier } = statement;
   if (exportClause === undefined) {
-    return resolveSpecifier(project, module, moduleSpecifier, name);
+    return resolveSpecifier(project, module, moduleSpecifier, name, visited);
   }
   const element = isNamedExports(exportClause)
     ? exportClause.elements.find((candidate) => candidate.name.text === name)
@@ -190,8 +194,8 @@ function findReExport(
   }
   const { text } = element.propertyName ?? element.name;
   return moduleSpecifier === undefined
-    ? resolveDeclaration(project, module, namesIn(module.file).get(text))
-    : resolveSpecifier(project, module, moduleSpecifier, text);
+    ? resolveDeclaration(project, module, namesIn(module.file).get(text), visited)
+    : resolveSpecifier(project, module, moduleSpecifier, text, visited);
 }
 
 function isExported(node: LexicalDeclaration): boolean {
@@ -202,13 +206,24 @@ function isExported(node: LexicalDeclaration): boolean {
   return current.getModifiers()?.some(({ kind }) => kind === SyntaxKind.ExportKeyword) ?? false;
 }
 
-function findExport(project: Project, module: Module, name: string): Binding | undefined {
+/** Modules may re-export each other, so `visited` holds the exports that are being looked for. */
+export function findExport(
+  project: Project,
+  module: Module,
+  name: string,
+  visited = new Set<string>(),
+): Binding | undefined {
+  const key = `${module.path}\0${name}`;
+  if (visited.has(key)) {
+    return undefined;
+  }
+  visited.add(key);
   const local = namesIn(module.file).get(name);
   if (local !== undefined && isExported(local)) {
-    return resolveDeclaration(project, module, local);
+    return resolveDeclaration(project, module, local, visited);
   }
   for (const statement of module.file.statements) {
-    const found = findReExport(project, module, statement, name);
+    const found = findReExport(project, module, statement, name, visited);
     if (found !== undefined) {
       return found;
     }

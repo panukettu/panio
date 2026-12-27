@@ -4,7 +4,7 @@ import { type BoardManifest, getBoard } from "#boards";
 
 import { requirePackage } from "./cache.ts";
 import { parseElf32 } from "./elf.ts";
-import { COMMON_FLAGS, boardFlags } from "./flags.ts";
+import { COMMON_FLAGS, boardFlags, normalizeFeatures } from "./flags.ts";
 import { run } from "./process.ts";
 import { SDKS, TOOLCHAINS } from "./registry.ts";
 import { halFiles, runtimeIncludes } from "./runtime.ts";
@@ -191,6 +191,7 @@ interface Rp2Context {
   readonly compiler: string;
   readonly chip: "rp2040" | "rp2350";
   readonly board: BoardManifest;
+  /** Normalized. */
   readonly features: BuildFeatures;
   /** CPU, executor and SDK configuration flags, without include paths. */
   readonly flags: readonly string[];
@@ -330,6 +331,14 @@ function sdkFiles({ sdk, chip, board, features }: Rp2Context): readonly string[]
   ].map((file) => path.join(sdk, file));
 }
 
+function runtimeHalIncludes(runtimeDir: string, features: BuildFeatures): readonly string[] {
+  const directories = ["hal-rp2", ...(features.wifi === true ? ["net"] : [])];
+  return [
+    ...runtimeIncludes(runtimeDir, features),
+    ...directories.map((directory) => `-I${path.join(runtimeDir, directory)}`),
+  ];
+}
+
 async function rp2Sources(
   context: Rp2Context,
   runtimeDir: string,
@@ -340,7 +349,7 @@ async function rp2Sources(
   const { sources } = await halFiles(runtimeDir, "rp2", context.features);
   const includes = await sdkIncludes(context, generated);
   const boot2 = context.chip === "rp2040" ? [await buildBoot2(context, includes, workDir)] : [];
-  const halIncludes = [...runtimeIncludes(runtimeDir), `-I${path.join(runtimeDir, "hal-rp2")}`];
+  const halIncludes = runtimeHalIncludes(runtimeDir, context.features);
   const system = includes.map((flag) => flag.replace(/^-I/u, "-isystem"));
   return [
     { files: sources, flags: [...COMMON_FLAGS, ...context.flags, ...halIncludes, ...system] },
@@ -395,10 +404,11 @@ async function linkRp2(
 
 export async function planRp2({
   board,
-  features = {},
+  features: requested = {},
   runtimeDir,
   search,
 }: PlanContext): Promise<BuildPlan> {
+  const features = normalizeFeatures(requested);
   const [toolchain, sdk, { inputs }] = await Promise.all([
     requirePackage("arm-none-eabi-gcc", search),
     requirePackage("pico-sdk", search),
@@ -414,7 +424,7 @@ export async function planRp2({
   return {
     compiler,
     archiver: path.join(toolchain, "bin", `${toolPrefix}gcc-ar`),
-    appFlags: [...COMMON_FLAGS, ...cpu, ...defines, ...runtimeIncludes(runtimeDir)],
+    appFlags: [...COMMON_FLAGS, ...cpu, ...defines, ...runtimeIncludes(runtimeDir, features)],
     hashedFiles: inputs,
     hashedText: [version, toolchain, sdk, ...COMMON_FLAGS, ...flags, ...sdkFiles(context)],
     halSources: async (workDir) => rp2Sources(context, runtimeDir, workDir),

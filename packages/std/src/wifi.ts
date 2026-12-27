@@ -5,6 +5,7 @@ import {
   type HttpRequest,
   type HttpResponse,
   type Result,
+  type WifiAccessPoint,
   type WifiConnection,
   type WifiError,
   type WifiHal,
@@ -15,10 +16,10 @@ import {
   err,
 } from "@0xp/panio/hal";
 
-import type { HalDevice, WifiOptions } from "./types.ts";
+import type { HalDevice, WifiApOptions, WifiOptions } from "./types.ts";
 
-export type { HttpResponse, WifiConnection, WifiError } from "@0xp/panio/hal";
-export type { WifiOptions } from "./types.ts";
+export type { HttpResponse, WifiAccessPoint, WifiConnection, WifiError } from "@0xp/panio/hal";
+export type { WifiApOptions, WifiOptions } from "./types.ts";
 
 function resolveOptions(options: WifiOptions): Required<WifiOptions> {
   const { rxBufferSize = 512, txBufferSize = 256, urlBufferSize = 256 } = options;
@@ -85,6 +86,28 @@ export class Wifi implements HalDevice {
   /** `"0.0.0.0"` while disconnected. */
   ip(): string {
     return this.#hal?.ip() ?? "0.0.0.0";
+  }
+
+  /** Leave out the password to start an open network. */
+  async startAp(
+    ssid: string,
+    password = "",
+    { channel }: WifiApOptions = {},
+  ): Promise<Result<WifiAccessPoint, WifiError>> {
+    return this.#hal?.startAp(ssid, password, channel) ?? err("io_error");
+  }
+
+  async stopAp(): Promise<void> {
+    await this.#hal?.stopAp();
+  }
+
+  isApActive(): bool {
+    return this.#hal?.isApActive() ?? false;
+  }
+
+  /** `"0.0.0.0"` while the access point is stopped. */
+  apIp(): string {
+    return this.#hal?.apIp() ?? "0.0.0.0";
   }
 
   /** Succeeds with any HTTP status. */

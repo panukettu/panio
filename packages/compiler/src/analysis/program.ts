@@ -365,7 +365,7 @@ export function buildModel(analysis: Analysis): ProgramModel | undefined {
   for (const duplicate of extra) {
     analysis.reporter.error(duplicate, "PROGRAM_SHAPE", "a project has exactly one `Program`");
   }
-  const entry = [...analysis.project.modules.values()].at(-1);
+  const entry = analysis.project.modules.get(analysis.project.entry);
   if (node === undefined) {
     if (entry !== undefined) {
       const message = "no `new Program(board, { ... })` found";

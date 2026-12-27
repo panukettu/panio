@@ -53,6 +53,22 @@ export { ST7789 } from "./drivers/st7789.ts";
 export type { ST7789Options } from "./drivers/st7789.ts";
 export { Canvas, rgb565 } from "./gfx.ts";
 export type { PixelFormat } from "./gfx.ts";
+export { HttpServer, Response } from "./http.ts";
+export type {
+  ChunkWriter,
+  HttpServerError,
+  HttpServerMethod,
+  HttpServerOptions,
+  JsonError,
+  Request,
+  ResponseInit,
+  RouteContext,
+  SseEvent,
+  SseWriter,
+  WsError,
+  WsMessage,
+  WsSocket,
+} from "./http.ts";
 export { Button, RotaryEncoder } from "./input.ts";
 export type { ButtonOptions, RotaryEncoderOptions } from "./input.ts";
 export { Led, NeoPixel } from "./led.ts";
@@ -61,4 +77,11 @@ export { Motor, Servo, type MotorOptions, type ServoOptions } from "./motor.ts";
 export { Uart, type UartOptions, type UartError } from "./uart.ts";
 export { Ultrasonic, type UltrasonicOptions } from "./ultrasonic.ts";
 export { Wifi } from "./wifi.ts";
-export type { HttpResponse, WifiConnection, WifiError, WifiOptions } from "./wifi.ts";
+export type {
+  HttpResponse,
+  WifiAccessPoint,
+  WifiApOptions,
+  WifiConnection,
+  WifiError,
+  WifiOptions,
+} from "./wifi.ts";

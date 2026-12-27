@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import path from "node:path";
 
@@ -75,11 +76,18 @@ export async function resolveRuntimeDir(cacheDir: string): Promise<string> {
   return target;
 }
 
-export function runtimeIncludes(runtimeDir: string): readonly string[] {
-  return [`-I${path.join(runtimeDir, "include")}`, `-I${path.join(runtimeDir, "rt")}`];
+export function runtimeIncludes(
+  runtimeDir: string,
+  { http = false }: BuildFeatures = {},
+): readonly string[] {
+  const directories = ["include", "rt", ...(http ? ["http"] : [])];
+  return directories.map((directory) => `-I${path.join(runtimeDir, directory)}`);
 }
 
 async function filesIn(directory: string): Promise<string[]> {
+  if (!existsSync(directory)) {
+    return [];
+  }
   const files = await Array.fromAsync(new Bun.Glob("*.{c,h}").scan({ cwd: directory }));
   return files.toSorted((a, b) => a.localeCompare(b)).map((file) => path.join(directory, file));
 }
@@ -100,16 +108,49 @@ function isEnabled(file: string, { wifi = false, ble = false }: BuildFeatures): 
   return ble || !file.endsWith("_ble.c");
 }
 
-/** The executor and one family's HAL with the requested radios, which are archived together. */
+/** The portable HTTP server, and its WebSocket part with `ws`. */
+export async function httpFiles(
+  runtimeDir: string,
+  { http = false, ws = false }: BuildFeatures,
+): Promise<readonly string[]> {
+  const files = http ? await filesIn(path.join(runtimeDir, "http")) : [];
+  return files.filter((file) => ws || path.parse(file).name !== "panio_ws");
+}
+
+function netModules(
+  family: HalFamily,
+  { wifi = false, http = false }: BuildFeatures,
+): readonly string[] {
+  return [
+    ...(family === "rp2" && wifi ? ["panio_dhcp"] : []),
+    ...(family !== "avr" && http ? ["panio_net_lwip"] : []),
+  ];
+}
+
+/** What HAL families with lwIP share. */
+async function netFiles(
+  runtimeDir: string,
+  family: HalFamily,
+  features: BuildFeatures,
+): Promise<readonly string[]> {
+  const modules = netModules(family, features);
+  const files = await filesIn(path.join(runtimeDir, "net"));
+  return files.filter((file) => modules.includes(path.parse(file).name));
+}
+
+/** The executor and one family's HAL with the requested features, which are archived together. */
 export async function halFiles(
   runtimeDir: string,
   family: HalFamily,
   features: BuildFeatures = {},
 ): Promise<HalFiles> {
-  const [executor, hal] = await Promise.all([
+  const [executor, hal, http, net] = await Promise.all([
     executorFiles(runtimeDir),
     filesIn(path.join(runtimeDir, `hal-${family}`)),
+    httpFiles(runtimeDir, features),
+    netFiles(runtimeDir, family, features),
   ]);
-  const inputs = [...executor.inputs, ...hal.filter((file) => isEnabled(file, features))];
+  const enabled = hal.filter((file) => isEnabled(file, features));
+  const inputs = [...executor.inputs, ...enabled, ...http, ...net];
   return { inputs, sources: inputs.filter((file) => file.endsWith(".c")) };
 }

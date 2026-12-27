@@ -3,13 +3,15 @@ import path from "node:path";
 
 import { BOARD_IDS, type BoardId, isBoardId } from "#boards";
 
-import type { MemoryConfig, ResolvedPanioConfig } from "./define-config.ts";
+import type { MemoryConfig, ResolvedApiConfig, ResolvedPanioConfig } from "./define-config.ts";
 import type { ConfigErrorCode } from "./types.ts";
 
 type Fields = Readonly<Record<string, unknown>>;
 
 const CONFIG_FILES = ["panio.config.ts", "panio.config.json"] as const;
 const DEFAULT_BAUD = 115_200;
+const DEFAULT_API: ResolvedApiConfig = { path: "src/api", static: "src/public", prefix: "/api" };
+const URL_PREFIX = /^(?:\/[\w.~-]+)*$/u;
 
 export const DEFAULT_ENTRY = "src/main.ts";
 
@@ -89,6 +91,36 @@ function toMemory(value: unknown): MemoryConfig {
   return heap === undefined ? {} : { heap: toPositive(heap, "memory.heap") };
 }
 
+function toSourceDirectory(value: unknown, field: string): string {
+  const text = typeof value === "string" ? value : "";
+  // Unlike `normalize`, this also drops a trailing slash
+  const directory = path.posix.join(text, ".");
+  if (!directory.startsWith("src/") || text.split("/").includes("..")) {
+    throw new TypeError(`"${field}" is ${JSON.stringify(value)}, expected a directory under src/`);
+  }
+  return directory;
+}
+
+function toPrefix(value: unknown): string {
+  if (typeof value !== "string" || !URL_PREFIX.test(value)) {
+    const expected = `"" or a path like "/api" without a trailing slash`;
+    throw new TypeError(`"api.prefix" is ${JSON.stringify(value)}, expected ${expected}`);
+  }
+  return value;
+}
+
+function toApi(value: unknown): ResolvedApiConfig {
+  if (!isFields(value)) {
+    throw new TypeError(`"api" must be an object`);
+  }
+  const routes = toSourceDirectory(value["path"] ?? DEFAULT_API.path, "api.path");
+  const files = toSourceDirectory(value["static"] ?? DEFAULT_API.static, "api.static");
+  if (`${routes}/`.startsWith(`${files}/`) || `${files}/`.startsWith(`${routes}/`)) {
+    throw new TypeError(`"api.path" and "api.static" overlap: ${routes} and ${files}`);
+  }
+  return { path: routes, static: files, prefix: toPrefix(value["prefix"] ?? DEFAULT_API.prefix) };
+}
+
 function resolveConfig(value: unknown): ResolvedPanioConfig {
   if (!isFields(value)) {
     throw new TypeError("expected a default export with a config object");
@@ -100,6 +132,7 @@ function resolveConfig(value: unknown): ResolvedPanioConfig {
     entry: toEntry(value["entry"] ?? DEFAULT_ENTRY),
     serial: toSerial(value["serial"] ?? {}),
     ...(memory !== undefined && { memory: toMemory(memory) }),
+    api: toApi(value["api"] ?? {}),
     targets: [...new Set([board, ...toTargets(value["targets"] ?? [])])],
   };
 }

@@ -286,6 +286,12 @@ export interface WifiConnection {
   readonly rssi: i8;
 }
 
+export interface WifiAccessPoint {
+  readonly ssid: string;
+  readonly ip: string;
+  readonly channel: u8;
+}
+
 export interface HttpRequest {
   readonly method: HttpMethod;
   readonly url: string;
@@ -308,6 +314,19 @@ export interface WifiHal {
    * another request or `connect` runs.
    */
   readonly http: (request: HttpRequest) => Promise<Result<HttpResponse, WifiError>>;
+  /**
+   * Runs next to a station link. The password has 8 to 63 UTF-8 bytes, or none for an open network;
+   * the channel is 1 to 13, 1 by default.
+   */
+  readonly startAp: (
+    ssid: string,
+    password?: string,
+    channel?: number,
+  ) => Promise<Result<WifiAccessPoint, WifiError>>;
+  readonly stopAp: () => Promise<void>;
+  readonly isApActive: () => bool;
+  /** `"0.0.0.0"` while the access point is stopped. */
+  readonly apIp: () => string;
   readonly connected: EventSource;
   readonly disconnected: EventSource;
 }
@@ -372,6 +391,133 @@ export interface BleHal {
   readonly charWrite: EventSource<BleWriteEvent>;
 }
 
+export type HttpServerMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS";
+
+export type HttpServerError =
+  | "already_running"
+  | "bind_failed"
+  | "no_wifi"
+  | "io_error"
+  | "closed"
+  | "timeout"
+  | "buffer_overflow";
+
+export type JsonError = "invalid_json" | "type_mismatch" | "missing_field" | "buffer_overflow";
+
+export interface ServerRequest {
+  readonly method: HttpServerMethod;
+  /** Without the query. */
+  readonly path: string;
+  /** Path and query as sent by the client. */
+  readonly url: string;
+  readonly query: (name: string) => string | undefined;
+  /** Ignores the case of `name`. */
+  readonly header: (name: string) => string | undefined;
+  readonly text: () => string;
+  readonly json: <T>() => Result<T, JsonError>;
+}
+
+export interface ChunkWriter {
+  readonly write: (chunk: string) => Promise<Result<void, HttpServerError>>;
+  readonly isOpen: () => bool;
+}
+
+export interface SseEvent {
+  readonly data: string;
+  readonly event?: string;
+  readonly id?: string;
+  /** How long the client waits before it reconnects. */
+  readonly retryMs?: u32;
+}
+
+export interface SseWriter {
+  readonly send: (event: SseEvent) => Promise<Result<void, HttpServerError>>;
+  readonly isOpen: () => bool;
+}
+
+/** A `stream` or `sse` response ends once `write` has settled. */
+export type ServerBody =
+  | string
+  | { readonly kind: "stream"; readonly write: (writer: ChunkWriter) => Promise<void> }
+  | { readonly kind: "sse"; readonly write: (writer: SseWriter) => Promise<void> };
+
+export interface ServerReply {
+  readonly status: u16;
+  /** Names are lowercase. */
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: ServerBody;
+}
+
+export type WsError = "closed" | "timeout" | "buffer_overflow" | "io_error";
+
+export type WsMessage =
+  | { readonly kind: "text"; readonly data: string }
+  | { readonly kind: "binary"; readonly data: readonly u8[] };
+
+export interface WsSocket {
+  readonly send: (text: string) => Promise<Result<void, WsError>>;
+  readonly sendBytes: (data: readonly u8[]) => Promise<Result<void, WsError>>;
+  /** Waits for the next message, for good without a `timeout`. */
+  readonly receive: (timeout?: Duration) => Promise<Result<WsMessage, WsError>>;
+  readonly close: () => Promise<void>;
+  readonly isOpen: () => bool;
+}
+
+export interface HttpServerConfig {
+  readonly port: u16;
+  readonly maxConnections: u8;
+  /** Bytes reserved per connection. */
+  readonly rxBufferSize: u16;
+  /** Bytes reserved per connection. */
+  readonly txBufferSize: u16;
+}
+
+/** Serves the routes under `api.path` of the project. */
+export interface HttpServerHal {
+  readonly start: (config: HttpServerConfig) => Promise<Result<void, HttpServerError>>;
+  readonly stop: () => Promise<void>;
+  readonly isRunning: () => bool;
+  /** 0 while stopped. */
+  readonly port: () => u16;
+}
+
+export type RouteSegment =
+  | { readonly kind: "static"; readonly text: string }
+  | { readonly kind: "param"; readonly name: string };
+
+export interface ApiRoute {
+  /** Relative to `api.path`. */
+  readonly file: string;
+  /** `/api/user/:id` */
+  readonly path: string;
+  /** `path` without the names of its parameters, `/api/user/:param`; unique in a table. */
+  readonly key: string;
+  readonly segments: readonly RouteSegment[];
+}
+
+export type RouteIssueCode =
+  | "invalid_segment"
+  | "duplicate_param"
+  | "duplicate_route"
+  | "param_conflict";
+
+export interface RouteIssue {
+  readonly code: RouteIssueCode;
+  readonly file: string;
+  readonly message: string;
+}
+
+export interface RouteTable {
+  /** In matching order, without the files that have an issue. */
+  readonly routes: readonly ApiRoute[];
+  readonly issues: readonly RouteIssue[];
+}
+
+export interface RouteMatch {
+  readonly route: ApiRoute;
+  readonly params: Readonly<Record<string, string>>;
+}
+
 export interface Hal {
   readonly clock: ClockHal;
   readonly gpio: GpioHal;
@@ -384,4 +530,5 @@ export interface Hal {
   /** Radios are absent on boards without the capability. */
   readonly wifi?: WifiHal;
   readonly ble?: BleHal;
+  readonly httpServer?: HttpServerHal;
 }

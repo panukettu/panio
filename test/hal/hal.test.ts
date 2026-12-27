@@ -11,10 +11,12 @@ import {
   asU8,
   createEventSource,
   createPin,
+  createRouteTable,
   err,
   hz,
   isErr,
   isOk,
+  matchRoute,
   ms,
   ok,
   sec,
@@ -185,4 +187,123 @@ test("event sources deliver payloads until unsubscribed", async () => {
   await emit(2);
   expect(source.id).toBe("encoder");
   expect(seen).toEqual([1]);
+});
+
+describe("routes", () => {
+  function paths(files: readonly string[], prefix = "/api"): Record<string, string> {
+    const { routes, issues } = createRouteTable(files, prefix);
+    expect(issues).toEqual([]);
+    return Object.fromEntries(routes.map(({ file, path }) => [file, path]));
+  }
+
+  test("files, folders and index files name the same kind of path", () => {
+    expect(
+      paths(["user.ts", "status/route.ts", "status/list.ts", "led/index.ts", "route.ts"]),
+    ).toEqual({
+      "user.ts": "/api/user",
+      "status/route.ts": "/api/status",
+      "status/list.ts": "/api/status/list",
+      "led/index.ts": "/api/led",
+      "route.ts": "/api",
+    });
+    expect(paths(["index.ts", "a/route/route.ts", "reindex.ts"], "")).toEqual({
+      "index.ts": "/",
+      "a/route/route.ts": "/a/route",
+      "reindex.ts": "/reindex",
+    });
+  });
+
+  test("ignores helpers, declarations, tests and other files", () => {
+    const ignored = [
+      "_db.ts",
+      "_lib/user.ts",
+      "user/_shared.ts",
+      "env.d.ts",
+      "user.test.ts",
+      "user.spec.ts",
+      "index.html",
+      "user.tsx",
+    ];
+    expect(paths([...ignored, "my_user.ts"])).toEqual({ "my_user.ts": "/api/my_user" });
+  });
+
+  test("names dynamic segments and erases the names in the key", () => {
+    const { routes } = createRouteTable(["user/[id]/log/[$day].ts"], "/v1/api");
+    expect(routes).toEqual([
+      {
+        file: "user/[id]/log/[$day].ts",
+        path: "/v1/api/user/:id/log/:$day",
+        key: "/v1/api/user/:param/log/:param",
+        segments: [
+          { kind: "static", text: "v1" },
+          { kind: "static", text: "api" },
+          { kind: "static", text: "user" },
+          { kind: "param", name: "id" },
+          { kind: "static", text: "log" },
+          { kind: "param", name: "$day" },
+        ],
+      },
+    ]);
+  });
+
+  test.each(["[...rest].ts", "[a]b.ts", "x[a].ts", "[].ts", "[1st].ts", "[a-b].ts", "[[id]]/a.ts"])(
+    "rejects %s",
+    (file) => {
+      const { routes, issues } = createRouteTable([file, "ok.ts"], "/api");
+      expect(issues).toMatchObject([{ code: "invalid_segment", file }]);
+      expect(routes.map(({ path }) => path)).toEqual(["/api/ok"]);
+    },
+  );
+
+  test.each([
+    ["duplicate_route", ["user.ts", "user/route.ts"], "user/route.ts"],
+    ["duplicate_route", ["user/index.ts", "user/route.ts"], "user/route.ts"],
+    ["duplicate_route", ["[id].ts", "[name].ts"], "[name].ts"],
+    ["param_conflict", ["[id]/on.ts", "[name]/off.ts"], "[name]/off.ts"],
+    ["param_conflict", ["user/[id].ts", "user/[name]/log.ts"], "user/[name]/log.ts"],
+    ["duplicate_param", ["[id]/log/[id].ts"], "[id]/log/[id].ts"],
+  ] as const)("reports a %s in %j", (code, files, file) => {
+    for (const order of [files, files.toReversed()]) {
+      const { routes, issues } = createRouteTable(order, "/api");
+      expect(issues).toMatchObject([{ code, file }]);
+      expect(routes.map((route) => route.file)).toEqual(files.filter((name) => name !== file));
+    }
+  });
+
+  test("different parameters at different places do not conflict", () => {
+    expect(paths(["user/[id].ts", "led/[name].ts", "user/[id]/[name].ts"])).toEqual({
+      "led/[name].ts": "/api/led/:name",
+      "user/[id].ts": "/api/user/:id",
+      "user/[id]/[name].ts": "/api/user/:id/:name",
+    });
+  });
+
+  const files = ["[a]/[b].ts", "[a]/x.ts", "user/[b].ts", "user/list.ts", "user.ts", "route.ts"];
+
+  test("sorts static before dynamic segments, whatever the order of the files", () => {
+    const sorted = ["route.ts", "user.ts", "user/list.ts", "user/[b].ts", "[a]/x.ts", "[a]/[b].ts"];
+    for (const order of [files, files.toReversed()]) {
+      expect(createRouteTable(order, "/api").routes.map(({ file }) => file)).toEqual(sorted);
+    }
+  });
+
+  test.each<[url: string, file: string, params: Record<string, string>]>([
+    ["/api", "route.ts", {}],
+    ["/api/user?verbose=1", "user.ts", {}],
+    ["/api/user/list", "user/list.ts", {}],
+    ["/api/user/7", "user/[b].ts", { b: "7" }],
+    ["/api/led/x", "[a]/x.ts", { a: "led" }],
+    ["/api/a%2Fb/J%C3%B6rg", "[a]/[b].ts", { a: "a/b", b: "Jörg" }],
+  ])("matches %s", (url, file, params) => {
+    const match = matchRoute(createRouteTable(files, "/api").routes, url);
+    expect(match?.route.file).toBe(file);
+    expect(match?.params).toEqual(params);
+  });
+
+  test.each(["/", "/user", "/api/other", "/api/user/", "/api/user/7/8", "/api/led/%E0"])(
+    "has no route for %s",
+    (url) => {
+      expect(matchRoute(createRouteTable(files, "/api").routes, url)).toBeUndefined();
+    },
+  );
 });

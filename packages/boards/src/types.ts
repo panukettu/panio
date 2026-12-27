@@ -37,9 +37,15 @@ export interface BoardManifest extends BoardSpec {
   /** Estimated extra SRAM of each radio stack, taken only when the app uses it. */
   readonly wifiOverheadBytes?: number;
   readonly bleOverheadBytes?: number;
+  /** Estimated extra SRAM of the HTTP server, on top of Wi-Fi. */
+  readonly httpOverheadBytes?: number;
   /** Absent when the protocol auto-probes or has no configurable baud rate. */
   readonly flashBaud?: number;
   readonly pinAliases: Readonly<Record<string, number>>;
+  /** Name of the board header in the vendor SDK. */
+  readonly sdkBoard?: string;
+  /** Pin of an onboard WS2812, which needs RMT instead of a plain level. */
+  readonly rgbLedPin?: number;
 }
 
 export interface BoardFilter {
