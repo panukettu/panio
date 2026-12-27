@@ -208,13 +208,15 @@ const HOST_HEADERS = {
 typedef int async_context_t;
 typedef struct worker { void (*do_work)(async_context_t *, struct worker *); } async_at_time_worker_t;
 #define get_core_num() 0
-#define time_us_64() UINT64_C(0)
+extern uint64_t host_now, host_deadline;
+extern async_at_time_worker_t *host_timer;
+#define time_us_64() host_now
 #define cyw43_arch_lwip_begin() ((void)0)
 #define cyw43_arch_lwip_end() ((void)0)
 #define cyw43_arch_async_context() NULL
 #define from_us_since_boot(us) (us)
 #define async_context_remove_at_time_worker(context, worker) ((void)(context), (void)(worker))
-#define async_context_add_at_time_worker_at(context, worker, at) ((void)(at))
+#define async_context_add_at_time_worker_at(context, worker, at) (host_timer = (worker), host_deadline = (at))
 `,
 };
 
@@ -226,6 +228,10 @@ const HOST_APP = `#include <assert.h>
 #include "lwip/priv/tcp_priv.h"
 #include "lwip/udp.h"
 #include "panio_dhcp.h"
+#include "pico/cyw43_arch.h"
+
+uint64_t host_now, host_deadline;
+async_at_time_worker_t *host_timer;
 
 bool panio_rp2_cyw43_init(void) { return true; }
 bool panio_rt_isr_push(panio_isr_event_t event) { return event.type == PANIO_EVENT_TASK_WAKE; }
@@ -294,23 +300,64 @@ static void upload(struct tcp_pcb *client, uint16_t len) {
   exchange();
 }
 
-/* The client uploads more than the server holds for a task, which answers without reading it. */
-static void answer_unread(void) {
-  static const uint8_t response[] = "too large, ";
-  panio_tcp_err_t accepted, sent;
+static struct tcp_pcb *connect_client(void) {
+  panio_tcp_err_t accepted = PANIO_TCP_IO_ERROR;
   ip_addr_t loopback = IPADDR4_INIT_BYTES(127, 0, 0, 1);
   struct tcp_pcb *client = tcp_new();
   assert(panio_hal_tcp_listen(80, 1) == PANIO_OK);
   assert(panio_hal_tcp_accept_async(0, 0, &accepted) == PANIO_OK);
-  tcp_recv(client, print_response);
-  tcp_err(client, print_error);
   tcp_connect(client, &loopback, 80, NULL);
   exchange();
+  assert(accepted == PANIO_TCP_OK);
+  return client;
+}
+
+/* The client uploads more than the server holds for a task, which answers without reading it. */
+static void answer_unread(void) {
+  static const uint8_t response[] = "too large, ";
+  panio_tcp_err_t sent;
+  struct tcp_pcb *client = connect_client();
+  tcp_recv(client, print_response);
+  tcp_err(client, print_error);
   upload(client, 2 * TCP_MSS);
   upload(client, TCP_MSS);
   assert(panio_hal_tcp_send_async(0, response, sizeof response - 1, 0, 0, &sent) == PANIO_OK);
   panio_hal_tcp_close(0);
   exchange();
+}
+
+static err_t refuse_data(void *arg, struct tcp_pcb *pcb, struct pbuf *packet, err_t err) {
+  (void)arg, (void)pcb, (void)packet, (void)err;
+  return ERR_MEM;
+}
+
+static void advance_to(uint64_t us) {
+  host_now = us;
+  if (host_timer != NULL && host_deadline <= us) {
+    async_at_time_worker_t *due = host_timer;
+    host_timer = NULL;
+    due->do_work(NULL, due);
+  }
+}
+
+static void stalled_send(void) {
+  static const uint8_t body[8 * TCP_MSS];
+  panio_tcp_err_t sent = PANIO_TCP_IO_ERROR, received = PANIO_TCP_IO_ERROR;
+  uint16_t len;
+  uint8_t byte;
+  struct tcp_pcb *client = connect_client();
+  tcp_recv(client, refuse_data);
+  assert(panio_hal_tcp_send_async(0, body, sizeof body, 0, 0, &sent) == PANIO_OK);
+  assert(panio_hal_tcp_recv_async(0, &byte, 1, 5000, &len, 1, &received) == PANIO_OK);
+  advance_to(5000000);
+  assert(received == PANIO_TCP_TIMEOUT && len == 0);
+  exchange(); /* Acknowledgements allow another partial write before the window closes. */
+  advance_to(10000000);
+  assert(sent == PANIO_TCP_IO_ERROR);
+  exchange();
+  advance_to(15000000);
+  assert(sent == PANIO_TCP_TIMEOUT && panio_hal_tcp_is_open(0));
+  panio_hal_tcp_close(0);
 }
 
 static void pick_port(void) {
@@ -338,6 +385,7 @@ int main(int argc, char **argv) {
   lwip_init();
   if (strcmp(argv[1], "dhcp") == 0) serve_dhcp(argc - 2, argv + 2);
   if (strcmp(argv[1], "unread") == 0) answer_unread();
+  if (strcmp(argv[1], "stall") == 0) stalled_send();
   if (strcmp(argv[1], "port") == 0) pick_port();
   if (strcmp(argv[1], "arguments") == 0) reject_arguments();
 }
@@ -469,6 +517,10 @@ describe.skipIf(lwipRoot === undefined)("over lwIP", () => {
 
   test("a response survives a request body that nobody read", async () => {
     expect(await run([hostApp, "unread"])).toBe("too large, closed");
+  });
+
+  test("a stalled send times out ten seconds after its last progress, independently of receive", async () => {
+    await run([hostApp, "stall"]);
   });
 
   test("port 0 listens on a free port, which is reported until the server stops", async () => {

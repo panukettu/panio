@@ -187,6 +187,30 @@ static void scan_json(void) {
   assert(panio_json_finish(&s, true) == PANIO_JSON_OK);
 }
 
+static void json_key_fit(void) {
+  panio_json_scanner_t s = scan("{\"i\\u0064-ü\\ud83c\\udf0d\" : [{\"x\":0}],\"i\\u0064\":7}");
+  char key[3];
+  bool truncated = false;
+  uint32_t value;
+  assert(panio_json_object_begin(&s) && panio_json_object_next(&s));
+  assert(panio_json_key_fit(&s, key, sizeof key, &truncated));
+  assert(truncated && !strcmp(key, "id"));
+  assert(panio_json_skip_value(&s) && panio_json_object_next(&s));
+  assert(panio_json_key_fit(&s, key, sizeof key, &truncated));
+  assert(!truncated && !strcmp(key, "id"));
+  assert(panio_json_u32(&s, &value) && value == 7);
+  assert(panio_json_object_end(&s) && panio_json_finish(&s, true) == PANIO_JSON_OK);
+
+  const char *bad[] = {"\"long\\x\":", "\"long\\ud800\":", "\"long\xc0\x80\":", "\"long\" 1"};
+  for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+    s = scan(bad[i]);
+    assert(!panio_json_key_fit(&s, key, sizeof key, &truncated));
+    assert(s.err == PANIO_JSON_INVALID_JSON);
+  }
+  s = scan("\"long\":");
+  assert(!panio_json_key(&s, key, sizeof key) && s.err == PANIO_JSON_BUFFER_OVERFLOW);
+}
+
 static void invalid_json(void) {
   const char *bad[] = {"",
                        "[1,]",
@@ -386,6 +410,7 @@ int main(void) {
   responses();
   write_json();
   scan_json();
+  json_key_fit();
   invalid_json();
   json_numbers();
   websocket();

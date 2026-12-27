@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
@@ -193,14 +194,58 @@ async function checkClients(port: number) {
   expect(await done.text()).toBe("bye");
 }
 
-test("POSIX loopback serves fetch, SSE and WebSocket clients", async () => {
-  const binary = build("server", "-DPANIO_CORES=2", "test/http/posix_net.c", "test/http/server.c");
+async function withServer(binary: string, check: (port: number) => Promise<void>) {
   const server = Bun.spawn([binary], { stdout: "pipe", stderr: "pipe", timeout: 20_000 });
   try {
-    await checkClients(await readPort(server.stdout));
+    await check(await readPort(server.stdout));
     expect(await server.exited).toBe(0);
   } finally {
     server.kill();
     expect(await server.stderr.text()).toBe("");
   }
+}
+
+const serverSources = ["test/http/posix_net.c", "test/http/server.c"];
+const sendTimeoutMs = 200;
+
+test("POSIX loopback serves fetch, SSE and WebSocket clients", async () => {
+  await withServer(build("server", "-DPANIO_CORES=2", ...serverSources), checkClients);
+}, 30_000);
+
+async function checkSlotReuse(port: number, route: "idle" | "stall") {
+  const started = performance.now();
+  const socket = createConnection(port, "127.0.0.1");
+  try {
+    socket.write(`GET /${route} HTTP/1.1\r\nHost: localhost\r\n\r\n`);
+    const [headers] = await once(socket, "data");
+    socket.pause();
+    expect(headers.toString()).toStartWith("HTTP/1.1 200 OK\r\n");
+    if (route === "idle") {
+      socket.end();
+    }
+    const done = await fetch(`http://127.0.0.1:${port}/stop`, {
+      signal: AbortSignal.timeout(2000),
+    });
+    expect(await done.text()).toBe("bye");
+    if (route === "stall") {
+      expect(performance.now() - started).toBeGreaterThanOrEqual(sendTimeoutMs - 1);
+    }
+  } finally {
+    socket.destroy();
+  }
+}
+
+test("POSIX releases the only slot when an idle stream peer disconnects", async () => {
+  const binary = build("idle", "-DSERVER_SLOTS=1", ...serverSources);
+  await withServer(binary, (port) => checkSlotReuse(port, "idle"));
+}, 30_000);
+
+test("POSIX times out a stalled send and reuses the only slot", async () => {
+  const binary = build(
+    "stall",
+    "-DSERVER_SLOTS=1",
+    `-DPANIO_TCP_SEND_TIMEOUT_MS=${sendTimeoutMs}`,
+    ...serverSources,
+  );
+  await withServer(binary, (port) => checkSlotReuse(port, "stall"));
 }, 30_000);

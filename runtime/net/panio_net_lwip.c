@@ -26,6 +26,10 @@
 #define MAX_RECEIVED (2 * TCP_MSS)
 #define MAX_CHUNK 1460
 
+#ifndef PANIO_TCP_SEND_TIMEOUT_MS
+#define PANIO_TCP_SEND_TIMEOUT_MS 10000u
+#endif
+
 /* A peer that vanished is noticed after a minute. */
 #define KEEPALIVE_IDLE_MS 30000
 #define KEEPALIVE_INTERVAL_MS 10000
@@ -114,6 +118,7 @@ struct slot {
   uint8_t *rx;
   uint16_t *rx_len;
   uint64_t rx_deadline_us;
+  uint64_t tx_deadline_us;
   const uint8_t *tx;
   uint16_t rx_cap;
   uint16_t tx_left;
@@ -140,12 +145,17 @@ static void finish(waiter_t *waiter, panio_tcp_err_t err) {
   push((panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = waiter->task_id});
 }
 
-/* ---- Receive ---- */
-
 static void finish_recv(slot_t *slot, panio_tcp_err_t err, uint16_t len) {
   *slot->rx_len = len;
   finish(&slot->recv, err);
 }
+
+static void finish_send(slot_t *slot, panio_tcp_err_t err) {
+  slot->tx_deadline_us = 0;
+  finish(&slot->send, err);
+}
+
+/* ---- Receive ---- */
 
 /* Only here does the peer's window open again. */
 static uint16_t take_received(connection_t *connection, uint8_t *to, uint16_t cap) {
@@ -168,21 +178,28 @@ static void serve_recv(slot_t *slot) {
   }
 }
 
+/* ---- Deadlines ---- */
+
 static void set_deadline(uint64_t deadline_us) {
   if (deadline_us >= timer_us) return;
   timer_us = deadline_us;
   set_timer(deadline_us);
 }
 
-/* One timer serves all slots. It may fire for a receive that has completed since. */
+/* One timer serves all slots. A wait may have finished or made progress since it was armed. */
 static void expire(void) {
   uint64_t now = now_us();
   uint64_t next = NEVER;
   for (size_t i = 0; i < PANIO_TCP_MAX_SLOTS; i++) {
     slot_t *slot = &slots[i];
-    if (slot->recv.out_err == NULL) continue;
-    if (slot->rx_deadline_us <= now) finish_recv(slot, PANIO_TCP_TIMEOUT, 0);
-    else if (slot->rx_deadline_us < next) next = slot->rx_deadline_us;
+    if (slot->recv.out_err != NULL) {
+      if (slot->rx_deadline_us <= now) finish_recv(slot, PANIO_TCP_TIMEOUT, 0);
+      else if (slot->rx_deadline_us < next) next = slot->rx_deadline_us;
+    }
+    if (slot->send.out_err != NULL) {
+      if (slot->tx_deadline_us <= now) finish_send(slot, PANIO_TCP_TIMEOUT);
+      else if (slot->tx_deadline_us < next) next = slot->tx_deadline_us;
+    }
   }
   timer_us = NEVER;
   set_deadline(next);
@@ -207,15 +224,20 @@ static err_t write_chunk(struct tcp_pcb *pcb, slot_t *slot) {
 static void serve_send(slot_t *slot) {
   if (slot->send.out_err == NULL) return;
   if (slot->connection == NULL) {
-    finish(&slot->send, PANIO_TCP_CLOSED);
+    finish_send(slot, PANIO_TCP_CLOSED);
     return;
   }
   struct tcp_pcb *pcb = slot->connection->pcb;
+  uint16_t before = slot->tx_left;
   err_t err = ERR_OK;
   while (slot->tx_left > 0 && err == ERR_OK) err = write_chunk(pcb, slot);
   if (err != ERR_OK || (slot->tx_flags & PANIO_TCP_SEND_MORE) == 0) tcp_output(pcb);
-  if (err == ERR_OK) finish(&slot->send, PANIO_TCP_OK);
-  else if (err != ERR_MEM) finish(&slot->send, PANIO_TCP_IO_ERROR);
+  if (err != ERR_MEM) {
+    finish_send(slot, err == ERR_OK ? PANIO_TCP_OK : PANIO_TCP_IO_ERROR);
+  } else if (!slot->tx_deadline_us || slot->tx_left < before) {
+    slot->tx_deadline_us = now_us() + (uint64_t)PANIO_TCP_SEND_TIMEOUT_MS * 1000u;
+    set_deadline(slot->tx_deadline_us);
+  }
 }
 
 /* ---- Connections ---- */

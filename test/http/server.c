@@ -9,7 +9,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef enum { LISTEN, REQUEST, WS_INPUT, WS_READ, CLOSE, STOP } phase_t;
+#ifndef SERVER_SLOTS
+#define SERVER_SLOTS 2
+#endif
+
+typedef enum { LISTEN, REQUEST, IDLE_STREAM, FLOOD, WS_INPUT, WS_READ, CLOSE, STOP } phase_t;
 
 typedef struct {
   phase_t phase;
@@ -57,10 +61,15 @@ static void hello(session_t *s, panio_http_slice_t id) {
   response(s, 200, "application/json", json, w.len);
 }
 
-static void stream(session_t *s, bool events) {
+static void stream(session_t *s, phase_t next) {
+  bool events = path(s, "/events");
   const char *type = events ? "text/event-stream" : "text/plain";
   size_t n = panio_http_write_status(s->tx, sizeof s->tx, 200, type, NULL, 0, true, false, NULL);
   assert(n);
+  if (next != CLOSE) {
+    send_bytes(s, n, next);
+    return;
+  }
   if (events) {
     char event[128];
     uint32_t retry = 250;
@@ -97,7 +106,9 @@ static void dispatch(session_t *s, uint16_t status) {
   } else if (panio_http_match_route(s->req.url, segments, 2, &id, 1, scratch, sizeof scratch)) {
     hello(s, id);
   } else if (path(s, "/events") || path(s, "/stream")) {
-    stream(s, path(s, "/events"));
+    stream(s, CLOSE);
+  } else if (path(s, "/idle") || path(s, "/stall")) {
+    stream(s, path(s, "/idle") ? IDLE_STREAM : FLOOD);
   } else if (path(s, "/ws")) {
     upgrade(s);
   } else if (path(s, "/stop")) {
@@ -122,6 +133,22 @@ static void ws_input(session_t *s) {
   }
 }
 
+static void flood(session_t *s) {
+  static const char chunk[4096];
+  send_bytes(s, panio_http_chunk_write(s->tx, sizeof s->tx, chunk, sizeof chunk), FLOOD);
+}
+
+static void close_session(session_t *s, uint8_t id) {
+  if (path(s, "/stall")) {
+    assert(s->send.err == PANIO_TCP_TIMEOUT);
+    assert(panio_hal_tcp_is_open(id));
+  }
+  panio_hal_tcp_close(id);
+  s->send = (panio_http_send_t){0};
+  s->err = PANIO_TCP_OK;
+  s->phase = LISTEN;
+}
+
 static panio_poll_t serve(void *frame, const panio_ctx_t *ctx) {
   session_t *s = frame;
   uint8_t id = ctx->task_id;
@@ -139,6 +166,14 @@ static panio_poll_t serve(void *frame, const panio_ctx_t *ctx) {
         dispatch(s, status);
         break;
       }
+      case IDLE_STREAM:
+        if (panio_hal_tcp_is_open(id)) {
+          panio_rt_sleep_ms(ctx->rt, id, 10);
+          return PANIO_POLL_PENDING;
+        }
+        s->phase = CLOSE;
+        break;
+      case FLOOD: flood(s); break;
       case WS_INPUT:
         if (s->pos < s->size) {
           ws_input(s);
@@ -152,12 +187,7 @@ static panio_poll_t serve(void *frame, const panio_ctx_t *ctx) {
         s->pos = 0;
         s->phase = WS_INPUT;
         break;
-      case CLOSE:
-        panio_hal_tcp_close(id);
-        s->send = (panio_http_send_t){0};
-        s->err = PANIO_TCP_OK;
-        s->phase = LISTEN;
-        break;
+      case CLOSE: close_session(s, id); break;
       case STOP: panio_hal_tcp_stop(); exit(0);
     }
   }
@@ -173,7 +203,7 @@ static void wake_main(void) {
 
 int main(void) {
   static panio_rt_t rt;
-  static session_t clients[2];
+  static session_t clients[SERVER_SLOTS];
   panio_hal_init();
   panio_rt_init(&rt);
 #if PANIO_CORES > 1
@@ -183,8 +213,8 @@ int main(void) {
   panio_hal_sleep_until_irq();
   panio_hal_irq_restore(state);
 #endif
-  assert(panio_hal_tcp_listen(0, 2) == PANIO_OK);
-  for (uint8_t i = 0; i < 2; i++) assert(panio_rt_spawn(&rt, serve, &clients[i]) == i);
+  assert(panio_hal_tcp_listen(0, SERVER_SLOTS) == PANIO_OK);
+  for (uint8_t i = 0; i < SERVER_SLOTS; i++) assert(panio_rt_spawn(&rt, serve, &clients[i]) == i);
   printf("%u\n", (unsigned)panio_hal_tcp_port());
   fflush(stdout);
   panio_rt_run(&rt);

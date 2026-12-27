@@ -18,6 +18,10 @@
 #include <pthread.h>
 #endif
 
+#ifndef PANIO_TCP_SEND_TIMEOUT_MS
+#define PANIO_TCP_SEND_TIMEOUT_MS 10000u
+#endif
+
 typedef enum { IDLE, ACCEPT, RECV, SEND } action_t;
 
 typedef struct {
@@ -131,7 +135,6 @@ panio_err_t panio_hal_tcp_listen(uint16_t port, uint8_t max_conns) {
 }
 
 uint16_t panio_hal_tcp_port(void) { return bound_port; }
-bool panio_hal_tcp_is_open(uint8_t slot) { return slot < count && slots[slot].fd >= 0; }
 
 static void finish(slot_t *s, panio_tcp_err_t result) {
   if (result == PANIO_TCP_CLOSED || result == PANIO_TCP_IO_ERROR) {
@@ -142,8 +145,24 @@ static void finish(slot_t *s, panio_tcp_err_t result) {
   if (s->action == RECV && result != PANIO_TCP_OK) *s->received = 0;
   *s->err = result;
   s->action = IDLE;
+  s->deadline = 0;
   if (!panio_rt_isr_push((panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = s->task}))
     abort();
+}
+
+static bool retryable(void) {
+  return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+}
+
+bool panio_hal_tcp_is_open(uint8_t slot) {
+  if (slot >= count) return false;
+  slot_t *s = &slots[slot];
+  if (s->fd < 0 || s->action == ACCEPT) return false;
+  char b;
+  ssize_t n = recv(s->fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+  if (n > 0 || (n < 0 && retryable())) return true;
+  finish(s, PANIO_TCP_CLOSED);
+  return false;
 }
 
 void panio_hal_tcp_close(uint8_t slot) {
@@ -187,6 +206,8 @@ panio_err_t panio_hal_tcp_recv_async(uint8_t slot, uint8_t *buf, uint16_t cap, u
                               .deadline = due});
 }
 
+static uint64_t send_deadline(void) { return now_us() / 1000 + PANIO_TCP_SEND_TIMEOUT_MS; }
+
 panio_err_t panio_hal_tcp_send_async(uint8_t slot, const uint8_t *data, uint16_t len, uint8_t flags,
                                      uint8_t task_id, panio_tcp_err_t *out_err) {
   if (len && !data) return PANIO_ERR_INVALID;
@@ -195,11 +216,12 @@ panio_err_t panio_hal_tcp_send_async(uint8_t slot, const uint8_t *data, uint16_t
                               .err = out_err,
                               .tx = data,
                               .size = len,
-                              .flags = flags});
+                              .flags = flags,
+                              .deadline = send_deadline()});
 }
 
 static void io_error(slot_t *s) {
-  if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
+  if (retryable()) return;
   finish(s, errno == ECONNRESET || errno == EPIPE ? PANIO_TCP_CLOSED : PANIO_TCP_IO_ERROR);
 }
 
@@ -238,7 +260,12 @@ static void transfer(slot_t *s) {
     s->tx += n;
     s->size -= (uint16_t)n;
     if (!s->size) finish(s, PANIO_TCP_OK);
+    else s->deadline = send_deadline();
   }
+}
+
+static bool has_deadline(const slot_t *s) {
+  return (s->action == RECV || s->action == SEND) && s->deadline != UINT64_MAX;
 }
 
 static int poll_timeout(void) {
@@ -250,7 +277,7 @@ static int poll_timeout(void) {
     wait = (uint32_t)delta;
   }
   for (uint8_t i = 0; i < count; i++) {
-    if (slots[i].action != RECV || slots[i].deadline == UINT64_MAX) continue;
+    if (!has_deadline(&slots[i])) continue;
     if (slots[i].deadline <= now) return 0;
     uint64_t remaining = slots[i].deadline - now;
     if (remaining < wait) wait = remaining;
@@ -288,6 +315,6 @@ void panio_hal_sleep_until_irq(void) {
       else
         transfer(s);
     }
-    if (s->action == RECV && s->deadline <= now) finish(s, PANIO_TCP_TIMEOUT);
+    if (has_deadline(s) && s->deadline <= now) finish(s, PANIO_TCP_TIMEOUT);
   }
 }

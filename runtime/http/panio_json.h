@@ -51,6 +51,8 @@ bool panio_json_array_begin(panio_json_scanner_t *s);
 bool panio_json_array_next(panio_json_scanner_t *s);
 bool panio_json_array_end(panio_json_scanner_t *s);
 bool panio_json_key(panio_json_scanner_t *s, char *out, uint16_t cap);
+/* A truncated key is still fully validated. Skip its value instead of matching the prefix. */
+bool panio_json_key_fit(panio_json_scanner_t *s, char *out, uint16_t cap, bool *truncated);
 bool panio_json_string(panio_json_scanner_t *s, char *out, uint16_t cap);
 bool panio_json_i32(panio_json_scanner_t *s, int32_t *out);
 bool panio_json_u32(panio_json_scanner_t *s, uint32_t *out);

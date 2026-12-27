@@ -263,7 +263,7 @@ static bool escape(scanner_t *s, writer_t *w) {
   return true;
 }
 
-static bool string(scanner_t *s, char *out, uint16_t cap) {
+static bool string(scanner_t *s, char *out, uint16_t cap, bool *truncated) {
   if (!begin(s, '"')) return false;
   writer_t w;
   panio_json_writer_init(&w, out, cap);
@@ -281,16 +281,21 @@ static bool string(scanner_t *s, char *out, uint16_t cap) {
     if (!panio_utf8_valid(s->src + start, s->pos - start)) return invalid(s);
   }
   s->string_len = w.len;
-  if (out && w.overflow) return fail(s, PANIO_JSON_BUFFER_OVERFLOW);
+  if (truncated) *truncated = w.overflow;
+  else if (out && w.overflow) return fail(s, PANIO_JSON_BUFFER_OVERFLOW);
   return true;
 }
 
 bool panio_json_string(scanner_t *s, char *out, uint16_t cap) {
-  return string(s, out, cap) && boundary(s);
+  return string(s, out, cap, NULL) && boundary(s);
 }
 
 bool panio_json_key(scanner_t *s, char *out, uint16_t cap) {
-  if (token(s) != '"' || !string(s, out, cap)) return invalid(s);
+  return panio_json_key_fit(s, out, cap, NULL);
+}
+
+bool panio_json_key_fit(scanner_t *s, char *out, uint16_t cap, bool *truncated) {
+  if (token(s) != '"' || !string(s, out, cap, truncated)) return invalid(s);
   token(s);
   return eat(s, ':') || invalid(s);
 }
