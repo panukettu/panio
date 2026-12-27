@@ -31,7 +31,14 @@ import {
   isClassOrInterfaceType,
 } from "typescript/async";
 
-import { descendants, isArrayNode, isFunctionNode, isMemberName, isOptionalChain } from "./ast.ts";
+import {
+  descendants,
+  isArrayNode,
+  isFunctionNode,
+  isMemberName,
+  isOptionalChain,
+  unwrap,
+} from "./ast.ts";
 import {
   BOOL,
   DURATION,
@@ -39,15 +46,18 @@ import {
   SYMBOL,
   VOID,
   cIdentifier,
+  fieldFor,
   internStruct,
   isIntName,
   isNumeric,
+  isOptional,
   isScalar,
   optionalOf,
   resultOf,
   sizedType,
   unionOf,
 } from "./ctypes.ts";
+import { jsonSchemas } from "./schema.ts";
 import type {
   CType,
   Field,
@@ -68,7 +78,7 @@ import type {
   ScalarType,
 } from "./types.ts";
 
-interface Conversion {
+export interface Conversion {
   readonly checker: Checker;
   readonly structs: StructRegistry;
   readonly known: Map<number, TypeFact>;
@@ -171,16 +181,15 @@ function commonFact(facts: readonly TypeFact[]): TypeFact | undefined {
   return facts.some((fact) => isScalar(fact, "f32")) ? F32 : NUMBER;
 }
 
-async function resultValueFact(
-  conversion: Conversion,
+/** The type of the value in a successful `Result`. */
+export async function okType(
+  { checker }: Conversion,
   members: readonly Type[],
-): Promise<TypeFact> {
+): Promise<Type | undefined> {
   const symbols = await Promise.all(members.map(async (member) => member.getSymbol()));
-  const okType = members[symbols.findIndex((symbol) => symbol?.name === "Ok")];
-  const value = await okType?.getProperty("value");
-  return value === undefined
-    ? VOID
-    : convert(conversion, await conversion.checker.getTypeOfSymbol(value));
+  const ok = members[symbols.findIndex((symbol) => symbol?.name === "Ok")];
+  const value = await ok?.getProperty("value");
+  return value && checker.getTypeOfSymbol(value);
 }
 
 async function convertResult(
@@ -188,7 +197,8 @@ async function convertResult(
   type: Type,
   members: readonly Type[],
 ): Promise<TypeFact> {
-  const value = sizedType(await resultValueFact(conversion, members));
+  const ok = await okType(conversion, members);
+  const value = ok === undefined ? VOID : sizedType(await convert(conversion, ok));
   return value === undefined ? unsupported(conversion, type) : resultOf(conversion.structs, value);
 }
 
@@ -198,13 +208,14 @@ async function isResult(members: readonly Type[]): Promise<boolean> {
 }
 
 /** The values of the properties that a type fixes to literals. */
-async function literalProperties(
+export async function literalProperties(
   { checker }: Conversion,
   type: Type,
 ): Promise<ReadonlyMap<string, readonly Tag[]>> {
   const properties = await type.getProperties();
+  const required = properties.filter((property) => !isOmittable(property));
   const entries = await Promise.all(
-    properties.map(async (property) => {
+    required.map(async (property) => {
       const declared = await checker.getTypeOfSymbol(property);
       const types = declared.isUnionType() ? await declared.getTypes() : [declared];
       const values = types.flatMap((member) => (member.isLiteralType() ? [member.value] : []));
@@ -268,8 +279,8 @@ async function convertUnion(conversion: Conversion, type: Type): Promise<TypeFac
   const present = members.filter(({ flags }) => (flags & TypeFlags.Undefined) === 0);
   const facts = await Promise.all(present.map(async (member) => convert(conversion, member)));
   const common = commonFact(facts) ?? (await convertVariants(conversion, type, present, facts));
-  const isOptional = present.length < members.length;
-  const fact = common && isOptional ? optionalFact(conversion, common) : common;
+  const isMissable = present.length < members.length;
+  const fact = common && isMissable ? optionalFact(conversion, common) : common;
   return fact ?? unsupported(conversion, type);
 }
 
@@ -282,13 +293,18 @@ function optionalFact({ structs }: Conversion, common: TypeFact): TypeFact | und
   return type && common.kind === "number" ? { kind: "maybeNumber", type } : type;
 }
 
+function isOmittable({ flags }: TsSymbol): boolean {
+  return (flags & SymbolFlags.Optional) !== 0;
+}
+
 async function convertField(conversion: Conversion, symbol: TsSymbol): Promise<Field | undefined> {
   const fact = await convert(conversion, await conversion.checker.getTypeOfSymbol(symbol));
   const type = sizedType(fact);
-  const isOptional = (symbol.flags & SymbolFlags.Optional) !== 0;
-  return type === undefined || type.kind === "void" || isOptional
-    ? undefined
-    : { name: cIdentifier(symbol.name), type };
+  if (type === undefined || type.kind === "void") {
+    return undefined;
+  }
+  const isPlain = !isOmittable(symbol) || isOptional(type);
+  return fieldFor(symbol.name, isPlain ? type : optionalOf(conversion.structs, type));
 }
 
 async function convertRecord(conversion: Conversion, type: Type, name: string): Promise<TypeFact> {
@@ -401,7 +417,7 @@ async function convertUncached(conversion: Conversion, type: Type): Promise<Type
   return type.isObjectType() ? convertObject(conversion, type) : unsupported(conversion, type);
 }
 
-async function convert(conversion: Conversion, type: Type): Promise<TypeFact> {
+export async function convert(conversion: Conversion, type: Type): Promise<TypeFact> {
   const { known, path } = conversion;
   if (path.includes(type.id)) {
     return unsupported(conversion, type);
@@ -530,10 +546,26 @@ function isContextName({ parent }: Node, type: Type): boolean {
   );
 }
 
+async function omittableFields(
+  nodes: readonly Node[],
+  types: readonly Type[],
+): Promise<TypeFacts["omittable"]> {
+  const entries = await Promise.all(
+    types.map(async (type, index) => {
+      const node = nodes[index];
+      const isSpread = node !== undefined && isSpreadAssignment(node.parent);
+      const properties = isSpread ? await type.getProperties() : [];
+      const names = properties.filter(isOmittable).map(({ name }) => cIdentifier(name));
+      return node === undefined || names.length === 0 ? [] : [[node, new Set(names)] as const];
+    }),
+  );
+  return new Map(entries.flat());
+}
+
 async function nodeFacts(
   conversion: Conversion,
   nodes: readonly Node[],
-): Promise<Pick<TypeFacts, "ofNode" | "matchedStrings" | "routeParams">> {
+): Promise<Pick<TypeFacts, "ofNode" | "matchedStrings" | "omittable" | "routeParams">> {
   const names = nodes.flatMap((node) => [typedName(node) ?? [], typedValues(node)].flat());
   const types = await conversion.checker.getTypeAtLocation(names);
   const matches = new Map<Node, readonly string[]>();
@@ -553,7 +585,8 @@ async function nodeFacts(
     }),
   );
   const ofNode = new Map(names.map((name, index) => [name, facts[index] ?? VOID]));
-  return { ofNode, matchedStrings: matches, routeParams: withoutGaps(contexts) };
+  const omittable = await omittableFields(names, types);
+  return { ofNode, matchedStrings: matches, omittable, routeParams: withoutGaps(contexts) };
 }
 
 function callReceiver(node: Node): Node | undefined {
@@ -574,6 +607,20 @@ async function arrayReceivers(
   return new Set(receivers.filter((_, index) => isArray[index]));
 }
 
+/** The calls of `req.json`. */
+function jsonCalls(nodes: readonly Node[], { ofNode }: Pick<TypeFacts, "ofNode">): readonly Node[] {
+  return nodes.filter((node) => {
+    const receiver = callReceiver(node);
+    const fact = receiver && ofNode.get(unwrap(receiver));
+    const isRequest = fact?.kind === "unsupported" && fact.http === "Request";
+    return isRequest && isCallExpression(node) && isNamed(node.expression, "json");
+  });
+}
+
+function isNamed(callee: Node, method: string): boolean {
+  return isPropertyAccessExpression(callee) && callee.name.text === method;
+}
+
 /** Resolves every type the synchronous compiler phases need, so they never call the checker. */
 export async function collectFacts(
   checker: Checker,
@@ -590,7 +637,8 @@ export async function collectFacts(
     Promise.all(functions.map(async (node) => functionFact(conversion, node))),
   ]);
   const ofFunction = new Map(functions.map((node, index) => [node, returns[index]]));
-  return { ...values, arrays, ofFunction: withoutGaps(ofFunction), text };
+  const json = await jsonSchemas(conversion, jsonCalls(nodes, values));
+  return { ...values, arrays, ofFunction: withoutGaps(ofFunction), json, text };
 }
 
 function withoutGaps<K, V>(entries: ReadonlyMap<K, V | undefined>): ReadonlyMap<K, V> {

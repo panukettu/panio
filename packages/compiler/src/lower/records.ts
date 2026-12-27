@@ -5,19 +5,37 @@ import {
   isSpreadAssignment,
 } from "typescript/ast";
 
-import { evaluate } from "../analysis/constants.ts";
+import { evaluate, isPure } from "../analysis/constants.ts";
 import { entryOf, propertyKey } from "../analysis/refs.ts";
-import { cIdentifier, declare, sizedType, TAG } from "../ctypes.ts";
+import {
+  cIdentifier,
+  declare,
+  isOptional,
+  optionalPlace,
+  sizedType,
+  TAG,
+  valueType,
+} from "../ctypes.ts";
 import type { CType, Expr, Field, FunctionScope, StructType, Variant } from "../types.ts";
 import { lowerAs } from "./expressions.ts";
 import { checkOperandOrder } from "./order.ts";
 import { fieldList } from "./unions.ts";
-import { coerce, fail, group, localName } from "./values.ts";
+import { coerce, emptyOptional, fail, group, localName } from "./values.ts";
 
 /** Where a field gets its value: an expression of its own, or a part of a spread struct. */
-interface FieldValue {
+export interface FieldValue {
   readonly node: Node;
+  /** The name in the source. */
+  readonly key: string;
   readonly part?: Expr;
+  /** The value from before the spread, which stays if the spread struct lacks the field. */
+  readonly previous?: FieldValue;
+}
+
+/** A field of a spread struct that can be missing. */
+interface Place {
+  readonly code: string;
+  readonly type: StructType;
 }
 
 /** A spread struct that has to be computed before the fields. */
@@ -51,13 +69,18 @@ function spreadSource(
   return name;
 }
 
+function readsSource({ part, previous }: FieldValue, name: string): boolean {
+  const isPart = part?.code.startsWith(`${name}.`) === true;
+  return isPart || (previous !== undefined && readsSource(previous, name));
+}
+
 /** Later fields can replace everything a spread brings, but its expression still runs. */
-function computeSource(
+export function computeSource(
   scope: FunctionScope,
   { values }: RecordDraft,
   { name, type, code }: SpreadSource,
 ): string {
-  const isRead = [...values.values()].some(({ part }) => part?.code.startsWith(`${name}.`));
+  const isRead = [...values.values()].some((value) => readsSource(value, name));
   if (!isRead) {
     return `(void)${group(code)}`;
   }
@@ -65,8 +88,19 @@ function computeSource(
   return `${name} = ${code}`;
 }
 
+function spreadField(
+  node: Expression,
+  source: string,
+  { name, sourceName: key = name, type }: Field,
+  previous: FieldValue | undefined,
+): FieldValue {
+  const part = { code: `${source}.${name}`, type };
+  return { node, key, part, ...(previous && { previous }) };
+}
+
 function addSpread(scope: FunctionScope, draft: RecordDraft, node: Expression): void {
-  const fact = scope.codegen.analysis.project.facts.ofNode.get(node);
+  const { ofNode, omittable } = scope.codegen.analysis.project.facts;
+  const fact = ofNode.get(node);
   const type = fact && sizedType(fact);
   if (type?.kind !== "struct" || type.role !== "record") {
     fail(scope, node, "only plain structs can be spread");
@@ -74,8 +108,10 @@ function addSpread(scope: FunctionScope, draft: RecordDraft, node: Expression): 
   }
   const source = spreadSource(scope, draft, node, type);
   draft.spread.add(type.name);
-  for (const { name, type: field } of type.fields) {
-    draft.values.set(name, { node, part: { code: `${source}.${name}`, type: field } });
+  for (const field of type.fields) {
+    const { name } = field;
+    const previous = omittable.get(node)?.has(name) ? draft.values.get(name) : undefined;
+    draft.values.set(name, spreadField(node, source, field, previous));
   }
 }
 
@@ -85,22 +121,55 @@ function addProperty(scope: FunctionScope, { values }: RecordDraft, property: No
   if (entry === undefined || key === undefined) {
     fail(scope, property, "an object literal must list every field as `name: value`");
   } else {
-    values.set(cIdentifier(key), { node: entry.value });
+    values.set(cIdentifier(key), { node: entry.value, key });
   }
 }
 
 function lowerField(
   scope: FunctionScope,
   node: Node,
-  { name, type }: Field,
+  field: Field,
   value: FieldValue | undefined,
 ): string {
+  const { name, type } = field;
   if (value === undefined) {
-    return fail(scope, node, `the literal must list \`${name}\` by name`).code;
+    return isOptional(type)
+      ? emptyOptional(scope.codegen, type)
+      : fail(scope, node, `the literal must list \`${name}\` by name`).code;
   }
-  return value.part
-    ? coerce(scope, value.node, value.part, type)
-    : lowerAs(scope, value.node, type);
+  const { part, previous } = value;
+  if (part === undefined) {
+    return lowerAs(scope, value.node, type);
+  }
+  return previous === undefined || !isOptional(part.type)
+    ? coerce(scope, value.node, part, type)
+    : replaceField(scope, node, field, { code: part.code, type: part.type }, previous);
+}
+
+/** The field of a spread struct, or else what the literal had before. */
+function replaceField(
+  scope: FunctionScope,
+  node: Node,
+  field: Field,
+  { code, type }: Place,
+  previous: FieldValue,
+): string {
+  if (!isPure(scope.codegen.analysis, previous.node)) {
+    const message = "a later spread can replace this value; store it in a `const` first";
+    return fail(scope, previous.node, message).code;
+  }
+  const held = { code: `${code}.value`, type: valueType(optionalPlace(type)) };
+  const other = lowerField(scope, node, field, previous);
+  return `(${code}.some ? ${coerce(scope, node, held, field.type)} : ${other})`;
+}
+
+/** Whether a literal has exactly the fields of a record, except for optional ones. */
+function hasFieldsOf({ fields }: StructType, values: RecordDraft["values"]): boolean {
+  const names = new Set(fields.map(({ name }) => name));
+  return (
+    [...values.keys()].every((name) => names.has(name)) &&
+    fields.every(({ name, type }) => values.has(name) || isOptional(type))
+  );
 }
 
 /** The variant that a literal has the tag of, or else exactly the fields. */
@@ -113,10 +182,7 @@ function variantOf(
   const value = values.get(tag);
   const constant = value && !value.part ? evaluate(codegen.analysis, value.node) : undefined;
   const tagged = variants.find(({ tags }) => tags.some((entry) => entry === constant));
-  const similar = variants.filter(
-    ({ record: { fields } }) =>
-      fields.length === values.size && fields.every(({ name }) => values.has(name)),
-  );
+  const similar = variants.filter(({ record }) => hasFieldsOf(record, values));
   const same = similar.find(({ record }) => spread.has(record.name));
   return tagged ?? same ?? (similar.length === 1 ? similar[0] : undefined);
 }
@@ -175,12 +241,8 @@ function literalOf(
   return setup.length === 0 ? literal : `(${[...setup, literal].join(", ")})`;
 }
 
-/** Spreads run in source order, also when later fields replace everything they bring. */
-function lowerFields(
-  scope: FunctionScope,
-  node: ObjectLiteralExpression,
-  type: StructType,
-): string {
+/** Where the fields of a literal come from; later ones replace those before them. */
+export function draftRecord(scope: FunctionScope, node: ObjectLiteralExpression): RecordDraft {
   const draft: RecordDraft = { values: new Map(), sources: [], spread: new Set() };
   for (const property of node.properties) {
     if (isSpreadAssignment(property)) {
@@ -189,7 +251,7 @@ function lowerFields(
       addProperty(scope, draft, property);
     }
   }
-  return literalOf(scope, node, type, draft);
+  return draft;
 }
 
 export function lowerRecord(
@@ -199,5 +261,5 @@ export function lowerRecord(
 ): string {
   checkOperandOrder(scope, node, node.properties.map(valueOf));
   const copy = type.union && lowerCopy(scope, [...node.properties], type);
-  return copy ?? lowerFields(scope, node, type);
+  return copy ?? literalOf(scope, node, type, draftRecord(scope, node));
 }

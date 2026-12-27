@@ -87,6 +87,15 @@ function emitFunctions(codegen: Codegen): CodeUnit {
   };
 }
 
+function emitJson({ json }: Codegen): CodeUnit {
+  return {
+    statics: [],
+    prototypes: [],
+    functions: [...json.values()].flatMap(({ signature, body }) => defineFunction(signature, body)),
+    init: { 0: [], 1: [] },
+  };
+}
+
 function symbolFunction({ symbols, snippets }: Codegen): readonly string[] {
   const cases = [...symbols].flatMap(([literal, name]) => [
     `case ${name}:`,
@@ -316,6 +325,8 @@ function usesLibm({ snippets }: Codegen, used: ReadonlySet<string>): boolean {
   return usesConstant || LIBM_FUNCTIONS.some((name) => snippets.has(name));
 }
 
+const JSON_TYPES = ["panio_json_writer_t", "panio_json_scanner_t"];
+
 function includes(codegen: Codegen, used: ReadonlySet<string>): readonly string[] {
   return [
     ...(usesLibm(codegen, used) ? ["#include <math.h>"] : []),
@@ -323,6 +334,9 @@ function includes(codegen: Codegen, used: ReadonlySet<string>): readonly string[
     "",
     '#include "panio_rt.h"',
     ...(featuresOf(codegen).http ? ['#include "panio_http.h"'] : []),
+    ...(codegen.json.size > 0 || JSON_TYPES.some((name) => used.has(name))
+      ? ['#include "panio_json.h"']
+      : []),
     ...(usesHeap(codegen) ? ['#include "panio_heap.h"'] : []),
     "",
   ];
@@ -405,6 +419,7 @@ export function emitProgram(codegen: Codegen, parts: ProgramParts): GeneratedPro
   const functions = emitFunctions(codegen);
   const units = [
     emitDevices(codegen),
+    emitJson(codegen),
     functions,
     ...emitHandlers(codegen, parts.handlers),
     emitHttp(codegen, parts.routes),

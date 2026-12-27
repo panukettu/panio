@@ -139,6 +139,84 @@ static void panio_http_end_header(panio_http_conn_t *conn, panio_text_t *text, u
   panio_text_char(text, '\n');
 }
 
+/* @snippet panio_http_json_slice */
+static void panio_http_json_slice(panio_json_writer_t *w, panio_http_slice_t text) {
+  panio_json_write_string_n(w, text.ptr, text.len);
+}
+
+/* @snippet panio_http_json_begin */
+/* Begins a text that is formatted in the room behind the JSON. */
+static void panio_http_json_begin(panio_text_t *text, const panio_json_writer_t *w) {
+  uint16_t used = w->overflow ? w->cap : (uint16_t)(w->len + 1);
+  panio_text_begin(text, w->buf + used, (uint16_t)(w->cap - used));
+}
+
+/* @snippet panio_http_json_end */
+/* Writes the text as a string, from the end of the same buffer. Every byte takes one or more bytes in
+ * JSON, so a string that fits never overtakes what is left to read; any other one overflows. */
+static void panio_http_json_end(panio_json_writer_t *w, const panio_text_t *text) {
+  if (text->cut) w->overflow = true;
+  if (w->overflow) return;
+  char *tail = w->buf + w->cap - text->len;
+  memmove(tail, text->chars, text->len);
+  panio_json_write_string_n(w, tail, text->len);
+}
+
+/* @snippet panio_http_json_chars */
+/* Unescapes a string into the free part of the scratch, where the next one replaces it. */
+static const char *panio_http_json_chars(panio_http_conn_t *conn, panio_json_scanner_t *s) {
+  char *chars = conn->scratch + conn->scratch_pos;
+  size_t room = sizeof conn->scratch - conn->scratch_pos;
+  return panio_json_string(s, chars, (uint16_t)room) ? chars : NULL;
+}
+
+/* @snippet panio_http_json_string */
+/* The string lasts until the response is sent. Decoded queries are only looked up behind it. */
+static panio_http_slice_t panio_http_json_string(panio_http_conn_t *conn,
+                                                 panio_json_scanner_t *s) {
+  const char *chars = panio_http_json_chars(conn, s);
+  if (chars == NULL) return (panio_http_slice_t){0};
+  conn->scratch_pos = (uint16_t)(conn->scratch_pos + s->string_len + 1);
+  conn->query_pos = conn->scratch_pos;
+  return (panio_http_slice_t){chars, s->string_len};
+}
+
+/* @snippet panio_http_json_literal */
+/* A string that does not fit is longer than all those that the type allows. */
+static bool panio_http_json_literal(panio_json_scanner_t *s, char *out, uint16_t cap) {
+  if (panio_json_string(s, out, cap)) return true;
+  if (s->err == PANIO_JSON_BUFFER_OVERFLOW) s->err = PANIO_JSON_TYPE_MISMATCH;
+  return false;
+}
+
+/* @snippet panio_http_json_int */
+static int32_t panio_http_json_int(panio_json_scanner_t *s, int32_t min, int32_t max) {
+  int32_t number = 0;
+  if (panio_json_i32(s, &number) && (number < min || number > max)) {
+    s->err = PANIO_JSON_TYPE_MISMATCH;
+  }
+  return number;
+}
+
+/* @snippet panio_http_json_missing */
+static void panio_http_json_missing(panio_json_scanner_t *s) {
+  if (s->err == PANIO_JSON_OK) s->err = PANIO_JSON_MISSING_FIELD;
+}
+
+/* @snippet panio_http_json_error */
+static uint8_t panio_http_json_error(panio_json_err_t err) {
+  switch (err) {
+    case PANIO_JSON_TYPE_MISMATCH:
+      return PANIO_SYM_type_mismatch;
+    case PANIO_JSON_MISSING_FIELD:
+      return PANIO_SYM_missing_field;
+    case PANIO_JSON_BUFFER_OVERFLOW:
+      return PANIO_SYM_buffer_overflow;
+    default:
+      return PANIO_SYM_invalid_json;
+  }
+}
+
 /* @snippet panio_http_serve */
 enum {
   PANIO_HTTP_IDLE,

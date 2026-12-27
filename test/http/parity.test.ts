@@ -10,6 +10,136 @@ const PAGE = `<!doctype html><title>Panio</title>${"<p>Served from flash</p>".re
 
 type Files = Readonly<Record<string, string>>;
 
+const JSON_FILES: Files = {
+  "src/api/json/reading.ts": `${HTTP}
+    import type { f32, i32, u16, u8 } from "@0xp/panio/hal";
+    interface Position { x: i32; y: i32 }
+    interface Reading {
+      id: u8; temperature: f32; broken: f32; ok: boolean; mode: "auto" | "manual"; at: Position;
+      note?: string; limit?: u16; default: u8; ID: u16; "user-id": i32;
+    }
+    function read(req: Request, id: u8): Reading {
+      const note = req.query("note");
+      const reading: Reading = {
+        id, temperature: 21.5, broken: Math.sqrt(-id), ok: id > 3, mode: "auto",
+        at: { x: -id, y: 70_000 }, default: id, ID: 512, "user-id": -7,
+      };
+      return note === undefined ? reading : { ...reading, mode: "manual", note, limit: 300 };
+    }
+    export const GET = (req: Request) => Response.json(read(req, 7));`,
+  "src/api/json/shape/[kind].ts": `${HTTP}
+    import type { u8 } from "@0xp/panio/hal";
+    type Shape =
+      | { kind: "circle"; radius: u8 }
+      | { kind: "box"; size: { width: u8; height: u8 }; label?: string }
+      | { kind: "none" };
+    function shapeOf(kind: string): Shape {
+      if (kind === "circle") return { kind: "circle", radius: 4 };
+      return kind === "box" ? { kind: "box", size: { width: 2, height: 3 } } : { kind: "none" };
+    }
+    export const GET = (req: Request, { params }: RouteContext<"kind">) =>
+      Response.json({ params, shape: shapeOf(params.kind) }, {
+        status: 203,
+        headers: { "x-kind": params.kind },
+      });`,
+  "src/api/json/inline/[id].ts": `${HTTP}
+    import type { u8 } from "@0xp/panio/hal";
+    import { program } from "../../../main.ts";
+    const history: u8[] = [];
+    const LEVELS: readonly u8[] = [3, 5, 8];
+    const LIMITS = { low: 1, high: { value: 9, unit: "C" } } as const;
+    export const GET = (req: Request, { params }: RouteContext<"id">) => {
+      const name = req.query("name");
+      return Response.json({
+        id: params.id,
+        msg: \`hi "\${name ?? "you"}" #\${LEVELS.length}\`,
+        sum: "a" + params.id,
+        xs: [1, -2, LEVELS.length, 2.5],
+        rows: [[1, 2], [], [\`r\${params.id}\`, null, true]],
+        name,
+        first: name ?? null,
+        level: LEVELS[params.id.length + 2],
+        gone: [LEVELS[params.id.length + 2]],
+        missing: undefined,
+        nothing: null,
+      });
+    };
+    export function PUT(req: Request) {
+      const name = req.query("name");
+      for (const level of [10, 20, 30, 40]) {
+        if (history.length === 3) history.shift();
+        history.push(level);
+      }
+      const some: { b?: u8; c: u8 } = { b: 2, c: 3 };
+      const none: { b?: u8; c: u8 } = { c: 3 };
+      return Response.json({
+        list: history,
+        doubled: LEVELS.map((level) => level * 2),
+        all: [0, ...LEVELS, 9],
+        joined: LEVELS.join("/"),
+        limits: LIMITS,
+        state: { samples: program.state.samples, on: program.state.restarting },
+        choice: name ? { some: name } : [],
+        merged: [{ a: 1, b: 1, ...some }, { a: 1, b: 1, ...none }, { ...some, c: 4 }],
+      });
+    }`,
+  "src/api/json/value/[name].ts": `${HTTP}
+    export function GET(req: Request, { params }: RouteContext<"name">) {
+      switch (params.name) {
+        case "null":
+          return Response.json(null);
+        case "text":
+          return Response.json("π \\"quoted\\"\\n", { headers: { "content-type": "text/x-json" } });
+        case "path":
+          return Response.json(req.path);
+        default:
+          return Response.json([]);
+      }
+    }`,
+  "src/api/json/long.ts": `${HTTP}
+    export const GET = (req: Request) =>
+      Response.json({ text: \`\${req.header("x-long") ?? ""}!\` });
+    export const POST = (req: Request) => Response.json([req.text()]);`,
+  "src/api/json/settings.ts": `${HTTP}
+    import type { f32, i16, i32, i8, u16, u32, u8 } from "@0xp/panio/hal";
+    interface Settings {
+      name: string; level: u8; offset: i8; port: u16; delta: i16; total: u32; count: i32;
+      ratio: f32; on: boolean; mode: "auto" | "manual"; at: { x: i32; y?: i32 };
+      note?: string; ID?: u8; default?: "yes" | "no";
+    }
+    export function POST(req: Request) {
+      const settings = req.json<Settings>();
+      return settings.ok
+        ? Response.json({ settings: settings.value, bytes: settings.value.name.length })
+        : Response.json({ error: settings.error }, { status: 400 });
+    }`,
+  "src/api/json/command.ts": `${HTTP}
+    import type { i32, u8 } from "@0xp/panio/hal";
+    type Command =
+      | { type: "move"; to: { x: i32; y: i32 }; fast?: boolean }
+      | { type: "say"; text: string }
+      | { type: "stop" }
+      | { type: "wait" };
+    function describe(command: Command) {
+      switch (command.type) {
+        case "move":
+          return { x: command.to.x, y: command.to.y, fast: command.fast ?? false };
+        default:
+          return { x: 0, y: 0, fast: false };
+      }
+    }
+    export function POST(req: Request) {
+      const command = req.json<Command>();
+      return command.ok
+        ? Response.json({ command: command.value, target: describe(command.value) })
+        : Response.json(command.error, { status: 400 });
+    }
+    export function PUT(req: Request) {
+      const level = req.json<u8>();
+      return level.ok ? Response.json(level.value) : Response.text(level.error, { status: 400 });
+    }`,
+};
+
 const FILES: Files = {
   "panio.config.ts": `import { defineConfig } from "@0xp/panio";
     export default defineConfig({ board: "picow" });`,
@@ -26,7 +156,7 @@ const FILES: Files = {
           txBufferSize: 256,
         }),
       },
-      state: { visits: 0, restarting: false, note: "none" },
+      state: { visits: 0, restarting: false, note: "none", samples: [4, 5, 6] },
     });
 
     const { wifi, server } = program.devices;
@@ -148,6 +278,7 @@ const FILES: Files = {
       program.state.restarting = true;
       return new Response("", { status: 202 });
     }`,
+  ...JSON_FILES,
   "src/public/index.html": PAGE,
   "src/public/app.css": "body { color: teal }",
   "src/public/sub/index.html": "<h1>Sub</h1>",
@@ -169,6 +300,26 @@ const HEAP_FILES: Files = {
     }
     export const GET = (req: Request) =>
       Response.text(\`\${names.join(",")} \${program.state.note} \${program.state.note.length} \${req.query("q") ?? "-"}\`);`,
+  "src/api/json/list.ts": `${HTTP}
+    import type { i32, u8 } from "@0xp/panio/hal";
+    import { program } from "../../main.ts";
+    interface Entry { name: string; levels: u8[]; at?: { x: i32 }; tags?: string[] }
+    const kept: Entry[] = [];
+    export function POST(req: Request) {
+      const entries = req.json<Entry[]>();
+      if (!entries.ok) return Response.json({ error: entries.error, kept }, { status: 400 });
+      kept.splice(0, kept.length, ...entries.value);
+      for (const { name, levels } of kept) {
+        program.state.note = name;
+        levels.push(9);
+      }
+      return Response.json({ kept, count: kept.length, note: program.state.note });
+    }
+    export function DELETE() {
+      kept.length = 0;
+      program.state.note = "none";
+      return Response.json(kept);
+    }`,
 };
 
 interface Server {
@@ -184,6 +335,8 @@ interface Exchange {
   readonly status: number;
   readonly headers?: Readonly<Record<string, string | null>>;
   readonly body?: string;
+  /** What the body is as JSON, in which the order of keys means nothing. */
+  readonly json?: unknown;
 }
 
 const TEXT = "text/plain; charset=utf-8";
@@ -368,6 +521,319 @@ const EXCHANGES: readonly Exchange[] = [
   },
 ];
 
+const POST = (body: string): RequestInit => ({ method: "POST", body });
+
+const JSON_TYPE = expect.stringMatching(/^application\/json/u);
+
+const SETTINGS = {
+  name: 'living "room" π',
+  level: 255,
+  offset: -128,
+  port: 65_535,
+  delta: -32_768,
+  total: 4_294_967_295,
+  count: -2_147_483_648,
+  ratio: 0.25,
+  on: true,
+  mode: "manual",
+  at: { x: 1 },
+};
+
+const MERGED = [
+  { a: 1, b: 2, c: 3 },
+  { a: 1, b: 1, c: 3 },
+  { b: 2, c: 4 },
+];
+
+const JSON_EXCHANGES: readonly Exchange[] = [
+  {
+    name: "a struct without its optional fields",
+    path: "/api/json/reading",
+    status: 200,
+    headers: { "content-type": JSON_TYPE },
+    json: {
+      ...{ id: 7, temperature: 21.5, broken: null, ok: true, at: { x: -7, y: 70_000 } },
+      ...{ mode: "auto", default: 7, ID: 512, "user-id": -7 },
+    },
+  },
+  {
+    name: "a struct with its optional fields",
+    path: "/api/json/reading?note=a%0Ab",
+    status: 200,
+    json: {
+      ...{ id: 7, temperature: 21.5, broken: null, ok: true, at: { x: -7, y: 70_000 } },
+      ...{ mode: "manual", default: 7, ID: 512, "user-id": -7, note: "a\nb", limit: 300 },
+    },
+  },
+  {
+    name: "a variant with a status and a header",
+    path: "/api/json/shape/circle",
+    status: 203,
+    headers: { "content-type": JSON_TYPE, "x-kind": "circle" },
+    json: { params: { kind: "circle" }, shape: { kind: "circle", radius: 4 } },
+  },
+  {
+    name: "a variant with a struct in it",
+    path: "/api/json/shape/box",
+    status: 203,
+    json: { params: { kind: "box" }, shape: { kind: "box", size: { width: 2, height: 3 } } },
+  },
+  {
+    name: "a variant without fields",
+    path: "/api/json/shape/x",
+    status: 203,
+    json: { params: { kind: "x" }, shape: { kind: "none" } },
+  },
+  {
+    name: "an object that is written in the call",
+    path: "/api/json/inline/4?name=J%C3%B6rg",
+    status: 200,
+    json: {
+      ...{ id: "4", msg: 'hi "Jörg" #3', sum: "a4", xs: [1, -2, 3, 2.5] },
+      ...{ rows: [[1, 2], [], ["r4", null, true]], name: "Jörg", first: "Jörg", gone: [null] },
+      nothing: null,
+    },
+  },
+  {
+    name: "an object whose missing values are left out",
+    path: "/api/json/inline/5",
+    status: 200,
+    json: {
+      ...{ id: "5", msg: 'hi "you" #3', sum: "a5", xs: [1, -2, 3, 2.5] },
+      ...{ rows: [[1, 2], [], ["r5", null, true]], first: null, gone: [null] },
+      nothing: null,
+    },
+  },
+  ...[
+    { query: "", choice: [] },
+    { query: "?name=x", choice: { some: "x" } },
+  ].map(({ query, choice }) => ({
+    name: `an object with arrays and objects "${query}"`,
+    path: `/api/json/inline/6${query}`,
+    request: { method: "PUT" },
+    status: 200,
+    json: {
+      ...{ list: [20, 30, 40], doubled: [6, 10, 16], all: [0, 3, 5, 8, 9], joined: "3/5/8" },
+      ...{ limits: { low: 1, high: { value: 9, unit: "C" } }, choice },
+      ...{ state: { samples: [4, 5, 6], on: false }, merged: MERGED },
+    },
+  })),
+  { name: "null", path: "/api/json/value/null", status: 200, body: "null" },
+  { name: "an empty array", path: "/api/json/value/x", status: 200, body: "[]" },
+  {
+    name: "a text of the request",
+    path: "/api/json/value/path",
+    status: 200,
+    json: "/api/json/value/path",
+  },
+  {
+    name: "a constant text with a type of its own",
+    path: "/api/json/value/text",
+    status: 200,
+    headers: { "content-type": "text/x-json" },
+    json: 'π "quoted"\n',
+  },
+  {
+    name: "JSON that fills its buffer",
+    path: "/api/json/long",
+    request: { headers: { "x-long": "x".repeat(256 - '{"text":"!"}'.length) } },
+    status: 200,
+    json: { text: `${"x".repeat(256 - '{"text":"!"}'.length)}!` },
+  },
+  {
+    name: "JSON that is larger than its buffer",
+    path: "/api/json/long",
+    request: { headers: { "x-long": "x".repeat(257 - '{"text":"!"}'.length) } },
+    status: 500,
+  },
+  {
+    name: "JSON whose escapes do not fit",
+    path: "/api/json/long",
+    request: { headers: { "x-long": '"'.repeat(200) } },
+    status: 500,
+  },
+  {
+    name: "JSON that is almost only escapes",
+    path: "/api/json/long",
+    request: { headers: { "x-long": '"\\'.repeat(60) } },
+    status: 200,
+    json: { text: `${'"\\'.repeat(60)}!` },
+  },
+  {
+    name: "control characters",
+    path: "/api/json/long",
+    request: POST("\u0001\t\u001f/\u007f"),
+    status: 200,
+    json: ["\u0001\t\u001f/\u007f"],
+  },
+  {
+    name: "a struct from the client",
+    path: "/api/json/settings",
+    request: POST(JSON.stringify(SETTINGS)),
+    status: 200,
+    json: { settings: SETTINGS, bytes: 15 },
+  },
+  {
+    name: "a struct from the client with its optional fields",
+    path: "/api/json/settings",
+    request: POST(
+      JSON.stringify({ ...SETTINGS, at: { y: 2, x: 1 }, note: "", ID: 0, default: "no" }),
+    ),
+    status: 200,
+    json: {
+      settings: { ...SETTINGS, at: { x: 1, y: 2 }, note: "", ID: 0, default: "no" },
+      bytes: 15,
+    },
+  },
+  {
+    name: "a variant from the client whose tag comes last",
+    path: "/api/json/command",
+    request: POST('{"to": {"y": 2, "x": 1}, "fast": true, "type": "move"}'),
+    status: 200,
+    json: {
+      command: { type: "move", to: { x: 1, y: 2 }, fast: true },
+      target: { x: 1, y: 2, fast: true },
+    },
+  },
+  {
+    name: "a variant from the client with a text",
+    path: "/api/json/command",
+    request: POST(String.raw`{"type":"say","text":"\u00e4\ud83d\ude00\n"}`),
+    status: 200,
+    json: { command: { type: "say", text: "ä😀\n" }, target: { x: 0, y: 0, fast: false } },
+  },
+  {
+    name: "a variant from the client without fields",
+    path: "/api/json/command",
+    request: POST('{"type":"wait"}'),
+    status: 200,
+    json: { command: { type: "wait" }, target: { x: 0, y: 0, fast: false } },
+  },
+  {
+    name: "a number from the client",
+    path: "/api/json/command",
+    request: { method: "PUT", body: " 42 " },
+    status: 200,
+    body: "42",
+  },
+  ...["", "{", '{"name": }', `${JSON.stringify(SETTINGS)}]`].map((body) => ({
+    name: `the invalid JSON "${body.slice(0, 10)}"`,
+    path: "/api/json/settings",
+    request: POST(body),
+    status: 400,
+    json: { error: "invalid_json" },
+  })),
+];
+
+function settings(name: string, changes: object, error?: string): Exchange {
+  return {
+    name,
+    path: "/api/json/settings",
+    request: POST(JSON.stringify({ ...SETTINGS, ...changes })),
+    ...(error === undefined
+      ? { status: 200, json: { settings: SETTINGS, bytes: 15 } }
+      : { status: 400, json: { error } }),
+  };
+}
+
+function command(body: string, error: string): Exchange {
+  return {
+    name: `the command ${body}`,
+    path: "/api/json/command",
+    request: POST(body),
+    status: 400,
+    json: error,
+  };
+}
+
+/** The simulator only checks the syntax. */
+const STRICT: readonly Exchange[] = [
+  settings("keys that the type does not have", {
+    nam: 1,
+    name_: [{ deep: [1, { name: 2 }] }],
+    ["x".repeat(300)]: "y".repeat(300),
+  }),
+  settings("a missing field", { level: undefined }, "missing_field"),
+  settings("a missing field in a struct inside", { at: { y: 1 } }, "missing_field"),
+  settings("null for a field", { level: null }, "type_mismatch"),
+  settings("null for an optional field", { note: null }, "type_mismatch"),
+  settings("a text for a number", { level: "1" }, "type_mismatch"),
+  settings("a fraction for an integer", { count: 1.5 }, "type_mismatch"),
+  settings("a u8 that is too large", { level: 256 }, "type_mismatch"),
+  settings("a u8 that is negative", { level: -1 }, "type_mismatch"),
+  settings("an i8 that is too small", { offset: -129 }, "type_mismatch"),
+  settings("a u16 that is too large", { port: 65_536 }, "type_mismatch"),
+  settings("an i16 that is too large", { delta: 32_768 }, "type_mismatch"),
+  settings("a u32 that is too large", { total: 4_294_967_296 }, "type_mismatch"),
+  settings("a text that is none of the literals", { mode: "aut" }, "type_mismatch"),
+  settings("a text that is longer than all literals", { mode: "x".repeat(400) }, "type_mismatch"),
+  settings("a text that is too long for the device", { name: "x".repeat(520) }, "buffer_overflow"),
+  {
+    name: "the last of several values for a key",
+    path: "/api/json/settings",
+    request: POST(`{"at":{"x":9,"y":9},"name":"x","level":1,${JSON.stringify(SETTINGS).slice(1)}`),
+    status: 200,
+    json: { settings: SETTINGS, bytes: 15 },
+  },
+  command('{"type":"say"}', "missing_field"),
+  command('{"text":"x"}', "missing_field"),
+  command('{"type":"jump","text":"x"}', "type_mismatch"),
+  command('{"type":1}', "type_mismatch"),
+  command("[]", "type_mismatch"),
+  command('{"type":"stop"} x', "invalid_json"),
+  {
+    name: "a number that is too large for its type",
+    path: "/api/json/command",
+    request: { method: "PUT", body: "256" },
+    status: 400,
+    body: "type_mismatch",
+  },
+  {
+    name: "the type of JSON",
+    path: "/api/json/value/null",
+    status: 200,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  },
+];
+
+const ENTRIES = [
+  { name: "ann", levels: [1, 2], at: { x: 3 }, tags: ["a", "b"] },
+  { name: "bob", levels: [] },
+];
+
+const KEPT = ENTRIES.map((entry) => ({ ...entry, levels: [...entry.levels, 9] }));
+
+const LISTS: readonly Exchange[] = [
+  {
+    name: "arrays from the client",
+    path: "/api/json/list",
+    request: POST(JSON.stringify(ENTRIES)),
+    status: 200,
+    json: { kept: KEPT, count: 2, note: "bob" },
+  },
+];
+
+const STRICT_LISTS: readonly Exchange[] = [
+  ...[
+    ['[{"name":"x","levels":[1,2],"tags":["a"]},{"name":"y","levels":[1,"2"]}]', "type_mismatch"],
+    ['[{"name":"x","levels":[1]},{"name":"y"}]', "missing_field"],
+    ['[{"levels":[1],"levels":[2],"name":"x","name":"y","tags":["a"],"tags":["b"', "invalid_json"],
+  ].map(([body = "", error]) => ({
+    name: `arrays with ${error}`,
+    path: "/api/json/list",
+    request: POST(body),
+    status: 400,
+    json: { error, kept: KEPT },
+  })),
+  {
+    name: "the last of several arrays for a key",
+    path: "/api/json/list",
+    request: POST('[{"levels":[1],"levels":[2],"name":"x","name":"y","tags":["a"],"tags":["b"]}]'),
+    status: 200,
+    json: { kept: [{ name: "y", levels: [2, 9], tags: ["b"] }], count: 1, note: "y" },
+  },
+];
+
 const NOTES: readonly Exchange[] = [
   {
     name: "a note",
@@ -428,8 +894,10 @@ async function runC11(projectRoot: string, sources: readonly string[] = []): Pro
       ...["-fsanitize=address,undefined", "-fno-sanitize-recover=all"],
       ...["include", "rt", "http"].map((name) => `-Iruntime/${name}`),
       ...["-DPANIO_USE_WIFI=1", "-DPANIO_USE_HTTP=1", "-DPANIO_CORES=2"],
-      ...["runtime/rt/panio_rt.c", "runtime/rt/panio_heap.c", "runtime/http/panio_http.c", ...HAL],
-      ...[...sources, path.join(outDir, "app.c"), "-pthread", "-o", binary],
+      ...["rt/panio_rt.c", "rt/panio_heap.c", "http/panio_http.c", "http/panio_json.c"].map(
+        (name) => `runtime/${name}`,
+      ),
+      ...[...HAL, ...sources, path.join(outDir, "app.c"), "-pthread", "-o", binary],
     ],
     { cwd: ROOT },
   );
@@ -473,23 +941,46 @@ async function serverUrl(server: Server, starts: number): Promise<string> {
   return `http://127.0.0.1:${line?.slice("port ".length)}`;
 }
 
+function parsed(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { text };
+  }
+}
+
 /** The simulator listens without a link and answers with 503; the firmware does not start. */
 describe.each([
-  { name: "hal-sim", start: simulate, early: "started", files: FILES, exchanges: EXCHANGES },
-  { name: "C11", start: runC11, early: "no_wifi", files: FILES, exchanges: EXCHANGES },
+  {
+    name: "hal-sim",
+    start: simulate,
+    early: "started",
+    files: FILES,
+    exchanges: [...EXCHANGES, ...JSON_EXCHANGES],
+  },
+  {
+    name: "C11",
+    start: runC11,
+    early: "no_wifi",
+    files: FILES,
+    exchanges: [...EXCHANGES, ...JSON_EXCHANGES, ...STRICT],
+  },
   {
     name: "hal-sim that keeps texts",
     start: simulate,
     early: "started",
     files: HEAP_FILES,
-    exchanges: [...EXCHANGES, ...NOTES],
+    exchanges: [...EXCHANGES, ...JSON_EXCHANGES, ...NOTES, ...LISTS],
   },
   {
     name: "C11 with a heap",
     start: runC11,
     early: "no_wifi",
     files: HEAP_FILES,
-    exchanges: [...EXCHANGES, ...NOTES],
+    exchanges: [
+      ...[...EXCHANGES, ...JSON_EXCHANGES, ...STRICT],
+      ...[...NOTES, ...LISTS, ...STRICT_LISTS],
+    ],
   },
 ])("$name", ({ start, early, files, exchanges }) => {
   let projectRoot: string;
@@ -508,7 +999,7 @@ describe.each([
   });
 
   test.each(exchanges)("$name", async (exchange) => {
-    const { path: target, request, status, headers = {}, body } = exchange;
+    const { path: target, request, status, headers = {}, body, json } = exchange;
     const response = await fetch(`${url}${target}`, { redirect: "manual", ...request });
     const text = await response.text();
     const names = Object.keys(headers);
@@ -516,7 +1007,8 @@ describe.each([
       status: response.status,
       headers: Object.fromEntries(names.map((name) => [name, response.headers.get(name)])),
       body: body === undefined ? undefined : text,
-    }).toEqual({ status, headers, body });
+      json: json === undefined ? undefined : parsed(text),
+    }).toEqual({ status, headers, body, json });
   });
 
   test("a file is sent again only when its tag is another one", async () => {
@@ -645,10 +1137,54 @@ test.each(["req.path", "wrap(req).text"])(
   60_000,
 );
 
+test("a heap that only holds what clients send gives it back", async () => {
+  const projectRoot = await createProject({
+    "panio.config.ts": HEAP_FILES["panio.config.ts"] ?? "",
+    "src/main.ts": `import { board } from "@0xp/panio/board";
+      import { HttpServer, Program, Wifi, log } from "@0xp/panio/std";
+      const server = new HttpServer(board.wifi, { port: 0 });
+      const wifi = new Wifi(board.wifi);
+      export const program = new Program(board, { devices: { server, wifi } });
+      program.spawn(async () => {
+        await wifi.startAp("keeper");
+        await server.start();
+        log(\`port \${server.port()}\`);
+      });`,
+    "src/api/sum.ts": `${HTTP}
+      import type { i32 } from "@0xp/panio/hal";
+      function total(xs: readonly i32[]) {
+        let sum = 0;
+        for (const x of xs) sum += x;
+        return sum;
+      }
+      export function POST(req: Request) {
+        const rows = req.json<i32[][]>();
+        if (!rows.ok) return Response.json(rows.error);
+        for (const row of rows.value) row.push(100);
+        return Response.json({ sums: rows.value.map((row) => total(row)), rows: rows.value });
+      }`,
+    "probe.c": HEAP_PROBE,
+  });
+  const server = await runC11(projectRoot, [path.join(projectRoot, "probe.c")]);
+  const url = await serverUrl(server, 1);
+  const replies: unknown[] = [];
+  for (const body of ["[[1, 2], [], [3]]", "[[1, 2], [3, null]]", "[[1], [2]", "[]"]) {
+    replies.push(await (await fetch(`${url}/api/sum`, POST(body))).json());
+  }
+  expect(replies).toEqual([
+    { sums: [103, 100, 103], rows: [[1, 2, 100], [100], [3, 100]] },
+    "type_mismatch",
+    "invalid_json",
+    { sums: [], rows: [] },
+  ]);
+  expect(await server.stop()).toBe(0);
+  await rm(projectRoot, { recursive: true });
+}, 60_000);
+
 const { boards } = await doctor({ projectRoot: ROOT, boards: ["esp32-c6"] });
 
 test.skipIf(boards.some(({ ready }) => !ready))(
-  "the firmware for an ESP32-C6 has the server, but no heap and no WebSocket",
+  "the firmware for an ESP32-C6 has the server and JSON, but no heap and no WebSocket",
   async () => {
     const projectRoot = await createProject(FILES);
     const result = await build({ projectRoot, board: "esp32-c6" });
@@ -657,8 +1193,9 @@ test.skipIf(boards.some(({ ready }) => !ready))(
     const elf = Buffer.from(await Bun.file(elfPath).arrayBuffer());
     await rm(projectRoot, { recursive: true });
     console.log(`esp32-c6: flash ${flashBytes} B, sram ${sramBytes} B`);
-    const symbols = ["panio_http_match_route", "panio_heap", "panio_ws"];
-    expect(symbols.filter((symbol) => elf.includes(symbol))).toEqual(["panio_http_match_route"]);
+    const wanted = ["panio_http_match_route", "panio_json_write_key", "panio_json_finish"];
+    const symbols = [...wanted, "panio_heap", "panio_ws"];
+    expect(symbols.filter((symbol) => elf.includes(symbol))).toEqual(wanted);
   },
   120_000,
 );

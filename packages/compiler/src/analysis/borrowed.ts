@@ -126,6 +126,12 @@ function declarationOf({ project }: Analysis, node: Node): readonly Place[] {
   return binding?.kind === "declaration" && !isFunctionNode(binding.node) ? [binding.node] : [];
 }
 
+/** Whether `node` reads JSON with texts in it. */
+export function isTextJson({ project: { facts } }: Analysis, node: Node): boolean {
+  const fact = facts.ofNode.get(node);
+  return facts.json.has(node) && fact !== undefined && holdsText(fact);
+}
+
 /** Whether `node` reads a text of the request. */
 function isRequestText(analysis: Analysis, node: Node): boolean {
   if (isPropertyAccessExpression(node)) {
@@ -135,7 +141,7 @@ function isRequestText(analysis: Analysis, node: Node): boolean {
   return (
     callee !== undefined &&
     isPropertyAccessExpression(callee) &&
-    REQUEST_METHODS.has(callee.name.text) &&
+    (REQUEST_METHODS.has(callee.name.text) || isTextJson(analysis, node)) &&
     isRequest(analysis, callee.expression)
   );
 }

@@ -39,6 +39,7 @@ import type {
 import { arraySource, arrayStorage, hasOwnSlot, runsOnce } from "./arrays.ts";
 import { isInlineCallback } from "./callbacks.ts";
 import { hasManagedElements, heldArrays, heldValues, isHeldRead } from "./held.ts";
+import { readsArrays } from "./json.ts";
 import { addAll } from "./length-steps.ts";
 import {
   assignedPointer,
@@ -189,13 +190,23 @@ export function observedSources(
 
 /* ---- What needs the heap ---- */
 
-/** Whether `source` can stand for an array on the heap; a result is where the caller wants it. */
+/** Whether any array of the program is on the heap. */
+export function hasHeapArrays(analysis: Analysis): boolean {
+  const { heap } = analysis;
+  return heap !== undefined && (heap.arrays.size > 0 || readsArrays(analysis));
+}
+
+/**
+ * Whether `source` can stand for an array on the heap; a result is where the caller wants it. The
+ * source does not write the arrays of a request, so those can be anywhere.
+ */
 export function canBeOnHeap(analysis: Analysis, source: ArraySource): boolean {
   const { heap, bindings } = analysis;
+  const isPlanned = (array: ArrayNode): boolean =>
+    heap?.arrays.has(array) === true || isElided(analysis, array);
   return (
-    heap !== undefined &&
-    heap.arrays.size > 0 &&
-    arraysFor(bindings, source).some((array) => heap.arrays.has(array) || isElided(analysis, array))
+    hasHeapArrays(analysis) &&
+    (readsArrays(analysis) || arraysFor(bindings, source).some(isPlanned))
   );
 }
 

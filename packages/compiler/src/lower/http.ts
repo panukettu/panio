@@ -15,7 +15,7 @@ import { evaluate } from "../analysis/constants.ts";
 import { namedOption, optionName } from "../analysis/radios.ts";
 import { entryOf, isResponse, resolveRef } from "../analysis/refs.ts";
 import { isFunctionNode, unwrap } from "../ast.ts";
-import { SLICE, SYMBOL, U16, U8, VOID, cIdentifier, internStruct } from "../ctypes.ts";
+import { SLICE, SYMBOL, U16, U8, VOID, fieldFor, internStruct } from "../ctypes.ts";
 import { HTTP_METHODS } from "../drivers/structs.ts";
 import { httpType } from "../facts.ts";
 import type {
@@ -36,6 +36,8 @@ import { lowerCall } from "./calls.ts";
 import { hasSpread, isWrittenHere, lowerOption } from "./devices.ts";
 import { lowerAs, lowerCondition } from "./expressions.ts";
 import { unitOf } from "./functions.ts";
+import { decodeJson } from "./json-decode.ts";
+import { encodeJson } from "./json-encode.ts";
 import { isPromiseCall } from "./promises.ts";
 import { appendPart, lowerParts, lowerTextInto, textParts } from "./text.ts";
 import { INVALID, fail, stringLiteral, symbolName, temporary, ungroup, use } from "./values.ts";
@@ -97,7 +99,7 @@ export function httpParameter(
   if (names === undefined || request === undefined || !isRequest(analysis, request.name)) {
     return undefined;
   }
-  const fields = names.map((param): Field => ({ name: cIdentifier(param), type: SLICE }));
+  const fields = names.map((param) => fieldFor(param, SLICE));
   const params = internStruct(project.structs, "record", "RouteParams", fields);
   return fields.length === 0
     ? VOID
@@ -175,13 +177,14 @@ export function lookUp(scope: FunctionScope, node: CallExpression): OptionalExpr
   return { isPresent, value: { code: found, type: SLICE } };
 }
 
-/** `req.text()` */
+/** `req.text()` and `req.json<T>()` */
 export function requestCall(scope: FunctionScope, node: CallExpression): Expr | undefined {
-  if (requestMethod(scope.codegen.analysis, node) !== "text") {
+  const method = requestMethod(scope.codegen.analysis, node);
+  if (method !== "text" && method !== "json") {
     return undefined;
   }
   checkConnection(scope, node);
-  return { code: "conn->req.body", type: SLICE };
+  return method === "text" ? { code: "conn->req.body", type: SLICE } : decodeJson(scope, node);
 }
 
 /* ---- Responses ---- */
@@ -194,6 +197,7 @@ interface Header {
 /** What a call that creates a response says about it. */
 interface Reply {
   readonly body?: Node | undefined;
+  readonly json?: Node | undefined;
   readonly init?: Node | undefined;
   readonly contentType?: string | undefined;
   readonly location?: Node | undefined;
@@ -204,6 +208,8 @@ const CONTENT_TYPES: ReadonlyMap<string, string> = new Map([
   ["text", "text/plain; charset=utf-8"],
   ["html", "text/html; charset=utf-8"],
 ]);
+
+const JSON_TYPE = "application/json; charset=utf-8";
 
 const HEADER_NAME = /^[\w!#$%&'*+.^`|~-]+$/u;
 
@@ -224,6 +230,9 @@ function calledReply(analysis: Analysis, node: CallExpression): Reply | undefine
   if (callee.name === "redirect") {
     return { location: first, status: second };
   }
+  if (callee.name === "json") {
+    return { json: first, init: second, contentType: JSON_TYPE };
+  }
   const contentType = CONTENT_TYPES.get(callee.name);
   return contentType === undefined ? undefined : { body: first, init: second, contentType };
 }
@@ -235,20 +244,36 @@ function replyOf(analysis: Analysis, node: Node): Reply | undefined {
   return isCallExpression(node) ? calledReply(analysis, node) : undefined;
 }
 
-function lowerReplyBody(scope: FunctionScope, body: Node): void {
-  const { analysis, model } = scope.codegen;
+/** The most bytes of a body, and one more for the NUL that ends a text. */
+function bodyCapacity({ codegen: { model } }: FunctionScope): number {
+  return (model.http.server?.txBufferSize ?? 0) + 1;
+}
+
+const SEND_BUFFER = "conn->body = (const uint8_t *)conn->tx_buf;";
+
+function lowerReplyText(scope: FunctionScope, body: Node): void {
+  const { analysis } = scope.codegen;
   if (resolveRef(analysis, body)?.kind === "record") {
     fail(scope, body, "a response that is sent in pieces is not supported on the device");
     return;
   }
-  const size = (model.http.server?.txBufferSize ?? 0) + 1;
   lowerTextInto(scope, body, {
     chars: "conn->tx_buf",
-    capacity: String(size),
+    capacity: String(bodyCapacity(scope)),
     overflow: "conn->cut",
     length: "conn->body_len",
   });
-  scope.lines.push("conn->body = (const uint8_t *)conn->tx_buf;");
+  scope.lines.push(SEND_BUFFER);
+}
+
+function lowerReplyBody(scope: FunctionScope, { body, json }: Reply): void {
+  if (body !== undefined) {
+    lowerReplyText(scope, body);
+  }
+  if (json !== undefined) {
+    encodeJson(scope, json, bodyCapacity(scope));
+    scope.lines.push(SEND_BUFFER);
+  }
 }
 
 function headerOf(scope: FunctionScope, property: Node, isHere: boolean): readonly Header[] {
@@ -339,11 +364,9 @@ function lowerRedirect(scope: FunctionScope, location: Node, status: Node | unde
 
 /** Puts what the call says into the connection, which is sent once the handler is done. */
 function lowerReply(scope: FunctionScope, reply: Reply): void {
-  const { body, init, contentType, location, status } = reply;
+  const { init, contentType, location, status } = reply;
   scope.lines.push(`${use(scope.codegen, "panio_http_answer")}(conn, 200, NULL);`);
-  if (body !== undefined) {
-    lowerReplyBody(scope, body);
-  }
+  lowerReplyBody(scope, reply);
   if (contentType !== undefined) {
     scope.lines.push(`conn->content_type = ${stringLiteral(contentType)};`);
   }

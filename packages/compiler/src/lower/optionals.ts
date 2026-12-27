@@ -18,7 +18,7 @@ import {
 import { arrayCallAt } from "../analysis/callbacks.ts";
 import { evaluate } from "../analysis/constants.ts";
 import { isHeldRead } from "../analysis/held.ts";
-import { resolveRef } from "../analysis/refs.ts";
+import { recordProperty, resolveRef } from "../analysis/refs.ts";
 import { isOptionalChain, unwrap } from "../ast.ts";
 import {
   bare,
@@ -31,6 +31,7 @@ import {
   valueType,
   headerElement,
   U16,
+  VOID,
 } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type {
@@ -43,8 +44,16 @@ import type {
   StructType,
   ArrayParam,
 } from "../types.ts";
+import { hasSpread } from "./devices.ts";
 import { elementAt, lengthOf } from "./elements.ts";
-import { lowerAs, lowerExpression, lowerRead } from "./expressions.ts";
+import {
+  lowerAs,
+  lowerExpression,
+  lowerField,
+  lowerRead,
+  memberType,
+  memberValue,
+} from "./expressions.ts";
 import { isLookup, lookUp } from "./http.ts";
 import { defineOwned, isThreatened, putValue } from "./managed.ts";
 import { outcomeOf, returnsOptional } from "./methods.ts";
@@ -100,10 +109,24 @@ export function returnsWhole(scope: FunctionScope, node: Node): boolean {
   }
 }
 
+/**
+ * Whether `node` reads a field that its object can lack. After a check, the type of `node` itself does
+ * not tell that any more.
+ */
+export function isOptionalField({ codegen }: FunctionScope, node: Node): boolean {
+  if (!isPropertyAccessExpression(node)) {
+    return false;
+  }
+  const fact = codegen.analysis.project.facts.ofNode.get(unwrap(node.expression));
+  const owner = isOptional(fact) ? optionalPlace(fact) : fact;
+  return owner?.kind === "struct" && isOptional(memberType(owner, node.name.text));
+}
+
 /** Whether reading `node` needs a check first, judged without lowering it. */
 export function mayBeMissing(scope: FunctionScope, node: Node): boolean {
   const target = unwrap(node);
-  const isAccess = isElementAccessExpression(target) || isOptionalChain(target);
+  const isAccess =
+    isElementAccessExpression(target) || isOptionalChain(target) || isOptionalField(scope, target);
   const isCall =
     returnsOptional(scope, target) ||
     returnsWhole(scope, target) ||
@@ -111,9 +134,54 @@ export function mayBeMissing(scope: FunctionScope, node: Node): boolean {
   return isAccess || isCall || optionalLocal(scope, target) !== undefined;
 }
 
+function heldPart(code: string, type: StructType): Expr {
+  return { code: `${code}.value`, type: valueType(optionalPlace(type)) };
+}
+
 function optionalPart(code: string, type: StructType): OptionalExpr {
-  const value = { code: `${code}.value`, type: valueType(optionalPlace(type)) };
-  return { isPresent: `${code}.some`, value };
+  return { isPresent: `${code}.some`, value: heldPart(code, type) };
+}
+
+const PLACE = /^(?:f->)?[\w.]+$/u;
+
+function fieldPart(scope: FunctionScope, field: Expr): OptionalExpr {
+  return isOptional(field.type) && PLACE.test(field.code)
+    ? optionalPart(field.code, field.type)
+    : evaluatedOnce(scope, field);
+}
+
+/** A field of an object that the source only names. */
+function namedField(scope: FunctionScope, value: Node | undefined, type: CType): OptionalExpr {
+  const isMissing = value === undefined || isUndefined(scope, value);
+  return isMissing
+    ? { isPresent: "false", value: { code: zeroOf(scope.codegen, type), type } }
+    : { value: { code: lowerAs(scope, value, type), type } };
+}
+
+function optionalField(scope: FunctionScope, node: PropertyAccessExpression): OptionalExpr {
+  const { analysis } = scope.codegen;
+  const owner = resolveRef(analysis, node.expression);
+  if (owner?.kind === "record" && !hasSpread(owner.node)) {
+    const fact = analysis.project.facts.ofNode.get(unwrap(node.expression));
+    const type = fact?.kind === "struct" ? memberType(fact, node.name.text) : undefined;
+    const value = recordProperty(owner.node, node.name.text);
+    return namedField(scope, value, isOptional(type) ? optionalPlace(type) : VOID);
+  }
+  const known = memberValue(scope, resolveRef(analysis, node));
+  return fieldPart(
+    scope,
+    known ?? lowerField(scope, node, lowerExpression(scope, node.expression)),
+  );
+}
+
+/** Where the struct is that gets another field, also if it is inside of optional ones. */
+export function ownerPlace(scope: FunctionScope, node: Node): Expr {
+  const target = unwrap(node);
+  if (!isPropertyAccessExpression(target)) {
+    return lowerExpression(scope, target);
+  }
+  const { code, type } = lowerField(scope, target, ownerPlace(scope, target.expression));
+  return isOptional(type) ? heldPart(code, type) : { code, type };
 }
 
 /** The array that a chain leads to, for as long as the statement needs it. */
@@ -159,12 +227,24 @@ function chainPart(scope: FunctionScope, node: PropertyAccessExpression): Option
     const value = { code: lengthOf(array.array), type: U16 };
     return { isPresent: array.isPresent, value };
   }
-  const value = fieldOf(scope, owner.value, node.name.text, node.expression);
-  if (value === undefined || isOptional(value.type)) {
+  const field = fieldOf(scope, owner.value, node.name.text, node.expression);
+  if (field === undefined) {
     const message = `\`${node.name.text}\` is not a plain field of a struct`;
     return owner.value === INVALID ? owner : { value: fail(scope, node, message) };
   }
-  return { ...owner, value };
+  const { isPresent, value } = fieldPart(scope, field);
+  const tests = [owner.isPresent, isPresent].filter((test) => test !== undefined);
+  return tests.length === 0 ? { value } : { isPresent: `(${tests.join(" && ")})`, value };
+}
+
+function optionalMember(
+  scope: FunctionScope,
+  node: PropertyAccessExpression,
+): OptionalExpr | undefined {
+  if (isOptionalChain(node)) {
+    return chainPart(scope, node);
+  }
+  return isOptionalField(scope, node) ? optionalField(scope, node) : undefined;
 }
 
 function elementValue(scope: FunctionScope, node: ElementAccessExpression): OptionalExpr {
@@ -183,8 +263,9 @@ export function optionalValue(scope: FunctionScope, node: Node): OptionalExpr {
   if (isElementAccessExpression(target)) {
     return elementValue(scope, target);
   }
-  if (isPropertyAccessExpression(target) && isOptionalChain(target)) {
-    return chainPart(scope, target);
+  const member = isPropertyAccessExpression(target) ? optionalMember(scope, target) : undefined;
+  if (member !== undefined) {
+    return member;
   }
   if (isLookup(scope.codegen.analysis, target)) {
     return lookUp(scope, target);
@@ -245,7 +326,7 @@ export function failMissing(scope: FunctionScope, node: Node): Expr {
 }
 
 /** The operands of `a ?? b ?? c`, which groups to the left but means the same either way. */
-function nullishOperands(node: Node): readonly Node[] {
+export function nullishOperands(node: Node): readonly Node[] {
   const target = unwrap(node);
   return isBinaryExpression(target) &&
     target.operatorToken.kind === SyntaxKind.QuestionQuestionToken

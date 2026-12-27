@@ -14,6 +14,7 @@ import { isScalar, isString } from "../ctypes.ts";
 import type { Analysis, TypeFact } from "../types.ts";
 import { arrayCallAt } from "./callbacks.ts";
 import { evaluate } from "./constants.ts";
+import { isWrittenAsJson } from "./json.ts";
 import { isResponse, resolveRef, rootOf } from "./refs.ts";
 
 function isText(fact: TypeFact | undefined): boolean {
@@ -66,7 +67,11 @@ function isSent(analysis: Analysis, node: Node): boolean {
 
 /** Whether a device or the log takes the text right away, so that nothing has to keep it. */
 function isConsumed(analysis: Analysis, node: Node): boolean {
-  return isSent(analysis, node) || isShown(analysis, outermost(node).parent);
+  return (
+    isSent(analysis, node) ||
+    isWrittenAsJson(analysis, node) ||
+    isShown(analysis, outermost(node).parent)
+  );
 }
 
 function isShown(analysis: Analysis, consumer: Node): boolean {

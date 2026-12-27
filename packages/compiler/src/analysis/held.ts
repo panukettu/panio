@@ -1,4 +1,5 @@
 import {
+  type ArrayLiteralExpression,
   type BinaryExpression,
   type CallExpression,
   type Node,
@@ -25,6 +26,7 @@ import { filledArray, isArrayNode, isFunctionNode, outermost, unwrap } from "../
 import { isManaged, sizedType } from "../ctypes.ts";
 import type { Analysis, ArrayNode, Project, Ref } from "../types.ts";
 import { type ArrayCall, arrayCallAt, isInlineCallback, ownerFunction } from "./callbacks.ts";
+import { isWrittenAsJson } from "./json.ts";
 import {
   assignedPointer,
   entryOf,
@@ -85,7 +87,7 @@ function isGroup(analysis: Analysis, node: ObjectLiteralExpression): boolean {
     return isGroup(analysis, parent.parent);
   }
   if (isCallExpression(parent)) {
-    return !takesValues(analysis, parent);
+    return !takesValues(analysis, parent) && !isWrittenAsJson(analysis, node);
   }
   return isVariableDeclaration(parent)
     ? ownerFunction(analysis.project, node) === undefined
@@ -184,13 +186,20 @@ function optionalValues(analysis: Analysis, node: Node): readonly Node[] {
   return [];
 }
 
-/** What `node` puts in elements, fields and optional values. */
-function storedValues(analysis: Analysis, node: Node): readonly Node[] {
+function literalValues(
+  analysis: Analysis,
+  node: ArrayLiteralExpression | ObjectLiteralExpression,
+): readonly Node[] {
   if (isArrayLiteralExpression(node)) {
     return node.elements.filter((element) => !isSpreadElement(element));
   }
-  if (isObjectLiteralExpression(node)) {
-    return isGroup(analysis, node) ? [] : valuesOf(node);
+  return isGroup(analysis, node) ? [] : valuesOf(node);
+}
+
+/** What `node` puts in elements, fields and optional values. */
+function storedValues(analysis: Analysis, node: Node): readonly Node[] {
+  if (isArrayLiteralExpression(node) || isObjectLiteralExpression(node)) {
+    return isWrittenAsJson(analysis, node) ? [] : literalValues(analysis, node);
   }
   if (isBinaryExpression(node)) {
     return valuesOfBinary(analysis, node);

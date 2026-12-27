@@ -2896,7 +2896,7 @@ describe("generated C11", () => {
     expect(stdout.split("\n")).toEqual((await runInBun(path)).split("\n"));
   });
 
-  const SCRIPTS = ["arrays", "array-results", "numbers"];
+  const SCRIPTS = ["arrays", "array-results", "numbers", "optional-fields"];
 
   test.each(SCRIPTS)("runs %s.ts in C as in JavaScript", async (name) => {
     const path = join(ROOT, `test/compiler/${name}.ts`);
@@ -3042,6 +3042,46 @@ describe("generated C11", () => {
         log(\`\${first(local)} \${first(c)} \${first(select(0))} \${first([6])}\`);
       });`,
       "1 2 3 4 5 0 6",
+    );
+  });
+
+  test("keeps strings and arrays in optional fields, and gives them back", async () => {
+    await checkHeapApp(
+      `
+      interface Item { id: i32; name?: string; xs?: i32[]; next?: { note?: string } }
+      const program = new Program(board);
+      const kept: Item[] = [{ id: 0 }];
+      const text = (n: i32): string => [n, n].join("-");
+      function make(id: i32): Item {
+        const name = text(id);
+        return id > 1 ? { id, name, xs: [id] } : { id };
+      }
+      const merge = (a: Item, b: Partial<Item>): Item => ({ ...a, ...b });
+      function show(item: Item): void {
+        const { name, xs } = item;
+        const count = xs ? xs.length : -1;
+        log(\`\${item.id} \${name ?? "-"} \${count} \${xs?.[0] ?? 0} \${item.next?.note ?? "end"} \`);
+      }
+      program.spawn(async () => {
+        const items = [make(1), make(2)];
+        const note = text(9);
+        items.push(merge(items[1]!, { xs: [7, 8], next: { note } }));
+        const own: Item = { id: 4 };
+        own.name = text(4);
+        own.name += "!";
+        await sleep(ms(1));
+        for (const item of items) show(item);
+        const last = items.pop();
+        if (last?.xs) log(\`\${last.xs.length} \${last.xs[1]!} \`);
+        if (last) kept[0] = last;
+        const name = text(5);
+        kept[0] = merge(kept[0]!, { name });
+        show(kept[0]!);
+        log(\`\${own.name} \${kept[0]?.next?.note?.length ?? 0} \`);
+        kept[0] = { id: 0 };
+        log(kept[0]?.name === undefined ? "gone" : "kept");
+      });`,
+      "1 - -1 0 end 2 2-2 1 2 end 2 2-2 2 7 9-9 2 8 2 5-5 2 7 9-9 4-4! 3 gone",
     );
   });
 

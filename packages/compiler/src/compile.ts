@@ -1,9 +1,10 @@
 import { type Node, isNewExpression } from "typescript/ast";
 import type { Program } from "typescript/async";
 
-import { checkBorrowed, escapingTexts, readsRequest } from "./analysis/borrowed.ts";
+import { checkBorrowed, escapingTexts, isTextJson, readsRequest } from "./analysis/borrowed.ts";
 import { checkComparators } from "./analysis/comparators.ts";
 import { checkHeld } from "./analysis/held.ts";
+import { checkJson } from "./analysis/json.ts";
 import { analyzeLengths } from "./analysis/lengths.ts";
 import { checkPins } from "./analysis/pins.ts";
 import {
@@ -158,10 +159,10 @@ function measureArrays(
   return capacities && { capacities, elements };
 }
 
-/** Whether the program keeps something that only a heap has room for, and has none. */
-function needsMissingHeap(analysis: Analysis): boolean {
+/** Whether everything that the program keeps has a size, and a place that lasts long enough. */
+function hasRoom(analysis: Analysis): boolean {
   const nodes = projectNodes(analysis);
-  return ![checkHeld, checkTexts, checkBorrowed]
+  return [checkHeld, checkTexts, checkJson, checkBorrowed]
     .map((check) => check(analysis, nodes))
     .every(Boolean);
 }
@@ -179,7 +180,7 @@ function analyze(
   isSettled: () => boolean,
 ): Analyzed | undefined {
   checkSubset(analysis);
-  const model = needsMissingHeap(analysis) ? undefined : checkedModel(analysis);
+  const model = hasRoom(analysis) ? checkedModel(analysis) : undefined;
   if (model === undefined) {
     return undefined;
   }
@@ -239,7 +240,8 @@ async function loadTexts(
   const analysis = createAnalysis(project, createLog(projectRoot));
   const nodes = projectNodes(analysis);
   const isKept =
-    nodes.some((node) => buildsText(analysis, node)) || escapingTexts(analysis, nodes).length > 0;
+    nodes.some((node) => buildsText(analysis, node) || isTextJson(analysis, node)) ||
+    escapingTexts(analysis, nodes).length > 0;
   if (heapBytes !== undefined && isKept) {
     return withTexts(session, project, TEXT);
   }

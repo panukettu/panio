@@ -13,6 +13,7 @@ import {
 import { bodyDescendants } from "../analysis/callbacks.ts";
 import { entryOf, propertyKey } from "../analysis/refs.ts";
 import { isMemberName, unwrap } from "../ast.ts";
+import { isOptional, optionalPlace } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, FunctionScope, TypeFact } from "../types.ts";
 import { memberType } from "./expressions.ts";
@@ -58,6 +59,7 @@ function accessFrom(name: Node, declared: CType | undefined): readonly [Node, CT
   let type = declared;
   while (isPropertyAccessExpression(node.parent) && node.parent.expression === node) {
     const { parent } = node;
+    type = isOptional(type) ? optionalPlace(type) : type;
     type &&= memberType(type, parent.name.text);
     node = parent;
   }

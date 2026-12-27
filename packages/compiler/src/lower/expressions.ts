@@ -66,6 +66,7 @@ import {
   mayBeMissing,
   optionalValue,
   isAsserted,
+  isOptionalField,
   returnsWhole,
 } from "./optionals.ts";
 import { checkOperandOrder } from "./order.ts";
@@ -171,6 +172,9 @@ export function memberValue(scope: FunctionScope, ref: Ref | undefined): Expr | 
 
 function lowerProperty(scope: FunctionScope, node: PropertyAccessExpression): Expr {
   const { analysis } = scope.codegen;
+  if (isOptionalField(scope, node)) {
+    return lowerPresent(scope, node);
+  }
   const known =
     memberValue(scope, resolveRef(analysis, node)) ??
     requestProperty(scope, node.expression, node.name.text);

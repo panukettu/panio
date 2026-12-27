@@ -68,6 +68,7 @@ function createCodegen(input: Input): Codegen {
     flashReads: new Map(),
     headerReads: new Map(),
     symbols: new Map(),
+    json: new Map(),
     snippets: new Set(),
     cNames: new Set(),
   };

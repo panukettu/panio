@@ -40,7 +40,7 @@ import type {
   IntName,
   ScalarType,
   StructType,
-  UnionShape,
+  Variant,
 } from "../types.ts";
 import { heapPlace } from "./items.ts";
 import { ownValue } from "./managed.ts";
@@ -431,12 +431,11 @@ function zeroFields(codegen: Codegen, { fields }: StructType): Map<string, strin
   return new Map(fields.map(({ name, type }) => [name, zeroOf(codegen, type)]));
 }
 
-/** The first variant, with zeros in its fields. */
-function zeroUnion(codegen: Codegen, type: StructType, { tag, variants }: UnionShape): string {
-  const [variant] = variants;
+/** A variant with zeros in its fields. */
+export function zeroVariant(codegen: Codegen, type: StructType, variant?: Variant): string {
   const codes = zeroFields(codegen, variant?.record ?? type);
   for (const value of variant?.tags.slice(0, 1) ?? []) {
-    codes.set(tag, tagCode(codegen, value));
+    codes.set(type.union?.tag ?? "", tagCode(codegen, value));
   }
   return `(${type.name}){${fieldList(type, codes, variant)}}`;
 }
@@ -444,7 +443,7 @@ function zeroUnion(codegen: Codegen, type: StructType, { tag, variants }: UnionS
 function zeroStruct(codegen: Codegen, type: StructType): string {
   return type.union === undefined
     ? `(${type.name}){${fieldList(type, zeroFields(codegen, type))}}`
-    : zeroUnion(codegen, type, type.union);
+    : zeroVariant(codegen, type, type.union.variants[0]);
 }
 
 /** The value of a variable declared without one, which is always safe to read. */

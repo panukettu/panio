@@ -181,6 +181,12 @@ export function cIdentifier(name: string): string {
   return C_KEYWORDS.has(safe) || MACRO_NAME.test(safe) ? `${safe}_` : safe;
 }
 
+/** The field of a struct for a property of the source. */
+export function fieldFor(property: string, type: CType): Field {
+  const name = cIdentifier(property);
+  return { name, ...(name !== property && { sourceName: property }), type };
+}
+
 export function claimName(taken: Set<string>, base: string): string {
   let candidate = base;
   for (let index = 2; taken.has(candidate); index += 1) {
@@ -364,6 +370,11 @@ function uniqueName(registry: StructRegistry, name: string): string {
   return candidate;
 }
 
+function describeField({ name, sourceName, type }: Field): string {
+  const key = sourceName === undefined ? "" : `(${JSON.stringify(sourceName)})`;
+  return `${name}${key}=${typeName(type)}`;
+}
+
 function describeShape({ tag, variants }: UnionShape): string {
   const texts = variants.map(({ tags, record }) => `${JSON.stringify(tags)}=${record.name}`);
   return `${tag}:${texts.toSorted().join(";")}`;
@@ -374,9 +385,7 @@ function intern(registry: StructRegistry, name: string, type: Omit<StructType, "
   const sorted = fields
     .map((field): Field => ({ ...field, type: bare(field.type) }))
     .toSorted((a, b) => a.name.localeCompare(b.name));
-  const shape = union
-    ? describeShape(union)
-    : sorted.map((field) => `${field.name}=${typeName(field.type)}`).join(";");
+  const shape = union ? describeShape(union) : sorted.map(describeField).join(";");
   const key = `${role}:${shape}`;
   const known = registry.get(key);
   if (known !== undefined) {

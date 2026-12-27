@@ -330,6 +330,8 @@ export interface ArrayType {
 
 export interface Field {
   readonly name: string;
+  /** The key in the source, where C needs another name. */
+  readonly sourceName?: string;
   readonly type: CType;
   readonly shared?: boolean;
 }
@@ -445,12 +447,56 @@ export interface TypeFacts {
   readonly routeParams: ReadonlyMap<Node, readonly string[]>;
   /** String literals that a successful `find` or `filter` predicate guarantees. */
   readonly matchedStrings: ReadonlyMap<Node, readonly string[]>;
+  /** C names of the fields that an object which is spread can lack. */
+  readonly omittable: ReadonlyMap<Node, ReadonlySet<string>>;
   readonly ofFunction: ReadonlyMap<Node, FunctionFact>;
+  /** What each `req.json<T>()` expects, or nothing if no JSON can be a `T`. */
+  readonly json: ReadonlyMap<Node, JsonSchema | undefined>;
   /** Expressions with a method call on them whose type is a JavaScript array. */
   readonly arrays: ReadonlySet<Node>;
   /** What every `string` of the program is. */
   readonly text: ScalarType;
 }
+
+export interface JsonScalar {
+  readonly kind: "scalar";
+  readonly type: ScalarType;
+  /** The only values that the type allows. */
+  readonly values?: readonly Tag[];
+}
+
+export interface JsonArray {
+  readonly kind: "array";
+  readonly type: CType;
+  readonly element: JsonSchema;
+}
+
+export interface JsonField {
+  readonly field: Field;
+  readonly value: JsonSchema;
+}
+
+export interface JsonRecord {
+  readonly kind: "record";
+  readonly type: StructType;
+  readonly fields: readonly JsonField[];
+}
+
+/** Objects that a property tells apart; some of them can share one C type. */
+export interface JsonUnion {
+  readonly kind: "union";
+  readonly type: StructType;
+  readonly tag: JsonField;
+  readonly members: readonly JsonMember[];
+}
+
+export interface JsonMember {
+  readonly tags: readonly Tag[];
+  readonly record: JsonRecord;
+}
+
+/** What JSON has to look like for a type of the source. */
+export type JsonSchema = JsonScalar | JsonArray | JsonRecord | JsonUnion;
 
 /** Structs are interned by shape, so equal shapes share one C type. */
 export type StructRegistry = Map<string, StructType>;
@@ -1393,9 +1439,17 @@ export interface Codegen {
   readonly headerReads: Map<string, CType>;
   /** String literals used as values, by literal text. */
   readonly symbols: Map<string, string>;
+  /** Functions that write or read JSON, by what they are for; each one comes after those it calls. */
+  readonly json: Map<string, JsonFunction>;
   /** Driver functions referenced by generated code. */
   readonly snippets: Set<string>;
   readonly cNames: Set<string>;
+}
+
+export interface JsonFunction {
+  readonly name: string;
+  readonly signature: string;
+  readonly body: readonly string[];
 }
 
 /** How a function is called. */

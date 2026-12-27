@@ -237,7 +237,7 @@ export function fieldList(type: StructType, codes: FieldCodes, variant?: Variant
 }
 
 /** The code of all fields of a value that is a certain record. */
-function fieldCodes(type: StructType, record: StructType, place: string): FieldCodes {
+export function fieldCodes(type: StructType, record: StructType, place: string): FieldCodes {
   const variant = type.union?.variants.find((entry) => entry.record.name === record.name);
   return new Map(
     record.fields.map(({ name }) => {

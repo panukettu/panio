@@ -572,13 +572,80 @@ test("a channel cannot carry a text of a request", async () => {
         queue.trySend(params.id);
         await queue.send(req.path);
         queue.trySend(wrap(req).text);
+        const got = req.json<{ name: string }>();
+        if (got.ok) queue.trySend(got.value.name);
         return new Response();
       }`,
   };
   const extra = "export const queue = new Channel<string, 2>(2);";
   const { diagnostics } = await compile({ files, extra, devices: SINGLE });
-  expect(diagnostics.map(({ code }) => code)).toEqual(Array(3).fill("BORROWED_TEXT"));
+  expect(diagnostics.map(({ code }) => code)).toEqual(Array(4).fill("BORROWED_TEXT"));
 });
+
+test.each([
+  "program.state.note = got.value.name;",
+  'program.state.note = got.value.note ?? "none";',
+  "const { name: other } = got.value; program.state.note = other;",
+  "program.state.note = got.value.owner.name;",
+  "for (const text of [got.value.name]) { program.state.note = text; }",
+  "owners[0] = got.value.owner;",
+  "program.state.note = owned(got.value).name;",
+  "const { value } = got; program.state.note = value.name;",
+])("only a heap can keep a text from JSON in %s", async (body) => {
+  const app: App = {
+    state: 'note: "none"',
+    files: {
+      "save.ts": `${HTTP} import { program } from "../main.ts";
+        interface Owner { name: string }
+        interface Save extends Owner { note?: string; owner: Owner }
+        const owners: Owner[] = [{ name: "nobody" }];
+        function owned(save: Save) { return save.owner; }
+        export async function POST(req: Request) {
+          const got = req.json<Save>();
+          if (!got.ok) return Response.json(got.error);
+          ${body}
+          return Response.json(owners);
+        }`,
+    },
+  };
+  const { diagnostics } = await compile(app);
+  expect(diagnostics.map(({ code }) => code)).toEqual(["BORROWED_TEXT"]);
+  const kept = await compile({ ...app, heapBytes: 4096 });
+  expect(kept.diagnostics).toEqual([]);
+});
+
+test.each(["i32[]", "string[][]", "{ rows: { xs: u8[] }[] }", "{ xs?: bool[] }"])(
+  "only a heap has room for the arrays of %s",
+  async (type) => {
+    const files = {
+      "save.ts": `${HTTP} import type { bool, i32, u8 } from "@0xp/panio/hal";
+        export type Used = [bool, i32, u8];
+        export function POST(req: Request) {
+          const got = req.json<${type}>();
+          return Response.json(got.ok);
+        }`,
+    };
+    const { diagnostics } = await compile({ files });
+    expect(diagnostics.map(({ code }) => code)).toEqual(["DYNAMIC_ALLOC"]);
+    const kept = await compile({ files, heapBytes: 4096 });
+    expect(kept.diagnostics).toEqual([]);
+  },
+);
+
+test.each(["", "<unknown>", "<string | number>", "<{ a: null }>", "<Map<string, number>>"])(
+  "a request cannot be read as JSON without a type for it in req.json%s",
+  async (type) => {
+    const files = {
+      "save.ts": `${HTTP} export function POST(req: Request) {
+        const got = req.json${type}();
+        return Response.json(got.ok);
+      }`,
+    };
+    const { diagnostics } = await compile({ files, heapBytes: 4096 });
+    const message = expect.stringContaining("`req.json` needs the type of the value");
+    expect(diagnostics).toEqual([expect.objectContaining({ code: "UNSUPPORTED", message })]);
+  },
+);
 
 test("a handler can use the texts of its request until it answers", async () => {
   const files = {
@@ -645,14 +712,16 @@ test("static files that do not fit after their compression are an error", async 
 });
 
 test.each([
-  ["return Response.json({ a: 1 });", "UNSUPPORTED"],
   ['const reply = Response.text("a"); return reply;', "UNSUPPORTED"],
   ['return Response.text(req.header(req.path) ?? "");', "NOT_CONSTANT"],
   ['return new Response("", { headers: { "content-LENGTH": "3" } });', "UNSUPPORTED"],
   ['return Response.text("", { headers: { Connection: "keep-alive" } });', "UNSUPPORTED"],
   ['return new Response("", { headers: { ["Transfer-Encoding"]: "x" } });', "UNSUPPORTED"],
+  ['return Response.json({ a: 1 }, { headers: { "Content-Length": "7" } });', "UNSUPPORTED"],
+  ["return Response.json(ms(5));", "UNSUPPORTED"],
 ] as const)("reject what the device cannot answer in %s", async (body, code) => {
-  const files = { "reply.ts": `${HTTP} export function GET(req: Request) { ${body} }` };
+  const helpers = `import { ms } from "@0xp/panio/std";`;
+  const files = { "reply.ts": `${HTTP} ${helpers} export function GET(req: Request) { ${body} }` };
   const { diagnostics } = await compile({ files });
   expect(diagnostics.map((diagnostic) => diagnostic.code)).toContain(code);
 });

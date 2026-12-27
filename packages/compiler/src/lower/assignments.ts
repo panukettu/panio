@@ -32,6 +32,7 @@ import {
 import { clear } from "./growth.ts";
 import { putValue } from "./managed.ts";
 import { outcomeOf, returnsOptional } from "./methods.ts";
+import { ownerPlace } from "./optionals.ts";
 import { checkOperandOrder } from "./order.ts";
 import { assignPointer } from "./pointers.ts";
 import { lowerArrayEffect, replaceArray } from "./results.ts";
@@ -111,7 +112,7 @@ function memberPlace(
   if (!isPrivateMember(scope, target)) {
     return undefined;
   }
-  const owner = lowerExpression(scope, target.expression);
+  const owner = ownerPlace(scope, target.expression);
   const union = owner.type.kind === "struct" ? owner.type.union : undefined;
   const fact = scope.codegen.analysis.project.facts.ofNode.get(unwrap(target.expression));
   const narrowed = fact?.kind === "struct" && fact.union === undefined;
@@ -228,7 +229,7 @@ function appendText(
     place.isInside === undefined ? textParts(scope, source) : storedParts(scope, source);
   const first = valuePart(scope, target, left);
   const built = capture(scope, () => buildText(scope, source, [first, ...parts]));
-  store(scope, place, built.value.code, built.setup);
+  store(scope, place, coerce(scope, target, built.value, place.type), built.setup);
 }
 
 function update(scope: FunctionScope, target: Node, operator: SyntaxKind, source?: Node): void {
@@ -237,7 +238,7 @@ function update(scope: FunctionScope, target: Node, operator: SyntaxKind, source
     return;
   }
   const left = place.current ?? lowerExpression(scope, target);
-  if (source !== undefined && isString(place.type)) {
+  if (source !== undefined && isString(left.type)) {
     appendText(scope, place, target, left, source);
     return;
   }

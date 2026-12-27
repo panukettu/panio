@@ -20,6 +20,7 @@ import {
 } from "../analysis/arrays.ts";
 import { MAX_ELEMENTS, arrayLength, evaluate } from "../analysis/constants.ts";
 import { isGroupEntry } from "../analysis/held.ts";
+import { isWrittenAsJson } from "../analysis/json.ts";
 import {
   arrayName,
   arrayOwner,
@@ -41,7 +42,9 @@ import {
   declare,
   headerOf,
   isFlagged,
+  isOptional,
   isSlice,
+  optionalPlace,
   pointerTo,
   spell,
   typeName,
@@ -185,7 +188,8 @@ function staticRecord(scope: FunctionScope, node: Node, type: CType): string | u
   const codes = new Map(
     (variant?.record ?? type).fields.flatMap(({ name, type: field }) => {
       const value = values.get(name);
-      return value ? [[name, staticValue(scope, value, field)] as const] : [];
+      const missing = isOptional(field) ? [[name, "{0}"] as const] : [];
+      return value ? [[name, staticValue(scope, value, field)] as const] : missing;
     }),
   );
   return `{${fieldList(type, codes, variant)}}`;
@@ -209,6 +213,9 @@ export function staticConstant(
 }
 
 function staticValue(scope: FunctionScope, node: Node, type: CType): string {
+  if (isOptional(type)) {
+    return `{.some = true, .value = ${staticValue(scope, node, optionalPlace(type))}}`;
+  }
   const value = evaluate(scope.codegen.analysis, node);
   return value === undefined
     ? (staticRecord(scope, node, type) ?? fail(scope, node, "not a constant").code)
@@ -290,6 +297,7 @@ function hasNoCreator({ codegen }: FunctionScope, node: ArrayNode): boolean {
     owner !== undefined &&
     isPropertyAssignment(owner) &&
     isGroupEntry(codegen.analysis, owner) &&
+    !isWrittenAsJson(codegen.analysis, node) &&
     !isConstantArray(codegen.analysis, node)
   );
 }

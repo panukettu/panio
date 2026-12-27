@@ -8,7 +8,7 @@ import {
   isVariableDeclaration,
 } from "typescript/ast";
 
-import { canBeOnHeap } from "../analysis/pointers.ts";
+import { canBeOnHeap, hasHeapArrays } from "../analysis/pointers.ts";
 import { isReadonlySource } from "../analysis/refs.ts";
 import { returnedArray } from "../analysis/results.ts";
 import { descendants, writtenTarget } from "../ast.ts";
@@ -188,7 +188,7 @@ function arrayParams(
   return new Map(entries);
 }
 
-function outParam({ analysis: { heap } }: Codegen, element: CType, owner: string): OutParam {
+function outParam({ analysis }: Codegen, element: CType, owner: string): OutParam {
   const name = "out";
   return {
     field: { name, type: pointerTo(headerOf(element)) },
@@ -198,7 +198,7 @@ function outParam({ analysis: { heap } }: Codegen, element: CType, owner: string
       code: `${owner}${name}`,
       element: withLog(bare(element)),
       isReadonly: false,
-      isHeap: heap !== undefined && heap.arrays.size > 0,
+      isHeap: hasHeapArrays(analysis),
       isObserved: false,
     },
   };
