@@ -161,7 +161,6 @@ bool panio_hal_tcp_is_open(uint8_t slot) {
   char b;
   ssize_t n = recv(s->fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
   if (n > 0 || (n < 0 && retryable())) return true;
-  finish(s, PANIO_TCP_CLOSED);
   return false;
 }
 

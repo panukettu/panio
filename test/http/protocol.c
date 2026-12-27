@@ -187,6 +187,14 @@ static void scan_json(void) {
   assert(panio_json_finish(&s, true) == PANIO_JSON_OK);
 }
 
+static void truncated_key(const char *text, uint16_t cap, const char *expected) {
+  panio_json_scanner_t s = scan(text);
+  char key[4];
+  bool truncated = false;
+  assert(panio_json_key_fit(&s, key, cap, &truncated));
+  assert(truncated && s.string_len == strlen(expected) && !strcmp(key, expected));
+}
+
 static void json_key_fit(void) {
   panio_json_scanner_t s = scan("{\"i\\u0064-ü\\ud83c\\udf0d\" : [{\"x\":0}],\"i\\u0064\":7}");
   char key[3];
@@ -200,6 +208,16 @@ static void json_key_fit(void) {
   assert(!truncated && !strcmp(key, "id"));
   assert(panio_json_u32(&s, &value) && value == 7);
   assert(panio_json_object_end(&s) && panio_json_finish(&s, true) == PANIO_JSON_OK);
+
+  s = scan("\"skip\":7");
+  assert(panio_json_key_fit(&s, NULL, 16, &truncated));
+  assert(truncated && s.string_len == 0 && panio_json_u32(&s, &value) && value == 7);
+
+  truncated_key("\"aü\":", 3, "a");
+  truncated_key("\"a\\u00fc\":", 3, "a");
+  truncated_key("\"€x\":", 3, "");
+  truncated_key("\"€x\":", 4, "€");
+  truncated_key("\"\\ud83c\\udf0d\":", 4, "");
 
   const char *bad[] = {"\"long\\x\":", "\"long\\ud800\":", "\"long\xc0\x80\":", "\"long\" 1"};
   for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {

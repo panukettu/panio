@@ -266,7 +266,7 @@ static bool escape(scanner_t *s, writer_t *w) {
 static bool string(scanner_t *s, char *out, uint16_t cap, bool *truncated) {
   if (!begin(s, '"')) return false;
   writer_t w;
-  panio_json_writer_init(&w, out, cap);
+  panio_json_writer_init(&w, out, out ? cap : 0);
   while (!eat(s, '"')) {
     if (eat(s, '\\')) {
       if (!escape(s, out ? &w : NULL)) return false;
@@ -279,6 +279,16 @@ static bool string(scanner_t *s, char *out, uint16_t cap, bool *truncated) {
       s->pos++;
     }
     if (!panio_utf8_valid(s->src + start, s->pos - start)) return invalid(s);
+  }
+  if (out && w.overflow && w.len) {
+    uint16_t lead = w.len - 1;
+    while (lead && (out[lead] & 0xc0) == 0x80) lead--;
+    uint8_t c = (uint8_t)out[lead];
+    int expected = 1 + (c >= 0xc0) + (c >= 0xe0) + (c >= 0xf0);
+    if (w.len - lead < expected) {
+      w.len = lead;
+      out[w.len] = '\0';
+    }
   }
   s->string_len = w.len;
   if (truncated) *truncated = w.overflow;
