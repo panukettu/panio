@@ -14,6 +14,7 @@ import {
   ok,
 } from "@0xp/panio/hal";
 
+import { DeviceQueue, type DeviceSession } from "../bus.ts";
 import type { HalDevice } from "../types.ts";
 
 const POLL_MS = 5;
@@ -36,9 +37,9 @@ export class HX711 implements HalDevice {
   readonly #dout: Pin<number, "gpio">;
   readonly #sck: Pin<number, "gpio">;
   readonly #gain: keyof typeof GAIN_PULSES;
+  readonly #queue = new DeviceQueue<"timeout">("timeout");
   #scale: f32 = 1;
   #offset: i32 = 0;
-  #hal: Pick<Hal, "gpio" | "clock"> | undefined;
   #gainSelected = false;
 
   constructor(dout: Pin<number, "gpio">, sck: Pin<number, "gpio">, options: Hx711Options = {}) {
@@ -51,47 +52,35 @@ export class HX711 implements HalDevice {
   }
 
   /** The pull-up keeps a missing chip "not ready". */
-  attachHal({ gpio, clock }: Hal): void {
-    this.#hal = { gpio, clock };
+  attachHal(hal: Hal): void {
+    this.#queue.attach(hal);
     this.#gainSelected = false;
+    const { gpio } = hal;
     gpio.configure(this.#dout, "input", "up");
     gpio.configure(this.#sck, "output");
     gpio.write(this.#sck, false);
   }
 
   detachHal(): void {
-    this.#hal = undefined;
+    this.#queue.detach();
   }
 
   /** Signed 24 bits. Drops the first conversion if it ran at another gain. */
   async readRaw(): Promise<Result<i32, "timeout">> {
-    if (!this.#gainSelected && this.#gain !== POWER_UP_GAIN) {
-      const dropped = await this.#convert();
-      if (!dropped.ok) {
-        return dropped;
-      }
-    }
-    return this.#convert();
+    return this.#queue.run(async (session) => this.#sample(session));
   }
 
   async read(): Promise<Result<f32, "timeout">> {
-    const raw = await this.readRaw();
-    return raw.ok ? ok((raw.value - this.#offset) / this.#scale) : raw;
+    return this.#queue.run(async (session) => {
+      const raw = await this.#sample(session);
+      return raw.ok ? ok((raw.value - this.#offset) / this.#scale) : raw;
+    });
   }
 
   /** Makes the average of 1 to 255 samples the zero of `read`. */
   async tare(samples: u8 = 10): Promise<Result<void, "timeout">> {
     const count = Math.max(1, asU8(samples));
-    let sum = 0;
-    for (let taken = 0; taken < count; taken += 1) {
-      const raw = await this.readRaw();
-      if (!raw.ok) {
-        return raw;
-      }
-      sum += raw.value;
-    }
-    this.setOffset(sum / count);
-    return ok(undefined);
+    return this.#queue.run(async (session) => this.#zero(session, count));
   }
 
   /** Ignores 0 and values that are not finite. */
@@ -105,12 +94,35 @@ export class HX711 implements HalDevice {
     this.#offset = asI32(offset);
   }
 
-  async #convert(): Promise<Result<i32, "timeout">> {
-    const hal = this.#hal;
-    if (hal === undefined) {
+  async #zero(session: DeviceSession, count: number): Promise<Result<void, "timeout">> {
+    let sum = 0;
+    for (let taken = 0; taken < count; taken += 1) {
+      const raw = await this.#sample(session);
+      if (!raw.ok) {
+        return raw;
+      }
+      sum += raw.value;
+    }
+    if (!session.attached) {
       return err("timeout");
     }
-    for (let polls = 0; this.#hal === hal; polls += 1) {
+    this.setOffset(sum / count);
+    return ok(undefined);
+  }
+
+  async #sample(session: DeviceSession): Promise<Result<i32, "timeout">> {
+    if (!this.#gainSelected && this.#gain !== POWER_UP_GAIN) {
+      const dropped = await this.#convert(session);
+      if (!dropped.ok) {
+        return dropped;
+      }
+    }
+    return this.#convert(session);
+  }
+
+  async #convert(session: DeviceSession): Promise<Result<i32, "timeout">> {
+    const { hal } = session;
+    for (let polls = 0; session.attached; polls += 1) {
       if (!hal.gpio.read(this.#dout)) {
         this.#gainSelected = true;
         return ok(this.#shift(hal.gpio));

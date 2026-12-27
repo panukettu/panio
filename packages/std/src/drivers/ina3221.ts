@@ -2,7 +2,7 @@ import { type I2cBusRef, type I2cError, type Result, type f32, err, ok } from "@
 
 import type { I2cDeviceOptions } from "../types.ts";
 import type { Ina219Reading } from "./ina219.ts";
-import { PowerMonitor, powerReading, requireShunt } from "./ina226.ts";
+import { PowerMonitor, powerReading } from "./ina226.ts";
 
 export interface INA3221Options extends I2cDeviceOptions {
   /** Of the channels without a value of their own; 0.1 by default. */
@@ -23,9 +23,7 @@ export class INA3221 extends PowerMonitor {
     // Three channels, no averaging, 1.1 ms per conversion, shunt and bus.
     super(bus, options, { config: 0x71_27, conversionMs: 9 });
     const { shuntOhms = 0.1, shunt1Ohms, shunt2Ohms, shunt3Ohms } = options;
-    this.#shunts = [shunt1Ohms, shunt2Ohms, shunt3Ohms].map((ohms) =>
-      requireShunt(ohms ?? shuntOhms),
-    );
+    this.#shunts = [shunt1Ohms, shunt2Ohms, shunt3Ohms].map((ohms) => ohms ?? shuntOhms);
   }
 
   async read(channel: 1 | 2 | 3): Promise<Result<Ina3221Reading, Ina3221Error>> {

@@ -83,8 +83,11 @@ export abstract class PowerMonitor implements HalDevice {
     const { i2c, clock } = session.hal;
     const data = Uint8Array.of(CONFIG, config >> 8, config & 0xff);
     const written = await i2c.write(this.#bus, this.#address, data);
-    if (written.ok) {
-      await clock.sleep(ms(conversionMs));
+    if (!written.ok || !session.attached) {
+      return written;
+    }
+    await clock.sleep(ms(conversionMs));
+    if (session.attached) {
       this.#configured = session;
     }
     return written;
@@ -102,15 +105,10 @@ export abstract class PowerMonitor implements HalDevice {
   }
 }
 
-export function requireShunt(ohms: f32): f32 {
-  if (!Number.isFinite(ohms) || ohms <= 0) {
-    throw new RangeError(`shunt resistance must be above 0 ohms, not ${ohms}`);
-  }
-  return ohms;
-}
-
+/** 0 A for a shunt that is not a positive, finite resistance. */
 export function powerReading(busVolts: f32, shuntVolts: f32, shuntOhms: f32): Ina219Reading {
-  const currentAmps = shuntVolts / shuntOhms;
+  const isResistance = Number.isFinite(shuntOhms) && shuntOhms > 0;
+  const currentAmps = isResistance ? shuntVolts / shuntOhms : 0;
   return { busVolts, shuntVolts, currentAmps, powerWatts: busVolts * currentAmps };
 }
 
@@ -128,7 +126,7 @@ export class INA226 extends PowerMonitor {
   constructor(bus: I2cBusRef, options: INA226Options) {
     // No averaging, 1.1 ms per conversion, shunt and bus.
     super(bus, options, { config: 0x41_27, conversionMs: 4 });
-    this.#shuntOhms = requireShunt(options.shuntOhms ?? 0.1);
+    this.#shuntOhms = options.shuntOhms ?? 0.1;
   }
 
   async read(): Promise<Result<Ina226Reading, I2cError>> {

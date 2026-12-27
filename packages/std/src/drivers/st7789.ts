@@ -125,25 +125,25 @@ export class ST7789<W extends number = 240, H extends number = 240> implements H
     if (this.#hal === undefined) {
       return err("timeout");
     }
-    const { clock } = this.#hal;
-    const sent = await this.#write(this.#hal, Uint8Array.of(code), data);
+    const hal = this.#hal;
+    let sent = await this.#write(hal, false, Uint8Array.of(code));
+    if (sent.ok && data.length > 0) {
+      sent = await this.#write(hal, true, data);
+    }
     if (sent.ok && settleMs > 0) {
-      await clock.sleep(ms(settleMs));
+      await hal.clock.sleep(ms(settleMs));
     }
     return sent;
   }
 
+  /** dc low selects the command register. Other devices may have configured the bus since. */
   async #write(
     { gpio, spi }: Hal,
-    command: Uint8Array,
-    data: Uint8Array,
+    isData: bool,
+    bytes: Uint8Array,
   ): Promise<Result<void, SpiError>> {
-    gpio.write(this.#dc, false);
-    const selected = await spi.write(this.#bus, command);
-    if (!selected.ok || data.length === 0) {
-      return selected;
-    }
-    gpio.write(this.#dc, true);
-    return spi.write(this.#bus, data);
+    spi.configure(this.#bus, this.#config);
+    gpio.write(this.#dc, isData);
+    return spi.write(this.#bus, bytes);
   }
 }

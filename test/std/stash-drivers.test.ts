@@ -12,6 +12,7 @@ import { INA3221 } from "@0xp/panio/std/drivers/ina3221";
 import { LD2410C } from "@0xp/panio/std/drivers/ld2410c";
 import { MT6701 } from "@0xp/panio/std/drivers/mt6701";
 import { SSD1306 } from "@0xp/panio/std/drivers/ssd1306";
+import { ST7789 } from "@0xp/panio/std/drivers/st7789";
 import { DigitalIn, DigitalOut } from "@0xp/panio/std/gpio";
 import { Motor } from "@0xp/panio/std/motor";
 
@@ -22,6 +23,7 @@ import { VirtualINA226 } from "../../packages/hal-sim/src/devices/ina226.ts";
 import { VirtualINA3221 } from "../../packages/hal-sim/src/devices/ina3221.ts";
 import { VirtualLD2410C } from "../../packages/hal-sim/src/devices/ld2410c.ts";
 import { VirtualMT6701 } from "../../packages/hal-sim/src/devices/mt6701.ts";
+import { VirtualST7789 } from "../../packages/hal-sim/src/devices/st7789.ts";
 import { MockHal, createBoard } from "./mock-hal.ts";
 
 const { i2c0, spi0, pins } = createBoard(new MockHal().hal, 2);
@@ -280,6 +282,34 @@ test("Motor coasts on NaN with a PWM pin too", () => {
   ]);
 });
 
+test("Motor stops on its previous HAL when it moves to another one", () => {
+  const [previous, next] = [new MockHal(), new MockHal()];
+  const motor = new Motor({ in1: pins.GP4, in2: pins.GP5 });
+  motor.attachHal(previous.hal);
+  motor.drive(1);
+  motor.attachHal(next.hal);
+  expect(previous.pwmFrequencies.size).toBe(0);
+  motor.drive(0.5);
+  expect(previous.pwmDuties.size).toBe(0);
+  expect([next.pwmDuties.get(4), next.pwmDuties.get(5)]).toEqual([0.5, 0]);
+});
+
+test("Motor stops IN1 and stays detached when IN2 gets no PWM", () => {
+  const mock = new MockHal();
+  const { pwm } = mock.hal;
+  const motor = new Motor({ in1: pins.GP4, in2: pins.GP5 });
+  const configure: typeof pwm.configure = (pin, frequency) => {
+    if (pin.id === pins.GP5.id) {
+      throw new RangeError("no free slice");
+    }
+    pwm.configure(pin, frequency);
+  };
+  expect(() => motor.attachHal({ ...mock.hal, pwm: { ...pwm, configure } })).toThrow(RangeError);
+  expect(mock.pwmFrequencies.size).toBe(0);
+  motor.drive(1);
+  expect(mock.pwmDuties.size).toBe(0);
+});
+
 test("Pins without the needed capability are rejected", () => {
   // @ts-expect-error GP6 has no pwm capability
   expect(new Motor({ in1: pins.GP6, in2: pins.GP5 })).toBeInstanceOf(Motor);
@@ -331,7 +361,7 @@ test("GC9A01 resets the panel, sends the vendor's sequence and waits for it to w
   await mock.advance(1);
   const bytes = wire(mock);
   expect(bytes.slice(0, 9)).toEqual([0x1ef, 0x1eb, 0x14, 0x1fe, 0x1ef, 0x1eb, 0x14, 0x184, 0x40]);
-  expect(bytes.slice(-6)).toEqual([0x198, 0x3e, 7, 0x135, 0x121, 0x111]);
+  expect(bytes.slice(-7)).toEqual([0x198, 0x3e, 7, 0x135, 0, 0x121, 0x111]);
   const argumentsOf = (code: number) => {
     const start = bytes.indexOf(0x1_00 | code) + 1;
     return bytes.slice(
@@ -350,6 +380,25 @@ test("GC9A01 resets the panel, sends the vendor's sequence and waits for it to w
   await mock.advance(20);
   await init;
   expect(done).toEqual(ok(undefined));
+});
+
+test.each([5, 50])("GC9A01 leaves the panel alone when detached %p ms into init", async (atMs) => {
+  const mock = new MockHal();
+  const lcd = new GC9A01(spi0, lcdWiring);
+  lcd.attachHal(mock.hal);
+  const init = lcd.init();
+  await mock.advance(atMs);
+  lcd.detachHal();
+  const level = mock.level(pins.GP7);
+  await mock.advance(200);
+  expect(await init).toEqual(err("timeout"));
+  expect(mock.level(pins.GP7)).toBe(level);
+  expect(mock.spiWrites).toBeEmpty();
+});
+
+test.each([0, -1, 1.5, Number.NaN, Infinity])("GC9A01 rejects a canvas side of %p", (side) => {
+  expect(() => new GC9A01(spi0, { ...lcdWiring, width: side })).toThrow(RangeError);
+  expect(() => new GC9A01(spi0, { ...lcdWiring, height: side })).toThrow(RangeError);
 });
 
 test("GC9A01 flushes overlapping frames one after the other in chunks of 16 rows", async () => {
@@ -386,6 +435,31 @@ test("GC9A01 and SpiDevice take turns on a shared bus with their own chip select
   expect(results).toEqual([ok(undefined), ok(undefined), ok(undefined)]);
   const display = sim.snapshot().displays.find(({ displayOn }) => displayOn);
   expect(display).toMatchObject({ kind: "gc9a01", width: 240, height: 240 });
+  expect(display?.pixels.slice(-4)).toEqual([0, 0, 0x12, 0x34]);
+  expect(received).toEqual([1, 2, 3]);
+  sim.dispose();
+});
+
+test("ST7789 and SpiDevice on a shared bus each reach their own chip select", async () => {
+  const { board, sim } = createSimBoard("pico");
+  const bus = { sck: sim.pin("GP18"), mosi: sim.pin("GP19") };
+  const [cs, dc, otherCs] = [sim.pin("GP17"), sim.pin("GP20"), sim.pin("GP13")];
+  const lcd = new ST7789(board.spi0, { ...bus, cs, dc, width: 2, height: 2 });
+  const raw = new SpiDevice(board.spi0, { ...bus, cs: otherCs });
+  const received: number[] = [];
+  sim.attachSpi(0, new VirtualST7789({ dcPinId: dc.id, width: 2, height: 2 }), cs.id);
+  const other = { kind: "other", transfer: (data: Uint8Array) => void received.push(...data) };
+  sim.attachSpi(0, other, otherCs.id);
+  lcd.attachHal(board.hal);
+  raw.attachHal(board.hal);
+  const init = lcd.init();
+  await sim.advance(200);
+  expect(await init).toEqual(ok(undefined));
+  lcd.canvas.pixel(1, 1, 0x12_34);
+  const results = await Promise.all([lcd.flush(), raw.write([1, 2]), raw.write([3])]);
+  expect(results).toEqual([ok(undefined), ok(undefined), ok(undefined)]);
+  const [display] = sim.snapshot().displays;
+  expect(display).toMatchObject({ kind: "st7789", displayOn: true });
   expect(display?.pixels.slice(-4)).toEqual([0, 0, 0x12, 0x34]);
   expect(received).toEqual([1, 2, 3]);
   sim.dispose();
@@ -448,10 +522,45 @@ test("Detaching during the first conversion leaves the next session unconfigured
   expect(mock.i2cWrites).toHaveLength(2);
 });
 
-test.each([0, -0.1, Number.NaN, Infinity])("Power monitors reject a %p ohm shunt", (ohms) => {
-  expect(() => new INA226(i2c0, { ...wiring, shuntOhms: ohms })).toThrow(RangeError);
-  expect(() => new INA3221(i2c0, { ...wiring, shunt2Ohms: ohms })).toThrow(RangeError);
+test.each([
+  ["INA226", INA226],
+  ["INA3221", INA3221],
+] as const)("A stale %s read leaves the next session configured", async (_, Chip) => {
+  const [previous, next] = [new MockHal(), new MockHal()];
+  const monitor = new Chip(i2c0, wiring);
+  monitor.attachHal(previous.hal);
+  const stale = monitor.read(1);
+  await previous.advance(1);
+  monitor.attachHal(next.hal);
+  const fresh = monitor.read(1);
+  await next.advance(9);
+  expect((await fresh).ok).toBe(true);
+  await previous.advance(9);
+  expect(await stale).toEqual(err("bus_error"));
+  const again = monitor.read(1);
+  await next.advance(9);
+  expect((await again).ok).toBe(true);
+  expect(next.i2cWrites).toHaveLength(1);
 });
+
+test.each([0, -0.1, Number.NaN, Infinity])(
+  "A %p ohm shunt reads volts but no amps",
+  async (ohms) => {
+    const mock = new MockHal();
+    mock.i2cRegisters.set([0x25, 0x80], 2);
+    mock.i2cRegisters.set([0x2e, 0xe0], 4);
+    const single = new INA226(i2c0, { ...wiring, shuntOhms: ohms });
+    const triple = new INA3221(i2c0, { ...wiring, shunt2Ohms: ohms });
+    single.attachHal(mock.hal);
+    triple.attachHal(mock.hal);
+    const reads = Promise.all([single.read(), triple.read(2)]);
+    await mock.advance(9);
+    for (const reading of await reads) {
+      expect(reading).toMatchObject({ ok: true, value: { currentAmps: 0, powerWatts: 0 } });
+      expect(reading.ok && reading.value.busVolts).toBeGreaterThan(1);
+    }
+  },
+);
 
 test("INA3221 reads each channel with its own shunt after a single 9 ms setup", async () => {
   const sensor = new VirtualINA3221({ address: 0x41, shuntOhms: [0.1, 0.05, 0.01] });
@@ -588,11 +697,48 @@ test.each([64, 32] as const)("HX711 drops the conversion before gain %p", async 
   const first = scale.readRaw();
   await sim.advance(405);
   chip.setRawValue(22);
-  expect(await settle(first, 110)).toEqual(ok(22));
+  expect(await settle(first, 410)).toEqual(ok(22));
   expect(chip.snapshot().gain).toBe(gain);
   chip.setRawValue(33);
   expect(await settle(scale.readRaw(), 110)).toEqual(ok(33));
   sim.dispose();
+});
+
+test("HX711 finishes overlapping operations in call order", async () => {
+  const { sim, chip, scale, settle } = wireScale({ gain: 64 });
+  chip.setRawValue(100);
+  const operations = Promise.all([scale.readRaw(), scale.tare(2), scale.read()]);
+  await sim.advance(1020);
+  chip.setRawValue(150);
+  expect(await settle(operations, 110)).toEqual([ok(100), ok(undefined), ok(50)]);
+  sim.dispose();
+});
+
+/** Always has the sample -1 ready. */
+function readyScale(mock: MockHal): Hal {
+  let pulses = 0;
+  const { gpio } = mock.hal;
+  return {
+    ...mock.hal,
+    gpio: {
+      ...gpio,
+      read: () => pulses % 25 !== 0,
+      write: (_, high) => {
+        pulses += Number(high);
+      },
+    },
+  };
+}
+
+test("HX711 drops a tare that a new session overtakes", async () => {
+  const hal = readyScale(new MockHal());
+  const scale = new HX711(pins.GP6, pins.GP7);
+  scale.attachHal(hal);
+  const stale = scale.tare(3);
+  scale.detachHal();
+  scale.attachHal(hal);
+  expect(await stale).toEqual(err("timeout"));
+  expect(await scale.read()).toEqual(ok(-1));
 });
 
 test("HX711 times out after 500 ms without a chip and fails when detached", async () => {
@@ -682,6 +828,39 @@ test("LD2410C resyncs after malformed frames and resolves with the newest one", 
   sim.dispose();
 });
 
+const ENGINEERING_FRAME = [...new VirtualLD2410C({ engineering: true }).frame()];
+
+test.each([
+  ["cut off by a header", ENGINEERING_FRAME.slice(0, 12)],
+  ["of the basic type with the engineering length", ENGINEERING_FRAME.with(6, 2)],
+  ["of the engineering type with the basic length", frameAt(1).with(6, 1)],
+  ["with a moving gate above 8", ENGINEERING_FRAME.with(17, 9)],
+  ["with a stationary gate above 8", ENGINEERING_FRAME.with(18, 9)],
+  ["without a tail", frameAt(1).with(17, 0)],
+  ["without a footer", frameAt(1).with(22, 0)],
+])("LD2410C skips a frame %s", async (_, malformed) => {
+  const { sim, radar, feed } = wireRadar();
+  const reading = radar.read();
+  feed(...malformed);
+  await sim.advance(1);
+  expect(await Promise.race([reading, Promise.resolve("waiting")])).toBe("waiting");
+  feed(...frameAt(155));
+  await sim.advance(1);
+  const skipped = await Promise.race([reading, Promise.resolve("waiting")]);
+  expect(skipped).toMatchObject({ value: { movingDistanceCm: 155 } });
+  sim.dispose();
+});
+
+test("LD2410C returns the newest frame of exactly one full buffer", async () => {
+  const { sim, radar, feed } = wireRadar();
+  feed(...frameAt(160), ...frameAt(161), 0, 0);
+  const reading = radar.read();
+  await sim.advance(1);
+  const newest = await Promise.race([reading, Promise.resolve("waiting")]);
+  expect(newest).toMatchObject({ value: { movingDistanceCm: 161 } });
+  sim.dispose();
+});
+
 test("LD2410C reads on after an overrun and starts over after a framing error", async () => {
   const { board, sim, radar, feed } = wireRadar();
   const { uart } = board.hal;
@@ -718,5 +897,37 @@ test("Detaching an LD2410C ends waiting reads, which take nothing from the next 
   await sim.advance(0);
   feed(...frameAt(2));
   expect(await fresh).toMatchObject({ value: { movingDistanceCm: 2 } });
+  sim.dispose();
+});
+
+test("A detached LD2410C read leaves the bytes of the next session alone", async () => {
+  const { board, sim, radar, feed } = wireRadar();
+  const { uart } = board.hal;
+  let isReattached = false;
+  const reattach = () => {
+    if (!isReattached) {
+      isReattached = true;
+      radar.detachHal();
+      radar.attachHal(board.hal);
+      feed(...frameAt(2));
+    }
+  };
+  radar.attachHal({
+    ...board.hal,
+    uart: {
+      ...uart,
+      read: async (bus, into) => {
+        const received = await uart.read(bus, into);
+        queueMicrotask(reattach);
+        return received;
+      },
+    },
+  });
+  feed(...frameAt(1).slice(0, 9));
+  expect(await radar.read()).toEqual(err("framing"));
+  const fresh = radar.read();
+  await sim.advance(1);
+  const reading = await Promise.race([fresh, Promise.resolve("waiting")]);
+  expect(reading).toMatchObject({ value: { movingDistanceCm: 2 } });
   sim.dispose();
 });

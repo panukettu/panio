@@ -88,7 +88,7 @@ const INIT_COMMANDS: readonly PanelCommand[] = [
   command(0x67, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x01, 0x54, 0x10, 0x32, 0x98),
   command(0x74, 0x10, 0x85, 0x80, 0x00, 0x00, 0x4e, 0x00),
   command(0x98, 0x3e, 0x07),
-  command(0x35), // tearing effect line on
+  command(0x35, 0x00), // tearing effect line on
   command(0x21), // IPS panels are inverted
   { ...command(0x11), settleMs: 120 }, // sleep out
   { ...command(0x29), settleMs: 20 }, // display on
@@ -97,6 +97,12 @@ const INIT_COMMANDS: readonly PanelCommand[] = [
 function addressRange(code: u8, size: u16): PanelCommand {
   const last = size - 1;
   return command(code, 0, 0, last >> 8, last & 0xff);
+}
+
+function requireSide(pixels: number): void {
+  if (!Number.isInteger(pixels) || pixels <= 0) {
+    throw new RangeError(`canvas sides must be positive integers, not ${pixels}`);
+  }
 }
 
 /** A round panel: the glass shows a circle of the canvas. */
@@ -112,6 +118,8 @@ export class GC9A01<W extends number = 240, H extends number = 240> implements H
   constructor(bus: SpiBusRef, options: GC9A01Options<W, H>) {
     const { sck, mosi, dc, cs, rst, frequency = hz(40_000_000) } = options;
     const { width = SIZE, height = SIZE } = options;
+    requireSide(width);
+    requireSide(height);
     this.canvas = new Canvas(width, height, "rgb565");
     this.#bus = bus;
     this.#config = { sck, mosi, frequency, mode: 0, ...(cs !== undefined ? { cs } : {}) };
@@ -139,7 +147,7 @@ export class GC9A01<W extends number = 240, H extends number = 240> implements H
 
   async init(): Promise<Result<void, SpiError>> {
     return this.#queue.run(async (session) => {
-      await this.#hardwareReset(session.hal);
+      await this.#hardwareReset(session);
       return this.#sendAll(session, INIT_COMMANDS);
     });
   }
@@ -148,12 +156,16 @@ export class GC9A01<W extends number = 240, H extends number = 240> implements H
     return this.#queue.run(async (session) => this.#sendAll(session, this.#frame));
   }
 
-  async #hardwareReset({ gpio, clock }: Hal): Promise<void> {
+  async #hardwareReset(session: DeviceSession): Promise<void> {
     if (this.#rst === undefined) {
       return;
     }
+    const { gpio, clock } = session.hal;
     gpio.write(this.#rst, false);
     await clock.sleep(ms(10));
+    if (!session.attached) {
+      return;
+    }
     gpio.write(this.#rst, true);
     await clock.sleep(ms(120));
   }

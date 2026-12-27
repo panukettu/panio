@@ -1,4 +1,12 @@
-import { type Hal, type Frequency, type Pin, type f32, type u16, hz } from "@0xp/panio/hal";
+import {
+  type Hal,
+  type Frequency,
+  type Pin,
+  type PwmHal,
+  type f32,
+  type u16,
+  hz,
+} from "@0xp/panio/hal";
 
 import type { HalDevice } from "./types.ts";
 
@@ -115,14 +123,13 @@ export class Motor implements HalDevice {
   }
 
   attachHal(hal: Hal): void {
-    this.#hal = hal;
+    this.detachHal();
     if (this.#wiring.pwm !== undefined) {
       hal.gpio.configure(this.#wiring.in1, "output");
       hal.gpio.configure(this.#wiring.in2, "output");
     }
-    for (const pin of pwmPins(this.#wiring)) {
-      hal.pwm.configure(pin, this.#frequency);
-    }
+    this.#startPwm(hal.pwm);
+    this.#hal = hal;
     this.coast();
   }
 
@@ -146,6 +153,22 @@ export class Motor implements HalDevice {
 
   coast(): void {
     this.#set(false, false, 0);
+  }
+
+  /** On every pin or on none. */
+  #startPwm(pwm: PwmHal): void {
+    const started: Pin<number, "pwm">[] = [];
+    try {
+      for (const pin of pwmPins(this.#wiring)) {
+        pwm.configure(pin, this.#frequency);
+        started.push(pin);
+      }
+    } catch (error) {
+      for (const pin of started) {
+        pwm.stop(pin);
+      }
+      throw error;
+    }
   }
 
   #set(first: boolean, second: boolean, duty: f32): void {
