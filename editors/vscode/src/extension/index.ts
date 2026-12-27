@@ -72,7 +72,7 @@ function createServices(context: vscode.ExtensionContext): Services {
   const problems = new ProblemList();
   const cli = new PanioCli();
   const checks = new Checks(cli, projects, problems);
-  const output = vscode.window.createOutputChannel("Panio");
+  const output = vscode.window.createOutputChannel("panio");
   const onDiagnostics = vscode.languages.onDidChangeDiagnostics(({ uris }) => {
     for (const uri of uris) {
       problems.refresh(uri);

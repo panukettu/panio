@@ -16,7 +16,7 @@ const MAX_PORT = 65_535;
 
 const USAGE = `Usage: bun run sim [dir] [flags]
 
-Runs a Panio project on a virtual board and serves a live workbench for it.
+Runs a panio project on a virtual board and serves a live workbench for it.
 
   --board <id>       Board to use instead of the configured one
   --entry <path>     Entry module to use instead of the configured one

@@ -1,8 +1,8 @@
 {
   "name": "panio-vscode",
-  "displayName": "Panio",
+  "displayName": "panio",
   "version": "0.2.2",
-  "description": "Pin-aware completions, instant diagnostics, build, flash and monitor for Panio firmware",
+  "description": "Pin-aware completions, instant diagnostics, build, flash and monitor for panio firmware",
   "categories": [
     "Linters",
     "Other",
@@ -25,7 +25,7 @@
       }
     ],
     "configuration": {
-      "title": "Panio",
+      "title": "panio",
       "properties": {
         "panio.binaryPath": {
           "type": "string",
@@ -42,12 +42,12 @@
         "panio.checkOnSave": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Run `panio check` when a TypeScript file of a Panio project is saved."
+          "markdownDescription": "Run `panio check` when a TypeScript file of a panio project is saved."
         },
         "panio.liveDiagnostics": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Report syntax that Panio cannot compile while typing."
+          "markdownDescription": "Report syntax that panio cannot compile while typing."
         }
       }
     },
@@ -55,52 +55,52 @@
       {
         "command": "panio.check",
         "title": "Check Project",
-        "category": "Panio"
+        "category": "panio"
       },
       {
         "command": "panio.build",
         "title": "Build Firmware",
-        "category": "Panio"
+        "category": "panio"
       },
       {
         "command": "panio.flash",
         "title": "Flash Board",
-        "category": "Panio"
+        "category": "panio"
       },
       {
         "command": "panio.monitor",
         "title": "Open Serial Monitor",
-        "category": "Panio"
+        "category": "panio"
       },
       {
         "command": "panio.dev",
         "title": "Start Dev Session",
-        "category": "Panio"
+        "category": "panio"
       },
       {
         "command": "panio.init",
         "title": "Create Project",
-        "category": "Panio"
+        "category": "panio"
       },
       {
         "command": "panio.doctor",
         "title": "Check Toolchains",
-        "category": "Panio"
+        "category": "panio"
       },
       {
         "command": "panio.selectBoard",
         "title": "Select Board",
-        "category": "Panio"
+        "category": "panio"
       },
       {
         "command": "panio.selectPort",
         "title": "Select Port",
-        "category": "Panio"
+        "category": "panio"
       },
       {
         "command": "panio.openSimulator",
         "title": "Open Simulator",
-        "category": "Panio"
+        "category": "panio"
       }
     ],
     "taskDefinitions": [
@@ -140,7 +140,7 @@
     "problemMatchers": [
       {
         "name": "panio",
-        "label": "Panio problems",
+        "label": "panio problems",
         "owner": "panio",
         "source": "panio",
         "fileLocation": [
@@ -170,7 +170,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": false,
-      "description": "Panio runs the compiler that is installed in the workspace."
+      "description": "panio runs the compiler that is installed in the workspace."
     },
     "virtualWorkspaces": false
   }

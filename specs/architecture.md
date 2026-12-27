@@ -1,4 +1,4 @@
-# Panio Architecture
+# panio Architecture
 
 Event-driven, zero-`loop()`, zero-GC TypeScript toolchain and runtime for 8-bit AVR and 32-bit ARM/RISC-V/Xtensa microcontrollers.
 
@@ -11,7 +11,7 @@ Event-driven, zero-`loop()`, zero-GC TypeScript toolchain and runtime for 8-bit 
 - **Zero GC, deterministic memory**: Stackless AOT state machines; static SRAM usage known at compile time. No heap unless a project reserves one (§3 Arrays).
 - **Zero Python**: Bun (TypeScript) host + Rust native flasher/serial + C11 device runtime.
 - **VS Code** uses generated board types for pin completion and capability checks. The optional extension adds CLI commands and a TypeScript Language Service plugin (§8).
-- **Tiny HAL, TS-native stdlib**: Drivers (GFX, displays, sensors, inputs) are written once in Panio TS against `@0xp/panio/hal`; firmware uses the C11 equivalents that `#compiler` emits for them.
+- **Tiny HAL, TS-native stdlib**: Drivers (GFX, displays, sensors, inputs) are written once in panio TS against `@0xp/panio/hal`; firmware uses the C11 equivalents that `#compiler` emits for them.
 - **Headless core**: CLI wraps programmatic APIs so the Electrobun 2 desktop UI plugs in later without architectural rework.
 
 **Non-Goals**
@@ -55,7 +55,7 @@ The root `package.json` publishes the toolchain, libraries, simulator and runtim
 | `packages/core`     | TypeScript (Bun)  | `hal`, `boards`, `compiler`, `builder`, `flasher` | Headless orchestrator & public API (config loader, typed event/diagnostic stream). Shared by CLI and future Electrobun 2 app.                               |
 | `packages/cli`      | TypeScript (Bun)  | `core`                                            | Thin CLI wrapper over `@0xp/panio` (zero business logic).                                                                                                   |
 | `packages/hal-sim`  | TypeScript (Bun)  | `hal`, `boards`                                   | Virtual `Hal` that runs user TS on the host (clock, pins, buses, device models, Wi-Fi, BLE), project runner and live web workbench (`bun run sim`).         |
-| `editors/vscode/`   | TypeScript (Node) | `hal`, `boards`                                   | VS Code extension and TypeScript Language Service plugin. Runs Panio through the CLI.                                                                       |
+| `editors/vscode/`   | TypeScript (Node) | `hal`, `boards`                                   | VS Code extension with native TS7-compatible providers. Runs panio through the CLI.                                                                         |
 | `runtime/include`   | C11               | —                                                 | `panio_hal.h`: the async HAL ABI every `runtime/hal-*` implements, plus the `panio_rt_isr_push` upcall for ISR events.                                      |
 | `runtime/rt`        | C11               | —                                                 | Cooperative executor, timers, ISR ring buffer, channels and optional reference-counted heap.                                                                |
 | `runtime/hal-avr`   | C11               | —                                                 | Bare-register HAL over `avr-libc` (ATmega328P, ATmega32U4, ATmega4809).                                                                                     |
@@ -76,9 +76,9 @@ When analysis completes, the core `check()` and `build()` results include two fi
 
 ---
 
-## 3. Language Model ("Static Panio TS")
+## 3. Language Model ("Static panio TS")
 
-Panio compiles a strict, statically analyzable TypeScript subset so standard TS tooling works in VS Code while codegen stays predictable and zero-GC.
+panio compiles a strict, statically analyzable TypeScript subset so standard TS tooling works in VS Code while codegen stays predictable and zero-GC.
 
 ### Supported Constructs
 
@@ -169,7 +169,7 @@ Plain `T[]` replaces `FixedArray`. Create an array with a literal (including spr
 
 ## 4. Async Lowering & C11 Executor (`panio-rt`)
 
-Panio lowers `async` TypeScript into **C11 `switch (state)` stackless state machines**. The executor uses static frames on AVR, RP2 and ESP32, including in programs that opt into a heap.
+panio lowers `async` TypeScript into **C11 `switch (state)` stackless state machines**. The executor uses static frames on AVR, RP2 and ESP32, including in programs that opt into a heap.
 
 ### Lowering Shape
 

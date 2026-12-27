@@ -1,6 +1,6 @@
-# Panio for VS Code
+# panio for VS Code
 
-Pin-aware TypeScript completions, instant diagnostics, build, flash, serial monitor, and virtual board simulator for [Panio](https://github.com/panukettu/panio) firmware projects.
+Pin-aware TypeScript completions, instant diagnostics, build, flash, serial monitor, and virtual board simulator for [panio](https://github.com/panukettu/panio) firmware projects.
 
 ## Features
 

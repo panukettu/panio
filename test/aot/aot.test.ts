@@ -262,7 +262,7 @@ describe("panio-sim", () => {
 
     const page = await fetch(url);
     expect(page.status).toBe(200);
-    expect(await page.text()).toContain("<title>Panio Workbench</title>");
+    expect(await page.text()).toContain("<title>panio workbench</title>");
     const infos = (await (await fetch(`${url}/api/boards`)).json()) as BoardInfo[];
     expect(infos.map(({ id }) => id).toSorted()).toEqual([...BOARD_IDS].toSorted());
 

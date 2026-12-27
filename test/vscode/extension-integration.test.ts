@@ -723,7 +723,7 @@ describe("hardware", () => {
 
     await ide.run("panio.flash", "/dev/two");
 
-    expect(ide.terminals[0]).toMatchObject({ name: "Panio Monitor", isOpen: false });
+    expect(ide.terminals[0]).toMatchObject({ name: "panio monitor", isOpen: false });
     expect(await calls("flash")).toEqual(["flash", "flash --port /dev/two"]);
     expect(ide.progress).toContain("write 50%");
     expect(ide.messages).toEqual([expect.stringContaining("/dev/two")]);

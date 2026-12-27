@@ -16,9 +16,9 @@ interface OpenTerminal {
 }
 
 const NAMES: Readonly<Record<TerminalKind, string>> = {
-  monitor: "Panio Monitor",
-  dev: "Panio Dev",
-  simulator: "Panio Simulator",
+  monitor: "panio monitor",
+  dev: "panio dev",
+  simulator: "panio simulator",
 };
 const CTRL_C = "\u0003";
 

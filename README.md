@@ -65,7 +65,7 @@ The optional [VS Code extension](editors/vscode/) checks on save, ranks pins by 
 | `/wifi`, `/ble`              | `Wifi`, `Ble`                                                                      |
 | `/drivers/*`                 | `SSD1306`, `ST7789`, `BME280`, `MPU6050`, `DS3231`, `INA219`, `ADS1115`, `PCA9685` |
 
-Use plain `T[]` for parameters, return values and reactive state. Panio infers capacity for bounded growth. Set `memory.heap` to a byte count in `panio.config.ts` for arrays with no inferred bound, nested arrays or strings you build and keep at runtime.
+Use plain `T[]` for parameters, return values and reactive state. panio infers capacity for bounded growth. Set `memory.heap` to a byte count in `panio.config.ts` for arrays with no inferred bound, nested arrays or strings you build and keep at runtime.
 
 ## Limits
 

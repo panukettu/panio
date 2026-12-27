@@ -289,7 +289,7 @@ describe.each([
 
     const page = await fetch(server.url);
     expect(page.headers.get("content-type")).toBe("text/html; charset=utf-8");
-    expect(await page.text()).toContain("<title>Panio Workbench</title>");
+    expect(await page.text()).toContain("<title>panio workbench</title>");
 
     const boards = (await (await fetch(`${server.url}/api/boards`)).json()) as BoardInfo[];
     expect(boards.map(({ id }) => id).toSorted()).toEqual([...BOARD_IDS].toSorted());

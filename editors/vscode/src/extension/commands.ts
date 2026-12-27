@@ -27,7 +27,7 @@ const ENTER_PORT = "Enter port manually…";
 function activeProject({ projects }: Services): string {
   const { active } = projects;
   if (active === undefined) {
-    throw new Error('There is no panio.config in this workspace. Run "Panio: Create Project".');
+    throw new Error('There is no panio.config in this workspace. Run "panio: Create Project".');
   }
   return active;
 }

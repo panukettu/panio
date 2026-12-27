@@ -1,8 +1,8 @@
-# Panio v0 Specification
+# panio v0 Specification
 
 ## 1. v0 Objective
 
-Write, typecheck, build, flash and monitor event-driven Panio TypeScript projects from **VS Code and the CLI** across all three MCU families. The toolchain requires neither Python nor Arduino Core. The VS Code extension is optional.
+Write, typecheck, build, flash and monitor event-driven panio TypeScript projects from **VS Code and the CLI** across all three MCU families. The toolchain requires neither Python nor Arduino Core. The VS Code extension is optional.
 
 ---
 
@@ -135,7 +135,7 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 | `panio init [name] [--board <id>] [--template <id>]`     | Scaffolds project (`package.json`, `panio.config.ts`, `tsconfig.json`, `src/main.ts`, `.panio/board.d.ts`) and installs `@0xp/panio`. Prompts interactively for missing name, boards and template (`empty`, `blinker`, `button`, `ssd1306`, `st7789`); default board: `pico`, default template: `blinker`; existing files are kept. |
 | `panio boards [id]`                                      | Lists supported boards or prints detailed pinout/capabilities for one board.                                                                                                                                                                                                                                                        |
 | `panio ports [--board <id>]`                             | Lists serial ports and UF2 volumes with board hints. Works outside a project.                                                                                                                                                                                                                                                       |
-| `panio check [--board <id>]`                             | Validates Panio TS subset, generates `.panio/board.d.ts`, reports static SRAM estimate and where each array lives (no GCC required).                                                                                                                                                                                                |
+| `panio check [--board <id>]`                             | Validates panio TS subset, generates `.panio/board.d.ts`, reports static SRAM estimate and where each array lives (no GCC required).                                                                                                                                                                                                |
 | `panio build [--board <id>]`                             | Transpiles TS → C11, compiles `app.c`, links cached HAL `.a`, outputs firmware + exact SRAM/Flash usage table.                                                                                                                                                                                                                      |
 | `panio flash [--board <id>] [--port <p>] [--force]`      | Builds if stale (always with `--force`), auto-detects connected board, flashes via Rust flasher.                                                                                                                                                                                                                                    |
 | `panio monitor [--board <id>] [--port <p>] [--baud <n>]` | Streams serial logs with UTC timestamps and clean auto-reconnect across resets.                                                                                                                                                                                                                                                     |
