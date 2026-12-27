@@ -1235,8 +1235,9 @@
       /** Pages can be opened, other methods and unknown parameters cannot. */
       function createHttpRoute({ path, methods }, url) {
         const isPage = url !== null && methods.includes("GET") && !path.includes("/:");
+        const target = path.split("/").map(encodeURIComponent).join("/");
         const label = isPage
-          ? element("a", { href: url + path, target: "_blank", rel: "noreferrer" }, path)
+          ? element("a", { href: url + target, target: "_blank", rel: "noreferrer" }, path)
           : path;
         return element("div", {}, element("span", {}, `${methods.join(" ")} `), label);
       }

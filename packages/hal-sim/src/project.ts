@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 
 import { createRouteTable } from "@0xp/panio/hal";
@@ -21,6 +21,7 @@ const DEFAULT_ROUTES_DIR = "src/api";
 const DEFAULT_ASSETS_DIR = "src/public";
 const DEFAULT_PREFIX = "/api";
 const URL_PREFIX = /^(?:\/[\w.~-]+)*$/u;
+const DOT_SEGMENT = /\/\.{1,2}(?:\/|$)/u;
 
 async function findConfig(projectRoot: string): Promise<string | undefined> {
   const files = CONFIG_FILES.map((name) => path.join(projectRoot, name));
@@ -56,40 +57,64 @@ function toBoardId(value: unknown): BoardId {
   return value;
 }
 
-function toEntry(value: unknown): string {
-  if (typeof value !== "string") {
-    throw new TypeError(`"entry" is ${JSON.stringify(value)}, expected a path`);
+function isSourcePath(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.startsWith("src/") &&
+    !value.includes("\\") &&
+    !DOT_SEGMENT.test(value)
+  );
+}
+
+function toEntry(value: unknown = DEFAULT_ENTRY): string {
+  if (!isSourcePath(value) || !/[^/]\.ts$/u.test(value)) {
+    throw new TypeError(`"entry" is ${JSON.stringify(value)}, expected a .ts file under src/`);
   }
   return value;
 }
 
-function toSourceDirectory(projectRoot: string, value: unknown, field: string): string {
-  const src = path.join(projectRoot, "src") + path.sep;
-  const directory = typeof value === "string" ? path.resolve(projectRoot, value) : "";
-  if (!directory.startsWith(src)) {
+/** Relative to the project, without a slash at the end. */
+function toSourceDirectory(value: unknown, field: string): string {
+  const directory = isSourcePath(value) ? path.posix.join(value, ".") : "";
+  if (!directory.startsWith("src/")) {
     throw new TypeError(`"${field}" is ${JSON.stringify(value)}, expected a directory under src/`);
   }
   return directory;
 }
 
 function toPrefix(value: unknown): string {
-  if (typeof value !== "string" || !URL_PREFIX.test(value)) {
+  if (typeof value !== "string" || !URL_PREFIX.test(value) || DOT_SEGMENT.test(value)) {
     const expected = `"" or a path like "/api" without a trailing slash`;
     throw new TypeError(`"api.prefix" is ${JSON.stringify(value)}, expected ${expected}`);
   }
   return value;
 }
 
-function toApi(projectRoot: string, value: unknown = {}): SimApi {
+/** Ignores case, like the file systems of macOS and Windows. */
+function requireApart(routes: string, assets: string): void {
+  const [routeRoot, assetRoot] = [`${routes}/`.toLowerCase(), `${assets}/`.toLowerCase()];
+  if (routeRoot.startsWith(assetRoot) || assetRoot.startsWith(routeRoot)) {
+    throw new TypeError(`"api.path" and "api.static" overlap: ${routes} and ${assets}`);
+  }
+}
+
+/** Takes what `loadConfig` of `@0xp/panio` takes. */
+function toApi(root: string, value: unknown = {}): SimApi {
   if (!isFields(value)) {
     throw new TypeError(`"api" must be an object`);
   }
-  const routes = value["path"] ?? DEFAULT_ROUTES_DIR;
-  const assets = value["static"] ?? DEFAULT_ASSETS_DIR;
+  const {
+    path: routePath = DEFAULT_ROUTES_DIR,
+    static: staticPath = DEFAULT_ASSETS_DIR,
+    prefix = DEFAULT_PREFIX,
+  } = value;
+  const routes = toSourceDirectory(routePath, "api.path");
+  const assets = toSourceDirectory(staticPath, "api.static");
+  requireApart(routes, assets);
   return {
-    routesDir: toSourceDirectory(projectRoot, routes, "api.path"),
-    assetsDir: toSourceDirectory(projectRoot, assets, "api.static"),
-    prefix: toPrefix(value["prefix"] ?? DEFAULT_PREFIX),
+    routesDir: path.join(root, routes),
+    assetsDir: path.join(root, assets),
+    prefix: toPrefix(prefix),
   };
 }
 
@@ -101,27 +126,29 @@ export async function resolveProject(
   projectRoot: string,
   { board, entry }: Pick<SimProjectOptions, "board" | "entry">,
 ): Promise<SimProject> {
-  if (!existsSync(projectRoot)) {
-    throw new Error(`${projectRoot} does not exist`);
+  const root = path.resolve(projectRoot);
+  if (!existsSync(root)) {
+    throw new Error(`${root} does not exist`);
   }
-  const file = await findConfig(projectRoot);
+  const file = await findConfig(root);
   if (file === undefined && board === undefined) {
-    throw new Error(`no ${CONFIG_FILES.join(" or ")} in ${projectRoot}`);
+    throw new Error(`no ${CONFIG_FILES.join(" or ")} in ${root}`);
   }
   const config = file === undefined ? {} : await readConfig(file);
   return {
     boardId: board ?? toBoardId(config["board"]),
-    entry: path.resolve(projectRoot, entry ?? toEntry(config["entry"] ?? DEFAULT_ENTRY)),
-    api: toApi(projectRoot, config["api"]),
+    entry: path.resolve(root, entry ?? toEntry(config["entry"])),
+    api: toApi(root, config["api"]),
   };
 }
 
 /** `createRouteTable` knows which files are ignored: those that it neither serves nor rejects. */
 async function listRouteFiles(directory: string, prefix: string): Promise<readonly string[]> {
-  if (!existsSync(directory)) {
+  if (!statSync(directory, { throwIfNoEntry: false })?.isDirectory()) {
     return [];
   }
-  const files = await Array.fromAsync(new Bun.Glob("**/*.ts").scan(directory));
+  const glob = new Bun.Glob("**/*.ts");
+  const files = await Array.fromAsync(glob.scan({ cwd: directory, dot: true }));
   const { routes, issues } = createRouteTable(files, prefix);
   return [...routes, ...issues].map(({ file }) => file);
 }

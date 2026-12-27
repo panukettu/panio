@@ -4,7 +4,6 @@ import type { BoardId } from "#boards";
 
 import { ProjectWatcher } from "./project-watcher.ts";
 import type {
-  HttpServerState,
   JsonSimEvent,
   SimProject,
   SimRunnerOptions,
@@ -31,8 +30,7 @@ export const DEFAULT_HTTP_PORT = 8080;
 const BOOT_OVERDUE = `the app has been loading for ${BOOT_DEADLINE_MS} ms: does an endless loop or an \`await\` at the top level of a module block it?`;
 
 interface Boot {
-  readonly settle: () => void;
-  readonly fail: (error: Error) => void;
+  readonly settle: (failure?: Error) => void;
   readonly deadline: Timer;
 }
 
@@ -55,12 +53,18 @@ export class SimRunner {
   #board: BoardId | undefined;
   #project: SimProject | undefined;
   #worker: Worker | undefined;
+  /** Settles once the last worker is gone, and its ports with it. */
+  #exited: Promise<void> | undefined;
+  /** Shared by all who ask for a launch until the last of them has got it. */
+  #launching: Promise<void> | undefined;
+  /** A launch was asked for that has not begun. */
+  #isStale = false;
   /** Set while the app is being loaded. */
   #boot: Boot | undefined;
-  #isServingHttp = false;
   /** Of the last HTTP server, so that its URL outlasts reloads. */
   #httpPort: number | undefined;
-  readonly #shutDownListeners = new Set<() => void>();
+  /** Set while a worker is asked to stop. */
+  #onShutDown: (() => void) | undefined;
   #hasStarted = false;
   #stopped = false;
   #appError: AppErrorMessage | undefined;
@@ -140,8 +144,7 @@ export class SimRunner {
   async stop(): Promise<void> {
     this.#stopped = true;
     this.#watcher?.close();
-    await this.#closeHttpServer();
-    this.#terminate();
+    await this.#launch();
     this.#rejectRequests("the simulation was stopped");
     this.#listeners.clear();
   }
@@ -150,21 +153,41 @@ export class SimRunner {
     this.#wifiRoutes.set(`${method} ${url}`, { method, url, reply: { status, body } });
   }
 
+  /** Replaces the worker, or only closes it after `stop`. A launch that still runs starts over. */
   async #launch(): Promise<void> {
-    await this.#closeHttpServer();
-    if (this.#stopped) {
-      return;
+    this.#isStale = true;
+    this.#finishBoot()?.settle();
+    this.#launching ??= this.#launchLatest();
+    await this.#launching;
+  }
+
+  async #launchLatest(): Promise<void> {
+    let failure: Error | undefined;
+    try {
+      while (this.#isStale) {
+        this.#isStale = false;
+        await this.#closeWorker();
+        failure = this.#isStale || this.#stopped ? undefined : await this.#startWorker();
+      }
+    } finally {
+      this.#launching = undefined;
     }
-    this.#terminate();
+    if (failure !== undefined) {
+      throw failure;
+    }
+  }
+
+  /** Resolves once the app is loaded, or to the reason why there is no board. */
+  async #startWorker(): Promise<Error | undefined> {
     this.#appError = undefined;
     this.#worker = this.#spawn();
     this.#postStart();
     for (const requestId of this.#requests.keys()) {
       this.#post({ type: "snapshot", requestId });
     }
-    await new Promise<void>((settle, fail) => {
+    return new Promise((settle) => {
       const deadline = setTimeout(() => this.#onOverdue(), BOOT_DEADLINE_MS);
-      this.#boot = { settle, fail, deadline };
+      this.#boot = { settle, deadline };
     });
   }
 
@@ -179,47 +202,36 @@ export class SimRunner {
       whileCurrent(() => this.#receive(event.data)),
     );
     worker.addEventListener("error", ({ message }) => whileCurrent(() => this.#onExit(message)));
-    worker.addEventListener("close", ({ code }) =>
-      whileCurrent(() => this.#onExit(`the app exited with code ${code}`)),
-    );
+    this.#exited = new Promise((resolve) => {
+      worker.addEventListener("close", ({ code }) => {
+        resolve();
+        whileCurrent(() => this.#onExit(`the app exited with code ${code}`));
+      });
+    });
     return worker;
   }
 
-  /** The port of a terminated worker stays taken for a moment, so its server is stopped first. */
-  async #closeHttpServer(): Promise<void> {
-    if (!this.#isServingHttp) {
-      return;
+  async #closeWorker(): Promise<void> {
+    if (this.#worker !== undefined) {
+      await this.#shutDown();
     }
+    const worker = this.#worker;
+    this.#worker = undefined;
+    worker?.terminate();
+    await this.#exited;
+  }
+
+  /** Lets the worker close its connections, unless the app blocks it. */
+  async #shutDown(): Promise<void> {
     await new Promise<void>((resolve) => {
       const deadline = setTimeout(resolve, SHUT_DOWN_DEADLINE_MS);
-      this.#shutDownListeners.add(() => {
+      this.#onShutDown = () => {
         clearTimeout(deadline);
         resolve();
-      });
+      };
       this.#post({ type: "shutDown" });
     });
-  }
-
-  #onShutDown(): void {
-    this.#isServingHttp = false;
-    for (const listener of this.#shutDownListeners) {
-      listener();
-    }
-    this.#shutDownListeners.clear();
-  }
-
-  #trackHttpServer({ running, port }: HttpServerState): void {
-    this.#isServingHttp = running;
-    if (running) {
-      this.#httpPort = port;
-    }
-  }
-
-  #terminate(): void {
-    this.#worker?.terminate();
-    this.#worker = undefined;
-    this.#onShutDown();
-    this.#finishBoot()?.settle();
+    this.#onShutDown = undefined;
   }
 
   #finishBoot(): Boot | undefined {
@@ -235,11 +247,12 @@ export class SimRunner {
     return { preferredPort, ...(port !== undefined && { port }) };
   }
 
+  /** Between two workers there is nobody to tell, but the next one answers open requests. */
   #post(message: WorkerRequest): void {
-    if (this.#worker === undefined) {
+    if (this.#worker === undefined && this.#launching === undefined) {
       throw new Error("the simulation is not running");
     }
-    this.#worker.postMessage(message, []);
+    this.#worker?.postMessage(message, []);
   }
 
   #postStart(): void {
@@ -270,7 +283,7 @@ export class SimRunner {
         break;
       }
       case "start_failed": {
-        this.#finishBoot()?.fail(new Error(message.message));
+        this.#finishBoot()?.settle(new Error(message.message));
         break;
       }
       case "snapshot_response": {
@@ -289,11 +302,11 @@ export class SimRunner {
 
   #onEvent(message: JsonSimEvent | ShutDownMessage): void {
     if (message.type === "shut_down") {
-      this.#onShutDown();
+      this.#onShutDown?.();
       return;
     }
-    if (message.type === "http_server") {
-      this.#trackHttpServer(message);
+    if (message.type === "http_server" && message.running) {
+      this.#httpPort = message.port;
     }
     this.#emit(message);
   }
@@ -305,16 +318,16 @@ export class SimRunner {
 
   #configure(project: SimProject): void {
     const { entry, api } = project;
-    const { assetsDir } = api;
-    const hasMoved = entry !== this.#project?.entry || assetsDir !== this.#project.api.assetsDir;
+    const hasMoved =
+      !Bun.deepEquals(project.api, this.#project?.api) || entry !== this.#project?.entry;
     this.#project = project;
-    if (hasMoved && this.#options.watch !== false) {
+    if (hasMoved && this.#options.watch !== false && !this.#stopped) {
       this.#watcher?.close();
       this.#watcher = new ProjectWatcher({
         projectRoot: this.#projectRoot,
         entry,
-        assetsDir,
-        onAssets: (files) => this.#onAssets(files, assetsDir),
+        api,
+        onAssets: (files) => this.#onAssets(files, api.assetsDir),
         onChange: () => void this.reload(),
         onError: ({ message }) => this.#onError({ type: "app_error", source: "command", message }),
       });
@@ -327,6 +340,10 @@ export class SimRunner {
   }
 
   #onBooted(snapshot: SimSnapshot): void {
+    /* A worker that is being replaced may still finish loading its app. */
+    if (this.#onShutDown !== undefined) {
+      return;
+    }
     const boot = this.#finishBoot();
     if (this.#appError?.message === BOOT_OVERDUE) {
       this.#appError = undefined;
@@ -350,7 +367,7 @@ export class SimRunner {
 
   #onExit(message: string): void {
     this.#worker = undefined;
-    this.#onShutDown();
+    this.#onShutDown?.();
     this.#finishBoot()?.settle();
     this.#onError({ type: "app_error", source: "app", message });
     this.#rejectRequests(message);

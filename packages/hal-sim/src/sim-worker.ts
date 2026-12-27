@@ -60,9 +60,13 @@ const HANDLERS: { readonly [Type in WorkerCommandType]: CommandHandler<Type> } =
   bleWrite: ({ sim }, { charId, value }) => sim.bleWrite(charId, value),
 };
 
+/** An entry module takes longer only if it waits at its top level, maybe for its HTTP server. */
+const ENTRY_PATIENCE_MS = 50;
+
 /** Set by the first message; the later ones wait for it. */
 let simulated: Promise<Simulated> | undefined;
-/** Set when the app starts to load, so before it can start its HTTP server. */
+/** Resolves to `false` on failure. Set before the app can start its HTTP server. */
+let entryLoaded: Promise<boolean> | undefined;
 let appSite: Promise<HttpSite> | undefined;
 
 function post(message: WorkerMessage): void {
@@ -140,7 +144,11 @@ async function simulate(request: StartRequest): Promise<Simulated> {
   const { board, sim } = createSimBoard(boardId, {
     clock: request.clock,
     wifi: { routes: request.wifiRoutes },
-    http: { ...request.http, site: getAppSite, onError: reportAppError },
+    http: {
+      ...request.http,
+      onError: reportAppError,
+      ...(project && { site: async () => getAppSite(project) }),
+    },
     ...(request.autoDevices && { onUnmatchedI2c, onUnmatchedSpi }),
   });
   sim.subscribe((event) => post(toJsonEvent(event)));
@@ -148,20 +156,40 @@ async function simulate(request: StartRequest): Promise<Simulated> {
   return { sim, autoDevices, project };
 }
 
-async function getAppSite(): Promise<HttpSite> {
-  return (await appSite) ?? EMPTY_SITE;
-}
-
-/** Route files come last, because they may import the entry module. */
-async function loadApp({ boardId, entry, api }: SimProject): Promise<HttpSite> {
+async function loadEntry({ entry }: SimProject): Promise<boolean> {
   try {
     await import(entry);
-    return getBoard(boardId).wireless.includes("wifi")
-      ? await loadHttpSite(api, reportAppError)
-      : EMPTY_SITE;
+    return true;
+  } catch (error) {
+    reportAppError(error);
+    return false;
+  }
+}
+
+async function loadSite({ api }: SimProject): Promise<HttpSite> {
+  try {
+    return await loadHttpSite(api, reportAppError);
   } catch (error) {
     reportAppError(error);
     return EMPTY_SITE;
+  }
+}
+
+/** Route files come after the entry module, which they may import, unless it waits for them. */
+async function getAppSite(project: SimProject): Promise<HttpSite> {
+  const isLoaded = await Promise.race([entryLoaded, Bun.sleep(ENTRY_PATIENCE_MS)]);
+  if (isLoaded === false) {
+    return EMPTY_SITE;
+  }
+  appSite ??= loadSite(project);
+  return appSite;
+}
+
+async function loadApp(project: SimProject): Promise<void> {
+  entryLoaded = loadEntry(project);
+  await entryLoaded;
+  if (getBoard(project.boardId).wireless.includes("wifi")) {
+    await getAppSite(project);
   }
 }
 
@@ -169,8 +197,9 @@ async function start(request: StartRequest): Promise<void> {
   simulated = simulate(request);
   try {
     const { sim, project } = await simulated;
-    appSite = project && loadApp(project);
-    await appSite;
+    if (project !== undefined) {
+      await loadApp(project);
+    }
     /* Runs the tasks that the app has spawned until they wait for time to pass. */
     await sim.advance(0);
     post({ type: "booted", snapshot: sim.snapshot() });
@@ -207,9 +236,14 @@ async function receive(message: HostMessage): Promise<void> {
 }
 
 async function shutDown(): Promise<void> {
-  const target = await simulated;
-  await target?.sim.dispose();
-  post({ type: "shut_down" });
+  try {
+    const target = await simulated;
+    await target?.sim.dispose();
+  } catch {
+    /* Nothing runs after a failed start, which `start` has reported. */
+  } finally {
+    post({ type: "shut_down" });
+  }
 }
 
 const inbox: HostMessage[] = [];

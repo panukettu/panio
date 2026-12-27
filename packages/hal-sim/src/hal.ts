@@ -10,7 +10,7 @@ import { PinHal } from "./gpio.ts";
 import { VirtualHttpServer } from "./http-server.ts";
 import { NeoPixelStrips } from "./neopixels.ts";
 import { PinBank } from "./pins.ts";
-import type { EmitEvent, HttpHost, SimOptions } from "./types.ts";
+import type { HttpHost, SimOptions } from "./types.ts";
 import { VirtualWifi } from "./wifi.ts";
 
 interface Radios {
@@ -21,20 +21,24 @@ interface Radios {
 
 function createRadios(
   { wireless }: BoardManifest,
-  emit: EmitEvent,
+  events: EventStream,
   clock: VirtualClock,
   options: SimOptions,
 ): Radios {
+  const { emit } = events;
   const { nowMs } = clock.hal;
   const schedule: HttpHost["schedule"] = (delayUs, fire) => clock.schedule(delayUs, fire);
   const wifi = wireless.includes("wifi") ? new VirtualWifi(emit, nowMs, options.wifi) : undefined;
   const isOnline = (): boolean =>
     wifi !== undefined && (wifi.hal.isConnected() || wifi.hal.isApActive());
-  return {
-    wifi,
-    ble: wireless.includes("ble") ? new VirtualBle(emit) : undefined,
-    httpServer: wifi && new VirtualHttpServer({ emit, nowMs, schedule, isOnline }, options.http),
-  };
+  const httpServer =
+    wifi && new VirtualHttpServer({ emit, nowMs, schedule, isOnline }, options.http);
+  events.subscribe(({ type }) => {
+    if (type === "wifi_state" && !isOnline()) {
+      httpServer?.cut();
+    }
+  });
+  return { wifi, ble: wireless.includes("ble") ? new VirtualBle(emit) : undefined, httpServer };
 }
 
 /** Virtual hardware of one board: `hal` is the app's side of it, the rest is the outside world's. */
@@ -61,7 +65,7 @@ export class VirtualHardware {
     this.i2c = new I2cBuses(manifest, this.pins, emit, options, this.clock);
     this.spi = new SpiBuses(manifest, this.pins, emit, options, this.clock);
     this.uart = new UartPorts(manifest, this.pins, emit, this.clock.hal.nowMs);
-    this.radios = createRadios(manifest, emit, this.clock, options);
+    this.radios = createRadios(manifest, this.events, this.clock, options);
     this.hal = this.#createHal();
   }
 

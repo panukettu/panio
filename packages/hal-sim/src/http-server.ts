@@ -1,3 +1,5 @@
+import type { Stats } from "node:fs";
+import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -40,10 +42,36 @@ import { errorMessage, isFields } from "./worker-protocol.ts";
 const HOSTNAME = "127.0.0.1";
 const FIRST_UNPRIVILEGED_PORT = 1024;
 const EXCHANGE_CAPACITY = 50;
+/** For the whole body of a request. */
+const BODY_DEADLINE_MS = 2000;
 const WS_NORMAL_CLOSURE = 1000;
+const WS_TOO_BIG = 1009;
 const WS_INTERNAL_ERROR = 1011;
+/** Counted for every queued message, so that empty ones cannot pile up either. */
+const WS_FRAME_HEADER_BYTES = 6;
+const MIN_INBOX_BYTES = 4096;
 export const EMPTY_SITE: HttpSite = { routes: [], handlers: new Map() };
 const SSE_HEADERS = { "content-type": "text/event-stream", "cache-control": "no-cache" };
+const IGNORED_ASSETS: readonly string[] = [".DS_Store", "Thumbs.db"];
+
+/** The types that the firmware sends. */
+const MIME: Readonly<Record<string, string>> = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".json": "application/json",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".txt": "text/plain; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".woff2": "font/woff2",
+};
 
 export const HTTP_METHODS = [
   "GET",
@@ -57,13 +85,34 @@ export const HTTP_METHODS = [
 
 type LiveBody = Exclude<ServerBody, string>;
 
+/** A stream or WebSocket, which outlasts its request. */
+interface LiveConnection {
+  /** Settles once either side has closed it, even if the handler still runs. */
+  readonly ended: Promise<void>;
+  /** For a link that is gone, so without a farewell. */
+  readonly cut: () => void;
+}
+
 interface Answer {
   readonly status: number;
   /** Absent once the request has become a WebSocket. */
   readonly response?: Response;
-  /** Keeps the connection in use until it settles. */
-  readonly live?: Promise<void>;
+  /** Keeps the connection in use until it has ended. */
+  readonly live?: LiveConnection;
   readonly error?: string;
+}
+
+type BodyReader = Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel">;
+
+interface QueuedMessage {
+  readonly message: WsMessage;
+  readonly bytes: number;
+}
+
+interface AssetEntry {
+  /** Without links. */
+  readonly file: string;
+  readonly stats: Stats;
 }
 
 /** What a running server reports to its owner. */
@@ -124,15 +173,20 @@ class Waiters {
 }
 
 /** Body of a response that the app writes while the client reads it. */
-class BodyWriter {
+class BodyWriter implements LiveConnection {
   readonly readable: ReadableStream<Uint8Array>;
+  readonly ended: Promise<void>;
   readonly #capacity: number;
   readonly #waiters = new Waiters();
   /** Set while the response is open. */
   #controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+  #end: (() => void) | undefined;
 
   constructor(client: AbortSignal, capacity: number) {
     this.#capacity = capacity;
+    this.ended = new Promise((resolve) => {
+      this.#end = resolve;
+    });
     this.readable = new ReadableStream<Uint8Array>({
       start: (controller) => {
         this.#controller = controller;
@@ -156,7 +210,7 @@ class BodyWriter {
       return err("buffer_overflow");
     }
     if (bytes.length > 0) {
-      this.#controller?.enqueue(bytes);
+      this.#attempt((controller) => controller.enqueue(bytes));
     }
     await nextTurn();
     while (this.#isFull()) {
@@ -166,8 +220,25 @@ class BodyWriter {
   }
 
   end(): void {
-    this.#controller?.close();
+    this.#attempt((controller) => controller.close());
     this.#abandon();
+  }
+
+  /** Gives no reason, because Bun would print it. */
+  cut(): void {
+    this.#attempt((controller) => controller.error());
+    this.#abandon();
+  }
+
+  /** The stream may be closed already when the client has just left. */
+  #attempt(act: (controller: ReadableStreamDefaultController<Uint8Array>) => void): void {
+    try {
+      if (this.#controller !== undefined) {
+        act(this.#controller);
+      }
+    } catch {
+      this.#abandon();
+    }
   }
 
   #isFull(): boolean {
@@ -177,35 +248,40 @@ class BodyWriter {
   #abandon(): void {
     this.#controller = undefined;
     this.#waiters.wake();
+    this.#end?.();
   }
 }
 
 /** One WebSocket: `app` is the side of the route handler. */
-class SocketSession {
+class SocketSession implements LiveConnection {
   readonly app: WsSocket;
-  /** Settles once the handler has returned. */
-  readonly finished: Promise<void>;
+  readonly ended: Promise<void>;
   /** Resolves to `false` when the handler has thrown. */
   readonly #handle: (socket: WsSocket) => Promise<boolean>;
   readonly #schedule: HttpHost["schedule"];
   readonly #capacity: number;
-  readonly #inbox: WsMessage[] = [];
+  readonly #inboxCapacity: number;
+  readonly #inbox: QueuedMessage[] = [];
+  #inboxBytes = 0;
   readonly #receivers = new Set<(result: Result<WsMessage, WsError>) => void>();
   readonly #waiters = new Waiters();
-  #finish: (() => void) | undefined;
+  /** Set from a send that the client is too slow for until `drained`. */
+  #isBackpressured = false;
+  #end: (() => void) | undefined;
   /** Set while the socket is open. */
   #client: Bun.ServerWebSocket<SocketSession> | undefined;
 
   constructor(
     handle: (socket: WsSocket) => Promise<boolean>,
     schedule: HttpHost["schedule"],
-    capacity: number,
+    { rxBufferSize, txBufferSize }: HttpServerConfig,
   ) {
     this.#handle = handle;
     this.#schedule = schedule;
-    this.#capacity = capacity;
-    this.finished = new Promise((resolve) => {
-      this.#finish = resolve;
+    this.#capacity = txBufferSize;
+    this.#inboxCapacity = Math.max(rxBufferSize * 4, MIN_INBOX_BYTES);
+    this.ended = new Promise((resolve) => {
+      this.#end = resolve;
     });
     this.app = {
       send: async (text) => this.#send(encode(text), text),
@@ -220,29 +296,48 @@ class SocketSession {
     this.#client = client;
     const isDone = await this.#handle(this.app);
     this.#close(isDone ? WS_NORMAL_CLOSURE : WS_INTERNAL_ERROR);
-    this.#finish?.();
   }
 
   deliver(data: string | Uint8Array): void {
+    if (!this.app.isOpen()) {
+      return;
+    }
     const message: WsMessage =
       typeof data === "string" ? { kind: "text", data } : { kind: "binary", data: [...data] };
     const [receiver] = this.#receivers;
     if (receiver === undefined) {
-      this.#inbox.push(message);
+      const { length } = typeof data === "string" ? encode(data) : data;
+      this.#queue({ message, bytes: length + WS_FRAME_HEADER_BYTES });
     } else {
       receiver(ok(message));
     }
   }
 
   drained(): void {
+    this.#isBackpressured = false;
     this.#waiters.wake();
   }
 
+  /** The app can still receive what the client has sent before. */
   closed(): void {
     this.#client = undefined;
-    this.#waiters.wake();
+    this.drained();
     for (const receiver of this.#receivers) {
       receiver(err("closed"));
+    }
+    this.#end?.();
+  }
+
+  cut(): void {
+    this.#leave()?.terminate();
+  }
+
+  #queue(queued: QueuedMessage): void {
+    this.#inboxBytes += queued.bytes;
+    if (this.#inboxBytes > this.#inboxCapacity) {
+      this.#close(WS_TOO_BIG);
+    } else {
+      this.#inbox.push(queued);
     }
   }
 
@@ -250,9 +345,16 @@ class SocketSession {
     if (bytes.length > this.#capacity) {
       return err("buffer_overflow");
     }
-    const isQueued = this.#client?.send(text ?? bytes) === -1;
+    const sent = this.#client?.send(text ?? bytes);
+    this.#isBackpressured ||= sent === -1;
     await nextTurn();
-    if (isQueued && this.app.isOpen()) {
+    /* Bun returns 0 for a message that it has dropped, but also for an empty one. */
+    const isDropped = sent === 0 && bytes.length > 0;
+    return isDropped && this.app.isOpen() ? err("io_error") : this.#untilDrained();
+  }
+
+  async #untilDrained(): Promise<Result<void, WsError>> {
+    while (this.#isBackpressured && this.app.isOpen()) {
       await this.#waiters.wait();
     }
     return this.app.isOpen() ? ok(undefined) : err("closed");
@@ -261,7 +363,8 @@ class SocketSession {
   async #receive(timeout?: Duration): Promise<Result<WsMessage, WsError>> {
     const next = this.#inbox.shift();
     if (next !== undefined) {
-      return ok(next);
+      this.#inboxBytes -= next.bytes;
+      return ok(next.message);
     }
     if (!this.app.isOpen()) {
       return err("closed");
@@ -279,9 +382,15 @@ class SocketSession {
   }
 
   #close(code: number): void {
+    this.#leave()?.close(code);
+  }
+
+  /** Drops what the app has not received. Returns the client if the socket was open. */
+  #leave(): Bun.ServerWebSocket<SocketSession> | undefined {
     const client = this.#client;
+    this.#inbox.length = 0;
     this.closed();
-    client?.close(code);
+    return client;
   }
 }
 
@@ -375,14 +484,51 @@ function requireMethod(method: string, handlers: HttpRouteHandlers): HttpServerM
   return method;
 }
 
-async function readBody(request: Request, capacity: number): Promise<string> {
-  const announced = Number(request.headers.get("content-length"));
-  const bytes = announced > capacity ? undefined : await request.bytes();
-  if (bytes === undefined || bytes.length > capacity) {
-    const length = bytes?.length ?? announced;
-    throw new HttpError(413, `the body has ${length} bytes, but rxBufferSize is ${capacity}`);
+function bodyTooBig(length: number, capacity: number): HttpError {
+  return new HttpError(413, `the body has ${length} bytes, but rxBufferSize is ${capacity}`);
+}
+
+async function readChunks(reader: BodyReader, capacity: number): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  for (let next = await reader.read(); !next.done; next = await reader.read()) {
+    chunks.push(next.value);
+    length += next.value.length;
+    if (length > capacity) {
+      await reader.cancel();
+      throw bodyTooBig(length, capacity);
+    }
   }
-  return new TextDecoder().decode(bytes);
+  return Buffer.concat(chunks);
+}
+
+/** Returns what has arrived by the deadline. */
+async function readInTime(reader: BodyReader, capacity: number): Promise<Uint8Array> {
+  const deadline = setTimeout(() => void reader.cancel(), BODY_DEADLINE_MS);
+  try {
+    return await readChunks(reader, capacity);
+  } finally {
+    clearTimeout(deadline);
+  }
+}
+
+async function readBody({ headers, body, signal }: Request, capacity: number): Promise<string> {
+  const announced = Number(headers.get("content-length"));
+  if (announced > capacity) {
+    throw bodyTooBig(announced, capacity);
+  }
+  if (body === null) {
+    return "";
+  }
+  try {
+    const bytes = await readInTime(body.getReader(), capacity);
+    if (bytes.length < announced) {
+      throw new HttpError(408, `only ${bytes.length} of ${announced} bytes of the body arrived`);
+    }
+    return new TextDecoder().decode(bytes);
+  } catch (error) {
+    throw signal.aborted ? new HttpError(400, "the client left before the body arrived") : error;
+  }
 }
 
 /** Checks the syntax only; the firmware also checks the shape. */
@@ -411,24 +557,74 @@ function toServerRequest(
   };
 }
 
-function isUpgrade({ headers }: Request): boolean {
-  return headers.get("upgrade")?.toLowerCase() === "websocket";
+function listHeader({ headers }: Request, name: string): readonly string[] {
+  return (
+    headers
+      .get(name)
+      ?.split(",")
+      .map((item) => item.trim()) ?? []
+  );
 }
 
-/** `undefined` outside `assetsDir`. */
-function assetFile(assetsDir: string, pathname: string): string | undefined {
+function hasToken(request: Request, name: string, token: string): boolean {
+  return listHeader(request, name).some((item) => item.toLowerCase() === token);
+}
+
+function isUpgrade(request: Request): boolean {
+  return (
+    request.method === "GET" &&
+    hasToken(request, "upgrade", "websocket") &&
+    hasToken(request, "connection", "upgrade")
+  );
+}
+
+function decodePath(pathname: string): string | undefined {
   try {
-    const name = pathname === "/" ? "index.html" : decodeURIComponent(pathname);
-    const file = path.join(assetsDir, name);
-    return file.startsWith(assetsDir + path.sep) && !file.includes("\0") ? file : undefined;
+    return decodeURIComponent(pathname);
   } catch {
     return undefined;
   }
 }
 
-function hasCopy({ headers }: Request, etag: string): boolean {
-  const known = headers.get("if-none-match")?.split(",") ?? [];
-  return known.map((tag) => tag.trim().replace(/^W\//u, "")).some((tag) => tag === etag);
+/** Follows links, but not out of `root`, which has none itself. */
+async function openEntry(root: string, name: string): Promise<AssetEntry | undefined> {
+  try {
+    const file = await realpath(path.join(root, name));
+    const isInside = file === root || file.startsWith(root + path.sep);
+    return isInside ? { file, stats: await stat(file) } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function resolveLinks(directory: string): Promise<string | undefined> {
+  try {
+    return await realpath(directory);
+  } catch {
+    return undefined;
+  }
+}
+
+/** A directory stands for its `index.html`. */
+async function findAsset(assetsDir: string, pathname: string): Promise<string | undefined> {
+  const name = decodePath(pathname);
+  const root = await resolveLinks(assetsDir);
+  if (name === undefined || root === undefined) {
+    return undefined;
+  }
+  const entry = await openEntry(root, name);
+  const asset = entry?.stats.isDirectory()
+    ? await openEntry(root, path.join(name, "index.html"))
+    : entry;
+  if (asset === undefined || IGNORED_ASSETS.includes(path.basename(asset.file))) {
+    return undefined;
+  }
+  return asset.stats.isFile() ? asset.file : undefined;
+}
+
+function hasCopy(request: Request, etag: string): boolean {
+  const known = listHeader(request, "if-none-match").map((tag) => tag.replace(/^W\//u, ""));
+  return known.includes("*") || known.includes(etag);
 }
 
 async function serveAsset(
@@ -436,20 +632,21 @@ async function serveAsset(
   pathname: string,
   assetsDir: string | undefined,
 ): Promise<Response> {
-  const name = assetsDir === undefined ? undefined : assetFile(assetsDir, pathname);
-  const file = name === undefined ? undefined : Bun.file(name);
-  if (file === undefined || !(await file.exists())) {
+  const file = assetsDir === undefined ? undefined : await findAsset(assetsDir, pathname);
+  if (file === undefined) {
     throw new HttpError(404, `neither a route nor a static asset is at ${pathname}`);
   }
   if (request.method !== "GET" && request.method !== "HEAD") {
     throw notAllowed(request.method, ["GET", "HEAD"]);
   }
-  const bytes = await file.bytes();
+  const bytes = await Bun.file(file).bytes();
   const etag = `"${Bun.hash(bytes).toString(16)}"`;
   const headers = { etag, "cache-control": "no-cache" };
-  return hasCopy(request, etag)
-    ? new Response(null, { status: 304, headers })
-    : new Response(bytes, { headers: { ...headers, "content-type": file.type } });
+  if (hasCopy(request, etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+  const type = MIME[path.extname(file).toLowerCase()] ?? "application/octet-stream";
+  return new Response(bytes, { headers: { ...headers, "content-type": type } });
 }
 
 /** A server that is bound to a port of the host, with the limits of the firmware. */
@@ -458,7 +655,8 @@ class HttpSession {
   readonly #site: HttpSite;
   readonly #observer: SessionObserver;
   readonly #server: Bun.Server<SocketSession>;
-  #activeConnections = 0;
+  /** Those in use. A stream or WebSocket is known as soon as it has started. */
+  readonly #connections = new Map<Request, LiveConnection | undefined>();
 
   /** Throws when the port is taken. */
   constructor(port: number, config: HttpServerConfig, site: HttpSite, observer: SessionObserver) {
@@ -486,7 +684,14 @@ class HttpSession {
   }
 
   get activeConnections(): number {
-    return this.#activeConnections;
+    return this.#connections.size;
+  }
+
+  /** Ends the streams and WebSockets. Later requests can start new ones. */
+  cut(): void {
+    for (const live of this.#connections.values()) {
+      live?.cut();
+    }
   }
 
   /** Cuts every connection. The port is free right away. */
@@ -508,23 +713,27 @@ class HttpSession {
 
   async #admit(request: Request, url: URL): Promise<Answer> {
     const { maxConnections } = this.#config;
-    if (this.#activeConnections >= maxConnections) {
+    if (this.#connections.size >= maxConnections) {
       return toFailure(new HttpError(503, `all ${maxConnections} connections are in use`));
     }
-    this.#changeConnections(1);
+    this.#connections.set(request, undefined);
+    this.#observer.onConnections();
+    request.signal.addEventListener("abort", () => this.#free(request), { once: true });
     const answer = await this.#answer(request, url);
-    void this.#release(answer);
+    void this.#release(request, answer);
     return answer;
   }
 
-  async #release({ live }: Answer): Promise<void> {
-    await live;
-    this.#changeConnections(-1);
+  async #release(request: Request, { live }: Answer): Promise<void> {
+    await live?.ended;
+    this.#free(request);
   }
 
-  #changeConnections(change: 1 | -1): void {
-    this.#activeConnections += change;
-    this.#observer.onConnections();
+  /** Does nothing the second time: a client may leave before its handler has returned. */
+  #free(request: Request): void {
+    if (this.#connections.delete(request)) {
+      this.#observer.onConnections();
+    }
   }
 
   async #answer(request: Request, url: URL): Promise<Answer> {
@@ -540,8 +749,9 @@ class HttpSession {
   }
 
   async #dispatch(request: Request, url: URL): Promise<Answer> {
-    if (!this.#observer.isOnline()) {
-      throw new HttpError(503, "the board has no Wi-Fi link and is no access point");
+    this.#requireLink();
+    if (request.headers.has("transfer-encoding")) {
+      throw new HttpError(501, "the board needs a content-length and reads no chunked bodies");
     }
     const match = matchRoute(this.#site.routes, url.pathname);
     if (match === undefined) {
@@ -553,7 +763,7 @@ class HttpSession {
 
   async #call(request: Request, url: URL, { route, params }: RouteMatch): Promise<Answer> {
     const handlers = this.#site.handlers.get(route.file) ?? {};
-    if (handlers.WS !== undefined && isUpgrade(request)) {
+    if (isUpgrade(request)) {
       return this.#upgrade(request, handlers.WS, { params });
     }
     const method = requireMethod(request.method, handlers);
@@ -563,16 +773,23 @@ class HttpSession {
     return this.#reply(request, requireReply(reply, `${method} of ${route.file}`));
   }
 
-  #upgrade(request: Request, handler: HttpSocketHandler, context: HttpRouteContext): Answer {
+  #upgrade(
+    request: Request,
+    handler: HttpSocketHandler | undefined,
+    context: HttpRouteContext,
+  ): Answer {
+    if (handler === undefined) {
+      throw new HttpError(400, "this route is no WebSocket");
+    }
     this.#requireSpareConnection();
     const handle = async (socket: WsSocket): Promise<boolean> =>
       this.#hasRun(async () => handler(socket, context));
-    const { schedule } = this.#observer;
-    const session = new SocketSession(handle, schedule, this.#config.txBufferSize);
-    if (!this.#server.upgrade(request, { data: session })) {
+    const live = new SocketSession(handle, this.#observer.schedule, this.#config);
+    this.#connections.set(request, live);
+    if (!this.#server.upgrade(request, { data: live })) {
       throw new HttpError(400, "this is no WebSocket handshake");
     }
-    return { status: 101, live: session.finished };
+    return { status: 101, live };
   }
 
   #reply(request: Request, { status, headers, body }: ServerReply): Answer {
@@ -583,10 +800,13 @@ class HttpSession {
     if (request.method === "HEAD") {
       return { status, response: new Response(null, init) };
     }
+    this.#requireLink();
     this.#requireSpareConnection();
-    const writer = new BodyWriter(request.signal, this.#config.txBufferSize);
-    const live = this.#stream(body, writer);
-    return { status, response: new Response(writer.readable, init), live };
+    const live = new BodyWriter(request.signal, this.#config.txBufferSize);
+    const response = new Response(live.readable, init);
+    this.#connections.set(request, live);
+    void this.#stream(body, live);
+    return { status, response, live };
   }
 
   /** As bytes, because Bun would add a `content-type` to a string. */
@@ -601,10 +821,16 @@ class HttpSession {
     return bytes.length === 0 ? null : bytes;
   }
 
+  #requireLink(): void {
+    if (!this.#observer.isOnline()) {
+      throw new HttpError(503, "the board has no Wi-Fi link and is no access point");
+    }
+  }
+
   /** Streams and WebSockets leave the last connection to requests that end. */
   #requireSpareConnection(): void {
     const { maxConnections } = this.#config;
-    if (maxConnections > 1 && this.#activeConnections >= maxConnections) {
+    if (maxConnections > 1 && this.#connections.size >= maxConnections) {
       throw new HttpError(503, `a stream cannot take the last of ${maxConnections} connections`);
     }
   }
@@ -671,6 +897,11 @@ export class VirtualHttpServer {
       : { ...this.#state(this.#firmwarePort), requests: [...this.#requests] };
   }
 
+  /** Ends the streams and WebSockets when the board has lost its last link. */
+  cut(): void {
+    this.#session?.cut();
+  }
+
   /** Later starts fail. Resolves once the port is free. */
   async dispose(): Promise<void> {
     this.#disposed = true;
@@ -678,19 +909,30 @@ export class VirtualHttpServer {
   }
 
   async #start(config: HttpServerConfig): Promise<Result<void, HttpServerError>> {
-    if (this.#disposed) {
-      return err("closed");
-    }
-    if (this.#run !== undefined) {
-      return err("already_running");
+    if (this.#disposed || this.#run !== undefined) {
+      return err(this.#disposed ? "closed" : "already_running");
     }
     const run = Symbol("run");
     this.#run = run;
-    const site = (await this.#options.site?.()) ?? EMPTY_SITE;
+    const site = await this.#loadSite();
     if (this.#run !== run) {
       return err("closed");
     }
+    if (site === undefined) {
+      this.#run = undefined;
+      return err("io_error");
+    }
     return this.#listen(config, site);
+  }
+
+  /** `undefined` after a failure, which it has reported. */
+  async #loadSite(): Promise<HttpSite | undefined> {
+    try {
+      return (await this.#options.site?.()) ?? EMPTY_SITE;
+    } catch (error) {
+      this.#options.onError?.(error);
+      return undefined;
+    }
   }
 
   #listen(config: HttpServerConfig, site: HttpSite): Result<void, HttpServerError> {

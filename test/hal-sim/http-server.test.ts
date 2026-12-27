@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { type Socket, connect } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -100,6 +101,30 @@ async function run(files: Files, options: SimRunnerOptions = {}) {
   const untilIdle = async () => until(async () => (await httpServer()).activeConnections === 0);
   return { projectRoot, runner, messages, httpServer, url, errors, untilIdle };
 }
+
+/** For what `fetch` does not send. Collects the reply until the test ends. */
+async function sendRaw(url: string, head: string, body = "") {
+  const { hostname, port } = new URL(url);
+  const socket: Socket = connect(Number(port), hostname);
+  cleanups.push(() => void socket.destroy());
+  const reply = { text: "", bytes: 0, socket };
+  socket.on("error", () => {});
+  socket.on("data", (chunk) => {
+    reply.bytes += chunk.length;
+    if (reply.text.length < 1000) reply.text += chunk.toString("latin1");
+  });
+  socket.write(`${head.trim().replaceAll("\n", "\r\n")}\r\nHost: panio\r\n\r\n${body}`);
+  return reply;
+}
+
+async function rawStatus(url: string, head: string, body?: string): Promise<number> {
+  const reply = await sendRaw(url, head, body);
+  await until(() => reply.text.includes("\r\n\r\n"));
+  return Number(reply.text.split(" ")[1]);
+}
+
+const HANDSHAKE = `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+Sec-WebSocket-Version: 13`;
 
 function textRoute(text: string): string {
   return `${IMPORTS}export function GET() { return Response.text("${text}"); }\n`;
@@ -295,7 +320,150 @@ export async function GET() {
   });
 });
 
+describe("a request body", () => {
+  test("that is chunked, stalls or breaks off frees its connection and is no app error", async () => {
+    const { url, untilIdle, httpServer, errors } = await run({
+      "src/main.ts": serverApp("{ maxConnections: 1 }"),
+      "src/api/echo.ts": ECHO,
+    });
+    const chunked = "POST /api/echo HTTP/1.1\nTransfer-Encoding: chunked";
+    expect(await rawStatus(url, chunked, "2\r\nhi\r\n0\r\n\r\n")).toBe(501);
+    const partial = "POST /api/echo HTTP/1.1\nContent-Length: 10";
+    const broken = await sendRaw(url, partial, "half");
+    await until(async () => (await httpServer()).activeConnections === 1);
+    broken.socket.destroy();
+    await untilIdle();
+    expect(await rawStatus(url, partial, "half")).toBe(408);
+    await untilIdle();
+    expect(await (await fetch(`${url}/api/echo`, { method: "POST", body: "hi" })).text()).toBe(
+      "hi",
+    );
+    expect((await httpServer()).requests.map(({ status }) => status)).toEqual([501, 400, 408, 200]);
+    expect(errors()).toEqual([]);
+  });
+});
+
+describe("a client that leaves", () => {
+  test("frees its connection though the handler waits for something else", async () => {
+    const wait = "await new Promise<void>((resolve) => { release.push(resolve); });";
+    const { url, untilIdle, httpServer, errors } = await run({
+      "src/api/_release.ts": "export const release: (() => void)[] = [];\n",
+      "src/api/plain.ts": `${IMPORTS}import { release } from "./_release.ts";
+export async function GET() { ${wait} return Response.text("late"); }
+export function DELETE() {
+  for (const resolve of release) resolve();
+  return Response.text(String(release.length));
+}
+`,
+      "src/api/stream.ts": `${IMPORTS}import { release } from "./_release.ts";
+export function GET() {
+  return Response.stream(async (writer) => { await writer.write("one"); ${wait} await writer.write("two"); });
+}
+`,
+      "src/api/socket.ts": `${IMPORTS}import { release } from "./_release.ts";
+export async function WS(socket: WsSocket) { ${wait} await socket.send("late"); }
+`,
+    });
+    const client = new AbortController();
+    const plain = fetch(`${url}/api/plain`, { signal: client.signal });
+    const stream = await fetch(`${url}/api/stream`, { signal: client.signal });
+    const socket = new WebSocket(`${url.replace("http", "ws")}/api/socket`);
+    await until(async () => (await httpServer()).activeConnections === 3);
+    await until(() => socket.readyState === WebSocket.OPEN);
+    const cut = [expect(plain).rejects.toThrow(), expect(stream.text()).rejects.toThrow()];
+    client.abort();
+    socket.close();
+    await untilIdle();
+    await Promise.all(cut);
+
+    const released = await fetch(`${url}/api/plain`, { method: "DELETE" });
+    expect(await released.text()).toBe("3");
+    await untilIdle();
+    expect(await rawStatus(url, "GET /none HTTP/1.1")).toBe(404);
+    expect((await httpServer()).activeConnections).toBe(0);
+    expect(errors()).toEqual([]);
+  });
+});
+
 describe("static assets", () => {
+  test("stay inside their directory, and directories stand for their index.html", async () => {
+    const { projectRoot, url } = await run({
+      "src/public/sub/index.html": "sub",
+      "src/public/sub/.DS_Store": "finder",
+      "src/public/Thumbs.db": "explorer",
+      "src/public/.well-known/panio.txt": "known",
+      "src/public/app.WASM": "wasm",
+      "src/public/data.bin": "bin",
+      "secret/index.html": "secret",
+    });
+    const assetsDir = path.join(projectRoot, "src/public");
+    await symlink(path.join(projectRoot, "secret"), path.join(assetsDir, "outside"));
+    await symlink("../main.ts", path.join(assetsDir, "main.txt"));
+    await symlink("sub/index.html", path.join(assetsDir, "inside.html"));
+    const read = async (target: string) => {
+      const response = await fetch(url + target);
+      return response.ok
+        ? [response.headers.get("content-type"), await response.text()]
+        : response.status;
+    };
+    const html = "text/html; charset=utf-8";
+    expect(await read("/sub")).toEqual([html, "sub"]);
+    expect(await read("/sub/")).toEqual([html, "sub"]);
+    expect(await read("/inside.html")).toEqual([html, "sub"]);
+    expect(await read("/.well-known/panio.txt")).toEqual(["text/plain; charset=utf-8", "known"]);
+    expect(await read("/app.WASM")).toEqual(["application/wasm", "wasm"]);
+    expect(await read("/data.bin")).toEqual(["application/octet-stream", "bin"]);
+    for (const hidden of [
+      "/outside",
+      "/outside/index.html",
+      "/main.txt",
+      "/sub/.DS_Store",
+      "/Thumbs.db",
+      "/data.bin/",
+      "/.well-known",
+    ]) {
+      expect([hidden, await read(hidden)]).toEqual([hidden, 404]);
+    }
+    const anyCopy = await fetch(`${url}/sub`, { headers: { "if-none-match": "*" } });
+    expect(anyCopy.status).toBe(304);
+
+    const { board, sim } = createSimBoard("picow", {
+      http: { site: () => ({ routes: [], handlers: new Map(), assetsDir: `${assetsDir}/` }) },
+    });
+    cleanups.push(async () => sim.dispose());
+    await board.hal.wifi?.startAp("panio");
+    const limits = { maxConnections: 4, rxBufferSize: 2048, txBufferSize: 1024 };
+    await board.hal.httpServer?.start({ port: 80, ...limits });
+    const direct = await fetch(`http://127.0.0.1:${board.hal.httpServer?.port()}/sub`);
+    expect(await direct.text()).toBe("sub");
+  });
+
+  test("are watched in the directories that are served", async () => {
+    const files = {
+      "src/public/.well-known/panio.txt": "one",
+      "src/api/.well-known/info.ts": textRoute("one"),
+    };
+    const { projectRoot, url, messages } = await run(files, { watch: true });
+    const write = async (name: string, text: string) =>
+      Bun.write(path.join(projectRoot, "src", name), text);
+    await mkdir(path.join(projectRoot, "src/public/new"));
+    await write("public/.DS_Store", "finder");
+    await write("public/new/page.html", "new");
+    await write("public/.well-known/panio.txt", "two");
+    const changed = () =>
+      messages.flatMap((message) => (message.type === "assets_changed" ? message.paths : []));
+    await until(() => new Set(changed()).size >= 2);
+    expect([...new Set(changed())].toSorted()).toEqual([
+      "/.well-known/panio.txt",
+      "/new/page.html",
+    ]);
+
+    expect(await (await fetch(`${url}/api/.well-known/info`)).text()).toBe("one");
+    await write("api/.well-known/info.ts", textRoute("two"));
+    await until(() => messages.some(({ type }) => type === "reloaded"));
+    expect(await (await fetch(`${url}/api/.well-known/info`)).text()).toBe("two");
+  });
+
   test("are served by type and tag below the routes, and follow edits without a restart", async () => {
     const { url, projectRoot, messages } = await run(
       {
@@ -367,6 +535,134 @@ export function GET() {
     client.abort();
     await untilIdle();
     expect((await httpServer()).running).toBe(true);
+  });
+});
+
+test("a stream whose response is invalid never starts", async () => {
+  const { url, untilIdle, errors, messages } = await run({
+    "src/api/bad.ts": `${IMPORTS}import { log } from "@0xp/panio/std/core";
+export function GET() {
+  return Response.stream(async () => log("started writing"), { status: 99 });
+}
+`,
+  });
+  expect((await fetch(`${url}/api/bad`)).status).toBe(500);
+  await untilIdle();
+  expect(errors()).toHaveLength(1);
+  expect(messages).not.toContainEqual(expect.objectContaining({ message: "started writing" }));
+});
+
+test("streams and WebSockets end when the last link is lost", async () => {
+  const { url, runner, untilIdle, errors } = await run({
+    "src/api/ticks.ts": TICKS,
+    "src/api/socket.ts": `${IMPORTS}
+export async function WS(socket: WsSocket) { await socket.receive(); }
+`,
+    "src/api/leave.ts": `${IMPORTS}import { program } from "../main.ts";
+export function GET() {
+  return Response.sse(async (writer) => {
+    await program.devices.wifi.disconnect();
+    while (writer.isOpen()) await writer.send({ data: "x" });
+  });
+}
+`,
+  });
+  const stream = await fetch(`${url}/api/ticks`);
+  const socket = new WebSocket(`${url.replace("http", "ws")}/api/socket`);
+  await until(() => socket.readyState === WebSocket.OPEN);
+  await runner.send({ type: "wifiStopAp" });
+  expect((await runner.snapshot()).httpServer?.activeConnections).toBe(2);
+  const leave = async () => (await fetch(`${url}/api/leave`)).text();
+  await Promise.all([
+    expect(leave()).rejects.toThrow(),
+    expect(stream.text()).rejects.toThrow(),
+    until(() => socket.readyState === WebSocket.CLOSED),
+  ]);
+  await untilIdle();
+  expect(errors()).toEqual([]);
+});
+
+describe("a WebSocket", () => {
+  test("opens for a GET handshake only", async () => {
+    const { url, messages } = await run({
+      "src/api/plain.ts": `${IMPORTS}import { log } from "@0xp/panio/std/core";
+export function GET() { log("plain was called"); return Response.text("plain"); }
+`,
+      "src/api/only.ts": `${IMPORTS}export async function WS() {}\n`,
+      "src/api/both.ts": `${textRoute("both")}export async function WS() {}\n`,
+    });
+    const upgrade = `Connection: keep-alive, UPGRADE\nUpgrade: h2c, WebSocket\n${HANDSHAKE}`;
+    expect(await rawStatus(url, `GET /api/both HTTP/1.1\n${upgrade}`)).toBe(101);
+    expect(await rawStatus(url, "GET /api/both HTTP/1.1\nUpgrade: websocket")).toBe(200);
+    expect(await rawStatus(url, "GET /api/only HTTP/1.1\nUpgrade: websocket")).toBe(426);
+    expect(await rawStatus(url, `GET /api/plain HTTP/1.1\n${upgrade}`)).toBe(400);
+    expect(messages).not.toContainEqual(expect.objectContaining({ message: "plain was called" }));
+    const post = await sendRaw(url, `POST /api/only HTTP/1.1\nContent-Length: 0\n${upgrade}`);
+    await until(() => post.text.includes("\r\n\r\n"));
+    expect(post.text).toStartWith("HTTP/1.1 405 ");
+    expect(post.text).toMatch(/^allow: GET\r$/imu);
+  });
+
+  test("makes the app wait for a slow client, and says which messages were dropped", async () => {
+    const size = 60_000;
+    const { url, messages, untilIdle } = await run({
+      "src/main.ts": serverApp("{ txBufferSize: 65535 }"),
+      "src/api/flood.ts": `${IMPORTS}import { log } from "@0xp/panio/std/core";
+export async function WS(socket: WsSocket) {
+  const text = "x".repeat(${size});
+  const all = await Promise.all(Array.from({ length: 400 }, async () => socket.send(text)));
+  let sent = all.filter(({ ok }) => ok).length;
+  const errors = new Set(all.flatMap((result) => (result.ok ? [] : [result.error])));
+  for (let count = 0; count < 500; count += 1) {
+    if ((await socket.send(text)).ok) sent += 1;
+  }
+  const empty = await socket.send("");
+  log(\`sent \${sent} \${[...errors].join()} \${empty.ok}\`);
+}
+`,
+    });
+    const upgrade = `Connection: Upgrade\nUpgrade: websocket\n${HANDSHAKE}`;
+    const reply = await sendRaw(url, `GET /api/flood HTTP/1.1\n${upgrade}`);
+    reply.socket.pause();
+    await Bun.sleep(100);
+    reply.socket.resume();
+    await untilIdle();
+    const [, sent, errors, isEmptySent] =
+      messages
+        .flatMap((message) => (message.type === "uart_log" ? [message.message] : []))
+        .find((line) => line.startsWith("sent"))
+        ?.split(" ") ?? [];
+    expect([errors, isEmptySent]).toEqual(["io_error", "true"]);
+    expect(Number(sent)).toBeWithin(500, 900);
+    const frames = Math.floor(reply.bytes / size);
+    expect(frames).toBe(Number(sent));
+  });
+
+  test("is closed when the app does not keep up with its messages", async () => {
+    const { url, messages, untilIdle } = await run({
+      "src/api/slow.ts": `${IMPORTS}import { log } from "@0xp/panio/std/core";
+export async function WS(socket: WsSocket) {
+  await socket.receive();
+  while (socket.isOpen()) await sleep(ms(5));
+  const next = await socket.receive();
+  log("then " + (next.ok ? "a message" : next.error));
+}
+`,
+    });
+    const codes: number[] = [];
+    for (const message of ["x".repeat(1000), ""]) {
+      const socket = new WebSocket(`${url.replace("http", "ws")}/api/slow`);
+      socket.addEventListener("close", ({ code }) => codes.push(code));
+      await until(() => socket.readyState === WebSocket.OPEN);
+      for (let count = 0; count < 1500; count += 1) socket.send(message);
+      await untilIdle();
+    }
+    await until(() => codes.length === 2);
+    expect(codes).toEqual([1009, 1009]);
+    await until(() =>
+      messages.some((message) => "message" in message && message.message === "then closed"),
+    );
+    expect(messages).not.toContainEqual(expect.objectContaining({ message: "then a message" }));
   });
 });
 
@@ -460,6 +756,78 @@ describe("the port", () => {
     expect(await status()).toBe(200);
   });
 
+  test("can be asked for again after the routes have failed to load", async () => {
+    const errors: unknown[] = [];
+    const failure = new Error("no routes");
+    let isBroken = true;
+    const { board, sim } = createSimBoard("picow", {
+      http: {
+        site: async () => {
+          if (isBroken) throw failure;
+          return { routes: [], handlers: new Map() };
+        },
+        onError: (error) => errors.push(error),
+      },
+    });
+    cleanups.push(async () => sim.dispose());
+    const start = async () =>
+      board.hal.httpServer?.start({
+        port: 80,
+        maxConnections: 4,
+        rxBufferSize: 2048,
+        txBufferSize: 1024,
+      });
+    expect(await start()).toEqual(err("io_error"));
+    expect(errors).toEqual([failure]);
+    isBroken = false;
+    expect(await start()).toEqual(ok(undefined));
+  });
+
+  test("survives overlapping reloads and an app that blocks its worker", async () => {
+    const { url, projectRoot, runner, messages, errors } = await run({
+      "src/api/hello.ts": textRoute("hi"),
+    });
+    const boardsAfter = async (launch: Promise<void>) => {
+      await launch;
+      return messages.flatMap((message) => (message.type === "reloaded" ? [message.boardId] : []));
+    };
+    const launches = [runner.reload(), runner.reload(), runner.switchBoard("pico2w")];
+    const boards = await Promise.all(launches.map(boardsAfter));
+    expect(boards).toEqual([["pico2w"], ["pico2w"], ["pico2w"]]);
+    expect(await (await fetch(`${url}/api/hello`)).text()).toBe("hi");
+
+    const main = path.join(projectRoot, "src/main.ts");
+    const app = await Bun.file(main).text();
+    await Bun.write(
+      main,
+      `${app}program.spawn(async () => {
+  while (!server.isRunning()) await new Promise((resolve) => { setTimeout(resolve, 1); });
+  setTimeout(() => { while (true) {} }, 50);
+});
+`,
+    );
+    await runner.reload();
+    await Bun.sleep(100);
+    await Bun.write(main, app);
+    await runner.reload();
+    expect((await runner.snapshot()).httpServer?.url).toBe(url);
+    expect(await (await fetch(`${url}/api/hello`)).text()).toBe("hi");
+    expect(errors()).toEqual([]);
+  });
+
+  test("is open once an entry module has awaited it at its top level", async () => {
+    const app = `${serverApp()}await wifi.startAp("panio");
+const isStarted = await server.start();
+log("top level " + isStarted.ok);
+`.replace(/program\.spawn\(async \(\) => \{\n  const started[^]*?\n\}\);\n/u, "");
+    const { url, errors } = await run({
+      "src/main.ts": app,
+      "src/api/hello.ts": textRoute("hi"),
+    });
+    expect(await (await fetch(`${url}/api/hello`)).text()).toBe("hi");
+    expect(errors()).toEqual([]);
+  });
+
   test("is chosen and printed by the CLI", async () => {
     const root = await createProject({ "src/api/hello.ts": textRoute("hi") });
     let output = "";
@@ -475,6 +843,30 @@ describe("the port", () => {
     expect(await cli("x")).toBe(2);
     expect(output).toContain(`--http-port is "x"`);
   });
+});
+
+test.each([
+  [{ api: null }, `"api" must be an object`],
+  [{ api: { path: null } }, `"api.path" is null`],
+  [{ api: { static: null } }, `"api.static" is null`],
+  [{ api: { prefix: null } }, `"api.prefix" is null`],
+  [{ api: { prefix: "/api/.." } }, `"api.prefix" is "/api/.."`],
+  [{ api: { path: "src\\\\api" } }, `"api.path" is`],
+  [{ api: { static: "src/a/../public" } }, `"api.static" is`],
+  [{ api: { static: "/src/public" } }, `"api.static" is`],
+  [{ api: { static: "src/API/files" } }, `"api.path" and "api.static" overlap`],
+  [{ entry: null }, `"entry" is null`],
+])("a project with %j is turned down like by the compiler", async (fields, problem) => {
+  const root = await mkdtemp(path.join(workDir, "config-"));
+  const config = JSON.stringify({ board: "picow", ...fields });
+  await Bun.write(path.join(root, "panio.config.json"), config);
+  await expect(startSimProject({ projectRoot: root, watch: false })).rejects.toThrow(problem);
+});
+
+test("a file in place of the routes is no route", async () => {
+  const { url, errors } = await run({ "src/api": "", "src/public/index.html": "home" });
+  expect(await (await fetch(url)).text()).toBe("home");
+  expect(errors()).toEqual([]);
 });
 
 test("boards without Wi-Fi have no HTTP server", () => {
