@@ -11,4 +11,5 @@ native/flasher/target/
 *.vsix
 editors/vscode/dist/
 editors/vscode/node_modules/
+editors/vscode/LICENSE
 .DS_Store

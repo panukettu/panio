@@ -14,7 +14,7 @@
     "url": "git+https://github.com/panukettu/panio.git",
     "directory": "editors/vscode"
   },
-  "publisher": "panio",
+  "publisher": "0xp",
   "type": "commonjs",
   "main": "./dist/extension.js",
   "contributes": {

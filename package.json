@@ -68,7 +68,8 @@
     "build:cli": "bun scripts/build-aot.ts cli",
     "build:sim": "bun scripts/build-aot.ts sim",
     "build:aot": "bun scripts/build-aot.ts all",
-    "build:vscode": "bun scripts/build-vscode.ts"
+    "build:vscode": "bun scripts/build-vscode.ts",
+    "pack:vscode": "bun scripts/pack-vscode.ts"
   },
   "dependencies": {
     "typescript": "^7.1.2"

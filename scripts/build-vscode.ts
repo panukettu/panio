@@ -1,4 +1,5 @@
 /** Bundles the VS Code extension and its tsserver plugin: bun run build:vscode */
+import { cp } from "node:fs/promises";
 import path from "node:path";
 
 const EXTENSION = path.join(import.meta.dir, "../editors/vscode");
@@ -37,3 +38,4 @@ for (const { name, entry, external } of BUNDLES) {
 for (const [name, content] of Object.entries(PLUGIN_PACKAGE)) {
   await Bun.write(path.join(EXTENSION, "node_modules/panio-ts-plugin", name), content);
 }
+await cp(path.join(import.meta.dir, "../LICENSE"), path.join(EXTENSION, "LICENSE"));
