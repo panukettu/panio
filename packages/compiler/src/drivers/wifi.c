@@ -96,7 +96,7 @@ static panio_poll_t panio_wifi_start_ap(panio_wifi_t *wifi, panio_wifi_start_ap_
   }
   op->result.ok = op->call.err == PANIO_WIFI_OK;
   if (op->result.ok) {
-    op->result.value.ssid = wifi->ssid_buf;
+    op->result.value.ssid = wifi->ap_ssid_buf;
     op->result.value.ip = panio_hal_wifi_ap_ip();
     op->result.value.channel = op->channel == 0 ? 1 : op->channel;
   } else {

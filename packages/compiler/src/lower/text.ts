@@ -291,7 +291,7 @@ export function textParts(
  * The parts of a text. Lines that the first value needs run before the text begins, where they can
  * `await`; the others run between the values, in the order of JavaScript.
  */
-function lowerParts(scope: FunctionScope, node: Node): readonly TextPart[] {
+export function lowerParts(scope: FunctionScope, node: Node): readonly TextPart[] {
   const parts = textParts(scope, node);
   const first = parts.find(({ isConstant }) => isConstant !== true);
   scope.lines.push(...(first?.setup ?? []));
@@ -312,7 +312,8 @@ function listLines(
   ];
 }
 
-function appendPart(codegen: Codegen, part: TextPart): readonly string[] {
+/** Adds a part to the text that is being formatted. */
+export function appendPart(codegen: Codegen, part: TextPart): readonly string[] {
   const append = ({ helper, args }: TextValue): readonly string[] => [
     `${use(codegen, helper)}(&text, ${args});`,
   ];
@@ -348,11 +349,6 @@ export function buildText(scope: FunctionScope, node: Node, parts: readonly Text
 /** A template, or strings that are added up, for a place that keeps the result. */
 export function lowerBuilt(scope: FunctionScope, node: Node): Expr {
   return buildText(scope, node, lowerParts(scope, node));
-}
-
-/** Adds a text to the one that is being formatted. */
-export function appendText(scope: FunctionScope, node: Node): readonly string[] {
-  return textParts(scope, node).flatMap((part) => appendPart(scope.codegen, part));
 }
 
 /** Copies a text into static memory, where it survives an `await`. */

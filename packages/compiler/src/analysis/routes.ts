@@ -1,8 +1,15 @@
 import path from "node:path";
 
 import { type ApiRoute, createRouteTable, matchRoute } from "@0xp/panio/hal";
-import type { Node, ParameterDeclaration, SourceFile } from "typescript/ast";
+import {
+  type Node,
+  type ParameterDeclaration,
+  type SourceFile,
+  isIdentifier,
+  isParameterDeclaration,
+} from "typescript/ast";
 
+import { isFunctionNode } from "../ast.ts";
 import { HTTP_METHODS } from "../drivers/structs.ts";
 import { httpType } from "../facts.ts";
 import { backslashEscape } from "../project.ts";
@@ -18,6 +25,7 @@ import type {
   RouteModel,
 } from "../types.ts";
 import { declarationRef } from "./refs.ts";
+import { projectNodes } from "./resizes.ts";
 
 const METHODS: readonly RouteMethod[] = [...HTTP_METHODS, "WS"];
 
@@ -126,6 +134,17 @@ function checkHandler(
   }
 }
 
+/** The fields of a request are only read from the request itself, also by helpers. */
+function checkRequestNames(analysis: Analysis): void {
+  const { project, reporter } = analysis;
+  for (const node of projectNodes(analysis)) {
+    const isParameter = isParameterDeclaration(node) && isFunctionNode(node.parent);
+    if (isParameter && !isIdentifier(node.name) && httpType(project, node.name) === "Request") {
+      reporter.error(node, "ROUTE_SHAPE", "a `Request` parameter needs a plain name, like `req`");
+    }
+  }
+}
+
 function checkAssets(
   { reporter }: Analysis,
   modules: ReadonlyMap<string, RouteModule>,
@@ -175,6 +194,7 @@ function collectRoutes(
   const escape = backslashEscape(routeFiles);
   const routes = table.routes.map((route) => literalRoute(route, escape));
   checkAssets(analysis, modules, routes, assets);
+  checkRequestNames(analysis);
   return routes.flatMap((route) => {
     const source = modules.get(route.file);
     if (!source) {

@@ -149,14 +149,23 @@ export function buildHttpServer(context: DeviceContext): HttpServerDevice {
       );
     }
   }
-  const buffer = { min: 256, max: 65_535 };
   return {
     ...deviceBase(context, []),
     kind: "HttpServer",
     port: intOption(context, { key: "port", min: 0, max: 65_535, fallback: 80 }),
     maxConnections: intOption(context, { key: "maxConnections", min: 1, max: 8, fallback: 4 }),
-    rxBufferSize: intOption(context, { ...buffer, key: "rxBufferSize", fallback: 2048 }),
-    txBufferSize: intOption(context, { ...buffer, key: "txBufferSize", fallback: 1024 }),
+    rxBufferSize: intOption(context, {
+      key: "rxBufferSize",
+      min: 256,
+      max: 65_535,
+      fallback: 2048,
+    }),
+    txBufferSize: intOption(context, {
+      key: "txBufferSize",
+      min: 256,
+      max: MAX_BUFFER_BYTES,
+      fallback: 1024,
+    }),
   };
 }
 

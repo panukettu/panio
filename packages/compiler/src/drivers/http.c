@@ -36,35 +36,84 @@ static void panio_http_stop(panio_http_server_t *server) {
 static bool panio_http_is_running(const panio_http_server_t *server) { return server->running; }
 
 /* @snippet panio_http_query */
-static bool panio_http_has_query(panio_http_slice_t query, const char *name) {
+static panio_http_slice_t panio_http_between(const char *begin, const char *end) {
+  return (panio_http_slice_t){begin, (uint16_t)(end - begin)};
+}
+
+static bool panio_http_is_key(panio_http_slice_t key, const char *name) {
+  if (key.len == 0) return name[0] == '\0';
+  panio_http_req_t req = {.query = key};
+  char value;
+  uint16_t len;
+  return panio_http_req_query(&req, name, &value, sizeof value, &len);
+}
+
+/* Finds the first name=value for the name, and the value in it as the client has sent it. */
+static bool panio_http_find_query(panio_http_slice_t query, const char *name,
+                                  panio_http_slice_t *pair, panio_http_slice_t *value) {
   const char *end = query.ptr + query.len;
   while (query.len > 0) {
     const char *next = memchr(query.ptr, '&', query.len);
     const char *stop = next == NULL ? end : next;
     const char *equals = memchr(query.ptr, '=', (size_t)(stop - query.ptr));
-    panio_http_req_t key = {.query = {query.ptr, 0}};
-    key.query.len = (uint16_t)((equals == NULL ? stop : equals) - query.ptr);
-    char value;
-    uint16_t len;
-    if (panio_http_req_query(&key, name, &value, sizeof value, &len)) return true;
-    query.ptr = next == NULL ? end : next + 1;
-    query.len = (uint16_t)(end - query.ptr);
+    const char *key_end = equals == NULL ? stop : equals;
+    if (stop > query.ptr && panio_http_is_key(panio_http_between(query.ptr, key_end), name)) {
+      *pair = panio_http_between(query.ptr, stop);
+      *value = panio_http_between(equals == NULL ? stop : equals + 1, stop);
+      return true;
+    }
+    query = panio_http_between(next == NULL ? end : next + 1, end);
   }
   return false;
 }
 
-/* Every value stays in the scratch until the response is sent. */
-static bool panio_http_query(panio_http_conn_t *conn, const char *name, panio_http_slice_t *out) {
-  uint16_t cap = (uint16_t)(sizeof conn->scratch - conn->scratch_pos);
-  char *value = conn->scratch + conn->scratch_pos;
+static bool panio_http_is_plain(panio_http_slice_t value) {
+  for (uint16_t i = 0; i < value.len; i++) {
+    uint8_t byte = (uint8_t)value.ptr[i];
+    if (byte == '%' || byte == '+' || byte >= 0x80) return false;
+  }
+  return true;
+}
+
+/* Precedes a decoded value in the scratch: its length, and where it is in the query. */
+typedef struct {
+  uint16_t at;
   uint16_t len;
-  if (panio_http_req_query(&conn->req, name, value, cap, &len)) {
-    *out = (panio_http_slice_t){value, len};
-    conn->scratch_pos = (uint16_t)(conn->scratch_pos + len + 1);
+} panio_http_decoded_t;
+
+static bool panio_http_decoded(const panio_http_conn_t *conn, uint16_t at,
+                               panio_http_slice_t *out) {
+  panio_http_decoded_t entry;
+  for (uint16_t pos = conn->query_pos; pos < conn->scratch_pos;
+       pos = (uint16_t)(pos + sizeof entry + entry.len + 1)) {
+    memcpy(&entry, conn->scratch + pos, sizeof entry);
+    if (entry.at != at) continue;
+    *out = (panio_http_slice_t){conn->scratch + pos + sizeof entry, entry.len};
     return true;
   }
-  if (cap <= conn->req.query.len && panio_http_has_query(conn->req.query, name)) conn->cut = true;
   return false;
+}
+
+/* A value without escapes stays where it is; others are decoded once into the scratch, where they
+ * last until the response is sent. */
+static bool panio_http_query(panio_http_conn_t *conn, const char *name, panio_http_slice_t *out) {
+  panio_http_slice_t pair;
+  if (!panio_http_find_query(conn->req.query, name, &pair, out)) return false;
+  if (panio_http_is_plain(*out)) return true;
+  panio_http_decoded_t entry = {.at = (uint16_t)(out->ptr - conn->req.query.ptr)};
+  if (panio_http_decoded(conn, entry.at, out)) return true;
+  size_t room = sizeof conn->scratch - conn->scratch_pos;
+  uint16_t cap = room > sizeof entry ? (uint16_t)(room - sizeof entry) : 0;
+  char *slot = conn->scratch + conn->scratch_pos;
+  panio_http_req_t req = {.query = pair};
+  if (!panio_http_req_query(&req, name, slot + sizeof entry, cap, &entry.len)) {
+    if (cap <= out->len) conn->cut = true;
+    return false;
+  }
+  memcpy(slot, &entry, sizeof entry);
+  *out = (panio_http_slice_t){slot + sizeof entry, entry.len};
+  conn->scratch_pos = (uint16_t)(conn->scratch_pos + sizeof entry + entry.len + 1);
+  return true;
 }
 
 /* @snippet panio_http_answer */
@@ -183,6 +232,7 @@ static bool panio_http_matches(panio_http_conn_t *conn, const panio_http_route_t
   for (uint8_t i = 0; i < route->param_count; i++) {
     conn->scratch_pos = (uint16_t)(conn->scratch_pos + params[i].len);
   }
+  conn->query_pos = conn->scratch_pos;
   return true;
 }
 

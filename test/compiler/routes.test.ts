@@ -185,6 +185,7 @@ test.each([
   "GET(req: Request, ctx: { params: { id: string, [key: number]: string } })",
   "GET(req: Request, ctx: { params: { id: string, (): void } })",
   "GET(req: Request, ctx: { params: { id: string, new (): object } })",
+  "GET({ path }: Request)",
   "PATCH(req: Request, ctx: number)",
   "PUT(req: number)",
   "DELETE(req: Request, ctx: RouteContext<'id'>, extra: number)",
@@ -305,7 +306,7 @@ test("allows only one server", async () => {
 });
 
 test("checks all four constant option ranges", async () => {
-  const options = "port: -1, maxConnections: 9, rxBufferSize: 255, txBufferSize: 65536";
+  const options = "port: -1, maxConnections: 9, rxBufferSize: 255, txBufferSize: 65535";
   const { diagnostics } = await compile({
     devices: `web: new HttpServer(board.wifi, { ${options} })`,
   });
@@ -351,7 +352,7 @@ test("multiple connection slots can wait on the same channel through a helper", 
     expect.objectContaining({ code: "CHANNEL_SPSC", file: "src/api/read.ts" }),
   ]);
   const devices =
-    "web: new HttpServer(board.wifi, { maxConnections: 1, port: 0, rxBufferSize: 256, txBufferSize: 65535 })";
+    "web: new HttpServer(board.wifi, { maxConnections: 1, port: 0, rxBufferSize: 256, txBufferSize: 65534 })";
   const single = await compile({ extra, files, devices });
   expect(single.diagnostics).toEqual([]);
 });
@@ -470,6 +471,8 @@ test.each([
   [`"${"é".repeat(16)}", "${"é".repeat(4)}", { channel: 13 }`, 0],
   ['req.path, "", { channel: 1 }', 0],
   ['"open"', 0],
+  ['"open", undefined, { channel: 6 }', 0],
+  ['"open", undefined, undefined', 0],
 ] as const)("validate constant access point arguments %s", async (args, count) => {
   const files = {
     "ap.ts": `${HTTP} import { program } from "../main.ts";
@@ -488,7 +491,14 @@ test.each([
 
 const KEEPERS = `const names = ["a", "b"];
   function keep(name: string) { program.state.note = name; }
-  function pick(req: Request) { return req.path; }`;
+  function pick(req: Request) { return req.path; }
+  interface Entry { readonly size: number; readonly text: string }
+  function wrap(text: string): Entry { return { size: 1, text }; }
+  async function load(text: string): Promise<Entry> { await sleep(ms(1)); return wrap(text); }
+  function same(text: string) { return text; }
+  function again(text: string) { const copy = same(text); return copy; }
+  function first(texts: string[]) { return texts[0] ?? "none"; }
+  function put(texts: string[], text: string) { texts[0] = text; }`;
 
 test.each([
   "program.state.note = req.path;",
@@ -504,13 +514,25 @@ test.each([
   "names[0] = req.path;",
   "names.fill(params.id);",
   "program.state.list[1] = req.path;",
+  "program.state.note = wrap(req.path).text;",
+  "program.state.note = (await load(req.path)).text;",
+  'program.state.note = (params.id === "1" ? wrap("a") : wrap(req.url)).text;',
+  'const entries = [wrap("a"), wrap(req.path)]; program.state.note = entries.find(({ size }) => size > 0)!.text;',
+  "program.state.note = [wrap(req.path)][0]!.text;",
+  "program.state.note = new Array<string>(2).fill(req.path)[0]!;",
+  "program.state.note = again(req.path);",
+  "program.state.note = first([params.id]);",
+  'const texts = ["a"]; put(texts, req.path); program.state.note = first(texts);',
+  'names.reduce((all, name) => { program.state.note = all; return req.path; }, "");',
+  'program.state.note = again("a"); program.state.note = again(params.id);',
 ])("only a heap can keep a text of a request in %s", async (body) => {
   const app: App = {
     state: 'note: "none", list: ["a", "b"]',
     files: {
       "[id].ts": `${HTTP} import { program } from "../main.ts";
+        import { ms, sleep } from "@0xp/panio/std";
         ${KEEPERS}
-        export function GET(req: Request, { params }: RouteContext<"id">) {
+        export async function GET(req: Request, { params }: RouteContext<"id">) {
           ${body}
           return new Response(\`\${names.length}\`);
         }`,
@@ -522,18 +544,40 @@ test.each([
   expect(kept.diagnostics).toEqual([]);
 });
 
+test("a helper that a route passes its texts to can also return texts that last", async () => {
+  const files = {
+    "[id].ts": `${HTTP} import { program } from "../main.ts";
+      import { ms, sleep } from "@0xp/panio/std";
+      ${KEEPERS}
+      export async function GET(req: Request) {
+        program.state.note = again("literal");
+        program.state.note = wrap("literal").text;
+        program.state.note = (await load("literal")).text;
+        program.state.note = names.map(same)[0]!;
+        program.state.note = first(["literal"]);
+        const texts = [req.path].map(same);
+        const { text } = await load(req.path);
+        return Response.text(\`\${again(req.path)} \${text} \${texts[0]!} \${first([req.url])}\`);
+      }`,
+  };
+  const { diagnostics } = await compile({ files, state: 'note: "none"' });
+  expect(diagnostics).toEqual([]);
+});
+
 test("a channel cannot carry a text of a request", async () => {
   const files = {
     "[id].ts": `${HTTP} import { queue } from "../main.ts";
+      function wrap(req: Request) { return { size: 1, text: req.path }; }
       export async function GET(req: Request, { params }: RouteContext<"id">) {
         queue.trySend(params.id);
         await queue.send(req.path);
+        queue.trySend(wrap(req).text);
         return new Response();
       }`,
   };
   const extra = "export const queue = new Channel<string, 2>(2);";
   const { diagnostics } = await compile({ files, extra, devices: SINGLE });
-  expect(diagnostics.map(({ code }) => code)).toEqual(["BORROWED_TEXT", "BORROWED_TEXT"]);
+  expect(diagnostics.map(({ code }) => code)).toEqual(Array(3).fill("BORROWED_TEXT"));
 });
 
 test("a handler can use the texts of its request until it answers", async () => {
@@ -585,16 +629,53 @@ test("the flash for the app limits the static files, and two URLs of one file co
     txBufferSize: 1024,
   });
   const over = await compile({ board, files, assets: [...assets, page("/a", "src/public/a", 2)] });
-  expect(over.diagnostics.map(({ code }) => code)).toEqual(["FLASH_OVERFLOW"]);
+  const overflow = { code: "FLASH_OVERFLOW", severity: "warning" };
+  expect(over.diagnostics).toEqual([expect.objectContaining(overflow)]);
   expect(over.report?.http?.assetBytes).toBe(room + 1);
+});
+
+test("static files that do not fit after their compression are an error", async () => {
+  const board = "picow";
+  const bytes = new Uint8Array(getBoard(board).flashBytes + 1);
+  const assets = [{ ...page("/a", "src/public/a", bytes.length), bytes }];
+  const { diagnostics, output } = await compile({ board, assets });
+  const overflow = { code: "FLASH_OVERFLOW", severity: "error" };
+  expect(diagnostics).toEqual([expect.objectContaining(overflow)]);
+  expect(output).toBeUndefined();
 });
 
 test.each([
   ["return Response.json({ a: 1 });", "UNSUPPORTED"],
   ['const reply = Response.text("a"); return reply;', "UNSUPPORTED"],
   ['return Response.text(req.header(req.path) ?? "");', "NOT_CONSTANT"],
+  ['return new Response("", { headers: { "content-LENGTH": "3" } });', "UNSUPPORTED"],
+  ['return Response.text("", { headers: { Connection: "keep-alive" } });', "UNSUPPORTED"],
+  ['return new Response("", { headers: { ["Transfer-Encoding"]: "x" } });', "UNSUPPORTED"],
 ] as const)("reject what the device cannot answer in %s", async (body, code) => {
   const files = { "reply.ts": `${HTTP} export function GET(req: Request) { ${body} }` };
   const { diagnostics } = await compile({ files });
   expect(diagnostics.map((diagnostic) => diagnostic.code)).toContain(code);
+});
+
+test.each([
+  "const path = () => req.path; return Response.text(path());",
+  "const url = () => { const { url } = req; return url; }; return Response.text(url());",
+  'function kind() { return req.header("x-kind") ?? ""; } return Response.text(kind());',
+  'const query = () => req.query("a") ?? ""; return Response.text(query());',
+  "const body = () => req.text(); return Response.text(body());",
+  'const isPath = (text: string) => text === req.path; return Response.text(`${["/"].some(isPath)}`);',
+])("a function inside a handler cannot capture its request in %s", async (body) => {
+  const files = { "reply.ts": `${HTTP} export function GET(req: Request) { ${body} }` };
+  const { diagnostics } = await compile({ files });
+  const message = expect.stringContaining("pass it as a parameter");
+  expect(diagnostics).toEqual([expect.objectContaining({ code: "UNSUPPORTED", message })]);
+});
+
+test("a helper takes its request under a plain name", async () => {
+  const files = {
+    "reply.ts": `${HTTP} function pick({ path }: Request) { return path; }
+      export function GET(req: Request) { return Response.text(pick(req)); }`,
+  };
+  const { diagnostics } = await compile({ files });
+  expect(diagnostics.map(({ code }) => code)).toEqual(["ROUTE_SHAPE"]);
 });

@@ -89,9 +89,15 @@ function checkFlash(
   used = 0,
 ): void {
   const limit = board.flashBytes - (board.hal === "esp32" ? ESP32_APP_OFFSET : 0);
-  if (used > limit) {
-    const message = `the static files need ${kilobytes(used)}, but ${board.name} has ${kilobytes(limit)} of flash for the app`;
-    reporter.error(model.node, "FLASH_OVERFLOW", message);
+  if (used <= limit) {
+    return;
+  }
+  const size = `${kilobytes(used)}, but ${board.name} has ${kilobytes(limit)} of flash for the app`;
+  if (model.http.assets.every(({ bytes }) => bytes !== undefined)) {
+    reporter.error(model.node, "FLASH_OVERFLOW", `the static files need ${size}`);
+  } else {
+    const message = `the static files are ${size}; a build compresses them first`;
+    reporter.warn(model.node, "FLASH_OVERFLOW", message);
   }
 }
 

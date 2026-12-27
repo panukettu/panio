@@ -229,16 +229,21 @@ const RSSI: ScalarType = { kind: "scalar", name: "i8" };
 const URL: ParamSpec = { name: "url", type: STRING, buffer: "url_buf" };
 
 /** The name and the key of a network, which the HAL reads while it connects. */
-const NETWORK: readonly ParamSpec[] = [
-  { name: "ssid", type: STRING, buffer: "ssid_buf" },
-  { name: "password", type: STRING, buffer: "pass_buf", fallback: '""' },
-];
+function network(buffer: string): readonly ParamSpec[] {
+  return [
+    { name: "ssid", type: STRING, buffer },
+    { name: "password", type: STRING, buffer: "pass_buf", fallback: '""' },
+  ];
+}
 
 function accessPointMethods(structs: StructRegistry): Methods {
   return {
     startAp: {
       fn: "panio_wifi_start_ap",
-      params: [...NETWORK, { name: "channel", type: U8, fallback: "0", isOption: true }],
+      params: [
+        ...network("ap_ssid_buf"),
+        { name: "channel", type: U8, fallback: "0", isOption: true },
+      ],
       returns: resultOf(structs, accessPoint(structs)),
       op: wifiStartApOp(structs),
     },
@@ -257,7 +262,7 @@ function wifiMethods(structs: StructRegistry): Methods {
   return {
     connect: {
       fn: "panio_wifi_connect",
-      params: NETWORK,
+      params: network("ssid_buf"),
       returns: resultOf(structs, wifiConnection(structs)),
       op: wifiConnectOp(structs),
     },

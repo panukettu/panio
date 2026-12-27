@@ -1,6 +1,6 @@
 import type { ApiRoute } from "@0xp/panio/hal";
 
-import { STRING, U8 } from "../ctypes.ts";
+import { STRING, U8, cIdentifier } from "../ctypes.ts";
 import {
   HTTP_ASSET,
   HTTP_METHODS,
@@ -165,7 +165,10 @@ function assetObjects(model: RouteModel): readonly StaticObject[] {
 
 /** The value of the parameter for the context of the route. */
 function contextValue(route: HandlerRoute, { type }: Field): string {
-  const params = paramNames(route).map((name, index) => [name, `conn->params[${index}]`]);
+  const params = paramNames(route).map((name, index) => [
+    cIdentifier(name),
+    `conn->params[${index}]`,
+  ]);
   return `(${type.kind === "struct" ? type.name : ""}){.params = ${initializer(Object.fromEntries(params))}}`;
 }
 

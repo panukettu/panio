@@ -50,12 +50,20 @@ import { arraysFor } from "./usage.ts";
  */
 type Place = Node | "request" | "static";
 
+/** What each parameter of a function gets from one call. */
+type PassedTexts = ReadonlyMap<Place, readonly Place[]>;
+
 interface TextFlow {
   readonly to: readonly Place[];
   /** The expression that `from` was found in. */
   readonly node: Node;
   readonly from: readonly Place[];
+  /** Set where `from` is the function that a call runs. */
+  readonly passed?: PassedTexts;
 }
+
+/** The request and the parameters that the texts at a place can come from. */
+type Origins = ReadonlyMap<Place, ReadonlySet<Place>>;
 
 const REQUEST_TEXTS = new Set(["path", "url"]);
 const REQUEST_METHODS = new Set(["text", "query", "header"]);
@@ -112,9 +120,10 @@ function placesOf(analysis: Analysis, node: Node): readonly Place[] {
     : declarationOf(analysis, target);
 }
 
+/** A function stands for its results, which its name does not hold. */
 function declarationOf({ project }: Analysis, node: Node): readonly Place[] {
   const binding = isIdentifier(node) ? resolveBinding(project, node) : undefined;
-  return binding?.kind === "declaration" ? [binding.node] : [];
+  return binding?.kind === "declaration" && !isFunctionNode(binding.node) ? [binding.node] : [];
 }
 
 /** Whether `node` reads a text of the request. */
@@ -153,15 +162,11 @@ function callbacksOf(analysis: Analysis, { call }: ArrayCall): readonly Function
   });
 }
 
+/** `resultFlows` tells what the result of a call is made of. */
 function callSources(analysis: Analysis, node: CallExpression): readonly Place[] {
-  const method = arrayCallAt(analysis.project, node);
-  if (method !== undefined) {
-    const values = sourcesOfAll(analysis, [method.receiver, ...node.arguments]);
-    return [...values, ...callbacksOf(analysis, method)];
-  }
   const callee = resolveRef(analysis, node.expression);
-  if (callee?.kind === "function") {
-    return [callee.node];
+  if (callee?.kind === "function" || arrayCallAt(analysis.project, node) !== undefined) {
+    return [node];
   }
   const isResult = callee?.kind === "builtin" && callee.name === "ok";
   return isResult ? sourcesOfAll(analysis, [...node.arguments]) : [];
@@ -193,11 +198,25 @@ const SOURCES: NodeHandlers<Analysis, readonly Place[]> = {
     isConditionalExpression,
     (analysis, { whenTrue, whenFalse }) => sourcesOfAll(analysis, [whenTrue, whenFalse]),
   ),
+  [SyntaxKind.ElementAccessExpression]: handle(
+    isElementAccessExpression,
+    (analysis, { expression }) => sourcesOf(analysis, expression),
+  ),
   [SyntaxKind.ObjectLiteralExpression]: handle(isObjectLiteralExpression, literalSources),
+  [SyntaxKind.PropertyAccessExpression]: handle(
+    isPropertyAccessExpression,
+    (analysis, { expression }) => sourcesOf(analysis, expression),
+  ),
   [SyntaxKind.SpreadElement]: handle(isSpreadElement, (analysis, { expression }) =>
     sourcesOf(analysis, expression),
   ),
 };
+
+/** Where the elements of an array are; those of a parameter are what each call passes. */
+function elementSources(analysis: Analysis, node: Node): readonly Place[] {
+  const array = arraySource(resolveRef(analysis, node));
+  return array === undefined || isParameterDeclaration(array) ? [] : arrayPlaces(analysis, array);
+}
 
 /** Where the texts in the value of an expression come from; those that it builds are new. */
 function sourcesOf(analysis: Analysis, node: Node): readonly Place[] {
@@ -209,7 +228,10 @@ function sourcesOf(analysis: Analysis, node: Node): readonly Place[] {
   if (fact !== undefined && !holdsText(fact)) {
     return [];
   }
-  return SOURCES[target.kind]?.(analysis, target) ?? placesOf(analysis, target);
+  return [
+    ...elementSources(analysis, target),
+    ...(SOURCES[target.kind]?.(analysis, target) ?? declarationOf(analysis, target)),
+  ];
 }
 
 /* ---- Flows ---- */
@@ -272,17 +294,11 @@ function assignedFlows(analysis: Analysis, node: Node): readonly TextFlow[] {
   return [flow(analysis, placesOf(analysis, node.left), node.right)];
 }
 
-function methodFlows(analysis: Analysis, method: ArrayCall): readonly TextFlow[] {
-  const { call, receiver } = method;
-  const values = [receiver, ...call.arguments];
-  const passed = callbacksOf(analysis, method).flatMap(({ parameters }) =>
-    values.map((value) => flow(analysis, [...parameters], value)),
-  );
-  const isChanged = changeAt(analysis, call) !== undefined;
-  const added = isChanged
-    ? [...call.arguments].map((value) => flow(analysis, placesOf(analysis, receiver), value))
-    : [];
-  return [...passed, ...added];
+/** A method that changes its array can add its arguments to it. */
+function addedFlows(analysis: Analysis, { call, receiver }: ArrayCall): readonly TextFlow[] {
+  return changeAt(analysis, call) === undefined
+    ? []
+    : [...call.arguments].map((value) => flow(analysis, placesOf(analysis, receiver), value));
 }
 
 function isSend({ project }: Analysis, { expression }: CallExpression): boolean {
@@ -299,22 +315,50 @@ function callFlows(analysis: Analysis, node: Node): readonly TextFlow[] {
   }
   const method = arrayCallAt(analysis.project, node);
   if (method !== undefined) {
-    return methodFlows(analysis, method);
+    return addedFlows(analysis, method);
   }
-  if (isSend(analysis, node)) {
-    return [...node.arguments].map((value) => flow(analysis, ["static"], value));
-  }
-  const callee = resolveRef(analysis, node.expression);
-  const parameters = callee?.kind === "function" ? [...callee.node.parameters] : [];
-  return parameters.flatMap((parameter, index) => {
-    const value = node.arguments[index] ?? parameter.initializer;
-    return value === undefined ? [] : [flow(analysis, [parameter], value)];
-  });
+  return isSend(analysis, node)
+    ? [...node.arguments].map((value) => flow(analysis, ["static"], value))
+    : [];
 }
 
-/** A new array that a call gives has no other name than the call. */
+/** Callbacks get the elements of the array and what the method gets; `reduce` passes results on. */
+function methodResults(analysis: Analysis, arrayCall: ArrayCall): readonly TextFlow[] {
+  const { call: node, receiver, method } = arrayCall;
+  const from = sourcesOfAll(analysis, [receiver, ...node.arguments]);
+  const results = callbacksOf(analysis, arrayCall).map((callback) => {
+    const values = method === "reduce" ? [...from, callback] : from;
+    const passed = new Map([...callback.parameters].map((parameter) => [parameter, values]));
+    return { to: [node], node, from: [callback], passed };
+  });
+  return [{ to: [node], node, from }, ...results];
+}
+
+function passedTexts(
+  analysis: Analysis,
+  node: CallExpression,
+  { parameters }: FunctionNode,
+): PassedTexts {
+  const entries = [...parameters].map((parameter, index) => {
+    const value = node.arguments[index] ?? parameter.initializer;
+    return [parameter, value === undefined ? [] : sourcesOf(analysis, value)] as const;
+  });
+  return new Map(entries);
+}
+
+/** The result of a call has no other name than the call. */
 function resultFlows(analysis: Analysis, node: Node): readonly TextFlow[] {
-  return isCallExpression(node) ? [flow(analysis, [node], node)] : [];
+  if (!isCallExpression(node)) {
+    return [];
+  }
+  const method = arrayCallAt(analysis.project, node);
+  if (method !== undefined) {
+    return methodResults(analysis, method);
+  }
+  const callee = resolveRef(analysis, node.expression);
+  return callee?.kind === "function"
+    ? [{ to: [node], node, from: [callee.node], passed: passedTexts(analysis, node, callee.node) }]
+    : [];
 }
 
 function returnedFlows(analysis: Analysis, node: Node): readonly TextFlow[] {
@@ -347,29 +391,88 @@ function textFlows(analysis: Analysis, nodes: readonly Node[]): readonly TextFlo
   return nodes.flatMap((node) => finders.flatMap((find) => find(analysis, node)));
 }
 
-/** The expressions with a text of a request that go where they outlive it. */
-export function escapingTexts(analysis: Analysis, nodes: readonly Node[]): readonly Node[] {
-  const flows = textFlows(analysis, nodes);
+/* ---- Origins ---- */
+
+function isOrigin(place: Place): boolean {
+  return place === "request" || (place !== "static" && isParameterDeclaration(place));
+}
+
+function originsAt(origins: Origins, places: readonly Place[]): readonly Place[] {
+  return places.flatMap((place) => [
+    ...(isOrigin(place) ? [place] : []),
+    ...(origins.get(place) ?? []),
+  ]);
+}
+
+/** A call replaces the parameters of the function by what it passes, which others do not see. */
+function flowOrigins(origins: Origins, { from, passed }: TextFlow): readonly Place[] {
+  return originsAt(origins, from).flatMap((origin) => {
+    const places = passed?.get(origin);
+    return places === undefined ? [origin] : originsAt(origins, places);
+  });
+}
+
+function addOrigins(origins: Map<Place, Set<Place>>, entry: TextFlow): void {
+  const found = flowOrigins(origins, entry);
+  for (const place of entry.to.filter((to) => to !== "static")) {
+    origins.set(place, new Set([...(origins.get(place) ?? []), ...found]));
+  }
+}
+
+function findOrigins(flows: readonly TextFlow[]): Origins {
+  const origins = new Map<Place, Set<Place>>();
+  let found = -1;
+  let size = 0;
+  while (found !== size) {
+    found = size;
+    for (const entry of flows) {
+      addOrigins(origins, entry);
+    }
+    size = [...origins.values()].flatMap((known) => [...known]).length;
+  }
+  return origins;
+}
+
+/** The request, and every parameter that gets a text of it from some call. */
+function borrowedOrigins(flows: readonly TextFlow[], origins: Origins): ReadonlySet<Place> {
   const borrowed = new Set<Place>(["request"]);
-  const isBorrowed = ({ from }: TextFlow): boolean => from.some((place) => borrowed.has(place));
+  const passed = flows.flatMap((entry) => [...(entry.passed ?? [])]);
   let size = 0;
   while (size !== borrowed.size) {
     ({ size } = borrowed);
-    const places = flows.filter(isBorrowed).flatMap(({ to }) => to);
-    for (const place of places.filter((to) => to !== "static")) {
-      borrowed.add(place);
+    const reached = passed.filter(([, places]) =>
+      originsAt(origins, places).some((origin) => borrowed.has(origin)),
+    );
+    for (const [parameter] of reached) {
+      borrowed.add(parameter);
     }
   }
-  const escaping = flows.filter((entry) => entry.to.includes("static") && isBorrowed(entry));
-  return escaping.map(({ node }) => node);
+  return borrowed;
 }
 
 /** Whether the program looks at any text of a request. */
 export function readsRequest(analysis: Analysis, nodes: readonly Node[]): boolean {
-  return (
-    textFlows(analysis, nodes).some(({ from }) => from.includes("request")) ||
-    nodes.some((node) => isRequestText(analysis, node))
+  return nodes.some(
+    (node) =>
+      isRequestText(analysis, node) ||
+      [...bindingFlows(analysis, node), ...parameterFlows(analysis, node)].some(({ from }) =>
+        from.includes("request"),
+      ),
   );
+}
+
+/** The expressions with a text of a request that go where they outlive it. */
+export function escapingTexts(analysis: Analysis, nodes: readonly Node[]): readonly Node[] {
+  if (!readsRequest(analysis, nodes)) {
+    return [];
+  }
+  const flows = textFlows(analysis, nodes);
+  const origins = findOrigins(flows);
+  const borrowed = borrowedOrigins(flows, origins);
+  return flows
+    .filter(({ to }) => to.includes("static"))
+    .filter((entry) => flowOrigins(origins, entry).some((origin) => borrowed.has(origin)))
+    .map(({ node }) => node);
 }
 
 /** Without a heap, a text of a request is gone when its connection gets the next one. */

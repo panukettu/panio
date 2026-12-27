@@ -29,6 +29,7 @@ static void panio_text_slice(panio_text_t *text, panio_http_slice_t slice) {
 
 /* @snippet panio_slice_log */
 static void panio_slice_log(panio_http_slice_t slice) {
+  if (slice.len == 0) panio_hal_uart_log("");
   char chars[64];
   for (uint16_t at = 0; at < slice.len;) {
     uint16_t rest = (uint16_t)(slice.len - at);

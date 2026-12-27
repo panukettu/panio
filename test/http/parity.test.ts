@@ -35,6 +35,7 @@ const FILES: Files = {
       const early = await server.start();
       log(\`early \${early.ok ? "started" : early.error}\`);
       const ap = await wifi.startAp("panio-setup", "password", { channel: 6 });
+      await wifi.connect("home-net");
       if (ap.ok) {
         log(\`ap \${ap.value.ssid} \${ap.value.ip} \${ap.value.channel} \${wifi.isApActive()}\`);
       }
@@ -90,6 +91,46 @@ const FILES: Files = {
       const to = req.query("to");
       return to ? Response.redirect(\`/api/user/\${to}\`, 303) : Response.redirect("/api/ping");
     }`,
+  "src/api/moved.ts": `${HTTP}
+    import { ms, sleep } from "@0xp/panio/std";
+    import { program } from "../main.ts";
+    async function find() {
+      await sleep(ms(5));
+      return "/api/ping";
+    }
+    async function count() {
+      await sleep(ms(5));
+      return 7;
+    }
+    function status() {
+      return program.state.restarting ? 301 : 307;
+    }
+    export async function GET() {
+      return Response.redirect(await find());
+    }
+    export async function POST() {
+      return Response.redirect(\`/api/user/\${await count()}?mark=\${status()}\`, status());
+    }`,
+  "src/api/names/[default]/[ID]/[$id]/[int].ts": `${HTTP}
+    export function GET(req: Request, { params }: RouteContext<"default" | "ID" | "$id" | "int">) {
+      return Response.text(\`\${params.default} \${params.ID} \${params.$id} \${params.int}\`);
+    }`,
+  "src/api/repeat.ts": `${HTTP}
+    export function GET(req: Request) {
+      let size = 0;
+      for (let i = 0; i < 20; i += 1) {
+        size += (req.query("plain") ?? "").length + (req.query("coded") ?? "").length;
+      }
+      return Response.text(\`\${size} \${req.query("coded") ?? ""}\`);
+    }`,
+  "src/api/log.ts": `${HTTP}
+    import { log } from "@0xp/panio/std";
+    export function POST(req: Request) {
+      log("log begins");
+      log(req.text());
+      log("log ends");
+      return new Response();
+    }`,
   "src/api/long.ts": `${HTTP}
     export const GET = (req: Request) => Response.text(\`\${req.text()}\${req.header("x-long") ?? ""}!\`);`,
   "src/api/async-wait.ts": `${HTTP}
@@ -132,7 +173,8 @@ const HEAP_FILES: Files = {
 
 interface Server {
   readonly logs: string[];
-  readonly stop: () => Promise<unknown>;
+  /** Resolves with the exit code of a process. */
+  readonly stop: () => Promise<number | void>;
 }
 
 interface Exchange {
@@ -212,6 +254,33 @@ const EXCHANGES: readonly Exchange[] = [
     status: 303,
     headers: { location: "/api/user/9" },
     body: "",
+  },
+  {
+    name: "a redirect to a text that the handler waits for",
+    path: "/api/moved",
+    status: 302,
+    headers: { location: "/api/ping" },
+    body: "",
+  },
+  {
+    name: "a redirect to a template with a value that the handler waits for",
+    path: "/api/moved",
+    request: { method: "POST" },
+    status: 307,
+    headers: { location: "/api/user/7?mark=307" },
+    body: "",
+  },
+  {
+    name: "parameters whose names mean something in C",
+    path: "/api/names/a/b/c/d",
+    status: 200,
+    body: "a b c d",
+  },
+  {
+    name: "queries that are longer together than the memory for decoded ones",
+    path: `/api/repeat?plain=${"x".repeat(520)}&coded=${"a%20b+=".repeat(20)}`,
+    status: 200,
+    body: `${20 * (520 + 100)} ${"a b =".repeat(20)}`,
   },
   {
     name: "HEAD with the handler for GET",
@@ -346,7 +415,7 @@ async function simulate(projectRoot: string): Promise<Server> {
   return { logs, stop: async () => runner.stop() };
 }
 
-async function runC11(projectRoot: string): Promise<Server> {
+async function runC11(projectRoot: string, sources: readonly string[] = []): Promise<Server> {
   const result = await build({ projectRoot, target: "host", hostHalSources: HAL });
   if (!result.ok) {
     throw new Error(result.message);
@@ -360,7 +429,7 @@ async function runC11(projectRoot: string): Promise<Server> {
       ...["include", "rt", "http"].map((name) => `-Iruntime/${name}`),
       ...["-DPANIO_USE_WIFI=1", "-DPANIO_USE_HTTP=1", "-DPANIO_CORES=2"],
       ...["runtime/rt/panio_rt.c", "runtime/rt/panio_heap.c", "runtime/http/panio_http.c", ...HAL],
-      ...[path.join(outDir, "app.c"), "-pthread", "-o", binary],
+      ...[...sources, path.join(outDir, "app.c"), "-pthread", "-o", binary],
     ],
     { cwd: ROOT },
   );
@@ -370,7 +439,7 @@ async function runC11(projectRoot: string): Promise<Server> {
   void collect(child.stderr, logs);
   const stop = async () => {
     child.kill();
-    await child.exited;
+    return child.exited;
   };
   return { logs, stop };
 }
@@ -383,6 +452,25 @@ async function collect(stream: ReadableStream<Uint8Array>, logs: string[]): Prom
     rest = lines.pop() ?? "";
     logs.push(...lines);
   }
+}
+
+async function logged({ logs }: Server, pattern: RegExp, count = 1): Promise<string[]> {
+  const deadline = performance.now() + LOG_TIMEOUT_MS;
+  let found: string[] = [];
+  while (found.length < count) {
+    if (performance.now() > deadline) {
+      throw new Error(`no ${pattern} in the log:\n${logs.join("\n")}`);
+    }
+    await Bun.sleep(2);
+    found = logs.filter((line) => pattern.test(line));
+  }
+  return found;
+}
+
+/** Where the server listens after it has started for the given number of times. */
+async function serverUrl(server: Server, starts: number): Promise<string> {
+  const line = (await logged(server, /^port /u, starts)).at(-1);
+  return `http://127.0.0.1:${line?.slice("port ".length)}`;
 }
 
 /** The simulator listens without a link and answers with 503; the firmware does not start. */
@@ -408,28 +496,10 @@ describe.each([
   let server: Server;
   let url: string;
 
-  async function logged(pattern: RegExp, count = 1): Promise<string[]> {
-    const deadline = performance.now() + LOG_TIMEOUT_MS;
-    let found: string[] = [];
-    while (found.length < count) {
-      if (performance.now() > deadline) {
-        throw new Error(`no ${pattern} in the log:\n${server.logs.join("\n")}`);
-      }
-      await Bun.sleep(2);
-      found = server.logs.filter((line) => pattern.test(line));
-    }
-    return found;
-  }
-
-  async function findUrl(starts: number): Promise<string> {
-    const line = (await logged(/^port /u, starts)).at(-1);
-    return `http://127.0.0.1:${line?.slice("port ".length)}`;
-  }
-
   beforeAll(async () => {
     projectRoot = await createProject(files);
     server = await start(projectRoot);
-    url = await findUrl(1);
+    url = await serverUrl(server, 1);
   }, 60_000);
 
   afterAll(async () => {
@@ -485,19 +555,95 @@ describe.each([
     expect(server.logs).toContain("waiting ann on /api/async-wait");
   });
 
+  test("redirects that wait next to each other keep their own locations", async () => {
+    const methods = ["GET", "POST", "GET"];
+    const replies = await Promise.all(
+      methods.map(async (method) => fetch(`${url}/api/moved`, { method, redirect: "manual" })),
+    );
+    expect(replies.map(({ headers }) => headers.get("location"))).toEqual([
+      "/api/ping",
+      "/api/user/7?mark=307",
+      "/api/ping",
+    ]);
+  });
+
+  test("logs an empty text as an empty line", async () => {
+    await (await fetch(`${url}/api/log`, { method: "POST" })).text();
+    await logged(server, /^log ends$/u);
+    const begin = server.logs.indexOf("log begins");
+    expect(server.logs.slice(begin, begin + 3)).toEqual(["log begins", "", "log ends"]);
+  });
+
   test("a server that was stopped drops its connections and starts again", async () => {
     const pending = ["dan", "eve"].map(async (name) => fetch(`${url}/api/async-wait?name=${name}`));
     const dropped = Promise.allSettled(pending);
-    await logged(/^(?:dan|eve)$/u, 2);
+    await logged(server, /^(?:dan|eve)$/u, 2);
     const { status } = await fetch(`${url}/api/restart`, { method: "POST" });
     expect(status).toBe(202);
     expect((await dropped).map((result) => result.status)).toEqual(["rejected", "rejected"]);
-    url = await findUrl(2);
-    expect(await logged(/^stopped/u)).toEqual(["stopped false 0"]);
+    url = await serverUrl(server, 2);
+    expect(await logged(server, /^stopped/u)).toEqual(["stopped false 0"]);
     const replies = Array.from({ length: 3 }, async () => (await fetch(`${url}/api/ping`)).text());
     expect(await Promise.all(replies)).toEqual(["pong", "pong", "pong"]);
   });
 });
+
+/** Ends the process with 1 if something is still on the heap. */
+const HEAP_PROBE = `#include <signal.h>
+#include <unistd.h>
+#include "panio_heap.h"
+static void stop(int number) {
+  (void)number;
+  _exit(panio_heap_used() == 0 ? 0 : 1);
+}
+__attribute__((constructor)) static void watch(void) { signal(SIGTERM, stop); }
+`;
+
+test.each(["req.path", "wrap(req).text"])(
+  "a heap that only holds a copy of %s keeps it, and gives it back",
+  async (text) => {
+    const projectRoot = await createProject({
+      "panio.config.ts": HEAP_FILES["panio.config.ts"] ?? "",
+      "src/main.ts": `import { board } from "@0xp/panio/board";
+        import { HttpServer, Program, Wifi, log } from "@0xp/panio/std";
+        const server = new HttpServer(board.wifi, { port: 0 });
+        const wifi = new Wifi(board.wifi);
+        export const program = new Program(board, {
+          devices: { server, wifi },
+          state: { note: "none" },
+        });
+        program.spawn(async () => {
+          await wifi.startAp("keeper");
+          await server.start();
+          log(\`port \${server.port()}\`);
+        });`,
+      "src/api/keep/[name].ts": `${HTTP}
+        import { program } from "../../main.ts";
+        function wrap(req: Request) { return { size: 1, text: req.path }; }
+        export function PUT(req: Request) {
+          program.state.note = ${text};
+          return Response.text(wrap(req).text);
+        }
+        export const GET = () => Response.text(program.state.note);
+        export function DELETE() {
+          program.state.note = "none";
+          return Response.text(program.state.note);
+        }`,
+      "probe.c": HEAP_PROBE,
+    });
+    const server = await runC11(projectRoot, [path.join(projectRoot, "probe.c")]);
+    const url = await serverUrl(server, 1);
+    const replies: string[] = [];
+    for (const method of ["PUT", "GET", "DELETE"]) {
+      const name = method === "PUT" ? "first" : "x".repeat(40);
+      replies.push(await (await fetch(`${url}/api/keep/${name}`, { method })).text());
+    }
+    expect(replies).toEqual(["/api/keep/first", "/api/keep/first", "none"]);
+    expect(await server.stop()).toBe(0);
+    await rm(projectRoot, { recursive: true });
+  },
+  60_000,
+);
 
 const { boards } = await doctor({ projectRoot: ROOT, boards: ["esp32-c6"] });
 

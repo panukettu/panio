@@ -29,6 +29,7 @@ import type {
   FunctionUnit,
   OptionalExpr,
   RouteHandler,
+  TextPart,
 } from "../types.ts";
 import { awaitCall, lowerAwait } from "./await.ts";
 import { lowerCall } from "./calls.ts";
@@ -36,7 +37,7 @@ import { hasSpread, isWrittenHere, lowerOption } from "./devices.ts";
 import { lowerAs, lowerCondition } from "./expressions.ts";
 import { unitOf } from "./functions.ts";
 import { isPromiseCall } from "./promises.ts";
-import { appendText, lowerTextInto } from "./text.ts";
+import { appendPart, lowerParts, lowerTextInto, textParts } from "./text.ts";
 import { INVALID, fail, stringLiteral, symbolName, temporary, ungroup, use } from "./values.ts";
 
 /* ---- Functions ---- */
@@ -115,15 +116,24 @@ export function lowerRoutes(codegen: Codegen): readonly RouteHandler[] {
 
 /* ---- Requests ---- */
 
+/** Only a function that gets a request, or answers one, knows its connection. */
+function checkConnection(scope: FunctionScope, node: Node): void {
+  if (scope.unit?.connection === undefined) {
+    fail(scope, node, "this function does not get the request; pass it as a parameter");
+  }
+}
+
 /** `req.path`, `req.url` and `req.method` */
 export function requestProperty(
-  { codegen }: FunctionScope,
+  scope: FunctionScope,
   owner: Node,
   name: string | undefined,
 ): Expr | undefined {
+  const { codegen } = scope;
   if (!isRequest(codegen.analysis, unwrap(owner))) {
     return undefined;
   }
+  checkConnection(scope, owner);
   if (name === "path" || name === "url") {
     return { code: `conn->req.${name}`, type: SLICE };
   }
@@ -156,6 +166,7 @@ export function lookUp(scope: FunctionScope, node: CallExpression): OptionalExpr
     analysis.reporter.error(argument, "NOT_CONSTANT", message);
     return { value: INVALID };
   }
+  checkConnection(scope, node);
   const found = temporary(scope, "found", SLICE);
   const isPresent =
     requestMethod(analysis, node) === "query"
@@ -165,10 +176,12 @@ export function lookUp(scope: FunctionScope, node: CallExpression): OptionalExpr
 }
 
 /** `req.text()` */
-export function requestCall({ codegen }: FunctionScope, node: CallExpression): Expr | undefined {
-  return requestMethod(codegen.analysis, node) === "text"
-    ? { code: "conn->req.body", type: SLICE }
-    : undefined;
+export function requestCall(scope: FunctionScope, node: CallExpression): Expr | undefined {
+  if (requestMethod(scope.codegen.analysis, node) !== "text") {
+    return undefined;
+  }
+  checkConnection(scope, node);
+  return { code: "conn->req.body", type: SLICE };
 }
 
 /* ---- Responses ---- */
@@ -193,6 +206,9 @@ const CONTENT_TYPES: ReadonlyMap<string, string> = new Map([
 ]);
 
 const HEADER_NAME = /^[\w!#$%&'*+.^`|~-]+$/u;
+
+/** What the server says about the connection and the length of the body. */
+const SERVER_HEADERS = new Set(["connection", "content-length", "transfer-encoding"]);
 
 function newReply(analysis: Analysis, node: NewExpression): Reply | undefined {
   const [body, init] = node.arguments ?? [];
@@ -225,7 +241,7 @@ function lowerReplyBody(scope: FunctionScope, body: Node): void {
     fail(scope, body, "a response that is sent in pieces is not supported on the device");
     return;
   }
-  const size = Math.min((model.http.server?.txBufferSize ?? 0) + 1, 0xff_ff);
+  const size = (model.http.server?.txBufferSize ?? 0) + 1;
   lowerTextInto(scope, body, {
     chars: "conn->tx_buf",
     capacity: String(size),
@@ -242,6 +258,9 @@ function headerOf(scope: FunctionScope, property: Node, isHere: boolean): readon
   if (entry === undefined || typeof name !== "string" || !HEADER_NAME.test(name)) {
     fail(scope, property, "headers must be listed with their names");
     return [];
+  }
+  if (SERVER_HEADERS.has(name.toLowerCase())) {
+    fail(scope, property, `the server sets the header \`${name}\` itself`);
   }
   if (!isHere && evaluate(analysis, entry.value) === undefined) {
     fail(scope, entry.value, "write the headers in the call that creates the response");
@@ -266,28 +285,36 @@ function headersOf(scope: FunctionScope, init: Node): readonly Header[] {
   return [...new Map(headers.map((header) => [header.name, header])).values()];
 }
 
-function headerLines(scope: FunctionScope, { name, value }: Header): readonly string[] {
-  const { codegen } = scope;
+function headerLines(
+  { codegen }: FunctionScope,
+  name: string,
+  parts: readonly TextPart[],
+): readonly string[] {
   return [
     `${use(codegen, "panio_text_flash")}(&text, ${stringLiteral(`${name}: `)});`,
     "{",
     "const uint16_t start = text.len;",
-    ...appendText(scope, value),
+    ...parts.flatMap((part) => appendPart(codegen, part)),
     `${use(codegen, "panio_http_end_header")}(conn, &text, start);`,
     "}",
   ];
 }
 
-function lowerHeaders(scope: FunctionScope, headers: readonly Header[]): void {
-  if (headers.length === 0) {
+/** An `await` can only be in the first value, whose lines run before the text begins. */
+function lowerHeaders(scope: FunctionScope, [first, ...others]: readonly Header[]): void {
+  if (first === undefined) {
     return;
   }
+  const lines = [
+    ...headerLines(scope, first.name, lowerParts(scope, first.value)),
+    ...others.flatMap(({ name, value }) => headerLines(scope, name, textParts(scope, value))),
+  ];
   const begin = use(scope.codegen, "panio_text_begin");
   scope.lines.push(
     "{",
     "panio_text_t text;",
     `${begin}(&text, conn->header_buf, sizeof conn->header_buf);`,
-    ...headers.flatMap((header) => headerLines(scope, header)),
+    ...lines,
     "if (text.cut) conn->cut = true;",
     "}",
     "conn->headers = conn->header_buf;",
@@ -305,9 +332,9 @@ function lowerInit(scope: FunctionScope, init: Node, contentType: string | undef
 }
 
 function lowerRedirect(scope: FunctionScope, location: Node, status: Node | undefined): void {
+  lowerHeaders(scope, [{ name: "location", value: location }]);
   const code = status === undefined ? "302" : lowerAs(scope, status, U16);
   scope.lines.push(`conn->status = ${code};`);
-  lowerHeaders(scope, [{ name: "location", value: location }]);
 }
 
 /** Puts what the call says into the connection, which is sent once the handler is done. */

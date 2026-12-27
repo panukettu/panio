@@ -175,6 +175,7 @@ export function wifiStruct({ rxBytes, txBytes, urlBytes }: WifiDevice): StructTy
     url_buf: text(urlBytes),
     ct_buf: text(MAX_CONTENT_TYPE_BYTES),
     ssid_buf: text(MAX_SSID_BYTES),
+    ap_ssid_buf: text(MAX_SSID_BYTES),
     pass_buf: text(MAX_KEY_BYTES),
     busy: BOOL,
     cut: BOOL,
@@ -294,15 +295,18 @@ export interface HttpExtras {
   readonly frames: readonly Field[];
 }
 
-export function httpConnection(
-  { rxBufferSize, txBufferSize }: HttpServerDevice,
-  { hasHeaders, paramCount, frames }: HttpExtras,
-): StructType {
-  const extras = {
+function extraFields({ hasHeaders, paramCount, frames }: HttpExtras) {
+  return {
     ...(hasHeaders && { header_buf: bytes(HTTP_HEADER_BYTES, CHAR) }),
     ...(paramCount > 0 && { params: bytes(paramCount, HTTP_SLICE) }),
     ...(frames.length > 0 && { route_frame: { kind: "union", fields: frames } as const }),
   };
+}
+
+export function httpConnection(
+  { rxBufferSize, txBufferSize }: HttpServerDevice,
+  extras: HttpExtras,
+): StructType {
   return struct("http_conn", {
     req: HTTP_REQUEST,
     send: HTTP_SEND,
@@ -312,9 +316,10 @@ export function httpConnection(
     body: BYTES,
     body_len: SIZE,
     err: TCP_ERROR,
-    ...extras,
+    ...extraFields(extras),
     status: U16,
     scratch_pos: U16,
+    query_pos: U16,
     drained: U16,
     slot: U8,
     phase: U8,

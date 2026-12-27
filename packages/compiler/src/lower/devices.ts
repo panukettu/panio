@@ -24,6 +24,7 @@ import type {
 } from "../types.ts";
 import { lowerAs } from "./expressions.ts";
 import { checkOperandOrder } from "./order.ts";
+import { isUndefined } from "./presence.ts";
 import { lowerText, lowerTextInto } from "./text.ts";
 import { fail, use } from "./values.ts";
 
@@ -45,6 +46,10 @@ export function hasSpread({ properties }: ObjectLiteralExpression): boolean {
   return properties.some((property) => entryOf(property) === undefined);
 }
 
+function isMissing(scope: FunctionScope, node: Node | undefined): node is undefined {
+  return node === undefined || isUndefined(scope, node);
+}
+
 /** An option whose name the source knows; one without a value has a fallback. */
 export function lowerOption(
   scope: FunctionScope,
@@ -57,7 +62,7 @@ export function lowerOption(
     return fail(scope, options, "write these options as an object literal").code;
   }
   const value = namedOption(analysis, options, name);
-  if (value === undefined) {
+  if (isMissing(scope, value)) {
     return fallback;
   }
   return isWrittenHere(options) || evaluate(analysis, value) !== undefined
@@ -74,7 +79,7 @@ function lowerParam(
 ): string {
   const { type, name, fallback, buffer } = spec;
   const argument = call.arguments[index];
-  if (argument === undefined) {
+  if (isMissing(scope, argument)) {
     return fallback ?? fail(scope, call, `\`${name}\` is missing`).code;
   }
   if (spec.isOption === true) {

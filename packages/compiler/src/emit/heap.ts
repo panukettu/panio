@@ -149,7 +149,7 @@ function regionOf({ bytes }: HeapPlan): StaticObject {
   };
 }
 
-const TEXT_BUILDERS = new Set(["panio_text_build", "panio_string_copy"]);
+const TEXT_BUILDERS = new Set(["panio_text_build", "panio_string_copy", "panio_slice_copy"]);
 
 export function emitHeap(codegen: Codegen, used: ReadonlySet<string>): HeapParts {
   const { heap: plan } = codegen.analysis;
