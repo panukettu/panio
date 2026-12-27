@@ -46,7 +46,14 @@ static panio_poll_t panio_ssd1306_init(panio_ssd1306_t *dev, panio_ssd1306_op_t 
   }
   dev->tx[5] = (uint8_t)(dev->canvas.height - 1);
   if (dev->canvas.width > 2 * dev->canvas.height) dev->tx[16] = 0x02;
-  bool sent = panio_ssd1306_send(dev, op, ctx, sizeof PANIO_SSD1306_INIT);
+  uint8_t len = sizeof PANIO_SSD1306_INIT;
+  if (dev->canvas.width == 72 && dev->canvas.height == 40) {
+    /* The 0.42" glass has no IREF resistor. Its tx buffer holds a row, so the longer init fits. */
+    dev->tx[len - 1] = 0xAD;
+    dev->tx[len++] = 0x30;
+    dev->tx[len++] = 0xAF;
+  }
+  bool sent = panio_ssd1306_send(dev, op, ctx, len);
   return sent ? PANIO_POLL_PENDING : panio_ssd1306_finish(op);
 }
 

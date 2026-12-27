@@ -25,12 +25,24 @@ static void panio_servo_detach(panio_servo_t *dev) {
 }
 
 /* @snippet panio_motor_set */
+/* Without a pwm pin, in1 and in2 carry the duty themselves. */
+static bool panio_motor_configure(const panio_motor_t *dev) {
+  if (dev->pwm_pin == PANIO_PIN_NONE) {
+    return panio_hal_pwm_configure(dev->in1, dev->freq_hz) == PANIO_OK &&
+           panio_hal_pwm_configure(dev->in2, dev->freq_hz) == PANIO_OK;
+  }
+  panio_hal_gpio_configure(dev->in1, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
+  panio_hal_gpio_configure(dev->in2, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
+  return panio_hal_pwm_configure(dev->pwm_pin, dev->freq_hz) == PANIO_OK;
+}
+
 static void panio_motor_set(panio_motor_t *dev, bool first, bool second, uint16_t duty) {
-  if (!dev->configured) {
-    panio_hal_gpio_configure(dev->in1, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
-    panio_hal_gpio_configure(dev->in2, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
-    if (panio_hal_pwm_configure(dev->pwm_pin, dev->freq_hz) != PANIO_OK) return;
-    dev->configured = true;
+  if (!dev->configured) dev->configured = panio_motor_configure(dev);
+  if (!dev->configured) return;
+  if (dev->pwm_pin == PANIO_PIN_NONE) {
+    panio_hal_pwm_set_duty_u16(dev->in1, first ? duty : 0);
+    panio_hal_pwm_set_duty_u16(dev->in2, second ? duty : 0);
+    return;
   }
   panio_hal_gpio_write(dev->in1, first);
   panio_hal_gpio_write(dev->in2, second);

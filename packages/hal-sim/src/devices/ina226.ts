@@ -1,0 +1,125 @@
+import { asI16 } from "@0xp/panio/hal";
+
+import type { VirtualI2cDevice, VirtualI2cOptions } from "../types.ts";
+
+const CONFIG = 0x00;
+const RESET = 0x80_00;
+const MODE = 0x07;
+const CONTINUOUS = 0x04;
+
+const POWER_ON = 0x41_27;
+const ASLEEP = 0x41_20;
+const IDS: ReadonlyMap<number, number> = new Map([
+  [0xfe, 0x54_49],
+  [0xff, 0x22_60],
+]);
+
+export const MEASURES_SHUNT = 0x01;
+export const MEASURES_BUS = 0x02;
+
+interface PowerMonitorChip {
+  readonly address: number;
+  readonly powerOnConfig: number;
+  /** Constant words, such as the chip IDs. */
+  readonly ids: ReadonlyMap<number, number>;
+}
+
+/** Big-endian words behind a register pointer. Results change only while the mode measures them. */
+export abstract class PowerMonitor implements VirtualI2cDevice {
+  abstract readonly kind: string;
+  readonly address: number;
+  protected readonly words: Map<number, number>;
+  protected config: number;
+  readonly #powerOnConfig: number;
+  #pointer = CONFIG;
+
+  constructor({ address, powerOnConfig, ids }: PowerMonitorChip) {
+    this.address = address;
+    this.words = new Map(ids);
+    this.config = powerOnConfig;
+    this.#powerOnConfig = powerOnConfig;
+  }
+
+  write(data: Uint8Array): void {
+    const [register = 0, hi = 0, lo = 0] = data;
+    this.#pointer = register;
+    if (register === CONFIG && data.length === 3) {
+      const config = (hi << 8) | lo;
+      this.config = (config & RESET) === 0 ? config : this.#powerOnConfig;
+      this.measure(this.config & MODE);
+    }
+  }
+
+  read(into: Uint8Array): void {
+    const word = this.#pointer === CONFIG ? this.config : (this.words.get(this.#pointer) ?? 0);
+    for (let i = 0; i < into.length; i += 1) {
+      into[i] = i % 2 === 0 ? word >> 8 : word;
+    }
+  }
+
+  /** To be called when an input changes. Triggered modes keep the result of their last trigger. */
+  protected refresh(): void {
+    if ((this.config & CONTINUOUS) !== 0) {
+      this.measure(this.config & MODE);
+    }
+  }
+
+  protected abstract measure(mode: number): void;
+}
+
+export interface VirtualINA226Options extends VirtualI2cOptions {
+  readonly shuntOhms?: number;
+  /** An INA231 has no ID registers and, as the B variant, sleeps until it is configured. */
+  readonly chip?: "ina226" | "ina231";
+}
+
+export class VirtualINA226 extends PowerMonitor {
+  readonly kind = "ina226";
+  readonly #shuntOhms: number;
+  #busVolts = 0;
+  #shuntVolts = 0;
+
+  constructor({ address = 0x40, shuntOhms = 0.1, chip = "ina226" }: VirtualINA226Options = {}) {
+    const isIna226 = chip === "ina226";
+    super({
+      address,
+      powerOnConfig: isIna226 ? POWER_ON : ASLEEP,
+      ids: isIna226 ? IDS : new Map(),
+    });
+    this.#shuntOhms = shuntOhms;
+  }
+
+  setBusVolts(busVolts: number): void {
+    this.#busVolts = busVolts;
+    this.refresh();
+  }
+
+  setShuntVolts(shuntVolts: number): void {
+    this.#shuntVolts = shuntVolts;
+    this.refresh();
+  }
+
+  setPower(busVolts: number, currentAmps: number): void {
+    this.setBusVolts(busVolts);
+    this.setShuntVolts(currentAmps * this.#shuntOhms);
+  }
+
+  snapshot() {
+    const currentAmps = this.#shuntVolts / this.#shuntOhms;
+    return {
+      kind: this.kind,
+      busVolts: this.#busVolts,
+      shuntVolts: this.#shuntVolts,
+      currentAmps,
+    } as const;
+  }
+
+  protected measure(mode: number): void {
+    if ((mode & MEASURES_SHUNT) !== 0) {
+      this.words.set(1, asI16(Math.round(this.#shuntVolts / 2.5e-6)));
+    }
+    if ((mode & MEASURES_BUS) !== 0) {
+      this.words.set(2, Math.max(0, asI16(Math.round(this.#busVolts / 1.25e-3))));
+    }
+  }
+}
