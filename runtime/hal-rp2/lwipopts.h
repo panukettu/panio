@@ -22,6 +22,12 @@
 #define TCP_MSS 1460
 #define TCP_SND_BUF (2 * TCP_MSS)
 
+#if (defined(PANIO_USE_UDP) && PANIO_USE_UDP) || (defined(PANIO_USE_HTTP) && PANIO_USE_HTTP)
+#include "panio_hal.h"
+#define MEMP_NUM_UDP_PCB (4 + PANIO_UDP_MAX_SLOTS)
+#define SO_REUSE 1
+#endif
+
 #if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
 
 /* The server's connections share the pools. */
@@ -30,9 +36,7 @@
 #define MEMP_NUM_TCP_PCB 10
 #define MEMP_NUM_TCP_PCB_LISTEN 2
 #define MEMP_NUM_TCP_SEG 32
-#define MEMP_NUM_UDP_PCB 5
 #define TCP_WND (2 * TCP_MSS)
-#define SO_REUSE 1
 #define TCP_LISTEN_BACKLOG 1
 #define LWIP_TCP_KEEPALIVE 1
 

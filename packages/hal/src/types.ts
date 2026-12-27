@@ -315,6 +315,7 @@ export interface HttpRequest {
 export interface WifiHal {
   readonly connect: (ssid: string, password: string) => Promise<Result<WifiConnection, WifiError>>;
   readonly disconnect: () => Promise<void>;
+  readonly setPowerSave?: (enabled: bool) => void;
   readonly isConnected: () => bool;
   /** In dBm; 0 while disconnected. */
   readonly rssi: () => i8;
@@ -340,6 +341,40 @@ export interface WifiHal {
   readonly apIp: () => string;
   readonly connected: EventSource;
   readonly disconnected: EventSource;
+}
+
+export type UdpError =
+  | "closed"
+  | "timeout"
+  | "buffer_overflow"
+  | "invalid_addr"
+  | "busy"
+  | "io_error";
+
+export interface UdpConfig {
+  /** Zero requests an ephemeral port. */
+  readonly port: u16;
+  /** 1..1472 bytes, for both send and receive. */
+  readonly maxPacketSize: u16;
+  /** 1..8 packets. New arrivals are dropped while full. */
+  readonly queueDepth: u8;
+}
+
+export interface UdpPacket {
+  readonly ip: string;
+  readonly port: u16;
+  readonly length: u16;
+}
+
+export interface UdpSocketHal {
+  readonly port: u16;
+  readonly close: () => void;
+  readonly send: (ip: string, port: u16, data: readonly u8[]) => Promise<Result<void, UdpError>>;
+  readonly recv: (into: u8[], timeout?: Duration) => Promise<Result<UdpPacket, UdpError>>;
+}
+
+export interface UdpHal {
+  readonly bind: (config: UdpConfig) => Result<UdpSocketHal, UdpError>;
 }
 
 export type BleError =
@@ -540,6 +575,7 @@ export interface Hal {
   readonly neopixel: NeoPixelHal;
   /** Radios are absent on boards without the capability. */
   readonly wifi?: WifiHal;
+  readonly udp?: UdpHal;
   readonly ble?: BleHal;
   readonly httpServer?: HttpServerHal;
 }

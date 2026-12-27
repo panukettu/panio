@@ -78,7 +78,7 @@ function receive(reply: WifiReply, maxResponseBytes: number): Result<HttpRespons
 
 /** Station and access point in one. A lost link stays down until the app joins again. */
 export class VirtualWifi {
-  readonly hal: WifiHal;
+  readonly hal: Required<WifiHal>;
   readonly #emit: EmitEvent;
   readonly #nowMs: () => number;
   readonly #routes = new Map<string, WifiRoute>();
@@ -86,6 +86,7 @@ export class VirtualWifi {
   readonly #connected = createEventSource("wifi.connected");
   readonly #disconnected = createEventSource("wifi.disconnected");
   #setup: WifiSetup;
+  #powerSave: boolean | undefined;
   /** Set while the link is up. */
   #ssid: string | undefined;
   /** Set while the access point is active. */
@@ -104,6 +105,7 @@ export class VirtualWifi {
     this.hal = {
       connect: async (ssid) => this.#connect(ssid),
       disconnect: async () => this.drop(),
+      setPowerSave: (enabled) => this.#setPowerSave(enabled),
       isConnected: () => this.#isUp(),
       rssi: () => (this.#isUp() ? asI8(this.#setup.rssi) : 0),
       ip: () => (this.#isUp() ? this.#setup.ip : "0.0.0.0"),
@@ -136,7 +138,17 @@ export class VirtualWifi {
   }
 
   snapshot(): WifiSnapshot {
-    return { ...this.#state(), exchanges: [...this.#exchanges] };
+    const snapshot = { ...this.#state(), exchanges: [...this.#exchanges] };
+    // Serialize the power policy only once the application has selected one.
+    if (this.#powerSave === undefined) {
+      Object.defineProperty(snapshot, "powerSave", { enumerable: false });
+    }
+    return snapshot;
+  }
+
+  #setPowerSave(enabled: boolean): void {
+    this.#powerSave = enabled;
+    this.#report();
   }
 
   #isUp(): boolean {
@@ -146,6 +158,7 @@ export class VirtualWifi {
   #state(): WifiState {
     return {
       connected: this.#isUp(),
+      powerSave: this.#powerSave ?? true,
       ssid: this.#ssid ?? null,
       ip: this.#setup.ip,
       rssi: asI8(this.#setup.rssi),

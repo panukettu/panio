@@ -11,10 +11,12 @@ import { VirtualHttpServer } from "./http-server.ts";
 import { NeoPixelStrips } from "./neopixels.ts";
 import { PinBank } from "./pins.ts";
 import type { HttpHost, SimOptions } from "./types.ts";
+import { VirtualUdp } from "./udp.ts";
 import { VirtualWifi } from "./wifi.ts";
 
 interface Radios {
   readonly wifi: VirtualWifi | undefined;
+  readonly udp: VirtualUdp | undefined;
   readonly ble: VirtualBle | undefined;
   readonly httpServer: VirtualHttpServer | undefined;
 }
@@ -38,7 +40,12 @@ function createRadios(
       httpServer?.cut();
     }
   });
-  return { wifi, ble: wireless.includes("ble") ? new VirtualBle(emit) : undefined, httpServer };
+  return {
+    wifi,
+    udp: wifi && new VirtualUdp(wifi.hal, clock),
+    ble: wireless.includes("ble") ? new VirtualBle(emit) : undefined,
+    httpServer,
+  };
 }
 
 /** Virtual hardware of one board: `hal` is the app's side of it, the rest is the outside world's. */
@@ -71,6 +78,7 @@ export class VirtualHardware {
 
   async dispose(): Promise<void> {
     const portFreed = this.radios.httpServer?.dispose();
+    this.radios.udp?.dispose();
     this.clock.dispose();
     this.uart.dispose();
     this.events.dispose();
@@ -85,7 +93,7 @@ export class VirtualHardware {
       this.events.emit,
     );
     const { clock, i2c, spi, uart } = this;
-    const { wifi, ble, httpServer } = this.radios;
+    const { wifi, udp, ble, httpServer } = this.radios;
     return {
       clock: clock.hal,
       gpio,
@@ -96,6 +104,7 @@ export class VirtualHardware {
       uart: uart.hal,
       neopixel,
       ...(wifi && { wifi: wifi.hal }),
+      ...(udp && { udp }),
       ...(ble && { ble: ble.hal }),
       ...(httpServer && { httpServer: httpServer.hal }),
     };

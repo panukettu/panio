@@ -37,6 +37,7 @@ import type {
   WifiSetup,
   WiredChip,
 } from "./types.ts";
+import type { UdpSent, VirtualUdp } from "./udp.ts";
 import type { VirtualWifi } from "./wifi.ts";
 import { WiredChips } from "./wired-chips.ts";
 
@@ -189,6 +190,19 @@ export class SimController {
     this.#hardware.uart.inject(busId, bytes);
   }
 
+  injectUdp(
+    port: number,
+    fromIp: string,
+    fromPort: number,
+    bytes: readonly number[] | Uint8Array,
+  ): void {
+    this.#udp().inject(port, fromIp, fromPort, bytes);
+  }
+
+  get udpSent(): readonly UdpSent[] {
+    return this.#udp().sent;
+  }
+
   /** Changes what later `connect`s and requests of the app get. A `joinError` drops no link. */
   configureWifi(change: Partial<WifiSetup>): void {
     this.#wifi().configure(change);
@@ -288,6 +302,14 @@ export class SimController {
       throw new RangeError(`${manifest.id} has no BLE`);
     }
     return radios.ble;
+  }
+
+  #udp(): VirtualUdp {
+    const { manifest, radios } = this.#hardware;
+    if (radios.udp === undefined) {
+      throw new RangeError(`${manifest.id} has no Wi-Fi`);
+    }
+    return radios.udp;
   }
 
   #pinId(pin: PinRef): number {

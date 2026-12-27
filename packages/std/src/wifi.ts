@@ -5,6 +5,7 @@ import {
   type HttpRequest,
   type HttpResponse,
   type Result,
+  type UdpHal,
   type WifiAccessPoint,
   type WifiConnection,
   type WifiError,
@@ -38,6 +39,7 @@ export class Wifi implements HalDevice {
   readonly #connected = createEventSource("wifi.connected");
   readonly #disconnected = createEventSource("wifi.disconnected");
   #hal: WifiHal | undefined;
+  #udp: UdpHal | undefined;
   #unsubscribes: readonly (() => void)[] = [];
 
   constructor(radio: WifiRef, options: WifiOptions = {}) {
@@ -47,8 +49,9 @@ export class Wifi implements HalDevice {
     this.disconnected = this.#disconnected.source;
   }
 
-  attachHal({ wifi }: Hal): void {
+  attachHal({ wifi, udp }: Hal): void {
     this.#hal = wifi;
+    this.#udp = udp;
     if (wifi !== undefined) {
       this.#unsubscribes = [
         wifi.connected.subscribe(this.#connected.emit),
@@ -59,6 +62,7 @@ export class Wifi implements HalDevice {
 
   detachHal(): void {
     this.#hal = undefined;
+    this.#udp = undefined;
     for (const unsubscribe of this.#unsubscribes) {
       unsubscribe();
     }
@@ -72,6 +76,14 @@ export class Wifi implements HalDevice {
 
   async disconnect(): Promise<void> {
     await this.#hal?.disconnect();
+  }
+
+  setPowerSave(enabled: bool): void {
+    this.#hal?.setPowerSave?.(enabled);
+  }
+
+  get udp(): UdpHal | undefined {
+    return this.#udp;
   }
 
   isConnected(): bool {

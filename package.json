@@ -38,6 +38,7 @@
     "./std/led": "./packages/std/src/led.ts",
     "./std/gfx": "./packages/std/src/gfx.ts",
     "./std/wifi": "./packages/std/src/wifi.ts",
+    "./std/udp": "./packages/std/src/udp.ts",
     "./std/http": "./packages/std/src/http.ts",
     "./std/ble": "./packages/std/src/ble.ts",
     "./std/analog": "./packages/std/src/analog.ts",

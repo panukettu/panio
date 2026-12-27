@@ -117,13 +117,15 @@ export async function httpFiles(
   return files.filter((file) => ws || path.parse(file).name !== "panio_ws");
 }
 
-function netModules(
-  family: HalFamily,
-  { wifi = false, http = false }: BuildFeatures,
-): readonly string[] {
+function netModules(family: HalFamily, { wifi, http, udp }: BuildFeatures): readonly string[] {
+  if (family === "avr") {
+    return [];
+  }
   return [
     ...(family === "rp2" && wifi ? ["panio_dhcp"] : []),
-    ...(family !== "avr" && http ? ["panio_net_lwip"] : []),
+    ...(http || udp ? ["panio_net_internal"] : []),
+    ...(http ? ["panio_net_lwip"] : []),
+    ...(udp ? ["panio_udp_lwip"] : []),
   ];
 }
 

@@ -40,16 +40,25 @@ enum {
   STOPPING = 8 /* connect: given up, but the station is still going down */
 };
 
+enum { UNTRIED = 0, READY, FAILED };
+
 static struct {
   volatile uint8_t phase;
   uint8_t task_id;
+  uint8_t driver;     /* UNTRIED, READY or FAILED */
+  uint8_t wanted : 2; /* WIFI_MODE_STA and WIFI_MODE_AP are independent bits */
+  uint8_t locked : 1; /* without a mutex */
+  uint8_t power_save_disabled : 1;
   panio_wifi_err_t *out_err;
-} operation;
+} radio;
+
+/* The driver defaults to MIN_MODEM. Only a program that overrides it needs the setter. */
+static esp_err_t (*set_ps)(wifi_ps_type_t);
 
 static void begin(uint8_t phase, uint8_t task_id, panio_wifi_err_t *out_err) {
-  operation.task_id = task_id;
-  operation.out_err = out_err;
-  operation.phase = phase;
+  radio.task_id = task_id;
+  radio.out_err = out_err;
+  radio.phase = phase;
 }
 
 static esp_timer_handle_t deadline; /* of a connect */
@@ -58,12 +67,12 @@ static esp_timer_handle_t deadline; /* of a connect */
  * the executor can start another connect, which sets its own. */
 static bool finish(uint8_t phases, panio_wifi_err_t err) {
   uint32_t irq = panio_hal_irq_save();
-  uint8_t task_id = operation.task_id;
-  bool pending = (operation.phase & phases) != 0;
+  uint8_t task_id = radio.task_id;
+  bool pending = (radio.phase & phases) != 0;
   if (pending) {
     esp_timer_stop(deadline);
-    *operation.out_err = err;
-    operation.phase = IDLE;
+    *radio.out_err = err;
+    radio.phase = IDLE;
   }
   panio_hal_irq_restore(irq);
   if (pending)
@@ -75,21 +84,13 @@ static bool finish(uint8_t phases, panio_wifi_err_t err) {
  * caller has turned the station off and called finish. */
 static bool give_up_connect(void) {
   uint32_t irq = panio_hal_irq_save();
-  bool connecting = (operation.phase & (STARTING | JOINING)) != 0;
-  if (connecting) operation.phase = STOPPING;
+  bool connecting = (radio.phase & (STARTING | JOINING)) != 0;
+  if (connecting) radio.phase = STOPPING;
   panio_hal_irq_restore(irq);
   return connecting;
 }
 
 /* ---- Radio ---- */
-
-enum { UNTRIED = 0, READY, FAILED };
-
-static struct {
-  uint8_t driver;     /* UNTRIED, READY or FAILED */
-  uint8_t wanted : 2; /* WIFI_MODE_STA and WIFI_MODE_AP are independent bits */
-  uint8_t locked : 1; /* without a mutex */
-} radio;
 
 /* Both executors and the timer task switch interfaces. The lock is never taken in a critical
  * section or an event callback. */
@@ -127,6 +128,24 @@ static void lock_radio(void) {
 static void unlock_radio(void) { radio.locked = 0; }
 
 #endif
+
+void panio_hal_wifi_set_power_save(bool enabled) {
+  bool ready = radio.driver == READY;
+  if (ready) lock_radio();
+  set_ps = esp_wifi_set_ps;
+  radio.power_save_disabled = !enabled;
+  if (ready) {
+    (void)esp_wifi_set_ps(enabled ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
+    unlock_radio();
+  }
+}
+
+static esp_err_t start_radio(void) {
+  esp_err_t err = esp_wifi_start();
+  if (err == ESP_OK && set_ps != NULL)
+    (void)set_ps(radio.power_save_disabled ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
+  return err;
+}
 
 /* Needs the lock, like switch_on. The radio stops with the last interface; until then the other one
  * keeps its links. */
@@ -182,7 +201,7 @@ static panio_wifi_err_t join_error(uint8_t reason) {
 
 static void start_joining(void) {
   uint32_t irq = panio_hal_irq_save();
-  if (operation.phase == STARTING) operation.phase = JOINING;
+  if (radio.phase == STARTING) radio.phase = JOINING;
   panio_hal_irq_restore(irq);
 }
 
@@ -267,7 +286,7 @@ static esp_err_t restart_station(const char *ssid, size_t ssid_len, const char *
   switch_off(WIFI_MODE_STA);
   switch_on(WIFI_MODE_STA);
   esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &config);
-  if (err == ESP_OK) err = esp_wifi_start();
+  if (err == ESP_OK) err = start_radio();
   if (err == ESP_OK) err = esp_wifi_connect();
   if (err != ESP_OK) switch_off(WIFI_MODE_STA);
   unlock_radio();
@@ -281,7 +300,7 @@ panio_err_t panio_hal_wifi_connect_async(const char *ssid, const char *password,
   if (!panio_esp32_on_radio_core() || ssid_len == 0) return PANIO_ERR_INVALID;
   if (ssid_len > sizeof((wifi_sta_config_t *)0)->ssid) return PANIO_ERR_INVALID;
   if (password_len > sizeof((wifi_sta_config_t *)0)->password) return PANIO_ERR_INVALID;
-  if (operation.phase != IDLE) return PANIO_ERR_BUSY;
+  if (radio.phase != IDLE) return PANIO_ERR_BUSY;
   if (!radio_ready()) return PANIO_ERR_BUS;
   begin(STARTING, task_id, out_err);
   esp_timer_start_once(deadline, CONNECT_TIMEOUT_US);
@@ -331,7 +350,7 @@ static esp_err_t start_access_point(const char *ssid, const char *password, uint
   lock_radio();
   switch_on(WIFI_MODE_AP);
   esp_err_t err = esp_wifi_set_config(WIFI_IF_AP, &config);
-  if (err == ESP_OK) err = esp_wifi_start();
+  if (err == ESP_OK) err = start_radio();
   if (err != ESP_OK) switch_off(WIFI_MODE_AP);
   unlock_radio();
   return err;
@@ -346,7 +365,7 @@ panio_err_t panio_hal_wifi_start_ap_async(const char *ssid, const char *password
   if (ssid_len == 0 || ssid_len > sizeof((wifi_ap_config_t *)0)->ssid) return PANIO_ERR_INVALID;
   if (password_len > 0 && password_len < MIN_WPA_PASSWORD) return PANIO_ERR_INVALID;
   if (password_len > MAX_WPA_PASSWORD) return PANIO_ERR_INVALID;
-  if (operation.phase != IDLE) return PANIO_ERR_BUSY;
+  if (radio.phase != IDLE) return PANIO_ERR_BUSY;
   if (!access_point_ready()) return PANIO_ERR_BUS;
   bool started = start_access_point(ssid, password, channel) == ESP_OK;
   *out_err = started ? PANIO_WIFI_OK : PANIO_WIFI_IO_ERROR;
@@ -365,7 +384,7 @@ const char *panio_hal_wifi_ap_ip(void) {
   return esp_ip4addr_ntoa(&info.ip, text, sizeof text);
 }
 
-/* ---- TCP server ---- */
+/* ---- Raw lwIP ---- */
 
 /* May precede every other use of the radio. Creates lwIP's lock. */
 esp_err_t panio_esp32_netif_init(void) { return esp_netif_init(); }
@@ -472,7 +491,7 @@ panio_err_t panio_hal_wifi_http_async(panio_http_method_t method, const char *ur
                                       uint16_t *out_status, uint16_t *out_len, uint8_t task_id,
                                       panio_wifi_err_t *out_err) {
   if (!panio_esp32_on_radio_core()) return PANIO_ERR_INVALID;
-  if (operation.phase != IDLE) return PANIO_ERR_BUSY;
+  if (radio.phase != IDLE) return PANIO_ERR_BUSY;
   TaskHandle_t worker = http_task();
   if (worker == NULL) return PANIO_ERR_BUS;
   request.method = method == PANIO_HTTP_POST ? HTTP_METHOD_POST : HTTP_METHOD_GET;

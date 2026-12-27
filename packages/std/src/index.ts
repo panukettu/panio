@@ -87,6 +87,7 @@ export type { LedOptions, NeoPixelOptions } from "./led.ts";
 export { Motor, Servo } from "./motor.ts";
 export type { MotorOptions, ServoOptions, TwoPinMotorOptions } from "./motor.ts";
 export { Uart, type UartOptions, type UartError } from "./uart.ts";
+export { UdpSocket, type UdpError, type UdpPacket, type UdpSocketOptions } from "./udp.ts";
 export { Ultrasonic, type UltrasonicOptions } from "./ultrasonic.ts";
 export { Wifi } from "./wifi.ts";
 export type {

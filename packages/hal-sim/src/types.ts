@@ -460,6 +460,7 @@ export interface ClockStateEvent extends ClockState {
 
 export interface WifiState {
   readonly connected: boolean;
+  readonly powerSave: boolean;
   /** `null` while disconnected. */
   readonly ssid: string | null;
   /** `ip` and `rssi` are what the app gets while it is connected. */
@@ -582,7 +583,9 @@ export interface UartSnapshot {
 
 export type WifiExchange = Omit<WifiHttpEvent, "type"> & EventTime;
 
-export interface WifiSnapshot extends WifiState {
+export interface WifiSnapshot extends Omit<WifiState, "powerSave"> {
+  /** Defaults to true. Serialized snapshots omit it until the app selects a policy. */
+  readonly powerSave?: boolean;
   /** The last 50 requests. */
   readonly exchanges: readonly WifiExchange[];
 }

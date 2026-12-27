@@ -330,7 +330,24 @@ static struct {
   absolute_time_t deadline;
   uint8_t scans_left;
   volatile bool linked; /* joined and holding an address */
+  bool power_save_disabled;
 } station;
+
+static void apply_power_save(void) {
+  bool enabled = !station.power_save_disabled;
+  cyw43_wifi_pm(&cyw43_state, enabled ? CYW43_DEFAULT_PM : CYW43_NONE_PM);
+}
+
+void panio_hal_wifi_set_power_save(bool enabled) {
+  if (cyw43_arch_async_context() == NULL) {
+    station.power_save_disabled = !enabled;
+    return;
+  }
+  cyw43_arch_lwip_begin();
+  station.power_save_disabled = !enabled;
+  if (cyw43_state.itf_state & (1u << CYW43_ITF_STA)) apply_power_save();
+  cyw43_arch_lwip_end();
+}
 
 static void leave(void) {
   if (operation.phase == REQUESTING) end_request(PANIO_WIFI_DISCONNECTED);
@@ -391,6 +408,7 @@ panio_err_t panio_hal_wifi_connect_async(const char *ssid, const char *password,
   cyw43_arch_lwip_begin();
   leave();
   cyw43_arch_enable_sta_mode();
+  apply_power_save();
   station.ssid = ssid;
   station.password = password;
   station.deadline = make_timeout_time_ms(CONNECT_TIMEOUT_MS);

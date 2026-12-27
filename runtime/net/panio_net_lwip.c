@@ -12,14 +12,7 @@
 #include "lwip/priv/tcp_priv.h"
 #include "lwip/tcp.h"
 
-#ifdef ESP_PLATFORM
-#include "esp_timer.h"
-#include "hal_esp32_internal.h"
-#include "lwip/tcpip.h"
-#else
-#include "hal_rp2_internal.h"
-#include "pico/cyw43_arch.h"
-#endif
+#include "panio_net_internal.h"
 
 #define NEVER UINT64_MAX
 #define MIN_BACKLOG 4 /* a browser opens this many connections at once */
@@ -34,64 +27,6 @@
 #define KEEPALIVE_IDLE_MS 30000
 #define KEEPALIVE_INTERVAL_MS 10000
 #define KEEPALIVE_PROBES 3
-
-/* ---- Platform ---- */
-
-static void expire(void);
-
-#ifdef ESP_PLATFORM
-
-static esp_timer_handle_t timer;
-
-static bool on_radio_core(void) { return panio_esp32_on_radio_core(); }
-static void lock(void) { LOCK_TCPIP_CORE(); }
-static void unlock(void) { UNLOCK_TCPIP_CORE(); }
-static void push(panio_isr_event_t event) { panio_esp32_push(0, event); }
-static uint64_t now_us(void) { return (uint64_t)esp_timer_get_time(); }
-
-static void on_timer(void *context) {
-  (void)context;
-  lock();
-  expire();
-  unlock();
-}
-
-static bool start_network(void) {
-  const esp_timer_create_args_t args = {.callback = on_timer, .name = "panio_tcp"};
-  if (panio_esp32_netif_init() != ESP_OK) return false;
-  return timer != NULL || esp_timer_create(&args, &timer) == ESP_OK;
-}
-
-/* sys_timeout would not wake lwIP's sleeping thread. */
-static void set_timer(uint64_t deadline_us) {
-  uint64_t now = now_us();
-  esp_timer_stop(timer);
-  esp_timer_start_once(timer, deadline_us > now ? deadline_us - now : 0);
-}
-
-#else
-
-static bool on_radio_core(void) { return get_core_num() == 0; }
-static void lock(void) { cyw43_arch_lwip_begin(); }
-static void unlock(void) { cyw43_arch_lwip_end(); }
-static void push(panio_isr_event_t event) { panio_rt_isr_push(event); }
-static uint64_t now_us(void) { return time_us_64(); }
-static bool start_network(void) { return panio_rp2_cyw43_init(); }
-
-static void on_timer(async_context_t *context, async_at_time_worker_t *worker) {
-  (void)context, (void)worker;
-  expire();
-}
-
-static async_at_time_worker_t timer = {.do_work = on_timer};
-
-static void set_timer(uint64_t deadline_us) {
-  async_context_t *context = cyw43_arch_async_context();
-  async_context_remove_at_time_worker(context, &timer);
-  async_context_add_at_time_worker_at(context, &timer, from_us_since_boot(deadline_us));
-}
-
-#endif
 
 /* ---- State, guarded by lwIP's lock ---- */
 
@@ -131,7 +66,6 @@ static uint8_t slot_count;           /* of the last listen, 0 before the first *
 static slot_t slots[PANIO_TCP_MAX_SLOTS];
 static connection_t connections[2 * PANIO_TCP_MAX_SLOTS]; /* of the slots and in the queue */
 static connection_t *queue;                               /* oldest first */
-static uint64_t timer_us = NEVER;
 
 static void begin(waiter_t *waiter, uint8_t task_id, panio_tcp_err_t *out_err) {
   waiter->task_id = task_id;
@@ -142,7 +76,7 @@ static void finish(waiter_t *waiter, panio_tcp_err_t err) {
   if (waiter->out_err == NULL) return;
   *waiter->out_err = err;
   waiter->out_err = NULL;
-  push((panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = waiter->task_id});
+  panio_net_push((panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = waiter->task_id});
 }
 
 static void finish_recv(slot_t *slot, panio_tcp_err_t err, uint16_t len) {
@@ -180,15 +114,7 @@ static void serve_recv(slot_t *slot) {
 
 /* ---- Deadlines ---- */
 
-static void set_deadline(uint64_t deadline_us) {
-  if (deadline_us >= timer_us) return;
-  timer_us = deadline_us;
-  set_timer(deadline_us);
-}
-
-/* One timer serves all slots. A wait may have finished or made progress since it was armed. */
-static void expire(void) {
-  uint64_t now = now_us();
+static uint64_t panio_net_expire(uint64_t now) {
   uint64_t next = NEVER;
   for (size_t i = 0; i < PANIO_TCP_MAX_SLOTS; i++) {
     slot_t *slot = &slots[i];
@@ -201,8 +127,7 @@ static void expire(void) {
       else if (slot->tx_deadline_us < next) next = slot->tx_deadline_us;
     }
   }
-  timer_us = NEVER;
-  set_deadline(next);
+  return next;
 }
 
 /* ---- Send ---- */
@@ -235,8 +160,8 @@ static void serve_send(slot_t *slot) {
   if (err != ERR_MEM) {
     finish_send(slot, err == ERR_OK ? PANIO_TCP_OK : PANIO_TCP_IO_ERROR);
   } else if (!slot->tx_deadline_us || slot->tx_left < before) {
-    slot->tx_deadline_us = now_us() + (uint64_t)PANIO_TCP_SEND_TIMEOUT_MS * 1000u;
-    set_deadline(slot->tx_deadline_us);
+    slot->tx_deadline_us = panio_net_now_us() + (uint64_t)PANIO_TCP_SEND_TIMEOUT_MS * 1000u;
+    panio_net_set_deadline(slot->tx_deadline_us);
   }
 }
 
@@ -386,46 +311,46 @@ static struct tcp_pcb *open_listener(uint16_t port, uint8_t max_conns) {
 }
 
 panio_err_t panio_hal_tcp_listen(uint16_t port, uint8_t max_conns) {
-  if (!on_radio_core()) return PANIO_ERR_INVALID;
+  if (!panio_net_on_radio_core()) return PANIO_ERR_INVALID;
   if (max_conns == 0 || max_conns > PANIO_TCP_MAX_SLOTS) return PANIO_ERR_INVALID;
   if (listener != NULL) return PANIO_ERR_BUSY;
-  if (!start_network()) return PANIO_ERR_BUS;
-  lock();
+  if (!panio_net_start("panio_tcp")) return PANIO_ERR_BUS;
+  panio_net_lock();
   listener = open_listener(port, max_conns);
   if (listener != NULL) bound_port = listener->local_port;
-  unlock();
+  panio_net_unlock();
   if (listener == NULL) return PANIO_ERR_BUS;
   slot_count = max_conns;
   return PANIO_OK;
 }
 
 void panio_hal_tcp_stop(void) {
-  if (!on_radio_core() || listener == NULL) return;
-  lock();
+  if (!panio_net_on_radio_core() || listener == NULL) return;
+  panio_net_lock();
   tcp_close(listener);
   listener = NULL;
   bound_port = 0;
   for (size_t i = 0; i < LWIP_ARRAYSIZE(connections); i++)
     if (connections[i].pcb != NULL) disconnect(&connections[i]);
   for (size_t i = 0; i < PANIO_TCP_MAX_SLOTS; i++) finish(&slots[i].accept, PANIO_TCP_CLOSED);
-  unlock();
+  panio_net_unlock();
 }
 
 uint16_t panio_hal_tcp_port(void) { return bound_port; }
 
 /* The lock exists from the first listen on. */
-static bool is_usable(uint8_t slot) { return on_radio_core() && slot < slot_count; }
+static bool is_usable(uint8_t slot) { return panio_net_on_radio_core() && slot < slot_count; }
 
 panio_err_t panio_hal_tcp_accept_async(uint8_t slot, uint8_t task_id, panio_tcp_err_t *out_err) {
   if (!is_usable(slot) || listener == NULL || out_err == NULL) return PANIO_ERR_INVALID;
   slot_t *target = &slots[slot];
-  lock();
+  panio_net_lock();
   bool busy = target->accept.out_err != NULL || target->connection != NULL;
   if (!busy) {
     begin(&target->accept, task_id, out_err);
     serve_accept(target);
   }
-  unlock();
+  panio_net_unlock();
   return busy ? PANIO_ERR_BUSY : PANIO_OK;
 }
 
@@ -434,7 +359,7 @@ panio_err_t panio_hal_tcp_recv_async(uint8_t slot, uint8_t *buf, uint16_t cap, u
   if (!is_usable(slot) || out_err == NULL || out_len == NULL) return PANIO_ERR_INVALID;
   if (cap > 0 && buf == NULL) return PANIO_ERR_INVALID;
   slot_t *target = &slots[slot];
-  lock();
+  panio_net_lock();
   bool busy = target->recv.out_err != NULL;
   if (!busy) {
     begin(&target->recv, task_id, out_err);
@@ -442,11 +367,11 @@ panio_err_t panio_hal_tcp_recv_async(uint8_t slot, uint8_t *buf, uint16_t cap, u
     target->rx_cap = cap;
     target->rx_len = out_len;
     target->rx_deadline_us =
-        timeout_ms == PANIO_TCP_NO_TIMEOUT ? NEVER : now_us() + timeout_ms * UINT64_C(1000);
+        timeout_ms == PANIO_TCP_NO_TIMEOUT ? NEVER : panio_net_now_us() + timeout_ms * UINT64_C(1000);
     serve_recv(target);
-    if (target->recv.out_err != NULL) set_deadline(target->rx_deadline_us);
+    if (target->recv.out_err != NULL) panio_net_set_deadline(target->rx_deadline_us);
   }
-  unlock();
+  panio_net_unlock();
   return busy ? PANIO_ERR_BUSY : PANIO_OK;
 }
 
@@ -455,7 +380,7 @@ panio_err_t panio_hal_tcp_send_async(uint8_t slot, const uint8_t *data, uint16_t
   if (!is_usable(slot) || out_err == NULL) return PANIO_ERR_INVALID;
   if (data == NULL || len == 0) return PANIO_ERR_INVALID;
   slot_t *target = &slots[slot];
-  lock();
+  panio_net_lock();
   bool busy = target->send.out_err != NULL;
   if (!busy) {
     begin(&target->send, task_id, out_err);
@@ -464,24 +389,24 @@ panio_err_t panio_hal_tcp_send_async(uint8_t slot, const uint8_t *data, uint16_t
     target->tx_flags = flags;
     serve_send(target);
   }
-  unlock();
+  panio_net_unlock();
   return busy ? PANIO_ERR_BUSY : PANIO_OK;
 }
 
 void panio_hal_tcp_close(uint8_t slot) {
   if (!is_usable(slot)) return;
-  lock();
+  panio_net_lock();
   if (slots[slot].connection != NULL) disconnect(slots[slot].connection);
-  unlock();
+  panio_net_unlock();
 }
 
 /* Open as long as there is something to receive. */
 bool panio_hal_tcp_is_open(uint8_t slot) {
   if (!is_usable(slot)) return false;
-  lock();
+  panio_net_lock();
   const connection_t *connection = slots[slot].connection;
   bool open = connection != NULL && (!connection->ended || connection->received != NULL);
-  unlock();
+  panio_net_unlock();
   return open;
 }
 

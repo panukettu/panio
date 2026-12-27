@@ -8,7 +8,8 @@ import {
   spyOn,
   test,
 } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -21,12 +22,42 @@ import {
   doctor,
 } from "#builder";
 
-/** An access point with a web server, a Wi-Fi client or neither, depending on the features. */
 const APP = `#include "panio_rt.h"
 
+_Static_assert(sizeof(panio_rt_t) == 916, "executor size");
 static panio_rt_t rt;
 
-#if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
+#if defined(PANIO_USE_UDP) && PANIO_USE_UDP
+#if PANIO_USE_HTTP || PANIO_USE_WS
+#error UDP pulled in the server
+#endif
+static panio_poll_t radio_task(void *frame, const panio_ctx_t *ctx) {
+  static panio_wifi_err_t wifi_err;
+  static panio_udp_err_t err;
+  static uint8_t storage[4 * 512], rx[512];
+  static uint16_t port, len;
+  static char ip[16];
+  uint8_t *step = frame;
+  switch ((*step)++) {
+    case 0:
+      panio_hal_wifi_set_power_save(false);
+      panio_hal_wifi_connect_async("ssid", "password", ctx->task_id, &wifi_err);
+      return PANIO_POLL_PENDING;
+    case 1:
+      if (panio_hal_udp_bind(0, 0, storage, 512, 4, &port) != PANIO_OK) return PANIO_POLL_READY;
+      panio_hal_udp_send_async(0, "255.255.255.255", panio_hal_udp_port(0),
+                               (const uint8_t *)"ping", 4, ctx->task_id, &err);
+      return PANIO_POLL_PENDING;
+    case 2:
+      panio_hal_udp_recv_async(0, rx, sizeof rx, 5000, &len, ip, &port, ctx->task_id, &err);
+      return PANIO_POLL_PENDING;
+    default:
+      if (panio_hal_udp_is_open(0)) panio_hal_udp_close(0);
+      panio_hal_wifi_set_power_save(true);
+      return PANIO_POLL_READY;
+  }
+}
+#elif defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
 static panio_poll_t radio_task(void *frame, const panio_ctx_t *ctx) {
   static const uint8_t page[] = "HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nok";
   static panio_wifi_err_t wifi_err;
@@ -87,6 +118,7 @@ int main(void) {
 const MODES = {
   wired: {},
   wifi: { wifi: true },
+  udp: { udp: true },
   http: { wifi: true, http: true },
   ws: { wifi: true, http: true, ws: true },
 } satisfies Record<string, BuildFeatures>;
@@ -105,15 +137,23 @@ const BASELINE: Partial<Record<BoardId, Readonly<Record<"wired" | "wifi", Bytes>
 };
 
 /** What the fixes in the HALs may add to `BASELINE`. */
-const MAX_GROWTH = { wired: [0, 0], wifi: [512, 0] } as const;
+const MAX_FLASH_GROWTH = { wired: 0, wifi: 512 };
 
 const SERVER_SYMBOLS = ["panio_hal_tcp_", "panio_hal_wifi_start_ap_async", "panio_dhcp_start"];
 
 const STRICT_FLAGS = ["-Wall", "-Wextra", "-Werror"];
-const STRICT_FILES = /^(?:panio_net_lwip|panio_dhcp|hal_\w+_wifi)\.c$/u;
+const STRICT_FILES = /^(?:panio_net_lwip|panio_udp_lwip|panio_dhcp|hal_\w+_wifi)\.c$/u;
 
 const workDir = await mkdtemp(path.join(tmpdir(), "panio-http-mcu-"));
-const search = { ...defaultSearch(), cacheDir: path.join(workDir, "cache") };
+const defaults = defaultSearch();
+const search = { ...defaults, cacheDir: workDir };
+// Keep installed packages visible while forcing a fresh HAL archive for the strict flags.
+for (const kind of ["sdks", "toolchains"]) {
+  const root = path.join(defaults.cacheDir, kind);
+  if (existsSync(root)) {
+    await symlink(root, path.join(workDir, kind), "junction");
+  }
+}
 const boards = Object.keys(BASELINE) as BoardId[];
 const readiness = await doctor({ boards, search });
 const readyBoards = readiness.boards.filter(({ ready }) => ready).map(({ board }) => board);
@@ -126,7 +166,7 @@ function spawnStrictly(command: string[], options: object) {
   const source = path.basename(command[command.indexOf("-c") + 1] ?? "");
   const isStrict = STRICT_FILES.test(source);
   if (isStrict) strictFiles.add(source);
-  return spawn(isStrict ? [...command, ...STRICT_FLAGS] : command, options);
+  return spawn(isStrict || source === "app.c" ? [...command, ...STRICT_FLAGS] : command, options);
 }
 
 beforeEach(() => {
@@ -144,6 +184,8 @@ afterAll(async () => {
 
 interface Firmware extends FirmwareSize {
   readonly serverSymbols: readonly string[];
+  readonly udp: boolean;
+  readonly http: boolean;
 }
 
 async function build(board: BoardId, mode: Mode): Promise<Firmware> {
@@ -154,8 +196,24 @@ async function build(board: BoardId, mode: Mode): Promise<Firmware> {
   const { elfPath, ...size } = await buildFirmware({ board, appSource, outDir, features, search });
   console.log(`${board} ${mode}: flash ${size.flashBytes} B, sram ${size.sramBytes} B`);
   const elf = Buffer.from(await Bun.file(elfPath).arrayBuffer());
-  return { ...size, serverSymbols: SERVER_SYMBOLS.filter((symbol) => elf.includes(symbol)) };
+  return {
+    ...size,
+    serverSymbols: SERVER_SYMBOLS.filter((symbol) => elf.includes(symbol)),
+    udp: elf.includes("panio_hal_udp_bind"),
+    http: elf.includes("panio_http_"),
+  };
 }
+
+test.skipIf(readyBoards.length === 0).each(readyBoards)(
+  "%s links UDP without HTTP or TCP server symbols",
+  async (board) => {
+    const firmware = await build(board, "udp");
+    expect(firmware).toMatchObject({ udp: true, http: false, serverSymbols: [] });
+    expect(strictFiles.has("panio_udp_lwip.c")).toBe(true);
+    expect(strictFiles.has("panio_net_lwip.c")).toBe(false);
+  },
+  120_000,
+);
 
 test.skipIf(readyBoards.length === 0).each(readyBoards)(
   "%s pays for the access point and the TCP server only when it serves",
@@ -165,9 +223,9 @@ test.skipIf(readyBoards.length === 0).each(readyBoards)(
       const firmware = await build(board, mode);
       const [flash, sram] = BASELINE[board]?.[mode] ?? [0, 0];
       expect(firmware.serverSymbols).toEqual([]);
-      const [flashGrowth, sramGrowth] = MAX_GROWTH[mode];
-      expect(firmware.flashBytes).toBeLessThanOrEqual(flash + flashGrowth);
-      expect(firmware.sramBytes).toBeLessThanOrEqual(sram + sramGrowth);
+      expect(firmware.udp).toBe(false);
+      expect(firmware.flashBytes).toBeLessThanOrEqual(flash + MAX_FLASH_GROWTH[mode]);
+      expect(firmware.sramBytes).toBe(sram);
     }
     for (const mode of ["http", "ws"] as const) {
       const firmware = await build(board, mode);
@@ -189,6 +247,80 @@ test.skipIf(readyBoards.length === 0).each(readyBoards)(
 /* ---- The network code on a computer, over the lwIP of the Pico SDK ---- */
 
 const RUNTIME = path.join(import.meta.dir, "..", "..", "runtime");
+
+const MOCK_UDP = `#include <assert.h>
+#include <string.h>
+#include "mock_hal.h"
+
+_Static_assert(sizeof(panio_rt_t) == 1560, "host executor size");
+
+static panio_poll_t echo(void *frame, const panio_ctx_t *ctx) {
+  static uint8_t storage[8], data[4];
+  static uint16_t len, port;
+  static char ip[16];
+  static panio_udp_err_t err;
+  uint8_t *step = frame;
+  switch ((*step)++) {
+    case 0:
+      assert(panio_hal_udp_bind(0, 0, storage, 4, 2, &port) == PANIO_OK);
+      assert(panio_hal_udp_recv_async(0, data, 4, 10, &len, ip, &port, ctx->task_id, &err) == PANIO_OK);
+      return PANIO_POLL_PENDING;
+    case 1:
+      assert(err == PANIO_UDP_OK && len == 4 && !strcmp(ip, "192.168.4.7"));
+      assert(panio_hal_udp_send_async(0, ip, port, data, len, ctx->task_id, &err) == PANIO_OK);
+      return PANIO_POLL_PENDING;
+    case 2:
+      assert(err == PANIO_UDP_OK);
+      assert(panio_hal_udp_recv_async(0, data, 4, 3, &len, ip, &port, ctx->task_id, &err) == PANIO_OK);
+      return PANIO_POLL_PENDING;
+    default:
+      assert(err == PANIO_UDP_TIMEOUT && len == 0 && mock.now_ms == 5);
+      panio_hal_udp_close(0);
+      return PANIO_POLL_READY;
+  }
+}
+
+int main(void) {
+  static panio_rt_t rt;
+  uint8_t step = 0;
+  mock_reset(0);
+  panio_rt_init(&rt);
+  assert(mock.wifi.power_save);
+  panio_hal_wifi_set_power_save(false);
+  assert(!mock.wifi.power_save);
+  mock_wifi_link(true);
+  panio_rt_spawn(&rt, echo, &step);
+  mock_run_for(&rt, 2);
+  mock_udp_feed(0, "192.168.4.7", 123, "ping", 4);
+  mock_run_for(&rt, 10);
+  assert(step == 4 && !panio_hal_udp_is_open(0));
+  assert(mock.udp[0].tx_port == 123 && !memcmp(mock.udp[0].tx.bytes, "ping", 4));
+}
+`;
+
+test("the executor wakes a mock UDP echo task on data, send and timeout", async () => {
+  const app = path.join(workDir, "echo.c");
+  const binary = path.join(workDir, "echo");
+  const mocks = path.join(import.meta.dir, "..", "runtime");
+  await Bun.write(app, MOCK_UDP);
+  await run([
+    "cc",
+    "-std=c11",
+    "-Os",
+    ...STRICT_FLAGS,
+    "-DPANIO_USE_WIFI=1",
+    "-DPANIO_USE_UDP=1",
+    `-I${RUNTIME}/include`,
+    `-I${RUNTIME}/rt`,
+    `-I${mocks}`,
+    app,
+    path.join(RUNTIME, "rt", "panio_rt.c"),
+    path.join(mocks, "mock_hal.c"),
+    "-o",
+    binary,
+  ]);
+  await run([binary]);
+});
 
 /** Stands in for the port of the Pico SDK. The larger window lets a client exceed MAX_RECEIVED. */
 const HOST_HEADERS = {
@@ -232,9 +364,14 @@ const HOST_APP = `#include <assert.h>
 
 uint64_t host_now, host_deadline;
 async_at_time_worker_t *host_timer;
+static unsigned wakes[4];
 
 bool panio_rp2_cyw43_init(void) { return true; }
-bool panio_rt_isr_push(panio_isr_event_t event) { return event.type == PANIO_EVENT_TASK_WAKE; }
+bool panio_rt_isr_push(panio_isr_event_t event) {
+  assert(event.type == PANIO_EVENT_TASK_WAKE && event.id < 4);
+  wakes[event.id]++;
+  return true;
+}
 uint32_t panio_hal_now_ms(void) { return 0; }
 u32_t sys_now(void) { return 0; }
 
@@ -367,6 +504,88 @@ static void pick_port(void) {
   assert(panio_hal_tcp_port() == 0);
 }
 
+typedef struct {
+  uint8_t bytes[4];
+  uint16_t len, port;
+  char ip[16];
+  panio_udp_err_t err;
+} datagram_t;
+
+static void read_udp(uint8_t slot, datagram_t *d, uint32_t timeout) {
+  d->err = PANIO_UDP_IO_ERROR;
+  assert(panio_hal_udp_recv_async(slot, d->bytes, sizeof d->bytes, timeout,
+                                  &d->len, d->ip, &d->port, slot, &d->err) == PANIO_OK);
+}
+
+static void write_udp(const char *ip, uint16_t port, const char *data, panio_udp_err_t expected) {
+  panio_udp_err_t err = PANIO_UDP_IO_ERROR;
+  unsigned before = wakes[2];
+  assert(panio_hal_udp_send_async(0, ip, port, (const uint8_t *)data, strlen(data),
+                                  2, &err) == PANIO_OK);
+  assert(err == expected && wakes[2] == before + 1);
+  netif_poll_all();
+}
+
+static void udp_loopback(void) {
+  uint8_t storage[2][8];
+  uint16_t source, port;
+  datagram_t d;
+  assert(panio_hal_udp_bind(0, 0, storage[0], 8, 1, &source) == PANIO_OK && source);
+  assert(panio_hal_udp_bind(1, 0, storage[1], 3, 2, &port) == PANIO_OK && source != port);
+  assert(panio_hal_udp_port(1) == port && panio_hal_udp_is_open(1));
+  write_udp("127.1", port, "x", PANIO_UDP_INVALID_ADDR);
+  write_udp("127.0.0.1", port, "abcd", PANIO_UDP_OK);
+  write_udp("127.0.0.1", port, "ef", PANIO_UDP_OK);
+  for (int i = 0; i < 50; i++) write_udp("127.0.0.1", port, "drop", PANIO_UDP_OK);
+  read_udp(1, &d, 0);
+  assert(d.err == PANIO_UDP_BUFFER_OVERFLOW && d.len == 3 && !memcmp(d.bytes, "abc", 3));
+  read_udp(1, &d, 0);
+  assert(d.err == PANIO_UDP_OK && d.len == 2 && !memcmp(d.bytes, "ef", 2));
+  assert(!strcmp(d.ip, "127.0.0.1") && d.port == source);
+  read_udp(1, &d, 0);
+  assert(d.err == PANIO_UDP_TIMEOUT && d.len == 0 && wakes[1] == 3);
+  read_udp(1, &d, PANIO_UDP_NO_TIMEOUT);
+  write_udp("127.0.0.1", port, "", PANIO_UDP_OK);
+  assert(wakes[1] == 4 && d.err == PANIO_UDP_OK && d.len == 0);
+  panio_hal_udp_close(0);
+  panio_hal_udp_close(1);
+  assert(!udp_pcbs && !panio_hal_udp_port(1));
+}
+
+static void udp_deadlines(void) {
+  uint8_t storage[4];
+  datagram_t d[4];
+  uint16_t port;
+  for (int i = 0; i < 4; i++) {
+    assert(panio_hal_udp_bind(i, 0, storage + i, 1, 1, &port) == PANIO_OK);
+    read_udp(i, &d[i], i == 3 ? PANIO_UDP_NO_TIMEOUT : 30 - i * 10);
+  }
+  advance_to(10000);
+  assert(wakes[2] == 1 && d[2].err == PANIO_UDP_TIMEOUT && !wakes[1] && !wakes[0]);
+  panio_hal_udp_close(1);
+  assert(wakes[1] == 1 && d[1].err == PANIO_UDP_CLOSED);
+  advance_to(20000);
+  advance_to(30000);
+  assert(wakes[0] == 1 && d[0].err == PANIO_UDP_TIMEOUT && wakes[1] == 1 && !wakes[3]);
+  assert(!host_timer);
+  panio_hal_udp_close(3);
+  assert(wakes[3] == 1 && d[3].err == PANIO_UDP_CLOSED);
+}
+
+static void udp_arguments(void) {
+  uint8_t byte = 0;
+  datagram_t d;
+  assert(panio_hal_udp_bind(4, 0, &byte, 1, 1, &d.port) == PANIO_ERR_INVALID);
+  assert(panio_hal_udp_bind(0, 0, NULL, 1, 1, &d.port) == PANIO_ERR_INVALID);
+  assert(panio_hal_udp_bind(0, 0, &byte, 1, 9, &d.port) == PANIO_ERR_INVALID);
+  assert(panio_hal_udp_bind(0, 0, &byte, 1, 1, NULL) == PANIO_ERR_INVALID);
+  assert(panio_hal_udp_send_async(0, NULL, 1, &byte, 1, 0, &d.err) == PANIO_ERR_INVALID);
+  assert(panio_hal_udp_recv_async(0, &byte, 1, 0, &d.len, NULL, &d.port, 0, &d.err)
+         == PANIO_ERR_INVALID);
+  read_udp(0, &d, 0);
+  assert(wakes[0] == 1 && d.err == PANIO_UDP_CLOSED);
+}
+
 static void reject_arguments(void) {
   uint8_t byte = 0;
   uint16_t len;
@@ -388,10 +607,14 @@ int main(int argc, char **argv) {
   if (strcmp(argv[1], "stall") == 0) stalled_send();
   if (strcmp(argv[1], "port") == 0) pick_port();
   if (strcmp(argv[1], "arguments") == 0) reject_arguments();
+  if (strcmp(argv[1], "udp") == 0) udp_loopback();
+  if (strcmp(argv[1], "timers") == 0) udp_deadlines();
+  if (strcmp(argv[1], "invalid") == 0) udp_arguments();
 }
 `;
 
 const HOST_FLAGS = [
+  "-DPANIO_USE_UDP=1",
   ...["-std=c11", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"],
   ...["-DPANIO_USE_WIFI=1", "-DPANIO_USE_HTTP=1", "-DPANIO_BOARD_CYW43=1", "-DPANIO_CORES=1"],
 ];
@@ -469,6 +692,7 @@ async function buildHostApp(lwip: string): Promise<void> {
     path.join(hostDir, "app.c"),
     path.join(RUNTIME, "net", "panio_dhcp.c"),
     path.join(RUNTIME, "net", "panio_net_lwip.c"),
+    path.join(RUNTIME, "net", "panio_udp_lwip.c"),
     ...(await Array.fromAsync(sources)),
     path.join(lwip, "netif", "ethernet.c"),
     "-o",
@@ -529,5 +753,17 @@ describe.skipIf(lwipRoot === undefined)("over lwIP", () => {
 
   test("TCP operations reject missing results, buffers and data", async () => {
     await run([hostApp, "arguments"]);
+  });
+
+  test("UDP loopback preserves packet boundaries and frees dropped packets", async () => {
+    await run([hostApp, "udp"]);
+  });
+
+  test("UDP receive deadlines and close wake only the waiting task", async () => {
+    await run([hostApp, "timers"]);
+  });
+
+  test("UDP rejects bad arguments and reports closed slots", async () => {
+    await run([hostApp, "invalid"]);
   });
 });

@@ -4,6 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(PANIO_USE_UDP) && PANIO_USE_UDP
+#include <arpa/inet.h>
+#endif
+
 #if PANIO_CORES > 1
 #include <pthread.h>
 #endif
@@ -64,6 +68,7 @@ static void reset_wifi(void) {
   mock.wifi.http_status = 200;
   mock.wifi.http_body = "ok";
   mock.wifi.rssi = -50;
+  mock.wifi.power_save = true;
 }
 #endif
 
@@ -72,6 +77,45 @@ static panio_ble_err_t *start_adv_out_err; /* NULL while no start is in flight *
 #endif
 
 /* ---- Virtual time & IRQs ---- */
+
+#if defined(PANIO_USE_UDP) && PANIO_USE_UDP
+typedef struct {
+  char ip[16];
+  uint16_t port, len;
+} udp_packet_t;
+
+typedef struct {
+  uint8_t task_id;
+  uint8_t *buf;
+  uint16_t cap;
+  uint16_t *len, *port;
+  char *ip;
+  panio_udp_err_t *err;
+  bool timed;
+  uint32_t due;
+} udp_reader_t;
+
+typedef struct {
+  uint8_t *storage;
+  uint16_t max_packet;
+  uint8_t depth, tail, count;
+  udp_packet_t packets[PANIO_UDP_MAX_QUEUE];
+  udp_reader_t reader;
+} udp_slot_t;
+
+static udp_slot_t udp_slots[PANIO_UDP_MAX_SLOTS];
+
+static void udp_wake(uint8_t id, panio_udp_err_t *out, panio_udp_err_t result) {
+  *out = result;
+  require(panio_rt_isr_push((panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = id}),
+          "UDP task wake dropped");
+}
+
+static void finish_udp(udp_reader_t *reader, panio_udp_err_t result) {
+  udp_wake(reader->task_id, reader->err, result);
+  *reader = (udp_reader_t){0};
+}
+#endif
 
 #if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
 typedef enum { TCP_IDLE, TCP_ACCEPT, TCP_RECV, TCP_SEND } tcp_action_t;
@@ -170,6 +214,12 @@ static void raise_irq(mock_irq_t *irq) {
 
 static void raise_due_irqs(void) {
   if (alarm_armed && reached(mock.now_ms, alarm_ms)) alarm_armed = false;
+#if defined(PANIO_USE_UDP) && PANIO_USE_UDP
+  for (uint8_t i = 0; i < PANIO_UDP_MAX_SLOTS; i++) {
+    udp_reader_t *reader = &udp_slots[i].reader;
+    if (reader->timed && reached(mock.now_ms, reader->due)) finish_udp(reader, PANIO_UDP_TIMEOUT);
+  }
+#endif
 #if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
   for (uint8_t i = 0; i < tcp_slots; i++) raise_tcp(i);
 #endif
@@ -181,6 +231,12 @@ static void raise_due_irqs(void) {
 static uint32_t next_irq_ms(void) {
   uint32_t next = stop_ms + 1;
   if (alarm_armed && !reached(alarm_ms, next)) next = alarm_ms;
+#if defined(PANIO_USE_UDP) && PANIO_USE_UDP
+  for (uint8_t i = 0; i < PANIO_UDP_MAX_SLOTS; i++) {
+    udp_reader_t *reader = &udp_slots[i].reader;
+    if (reader->timed && !reached(reader->due, next)) next = reader->due;
+  }
+#endif
 #if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
   for (uint8_t i = 0; i < tcp_slots; i++) {
     if (tcp_ops[i].timed && !reached(tcp_ops[i].due, next)) next = tcp_ops[i].due;
@@ -200,6 +256,9 @@ void mock_reset(uint32_t now_ms) {
   alarm_armed = false;
   irq_depth = 0;
   mock.now_ms = now_ms;
+#if defined(PANIO_USE_UDP) && PANIO_USE_UDP
+  memset(udp_slots, 0, sizeof udp_slots);
+#endif
 #if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
   memset(tcp_ops, 0, sizeof tcp_ops);
   tcp_slots = 0;
@@ -432,6 +491,7 @@ panio_err_t panio_hal_wifi_connect_async(const char *ssid, const char *password,
 }
 
 void panio_hal_wifi_disconnect(void) { mock_wifi_link(false); }
+void panio_hal_wifi_set_power_save(bool enabled) { mock.wifi.power_save = enabled; }
 bool panio_hal_wifi_is_connected(void) { return mock.wifi.connected; }
 int8_t panio_hal_wifi_rssi(void) { return mock.wifi.connected ? mock.wifi.rssi : 0; }
 const char *panio_hal_wifi_ip(void) { return mock.wifi.connected ? "192.168.4.2" : "0.0.0.0"; }
@@ -478,6 +538,128 @@ panio_err_t panio_hal_wifi_start_ap_async(const char *ssid, const char *password
 void panio_hal_wifi_stop_ap(void) { mock.wifi.ap_active = false; }
 bool panio_hal_wifi_is_ap_active(void) { return mock.wifi.ap_active; }
 const char *panio_hal_wifi_ap_ip(void) { return mock.wifi.ap_active ? "192.168.4.1" : "0.0.0.0"; }
+#endif
+
+#if defined(PANIO_USE_UDP) && PANIO_USE_UDP
+static bool valid_udp_slot(uint8_t slot) {
+#if PANIO_CORES > 1
+  if (panio_hal_core_id() != 0) return false;
+#endif
+  return slot < PANIO_UDP_MAX_SLOTS;
+}
+
+uint16_t panio_hal_udp_port(uint8_t slot) {
+  return valid_udp_slot(slot) ? mock.udp[slot].port : 0;
+}
+
+bool panio_hal_udp_is_open(uint8_t slot) { return panio_hal_udp_port(slot) != 0; }
+
+static bool udp_port_taken(uint16_t port) {
+  for (uint8_t i = 0; i < PANIO_UDP_MAX_SLOTS; i++)
+    if (mock.udp[i].port == port) return true;
+  return false;
+}
+
+panio_err_t panio_hal_udp_bind(uint8_t slot, uint16_t port, uint8_t *rx_storage,
+                               uint16_t max_packet, uint8_t queue_depth, uint16_t *out_port) {
+  if (!valid_udp_slot(slot) || !rx_storage || !out_port) return PANIO_ERR_INVALID;
+  if (!max_packet || max_packet > PANIO_UDP_MAX_PACKET) return PANIO_ERR_INVALID;
+  if (!queue_depth || queue_depth > PANIO_UDP_MAX_QUEUE) return PANIO_ERR_INVALID;
+  if (panio_hal_udp_is_open(slot)) return PANIO_ERR_BUSY;
+  if (port == 0) {
+    port = 49152;
+    while (udp_port_taken(port)) port++;
+  }
+  udp_slots[slot] = (udp_slot_t){.storage = rx_storage, .max_packet = max_packet,
+                                 .depth = queue_depth};
+  mock.udp[slot] = (mock_udp_t){.port = port};
+  *out_port = port;
+  return PANIO_OK;
+}
+
+void panio_hal_udp_close(uint8_t slot) {
+  if (!panio_hal_udp_is_open(slot)) return;
+  udp_reader_t *reader = &udp_slots[slot].reader;
+  if (reader->err) finish_udp(reader, PANIO_UDP_CLOSED);
+  mock.udp[slot].port = 0;
+}
+
+static void deliver_udp(udp_slot_t *slot) {
+  udp_reader_t *reader = &slot->reader;
+  const udp_packet_t *packet = &slot->packets[slot->tail];
+  uint16_t cap = reader->cap < slot->max_packet ? reader->cap : slot->max_packet;
+  uint16_t len = packet->len < cap ? packet->len : cap;
+  memcpy(reader->buf, slot->storage + slot->tail * slot->max_packet, len);
+  memcpy(reader->ip, packet->ip, sizeof packet->ip);
+  *reader->len = len;
+  *reader->port = packet->port;
+  slot->tail = (slot->tail + 1) % slot->depth;
+  slot->count--;
+  finish_udp(reader, len < packet->len ? PANIO_UDP_BUFFER_OVERFLOW : PANIO_UDP_OK);
+}
+
+void mock_udp_feed(uint8_t slot, const char *ip, uint16_t port, const void *bytes, uint16_t len) {
+  require(panio_hal_udp_is_open(slot) && strlen(ip) < 16, "UDP feed");
+  udp_slot_t *target = &udp_slots[slot];
+  if (target->count == target->depth) return;
+  uint8_t head = (target->tail + target->count) % target->depth;
+  udp_packet_t *packet = &target->packets[head];
+  memcpy(packet->ip, ip, strlen(ip) + 1);
+  packet->port = port;
+  packet->len = len;
+  uint16_t size = target->max_packet;
+  if (len) memcpy(target->storage + head * size, bytes, len < size ? len : size);
+  target->count++;
+  if (target->reader.err) deliver_udp(target);
+}
+
+panio_err_t panio_hal_udp_recv_async(uint8_t slot, uint8_t *buf, uint16_t cap,
+                                     uint32_t timeout_ms, uint16_t *out_len,
+                                     char out_ip[16], uint16_t *out_port,
+                                     uint8_t task_id, panio_udp_err_t *out_err) {
+  if (!valid_udp_slot(slot) || !buf || !out_len || !out_ip || !out_port || !out_err)
+    return PANIO_ERR_INVALID;
+  udp_slot_t *target = &udp_slots[slot];
+  if (target->reader.err) return PANIO_ERR_BUSY;
+  *out_len = 0;
+  *out_port = 0;
+  out_ip[0] = '\0';
+  target->reader = (udp_reader_t){.task_id = task_id, .buf = buf, .cap = cap, .len = out_len,
+                                  .ip = out_ip, .port = out_port, .err = out_err,
+                                  .timed = timeout_ms != PANIO_UDP_NO_TIMEOUT,
+                                  .due = mock.now_ms + timeout_ms};
+  if (!panio_hal_udp_is_open(slot)) finish_udp(&target->reader, PANIO_UDP_CLOSED);
+  else if (target->count) deliver_udp(target);
+  else if (timeout_ms == 0) finish_udp(&target->reader, PANIO_UDP_TIMEOUT);
+  return PANIO_OK;
+}
+
+static panio_udp_err_t send_udp(uint8_t slot, const char *ip, uint16_t port,
+                                const uint8_t *data, uint16_t len) {
+  struct in_addr address;
+  if (!panio_hal_udp_is_open(slot)) return PANIO_UDP_CLOSED;
+  if (!port || strlen(ip) >= 16 || inet_pton(AF_INET, ip, &address) != 1)
+    return PANIO_UDP_INVALID_ADDR;
+  if (len > udp_slots[slot].max_packet) return PANIO_UDP_BUFFER_OVERFLOW;
+  mock_udp_t *udp = &mock.udp[slot];
+  memcpy(udp->tx_ip, ip, strlen(ip) + 1);
+  udp->tx_port = port;
+  udp->tx.len = 0;
+  capture(&udp->tx, data, len);
+  if (strcmp(ip, "127.0.0.1") == 0) {
+    for (uint8_t i = 0; i < PANIO_UDP_MAX_SLOTS; i++)
+      if (mock.udp[i].port == port) mock_udp_feed(i, ip, udp->port, data, len);
+  }
+  return PANIO_UDP_OK;
+}
+
+panio_err_t panio_hal_udp_send_async(uint8_t slot, const char *ip, uint16_t port,
+                                     const uint8_t *data, uint16_t len, uint8_t task_id,
+                                     panio_udp_err_t *out_err) {
+  if (!valid_udp_slot(slot) || !ip || !data || !out_err) return PANIO_ERR_INVALID;
+  udp_wake(task_id, out_err, send_udp(slot, ip, port, data, len));
+  return PANIO_OK;
+}
 #endif
 
 #if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP

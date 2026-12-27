@@ -175,6 +175,7 @@ typedef enum { PANIO_HTTP_GET = 0, PANIO_HTTP_POST = 1 } panio_http_method_t;
 panio_err_t panio_hal_wifi_connect_async(const char *ssid, const char *password, uint8_t task_id,
                                          panio_wifi_err_t *out_err);
 void panio_hal_wifi_disconnect(void);
+void panio_hal_wifi_set_power_save(bool enabled);
 bool panio_hal_wifi_is_connected(void);
 /* In dBm; 0 while disconnected. */
 int8_t panio_hal_wifi_rssi(void);
@@ -197,6 +198,42 @@ void panio_hal_wifi_stop_ap(void);
 bool panio_hal_wifi_is_ap_active(void);
 /* Static NUL-terminated "x.x.x.x"; "0.0.0.0" while AP is stopped. */
 const char *panio_hal_wifi_ap_ip(void);
+#endif
+
+/* ---- UDP ---- */
+
+#if (defined(PANIO_USE_UDP) && PANIO_USE_UDP) || (defined(PANIO_USE_HTTP) && PANIO_USE_HTTP)
+#define PANIO_UDP_MAX_SLOTS 4
+#endif
+
+#if defined(PANIO_USE_UDP) && PANIO_USE_UDP
+#define PANIO_UDP_MAX_QUEUE 8
+#define PANIO_UDP_MAX_PACKET 1472
+#define PANIO_UDP_NO_TIMEOUT UINT32_MAX
+
+typedef enum {
+  PANIO_UDP_OK = 0,
+  PANIO_UDP_CLOSED,
+  PANIO_UDP_TIMEOUT,
+  PANIO_UDP_BUFFER_OVERFLOW,
+  PANIO_UDP_INVALID_ADDR,
+  PANIO_UDP_IO_ERROR
+} panio_udp_err_t;
+
+/* rx_storage holds max_packet * queue_depth bytes until close. A full queue drops new arrivals. */
+panio_err_t panio_hal_udp_bind(uint8_t slot, uint16_t port, uint8_t *rx_storage,
+                               uint16_t max_packet, uint8_t queue_depth, uint16_t *out_port);
+void panio_hal_udp_close(uint8_t slot);
+bool panio_hal_udp_is_open(uint8_t slot);
+uint16_t panio_hal_udp_port(uint8_t slot);
+panio_err_t panio_hal_udp_send_async(uint8_t slot, const char *ip, uint16_t port,
+                                     const uint8_t *data, uint16_t len, uint8_t task_id,
+                                     panio_udp_err_t *out_err);
+/* One reader per slot. Overflow consumes the packet and reports the prefix copied into buf. */
+panio_err_t panio_hal_udp_recv_async(uint8_t slot, uint8_t *buf, uint16_t cap,
+                                     uint32_t timeout_ms, uint16_t *out_len,
+                                     char out_ip[16], uint16_t *out_port,
+                                     uint8_t task_id, panio_udp_err_t *out_err);
 #endif
 
 /* ---- TCP server (HTTP / WebSocket) ---- */

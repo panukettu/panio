@@ -26,6 +26,7 @@ typedef struct {
   int8_t rssi;
   /* The link and the latest arguments; a NULL string is recorded as "". */
   bool connected;
+  bool power_save;
   bool ap_active;
   panio_wifi_err_t ap_result;
   char ap_ssid[MOCK_TEXT];
@@ -38,6 +39,15 @@ typedef struct {
   char body[MOCK_TEXT];
   char content_type[MOCK_TEXT];
 } mock_wifi_t;
+#endif
+
+#if defined(PANIO_USE_UDP) && PANIO_USE_UDP
+typedef struct {
+  uint16_t port;
+  char tx_ip[16];
+  uint16_t tx_port;
+  mock_capture_t tx;
+} mock_udp_t;
 #endif
 
 #if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
@@ -90,6 +100,9 @@ typedef struct {
 #if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
   mock_wifi_t wifi;
 #endif
+#if defined(PANIO_USE_UDP) && PANIO_USE_UDP
+  mock_udp_t udp[PANIO_UDP_MAX_SLOTS];
+#endif
 #if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
   mock_tcp_t tcp[PANIO_TCP_MAX_SLOTS];
 #endif
@@ -116,6 +129,10 @@ void mock_gpio_edge_before_sleep(uint8_t pin, bool level);
 #if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
 /* Gains or loses the access point. */
 void mock_wifi_link(bool connected);
+#endif
+
+#if defined(PANIO_USE_UDP) && PANIO_USE_UDP
+void mock_udp_feed(uint8_t slot, const char *ip, uint16_t port, const void *bytes, uint16_t len);
 #endif
 
 #if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP

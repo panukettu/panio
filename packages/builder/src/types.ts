@@ -120,6 +120,7 @@ export interface BoardFlags {
 export interface BuildFeatures {
   readonly wifi?: boolean;
   readonly ble?: boolean;
+  readonly udp?: boolean;
   /** HTTP server; needs `wifi`. */
   readonly http?: boolean;
   /** WebSocket upgrades; needs `http`. */
