@@ -92,6 +92,18 @@ static void routes(void) {
   assert(panio_http_match_route((panio_http_slice_t){"/?x", 3}, NULL, 0, NULL, 0, NULL, 0));
 }
 
+static void routes_without_leading_slash(void) {
+  const char *capture[] = {NULL};
+  const char *literal[] = {"api"};
+  panio_http_slice_t id;
+  char scratch[1];
+  assert(!panio_http_match_route((panio_http_slice_t){"*", 1}, capture, 1, &id, 1, scratch,
+                                 sizeof scratch));
+  assert(!panio_http_match_route((panio_http_slice_t){"", 0}, NULL, 0, NULL, 0, NULL, 0));
+  assert(!panio_http_match_route((panio_http_slice_t){"?a=1", 4}, NULL, 0, NULL, 0, NULL, 0));
+  assert(!panio_http_match_route((panio_http_slice_t){"api", 3}, literal, 1, NULL, 0, NULL, 0));
+}
+
 static void responses(void) {
   char buf[256];
   size_t n = panio_http_write_status(buf, sizeof buf, 200, "text/plain", "X-Foo: y\r\n", 300000,
@@ -370,6 +382,7 @@ int main(void) {
   panio_hal_tcp_stop();
   assert(!panio_hal_tcp_is_open(1) && !panio_hal_tcp_port());
   routes();
+  routes_without_leading_slash();
   responses();
   write_json();
   scan_json();

@@ -248,10 +248,9 @@ bool panio_http_match_route(slice_t url, const char *const *segments, uint16_t c
                             slice_t *params, uint16_t param_cap, char *scratch, uint16_t cap) {
   slice_t path = take(&url, '?');
   path = take(&path, '#');
-  if (path.len && path.ptr[0] == '/') {
-    path.ptr++;
-    path.len--;
-  }
+  if (!path.len || path.ptr[0] != '/') return false;
+  path.ptr++;
+  path.len--;
   if (path.len && path.ptr[path.len - 1] == '/') return false;
   for (uint16_t i = 0; i < count; i++) {
     if (!path.len) return false;

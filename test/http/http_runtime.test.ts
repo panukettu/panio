@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ReadableStreamDefaultReader as WebReader } from "node:stream/web";
 
 const root = join(import.meta.dir, "../..");
 const engines = ["panio_http", "panio_json", "panio_ws"].map((name) => `runtime/http/${name}.c`);
@@ -20,7 +22,7 @@ const features = ["-DPANIO_USE_WIFI=1", "-DPANIO_USE_HTTP=1", "-DPANIO_USE_WS=1"
 let outDir: string;
 
 beforeAll(async () => {
-  outDir = await mkdtemp(join(import.meta.dir, ".build-"));
+  outDir = await mkdtemp(join(tmpdir(), "panio-http-"));
 });
 
 afterAll(async () => {
@@ -74,23 +76,79 @@ async function fetchResponses(url: string) {
   const stream = await fetch(`${url}/stream`);
   expect(stream.headers.get("transfer-encoding")).toBe("chunked");
   expect(await stream.text()).toBe("first second");
-  const events = await fetch(`${url}/events`);
-  expect(events.headers.get("content-type")).toBe("text/event-stream");
-  expect(await events.text()).toBe("event: tick\nid: 7\nretry: 250\ndata: a\ndata: b\n\n");
 }
 
-function eventSource(url: string) {
-  const script = `
-    import { EventSource } from "eventsource@4.0.0";
-    const source = new EventSource(process.argv.at(-1));
-    source.addEventListener("tick", ({ data, lastEventId }) => {
-      console.log(JSON.stringify({ data, lastEventId }));
-      source.close();
-    });
-    source.addEventListener("error", () => { throw new Error("SSE failed"); });
-  `;
-  const result = run([process.execPath, "--install=force", "-e", script, `${url}/events`]);
-  expect(JSON.parse(result)).toEqual({ data: "a\nb", lastEventId: "7" });
+async function* readLines(reader: ReadableStreamDefaultReader<Uint8Array> | WebReader<Uint8Array>) {
+  const decoder = new TextDecoder();
+  let pending = "";
+  let chunk = await reader.read();
+  while (!chunk.done) {
+    const lines = (pending + decoder.decode(chunk.value, { stream: true })).split(/\r?\n/);
+    pending = lines.pop() ?? "";
+    yield* lines;
+    chunk = await reader.read();
+  }
+}
+
+async function readPort(stdout: ReadableStream<Uint8Array>) {
+  const reader = stdout.getReader();
+  try {
+    const line = await readLines(reader).next();
+    if (line.done) {
+      throw new Error("Server stdout ended before the newline after the port");
+    }
+    return Number(line.value);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function readEvent(lines: AsyncIterable<string>) {
+  const fields = new Map<string, string>();
+  const data: string[] = [];
+  for await (const line of lines) {
+    if (!line) {
+      return {
+        event: fields.get("event"),
+        lastEventId: fields.get("id"),
+        retry: Number(fields.get("retry")),
+        data: data.join("\n"),
+      };
+    }
+    const colon = line.indexOf(":");
+    const field = line.slice(0, colon);
+    const value = line.slice(colon + 1).replace(/^ /, "");
+    if (field === "data") {
+      data.push(value);
+    } else {
+      fields.set(field, value);
+    }
+  }
+  throw new Error("SSE stream ended before the blank line");
+}
+
+async function fetchEvent(url: string) {
+  const res = await fetch(url);
+  expect(res.status).toBe(200);
+  expect(res.headers.get("content-type")).toBe("text/event-stream");
+  if (!res.body) {
+    throw new Error("Missing SSE response body");
+  }
+  const reader = res.body.getReader();
+  try {
+    return await readEvent(readLines(reader));
+  } finally {
+    const cancelled = reader.cancel();
+    reader.releaseLock();
+    await cancelled;
+  }
+}
+
+async function checkEvents(url: string) {
+  const events = await fetch(url);
+  expect(await events.text()).toBe("event: tick\nid: 7\nretry: 250\ndata: a\ndata: b\n\n");
+  const event = await fetchEvent(url);
+  expect(event).toEqual({ event: "tick", data: "a\nb", lastEventId: "7", retry: 250 });
 }
 
 function echoSocket(url: string) {
@@ -125,19 +183,21 @@ async function idleClient(port: number) {
   expect(wire).toStartWith("HTTP/1.1 408 Request Timeout\r\n");
 }
 
-test("POSIX loopback serves fetch, EventSource and WebSocket clients", async () => {
+async function checkClients(port: number) {
+  expect(port).toBeGreaterThan(0);
+  const url = `http://127.0.0.1:${port}`;
+  await Promise.all([idleClient(port), fetchResponses(url)]);
+  await checkEvents(`${url}/events`);
+  expect(await echoSocket(url)).toEqual(["hello 🌍", "0,1,255", "1000 done"]);
+  const done = await fetch(`${url}/stop`);
+  expect(await done.text()).toBe("bye");
+}
+
+test("POSIX loopback serves fetch, SSE and WebSocket clients", async () => {
   const binary = build("server", "-DPANIO_CORES=2", "test/http/posix_net.c", "test/http/server.c");
   const server = Bun.spawn([binary], { stdout: "pipe", stderr: "pipe", timeout: 20_000 });
   try {
-    const { value } = await server.stdout.getReader().read();
-    const port = Number(new TextDecoder().decode(value));
-    expect(port).toBeGreaterThan(0);
-    const url = `http://127.0.0.1:${port}`;
-    await Promise.all([idleClient(port), fetchResponses(url)]);
-    eventSource(url);
-    expect(await echoSocket(url)).toEqual(["hello 🌍", "0,1,255", "1000 done"]);
-    const done = await fetch(`${url}/stop`);
-    expect(await done.text()).toBe("bye");
+    await checkClients(await readPort(server.stdout));
     expect(await server.exited).toBe(0);
   } finally {
     server.kill();
