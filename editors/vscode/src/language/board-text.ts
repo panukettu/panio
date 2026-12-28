@@ -36,15 +36,27 @@ function otherNames({ pinAliases }: BoardManifest, { id, name }: Pin, shown: str
   return names.length === 0 ? "" : ` (also \`${names.join("`, `")}\`)`;
 }
 
+function pinNotes({ powerHoldPin }: BoardManifest, pin: Pin): readonly string[] {
+  const limits = [
+    ...(pin.inputOnly ? ["input-only"] : []),
+    ...(pin.noPull ? ["no internal pull"] : []),
+  ];
+  return [
+    ...(limits.length === 0 ? [] : [`Limits: ${limits.join(", ")}`]),
+    ...(pin.id === powerHoldPin ? ["Reserved for battery power hold."] : []),
+    ...(pin.name === "WL_LED"
+      ? ["Driven by the CYW43 radio chip rather than a GPIO of the MCU, so it has no PWM."]
+      : []),
+  ];
+}
+
 export function pinCard(board: BoardManifest, pin: Pin, name: string): string {
   const routes = pinRoutes(board, pin.id);
   return [
     `**${name}**${otherNames(board, pin, name)}: pin ${pin.id} of ${board.name}`,
     `Capabilities: ${pin.capabilities.join(", ")}`,
     ...(routes.length === 0 ? [] : [`Buses: ${routes.join(", ")}`]),
-    ...(pin.name === "WL_LED"
-      ? ["Driven by the CYW43 radio chip rather than a GPIO of the MCU, so it has no PWM."]
-      : []),
+    ...pinNotes(board, pin),
   ].join("\n\n");
 }
 

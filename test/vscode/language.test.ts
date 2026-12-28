@@ -172,6 +172,16 @@ describe("hover", () => {
     expect(await hoverOn("picow", `new Led(board.pins.GP1${CURSOR});`)).not.toContain("CYW43");
   });
 
+  test("pins with limited pads or a fixed role say so", async () => {
+    const button = await hoverOn("m5stickc-plus2", `new Led(board.pins.BTN_A${CURSOR});`);
+    expect(button).toContain("input-only, no internal pull");
+    expect(button).not.toContain("power hold");
+
+    const hold = await hoverOn("m5stickc-plus2", `new Led(board.pins.GPIO4${CURSOR});`);
+    expect(hold).toContain("Reserved for battery power hold");
+    expect(hold).not.toContain("input-only");
+  });
+
   test("a bus lists the pins of each signal", async () => {
     const bus = await hoverOn("pico", `const bus = board.i2c${CURSOR}1;`);
     expect(bus).toContain("| sda | GP2 GP6 GP10 GP14 GP18 GP22 GP26 |");

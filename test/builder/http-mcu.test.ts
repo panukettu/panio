@@ -127,12 +127,14 @@ const MODES = {
 type Mode = keyof typeof MODES;
 type Bytes = readonly [flash: number, sram: number];
 
-/** Sizes of `APP` before the HALs had an access point and a TCP server. */
+/** Sizes of `APP` before the HALs had an access point and a TCP server, or as first measured on LX6. */
 const BASELINE: Partial<Record<BoardId, Readonly<Record<"wired" | "wifi", Bytes>>>> = {
   "esp32-c3": { wired: [185_552, 56_886], wifi: [831_858, 90_308] },
   "esp32-c6": { wired: [161_118, 56_816], wifi: [849_922, 116_802] },
   "esp32-s3": { wired: [201_151, 74_923], wifi: [761_223, 110_987] },
   "esp32-c5": { wired: [192_046, 60_300], wifi: [884_026, 121_942] },
+  esp32: { wired: [188_327, 71_587], wifi: [786_675, 117_015] },
+  "m5stickc-plus2": { wired: [193_851, 71_635], wifi: [792_191, 117_047] },
   picow: { wired: [19_980, 7676], wifi: [300_448, 42_036] },
   pico2w: { wired: [19_696, 7232], wifi: [297_584, 41_208] },
 };

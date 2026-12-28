@@ -5,6 +5,8 @@ import path from "node:path";
 
 import type * as vscode from "vscode";
 
+import { BOARD_IDS } from "#boards";
+
 import { linkPanio } from "../link-panio.ts";
 
 const ROOT = path.join(import.meta.dir, "../..");
@@ -599,7 +601,7 @@ describe("checks, with the real CLI", () => {
     await ide.run("panio.selectBoard", "esp32-c3");
     const boardDts = path.join(ide.root, ".panio/board.d.ts");
     expect(await Bun.file(boardDts).text()).toContain(`readonly id: "esp32-c3"`);
-    expect(ide.picks[0]).toHaveLength(12);
+    expect(ide.picks[0]).toHaveLength(BOARD_IDS.length + 1);
     expect(ide.statusTexts()[0]).toContain("esp32-c3");
 
     await ide.run("panio.selectBoard", "panio.config");

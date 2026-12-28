@@ -1,6 +1,6 @@
 import path from "node:path";
 
-import type { BoardManifest } from "#boards";
+import { type BoardManifest, getPinById } from "#boards";
 
 import { DEFAULT_ENTRY } from "./config.ts";
 import type { ResolvedPanioConfig } from "./define-config.ts";
@@ -34,6 +34,12 @@ export interface TemplateFile {
   readonly content: string;
 }
 
+interface I2cWiring {
+  readonly bus: number;
+  readonly sda: number;
+  readonly scl: number;
+}
+
 interface OledConfig {
   readonly bus: number;
   readonly sda: string;
@@ -41,6 +47,15 @@ interface OledConfig {
   readonly width: number;
   readonly height: number;
 }
+
+interface ButtonWiring {
+  readonly pin: string;
+  /** Pads without an internal pull rely on the resistor of the board. */
+  readonly externalPullUp: boolean;
+}
+
+/** A pad limit that rules a pin out for its role in a template. */
+type PadLimit = "inputOnly" | "noPull";
 
 interface SpiDisplayPins {
   readonly sck: string;
@@ -76,9 +91,16 @@ function pinName(board: BoardManifest, id: number): string {
   return found.name;
 }
 
-function reservedPins(board: BoardManifest): Set<number> {
-  const [uart0] = board.buses.uart;
-  const ids = [board.pinAliases["LED"], uart0?.pins.uart_tx[0], uart0?.pins.uart_rx[0]];
+function reservedPins({ buses, pinAliases, powerHoldPin }: BoardManifest): Set<number> {
+  const [uart0] = buses.uart;
+  const ids = [
+    pinAliases["LED"],
+    pinAliases["TX"],
+    pinAliases["RX"],
+    uart0?.pins.uart_tx[0],
+    uart0?.pins.uart_rx[0],
+    powerHoldPin,
+  ];
   return new Set(ids.filter((id): id is number => id !== undefined));
 }
 
@@ -95,39 +117,43 @@ function pickFrom(
   return picked;
 }
 
-function pickGpioPin(board: BoardManifest, used: ReadonlySet<number>): string {
-  const gpios = board.pins.filter((pin) => pin.capabilities.includes("gpio")).map(({ id }) => id);
+function pickGpioPin(board: BoardManifest, used: ReadonlySet<number>, limit: PadLimit): string {
+  const gpios = board.pins
+    .filter((pin) => pin.capabilities.includes("gpio") && !pin[limit])
+    .map(({ id }) => id)
+    .filter((id) => id !== board.powerHoldPin);
   return pinName(board, pickFrom(gpios, used, reservedPins(board)));
 }
 
-function displayBus({ buses, pinAliases, id }: BoardManifest) {
+/** The I2C bus that the aliases of the board name, with their pins. */
+function aliasedI2c({ buses, pinAliases }: BoardManifest): I2cWiring | undefined {
   const sda = pinAliases["OLED_SDA"] ?? pinAliases["SDA"];
   const scl = pinAliases["OLED_SCL"] ?? pinAliases["SCL"];
-  const preferred = buses.i2c.find(
-    ({ pins }) =>
-      sda !== undefined &&
-      scl !== undefined &&
-      pins.i2c_sda.includes(sda) &&
-      pins.i2c_scl.includes(scl),
-  );
-  const bus = preferred ?? buses.i2c[0];
-  if (bus === undefined) {
-    throw new Error(`${id} has no I2C bus`);
+  if (sda === undefined || scl === undefined) {
+    return undefined;
   }
-  return bus;
+  const bus = buses.i2c.find(
+    ({ pins }) => pins.i2c_sda.includes(sda) && pins.i2c_scl.includes(scl),
+  );
+  return bus && { bus: bus.id, sda, scl };
+}
+
+function freeI2c(board: BoardManifest): I2cWiring {
+  const [i2c0] = board.buses.i2c;
+  if (i2c0 === undefined) {
+    throw new Error(`${board.id} has no I2C bus`);
+  }
+  const avoid = reservedPins(board);
+  const sda = pickFrom(i2c0.pins.i2c_sda, new Set(), avoid);
+  return { bus: i2c0.id, sda, scl: pickFrom(i2c0.pins.i2c_scl, new Set([sda]), avoid) };
 }
 
 function oledConfig(board: BoardManifest): OledConfig {
-  const { id: bus, pins } = displayBus(board);
+  const { bus, sda, scl } = aliasedI2c(board) ?? freeI2c(board);
   if (board.pinAliases["OLED_SDA"] !== undefined && board.pinAliases["OLED_SCL"] !== undefined) {
     return { bus, sda: "OLED_SDA", scl: "OLED_SCL", width: 72, height: 40 };
   }
-  const avoid = reservedPins(board);
-  const used = new Set<number>();
-  const sdaId = pickFrom(pins.i2c_sda, used, avoid);
-  used.add(sdaId);
-  const sclId = pickFrom(pins.i2c_scl, used, avoid);
-  return { bus, sda: pinName(board, sdaId), scl: pinName(board, sclId), width: 128, height: 64 };
+  return { bus, sda: pinName(board, sda), scl: pinName(board, scl), width: 128, height: 64 };
 }
 
 function pickSpiPins(board: BoardManifest): SpiDisplayPins {
@@ -157,7 +183,7 @@ function freeSpiPins(board: BoardManifest): SpiDisplayPins {
     sck: pinName(board, sckId),
     mosi: pinName(board, mosiId),
     cs: pinName(board, csId),
-    dc: pickGpioPin(board, used),
+    dc: pickGpioPin(board, used, "inputOnly"),
   };
 }
 
@@ -223,13 +249,18 @@ program.watch("ledOn", (ledOn) => {
 });
 `;
 
-function buttonPin(board: BoardManifest): string {
-  const led = board.pinAliases["LED"];
-  return pickGpioPin(board, new Set(led === undefined ? [] : [led]));
+function buttonWiring(board: BoardManifest): ButtonWiring {
+  const { BTN_A: onboard, LED: led } = board.pinAliases;
+  if (onboard !== undefined) {
+    return { pin: "BTN_A", externalPullUp: getPinById(board, onboard)?.noPull === true };
+  }
+  const used = new Set(led === undefined ? [] : [led]);
+  return { pin: pickGpioPin(board, used, "noPull"), externalPullUp: false };
 }
 
 function buttonSource(board: BoardManifest): string {
-  const btn = buttonPin(board);
+  const { pin, externalPullUp } = buttonWiring(board);
+  const pull = externalPullUp ? `pull: "none", activeLow: true` : `pull: "up"`;
   return [
     `import { board } from "@0xp/panio/board";`,
     `import { Program, log, ms } from "@0xp/panio/std/core";`,
@@ -240,7 +271,7 @@ function buttonSource(board: BoardManifest): string {
     `  state: { blinking: true, ledOn: false },`,
     `  devices: {`,
     `    led: new Led(board.pins.LED),`,
-    `    btn: new Button(board.pins.${btn}, { pull: "up", debounceMs: 25 }),`,
+    `    btn: new Button(board.pins.${pin}, { ${pull}, debounceMs: 25 }),`,
     `  },`,
     `});`,
     ``,
@@ -468,8 +499,18 @@ function blinkerTest(): string {
   ].join("\n");
 }
 
+/** The simulator has no external resistors, so the test raises the pin like the one on the board. */
+function pullUpSteps(pin: string): readonly string[] {
+  return [
+    `    await sim.send({ type: "setPin", pin: "${pin}", high: true });`,
+    `    await sim.send({ type: "step", ms: 50 });`,
+    `    expect((await sim.snapshot()).logs.map((entry) => entry.message)).not.toContain("paused");`,
+    ``,
+  ];
+}
+
 function buttonTest(board: BoardManifest): string {
-  const btn = buttonPin(board);
+  const { pin, externalPullUp } = buttonWiring(board);
   return [
     `import { expect, test } from "bun:test";`,
     `import { startSimProject } from "@0xp/panio/hal-sim";`,
@@ -477,11 +518,12 @@ function buttonTest(board: BoardManifest): string {
     `test("pauses and resumes blinking on button press", async () => {`,
     `  const sim = await startSimProject({ projectRoot: import.meta.dir + "/..", clock: "stepped", watch: false });`,
     `  try {`,
-    `    await sim.send({ type: "pulsePin", pin: "${btn}", high: false, durationMs: 50 });`,
+    ...(externalPullUp ? pullUpSteps(pin) : []),
+    `    await sim.send({ type: "pulsePin", pin: "${pin}", high: false, durationMs: 50 });`,
     `    await sim.send({ type: "step", ms: 100 });`,
     `    expect((await sim.snapshot()).logs.map((entry) => entry.message)).toContain("paused");`,
     ``,
-    `    await sim.send({ type: "pulsePin", pin: "${btn}", high: false, durationMs: 50 });`,
+    `    await sim.send({ type: "pulsePin", pin: "${pin}", high: false, durationMs: 50 });`,
     `    await sim.send({ type: "step", ms: 100 });`,
     `    expect((await sim.snapshot()).logs.map((entry) => entry.message)).toContain("blinking");`,
     `  } finally {`,

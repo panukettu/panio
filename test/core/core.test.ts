@@ -288,6 +288,19 @@ async function starterDisplay(projectRoot: string) {
   }
 }
 
+async function claimedPins(projectRoot: string): Promise<string[]> {
+  const source = await Bun.file(path.join(projectRoot, "src/main.ts")).text();
+  return [...source.matchAll(/board\.pins\.(\w+)/gu)].map(([, name = ""]) => name);
+}
+
+/** Every name of the pins that carry the log and keep the board powered. */
+function reservedNames(board: BoardId): string[] {
+  const { pinAliases, pins } = describeBoard(board);
+  const ids = ["TX", "RX", "POWER_HOLD"].map((alias) => pinAliases[alias]);
+  const aliases = Object.keys(pinAliases).filter((alias) => ids.includes(pinAliases[alias]));
+  return [...aliases, ...pins.filter(({ id }) => ids.includes(id)).map(({ name }) => name)];
+}
+
 async function expectStarterPasses(projectRoot: string, board: BoardId) {
   expect(typecheck(projectRoot)).toEqual({ exitCode: 0, stdout: "" });
   const checked = await check({ projectRoot });
@@ -433,6 +446,27 @@ describe("initProject", () => {
         displayOn: true,
         pixels: [...greeting.raw()],
       });
+    },
+  );
+
+  test.each<[BoardId, TemplateId, readonly string[]]>([
+    ["esp32", "empty", []],
+    ["esp32", "button", ["LED", "GPIO4"]],
+    ["esp32", "ssd1306", ["GPIO21", "GPIO22"]],
+    ["esp32", "web-server", ["LED"]],
+    ["m5stickc-plus2", "empty", []],
+    ["m5stickc-plus2", "button", ["LED", "BTN_A"]],
+    ["m5stickc-plus2", "ssd1306", ["GPIO32", "GPIO33"]],
+    ["m5stickc-plus2", "web-server", ["LED"]],
+  ])(
+    "LX6 starter leaves the log UART and power hold alone: %s %s",
+    async (board, template, pins) => {
+      const projectRoot = await createProject();
+      await initProject({ projectRoot, board, template });
+      const claimed = await claimedPins(projectRoot);
+      expect(claimed).toEqual([...pins]);
+      expect(reservedNames(board).filter((name) => claimed.includes(name))).toEqual([]);
+      await expectStarterPasses(projectRoot, board);
     },
   );
 
