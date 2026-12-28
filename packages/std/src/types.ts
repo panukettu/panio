@@ -265,9 +265,11 @@ export type BleChars<C extends BleCharConfigs> = {
 export interface BleLink {
   hal: BleHal | undefined;
   pendingBytes: number;
+  generation: number;
 }
 
 export interface BoundBleChar<T extends BleValueType> {
   readonly characteristic: BleCharacteristic<T>;
   readonly receive: (value: BleValue) => Promise<void>;
+  readonly reset: () => void;
 }

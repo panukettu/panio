@@ -34,6 +34,7 @@ export type {
   BleOptions,
 } from "./types.ts";
 
+const MAX_CHARS = 16;
 const ZERO: { readonly [T in BleValueType]: BleValueOf<T> } = {
   bool: false,
   u32: 0,
@@ -78,7 +79,11 @@ function describeChar(config: BleCharConfig, id: number, service: string): BleCh
 }
 
 function describeChars(configs: BleCharConfigs, service: string): BleCharSpec[] {
-  const specs = Object.values(configs).map((config, id) => describeChar(config, id, service));
+  const chars = Object.values(configs);
+  if (chars.length > MAX_CHARS) {
+    throw new RangeError(`BLE supports at most ${MAX_CHARS} characteristics`);
+  }
+  const specs = chars.map((config, id) => describeChar(config, id, service));
   let total = 0;
   for (const { maxLength } of specs) {
     total += maxLength;
@@ -93,38 +98,56 @@ function frameSize(value: BleValue): number {
   return Array.isArray(value) ? value.length + 3 : 0;
 }
 
+interface WriteQueue<T extends BleValue> {
+  readonly pending: T[];
+  draining: boolean;
+}
+
+function clearWrites(queue: WriteQueue<BleValue>, link: BleLink): void {
+  for (const pending of queue.pending) {
+    link.pendingBytes -= frameSize(pending);
+  }
+  queue.pending.length = 0;
+  queue.draining = false;
+}
+
 async function drainWrites<T extends BleValue>(
-  queue: T[],
+  queue: WriteQueue<T>,
   emit: EventEmitter<T>["emit"],
   link: BleLink,
 ) {
+  const { generation } = link;
+  queue.draining = true;
   try {
-    while (queue[0] !== undefined) {
-      const [next] = queue;
-      await emit(next);
+    while (link.generation === generation && queue.pending[0] !== undefined) {
+      const [next] = queue.pending;
+      queue.pending.shift();
       link.pendingBytes -= frameSize(next);
-      queue.shift();
+      await emit(next);
     }
   } finally {
-    for (const pending of queue) {
-      link.pendingBytes -= frameSize(pending);
+    if (link.generation === generation) {
+      clearWrites(queue, link);
     }
-    queue.length = 0;
   }
 }
 
 /** Program.on coalesces pending values. Deliver byte writes one at a time per characteristic. */
 function byteQueue<T extends BleValue>(emit: EventEmitter<T>["emit"], link: BleLink) {
-  const queue: T[] = [];
-  return async (value: T): Promise<void> => {
-    const size = frameSize(value);
-    if (link.pendingBytes + size > 1024) {
-      return;
-    }
-    link.pendingBytes += size;
-    if (queue.push(value) === 1) {
-      await drainWrites(queue, emit, link);
-    }
+  const queue: WriteQueue<T> = { pending: [], draining: false };
+  return {
+    reset: () => clearWrites(queue, link),
+    deliver: async (value: T) => {
+      const size = frameSize(value);
+      if (link.pendingBytes + size > 1024) {
+        return;
+      }
+      link.pendingBytes += size;
+      queue.pending.push(value);
+      if (!queue.draining) {
+        await drainWrites(queue, emit, link);
+      }
+    },
   };
 }
 
@@ -134,8 +157,10 @@ function bindChar<T extends BleValueType>(
   link: BleLink,
 ): BoundBleChar<T> {
   const { source, emit } = createEventSource<BleValueOf<T>>(`ble.${uuid}.write`);
-  const deliver = type === "bytes" ? byteQueue(emit, link) : emit;
+  const queue = type === "bytes" ? byteQueue(emit, link) : undefined;
+  const deliver = queue?.deliver ?? emit;
   return {
+    reset: () => queue?.reset(),
     characteristic: {
       get: () => {
         const value = link.hal?.getCharValue(id) ?? ZERO[type];
@@ -173,7 +198,7 @@ export class Ble<C extends BleCharConfigs> implements HalDevice {
   readonly connected: EventSource;
   readonly disconnected: EventSource;
   readonly #config: BleConfig;
-  readonly #link: BleLink = { hal: undefined, pendingBytes: 0 };
+  readonly #link: BleLink = { hal: undefined, pendingBytes: 0, generation: 0 };
   readonly #bound: readonly BoundBleChar<BleValueType>[];
   readonly #connected = createEventSource("ble.connected");
   readonly #disconnected = createEventSource("ble.disconnected");
@@ -192,6 +217,7 @@ export class Ble<C extends BleCharConfigs> implements HalDevice {
   }
 
   attachHal({ ble }: Hal): void {
+    this.detachHal();
     this.#link.hal = ble;
     if (ble !== undefined) {
       ble.configure(this.#config);
@@ -205,6 +231,11 @@ export class Ble<C extends BleCharConfigs> implements HalDevice {
 
   detachHal(): void {
     this.#link.hal = undefined;
+    this.#link.generation += 1;
+    for (const char of this.#bound) {
+      char.reset();
+    }
+    this.#link.pendingBytes = 0;
     for (const unsubscribe of this.#unsubscribes) {
       unsubscribe();
     }

@@ -17,6 +17,7 @@ import {
 
 import type { BleCharRef, BleCharSnapshot, BleSnapshot, EmitEvent } from "./types.ts";
 
+const MAX_CHARS = 16;
 const UUID_16 = /^[0-9a-fA-F]{4}$/u;
 const UUID_128 = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/u;
 
@@ -33,13 +34,20 @@ function isUuid(uuid: string): boolean {
   return UUID_16.test(uuid) || UUID_128.test(uuid);
 }
 
+function validLength(length: number): boolean {
+  return Number.isInteger(length) && length >= 1 && length <= 244;
+}
+
 function configError(chars: readonly BleCharSpec[]): BleError | undefined {
+  if (chars.length > MAX_CHARS) {
+    return "buffer_overflow";
+  }
   let total = 0;
   for (const { serviceUuid, uuid, maxLength } of chars) {
     if (!isUuid(serviceUuid) || !isUuid(uuid)) {
       return "invalid_uuid";
     }
-    if (!Number.isInteger(maxLength) || maxLength < 1 || maxLength > 244) {
+    if (!validLength(maxLength)) {
       return "buffer_overflow";
     }
     total += maxLength;

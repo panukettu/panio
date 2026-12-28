@@ -268,8 +268,8 @@ bool panio_hal_tcp_is_open(uint8_t slot);
 
 /* ---- BLE GATT server ----
  * The HAL owns the characteristic values, initially empty. Every link change pushes one
- * PANIO_EVENT_BLE. A central write always updates the value. A full RX or ISR ring drops the
- * newest write event and its payload together. */
+ * PANIO_EVENT_BLE. A central write always updates the value. Only FIFO characteristics reserve
+ * payloads for their events. A full RX or ISR ring drops the newest queued write. */
 
 #if defined(PANIO_USE_BLE) && PANIO_USE_BLE
 #define PANIO_BLE_MAX_LENGTH 244
@@ -289,7 +289,8 @@ typedef enum {
 typedef enum {
   PANIO_BLE_PROP_READ = 1,
   PANIO_BLE_PROP_WRITE = 2,
-  PANIO_BLE_PROP_NOTIFY = 4
+  PANIO_BLE_PROP_NOTIFY = 4,
+  PANIO_BLE_PROP_WRITE_FIFO = 8 /* Consumer calls take_write once per event. */
 } panio_ble_prop_t;
 
 typedef struct {
@@ -327,16 +328,24 @@ static bool ble_values_fit(const panio_ble_char_def_t *chars, uint8_t count) {
   return total <= PANIO_BLE_VALUE_BYTES;
 }
 
-static struct {
+typedef struct {
   uint8_t bytes[PANIO_BLE_RX_RING_BYTES];
   uint16_t head;
   uint16_t used;
-} ble_rx;
+  uint16_t fifo_mask;
+} panio_ble_rx_t;
 
-static void ble_rx_reset(void) {
+static panio_ble_rx_t ble_rx;
+
+static void panio_ble_rx_reset(const panio_ble_char_def_t *chars, uint8_t count) {
+  uint16_t mask = 0;
+  for (uint8_t i = 0; i < count && i < 16; i++) {
+    if (chars[i].props & PANIO_BLE_PROP_WRITE_FIFO) mask |= (uint16_t)(1u << i);
+  }
   uint32_t irq = panio_hal_irq_save();
   ble_rx.head = 0;
   ble_rx.used = 0;
+  ble_rx.fifo_mask = mask;
   panio_hal_irq_restore(irq);
 }
 
@@ -344,16 +353,23 @@ static uint8_t *ble_rx_at(uint16_t offset) {
   return &ble_rx.bytes[(ble_rx.head + offset) % PANIO_BLE_RX_RING_BYTES];
 }
 
-/* The caller holds the same IRQ lock as the GATT update. */
-static bool ble_rx_push(uint8_t char_id, const uint8_t *data, uint16_t len) {
+static void ble_rx_append(uint8_t char_id, const uint8_t *data, uint16_t len) {
   uint16_t tail = ble_rx.used;
-  if (tail + BLE_RX_HEADER + len > PANIO_BLE_RX_RING_BYTES) return false;
   *ble_rx_at(tail) = char_id;
   *ble_rx_at(tail + 1) = (uint8_t)len;
   *ble_rx_at(tail + 2) = (uint8_t)(len >> 8);
   for (uint16_t i = 0; i < len; i++) *ble_rx_at(tail + BLE_RX_HEADER + i) = data[i];
   ble_rx.used += BLE_RX_HEADER + len;
+}
+
+/* The caller holds the same IRQ lock as the GATT update. */
+static bool panio_ble_rx_push(uint8_t char_id, const uint8_t *data, uint16_t len) {
   panio_isr_event_t event = {.type = PANIO_EVENT_BLE_WRITE, .id = char_id, .arg0 = len};
+  if (char_id >= 16 || (ble_rx.fifo_mask & (uint16_t)(1u << char_id)) == 0)
+    return panio_rt_isr_push(event);
+  uint16_t tail = ble_rx.used;
+  if (tail + BLE_RX_HEADER + len > PANIO_BLE_RX_RING_BYTES) return false;
+  ble_rx_append(char_id, data, len);
   if (panio_rt_isr_push(event)) return true;
   ble_rx.used = tail;
   return false;

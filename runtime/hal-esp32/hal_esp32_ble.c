@@ -45,7 +45,7 @@ static void store(uint8_t char_id, const uint8_t *data, uint16_t len, bool centr
   uint32_t irq = panio_hal_irq_save();
   if (len > 0) memcpy(value->bytes, data, len);
   value->len = len;
-  bool queued = central && ble_rx_push(char_id, data, len);
+  bool queued = central && panio_ble_rx_push(char_id, data, len);
   panio_hal_irq_restore(irq);
   if (queued) xTaskNotifyGive(executor);
 }
@@ -53,7 +53,7 @@ static void store(uint8_t char_id, const uint8_t *data, uint16_t len, bool centr
 static uint16_t load(const char_value_t *value, uint8_t *out, uint16_t cap) {
   uint32_t irq = panio_hal_irq_save();
   uint16_t len = value->len < cap ? value->len : cap;
-  memcpy(out, value->bytes, len);
+  if (len > 0) memcpy(out, value->bytes, len);
   panio_hal_irq_restore(irq);
   return len;
 }
@@ -174,10 +174,10 @@ static void build_table(const panio_ble_char_def_t *chars) {
 
 void panio_hal_ble_configure(const char *name, const panio_ble_char_def_t *chars,
                              uint8_t char_count) {
-  ble_rx_reset();
   strlcpy(device_name, name, sizeof device_name);
   config_error = read_config(chars, char_count);
   value_count = config_error == PANIO_BLE_OK ? char_count : 0;
+  panio_ble_rx_reset(chars, value_count);
   build_table(chars);
 }
 

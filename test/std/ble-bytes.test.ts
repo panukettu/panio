@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createBleRef, type u8 } from "@0xp/panio/hal";
-import { createSimBoard, type ServerMessage, startSimServer } from "@0xp/panio/hal-sim";
+import {
+  createSimBoard,
+  type ServerMessage,
+  type SimController,
+  startSimServer,
+} from "@0xp/panio/hal-sim";
 import { Ble } from "@0xp/panio/std/ble";
 import { ms, Program, sleep } from "@0xp/panio/std/core";
 
@@ -56,6 +61,15 @@ test.each([0, -1, 1.5, 245, NaN, Infinity])("rejects maxLength %s", (maxLength) 
   expect(() => new Ble(createBleRef(), { ...DEVICE, characteristics })).toThrow("maxLength");
 });
 
+test("BLE accepts 16 characteristics and rejects a seventeenth", () => {
+  const characteristics = Object.fromEntries(
+    Array.from({ length: 16 }, (_, id) => [id, { ...PACKET, uuid: String(1000 + id) }]),
+  );
+  expect(new Ble(createBleRef(), { ...DEVICE, characteristics })).toBeInstanceOf(Ble);
+  const over = { ...characteristics, extra: PACKET };
+  expect(() => new Ble(createBleRef(), { ...DEVICE, characteristics: over })).toThrow(RangeError);
+});
+
 test("counts all characteristic types toward the 1024-byte limit", () => {
   const characteristics = {
     a: { ...PACKET, maxLength: 244 },
@@ -78,8 +92,50 @@ async function connect() {
   const program = new Program(board, { devices: { ble } });
   await ble.startAdvertising();
   sim.bleConnect();
-  return { sim, program, packet: ble.chars.packet };
+  return { sim, program, ble, packet: ble.chars.packet };
 }
+
+function writePackets(sim: SimController, ...ids: number[]) {
+  for (const id of ids) {
+    sim.bleWrite(
+      0,
+      Array.from({ length: 244 }, () => id),
+    );
+  }
+}
+
+test("a running write leaves room for four more 244-byte frames", async () => {
+  const { sim, program, packet } = await connect();
+  const starts: number[] = [];
+  program.on(packet.write, async ([id = 0]) => {
+    starts.push(id);
+    await sleep(ms(5));
+  });
+  writePackets(sim, 1, 2, 3, 4, 5, 6);
+  expect(starts).toEqual([1]);
+  expect(packet.get()[0]).toBe(6);
+  await sim.advance(30);
+  expect(starts).toEqual([1, 2, 3, 4, 5]);
+  program.stop();
+});
+
+test("reattaching discards pending writes and isolates a suspended handler from the new queue", async () => {
+  const { sim, program, ble, packet } = await connect();
+  const starts: number[] = [];
+  packet.write.subscribe(async ([id = 0]) => {
+    starts.push(id);
+    await sleep(ms(id === 1 ? 5 : 10));
+  });
+  writePackets(sim, 1, 2, 3, 4, 5);
+  ble.detachHal();
+  ble.attachHal(program.board.hal);
+  writePackets(sim, 6, 7);
+  await sim.advance(6);
+  expect(starts).toEqual([1, 6]);
+  await sim.advance(15);
+  expect(starts).toEqual([1, 6, 7]);
+  program.stop();
+});
 
 test("each central write survives caller mutation and a sleeping handler", async () => {
   const { sim, program, packet } = await connect();

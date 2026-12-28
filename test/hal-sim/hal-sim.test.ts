@@ -1,4 +1,8 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import {
   type BoardHandle,
@@ -659,6 +663,73 @@ describe("Wi-Fi", () => {
   });
 });
 
+const chrome =
+  Bun.which("chromium") ??
+  Bun.which("google-chrome") ??
+  Bun.which("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+
+const BLE_FORM = `<script>
+  const sent = [];
+  const socket = new EventTarget();
+  window.WebSocket = class {
+    static OPEN = 1;
+    constructor() { return socket; }
+  };
+  socket.readyState = WebSocket.OPEN;
+  socket.send = (text) => sent.push(JSON.parse(text));
+  window.addEventListener("load", () => {
+    const packet = { id: 0, uuid: "ff01", type: "bytes", value: [0, 60, 255], write: true };
+    const data = JSON.stringify({ type: "ble_state", connected: true, characteristics: [packet] });
+    socket.dispatchEvent(new MessageEvent("message", { data }));
+    const input = document.querySelector("#ble-rows input");
+    const invalid = [];
+    for (const text of ["90 3c 7f", "gg", "[256]", "-1,0", "[2.5]", "144,60,127", "[144,60,127]", "[]"]) {
+      input.value = text;
+      input.dispatchEvent(new Event("input"));
+      input.form.requestSubmit();
+      if (!input.validity.valid) invalid.push(text);
+    }
+    const display = document.querySelector("#ble-rows td:nth-child(3)").textContent;
+    document.body.textContent = JSON.stringify({ display, sent, invalid });
+  });
+</script>`;
+
+test.skipIf(!chrome)(
+  "workbench displays hex bytes and only submits valid byte arrays",
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ble-form-"));
+    try {
+      const page = join(dir, "index.html");
+      const html = await Bun.file(
+        join(import.meta.dir, "../../packages/hal-sim/ui/index.html"),
+      ).text();
+      await Bun.write(page, html.replace("</body>", BLE_FORM + "</body>"));
+      const result = Bun.spawnSync(
+        [
+          chrome ?? "",
+          "--headless",
+          "--disable-background-networking",
+          "--user-data-dir=" + join(dir, "profile"),
+          "--dump-dom",
+          pathToFileURL(page).href,
+        ],
+        { timeout: 10000 },
+      );
+      const write = { type: "bleWrite", charId: 0, value: [144, 60, 127] };
+      expect(result.stdout.toString()).toContain(
+        JSON.stringify({
+          display: "00 3c ff",
+          sent: [write, write, write, { ...write, value: [] }],
+          invalid: ["gg", "[256]", "-1,0", "[2.5]"],
+        }),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  15000,
+);
+
 async function connectByteRadio() {
   const { board, sim } = createSimBoard("picow");
   const radio = board.hal.ble;
@@ -699,6 +770,27 @@ test("BLE bytes reject strings and typed arrays", async () => {
   expect(() => sim.bleWrite(0, "bad")).toThrow("is bytes");
   // @ts-expect-error Only ordinary arrays represent BLE bytes.
   expect(() => sim.bleWrite(0, new Uint8Array(2))).toThrow("is bytes");
+});
+
+test("the virtual BLE HAL enforces the 16-characteristic limit", async () => {
+  const { board } = createSimBoard("picow");
+  const radio = board.hal.ble;
+  if (!radio) throw new Error("missing BLE");
+  const characteristics = Array.from({ length: 17 }, (_, id) => ({
+    id,
+    serviceUuid: "181a",
+    uuid: String(1000 + id),
+    type: "bytes" as const,
+    read: true,
+    write: true,
+    notify: false,
+    maxLength: 1,
+  }));
+  radio.configure({ name: "panio", characteristics: characteristics.slice(0, 16) });
+  expect(await radio.startAdvertising()).toEqual(ok(undefined));
+  radio.stopAdvertising();
+  radio.configure({ name: "panio", characteristics });
+  expect(await radio.startAdvertising()).toEqual(err("buffer_overflow"));
 });
 
 test("the virtual BLE HAL refuses oversized byte characteristics before advertising", async () => {

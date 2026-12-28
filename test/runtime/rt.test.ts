@@ -84,15 +84,31 @@ static void full_event_ring(void) {
   assert(panio_hal_ble_char_take_write(1, out, 4) == 4 && memcmp(out, "next", 4) == 0);
 }
 
+static void polled_writes(void) {
+  uint8_t out;
+  assert(panio_rt_on_event(&rt, PANIO_EVENT_BLE_WRITE, 2, count_write, NULL));
+  for (unsigned i = 0; i < 4096; i++) {
+    mock_ble_write(2, &(uint8_t){(uint8_t)i}, 1);
+    panio_rt_step(&rt);
+  }
+  assert(events == 4096);
+  assert(panio_hal_ble_char_read(2, NULL, 0) == 0);
+  assert(panio_hal_ble_char_read(2, &out, 1) == 1 && out == 255);
+  assert(panio_hal_ble_char_take_write(2, &out, 1) == 1 && out == 255);
+  events = event_bytes = 0;
+}
+
 int main(void) {
   static const panio_ble_char_def_t chars[] = {
-    {.props = PANIO_BLE_PROP_WRITE, .max_len = 244},
-    {.props = PANIO_BLE_PROP_WRITE, .max_len = 32},
+    {.props = PANIO_BLE_PROP_WRITE | PANIO_BLE_PROP_WRITE_FIFO, .max_len = 244},
+    {.props = PANIO_BLE_PROP_WRITE | PANIO_BLE_PROP_WRITE_FIFO, .max_len = 32},
+    {.props = PANIO_BLE_PROP_WRITE, .max_len = 1},
   };
   mock_reset(0);
   panio_rt_init(&rt);
-  panio_hal_ble_configure("test", chars, 2);
+  panio_hal_ble_configure("test", chars, 3);
   mock_ble_link(true);
+  polled_writes();
   full_fifo();
   interleaved();
   discard_write();

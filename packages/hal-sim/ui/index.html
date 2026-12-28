@@ -1274,8 +1274,44 @@
         f32: { step: "any" },
       };
 
+      function parseBleBytes(text) {
+        const raw = text.trim();
+        if (/^[\da-f]{2}(?:\s+[\da-f]{2})*$/iu.test(raw)) {
+          return raw.split(/\s+/u).map((hex) => Number.parseInt(hex, 16));
+        }
+        if (!raw.startsWith("[") && !raw.includes(",")) {
+          return undefined;
+        }
+        try {
+          const bytes = JSON.parse(raw.startsWith("[") ? raw : `[${raw}]`);
+          const valid = bytes.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255);
+          return valid ? bytes : undefined;
+        } catch {
+          return undefined;
+        }
+      }
+
+      function createBleByteInput(ariaLabel) {
+        const input = element("input", { type: "text", ariaLabel, placeholder: "90 3c 7f" });
+        input.addEventListener("input", () => input.setCustomValidity(""));
+        return {
+          input,
+          read: () => {
+            const bytes = parseBleBytes(input.value);
+            if (bytes === undefined) {
+              input.setCustomValidity("Enter hex pairs or a list of integers from 0 to 255.");
+              input.reportValidity();
+            }
+            return bytes;
+          },
+        };
+      }
+
       function createBleInput({ uuid, type }) {
         const ariaLabel = `Value for ${uuid}`;
+        if (type === "bytes") {
+          return createBleByteInput(ariaLabel);
+        }
         if (type === "bool") {
           const options = ["true", "false"].map((value) => element("option", {}, value));
           const select = element("select", { ariaLabel }, ...options);
@@ -1296,7 +1332,10 @@
         const form = element("form", {}, input, button);
         form.addEventListener("submit", (event) => {
           event.preventDefault();
-          send({ type: "bleWrite", charId: char.id, value: read() });
+          const value = read();
+          if (value !== undefined) {
+            send({ type: "bleWrite", charId: char.id, value });
+          }
         });
         return { form, button };
       }
@@ -1318,6 +1357,9 @@
       }
 
       function formatBleValue(type, value) {
+        if (type === "bytes") {
+          return value.map((byte) => byte.toString(16).padStart(2, "0")).join(" ") || "[]";
+        }
         if (type === "text") {
           return JSON.stringify(value);
         }

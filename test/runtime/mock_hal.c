@@ -273,7 +273,7 @@ void mock_reset(uint32_t now_ms) {
 #endif
 #if defined(PANIO_USE_BLE) && PANIO_USE_BLE
   start_adv_out_err = NULL;
-  ble_rx_reset();
+  panio_ble_rx_reset(NULL, 0);
 #endif
 }
 
@@ -769,7 +769,7 @@ void mock_ble_write(uint8_t char_id, const void *data, uint16_t len) {
   uint32_t irq = panio_hal_irq_save();
   require(store_ble_value(char_id, data, len) == len, "BLE write longer than max_len");
   require((mock.ble.defs[char_id].props & PANIO_BLE_PROP_WRITE) != 0, "BLE write not allowed");
-  ble_rx_push(char_id, data, len);
+  panio_ble_rx_push(char_id, data, len);
   panio_hal_irq_restore(irq);
 }
 
@@ -780,7 +780,7 @@ void panio_hal_ble_configure(const char *name, const panio_ble_char_def_t *chars
   mock.ble.name = name;
   mock.ble.defs = chars;
   mock.ble.char_count = char_count;
-  ble_rx_reset();
+  panio_ble_rx_reset(chars, char_count);
   memset(mock.ble.chars, 0, sizeof mock.ble.chars);
 }
 

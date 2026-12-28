@@ -71,7 +71,7 @@ static void store(uint8_t char_id, const uint8_t *data, uint16_t len, bool centr
   uint32_t irq = panio_hal_irq_save();
   if (len > 0) memcpy(value->bytes, data, len);
   value->len = len;
-  if (central) ble_rx_push(char_id, data, len);
+  if (central) panio_ble_rx_push(char_id, data, len);
   panio_hal_irq_restore(irq);
 }
 
@@ -79,7 +79,7 @@ uint16_t panio_hal_ble_char_read(uint8_t char_id, uint8_t *out, uint16_t cap) {
   if (char_id >= value_count) return 0;
   uint32_t irq = panio_hal_irq_save();
   uint16_t len = values[char_id].len < cap ? values[char_id].len : cap;
-  memcpy(out, values[char_id].bytes, len);
+  if (len > 0) memcpy(out, values[char_id].bytes, len);
   panio_hal_irq_restore(irq);
   return len;
 }
@@ -332,11 +332,11 @@ static void build_packets(void) {
 
 void panio_hal_ble_configure(const char *name, const panio_ble_char_def_t *chars,
                              uint8_t char_count) {
-  ble_rx_reset();
   device_name[0] = '\0';
   strncat(device_name, name, sizeof device_name - 1);
   config_error = read_config(chars, char_count);
   value_count = config_error == PANIO_BLE_OK ? char_count : 0;
+  panio_ble_rx_reset(chars, value_count);
   build_table(chars);
   build_packets();
 }
