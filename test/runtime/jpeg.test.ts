@@ -60,6 +60,19 @@ const fixtures = [
       [6, 10, 112, 112, 112],
     ],
   },
+  {
+    mode: "1x2 (4:4:0)",
+    data: "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAQDAwMDAgQDAwMEBAQFBgoGBgUFBgwICQcKDgwPDg4MDQ0PERYTDxAVEQ0NExoTFRcYGRkZDxIbHRsYHRYYGRj/2wBDAQQEBAYFBgsGBgsYEA0QGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBj/wAARCAAVACMDARIAAhEBAxEB/8QAFwAAAwEAAAAAAAAAAAAAAAAAAAYHCP/EAC8QAAECBQEGBQMFAAAAAAAAAAECBAADBQYRBxIhIzJBoRMUIjFRCCRSYXGRsfD/xAAYAQADAQEAAAAAAAAAAAAAAAAFBggDB//EACkRAAEDAwMDBAIDAAAAAAAAAAECAxEABAUGITESQVEHMmGBFHJSkcH/3QAEAAL/2gAMAwEAAhEDEQA/AMt2/Z/Jwu0X637P5eF2gvi3OKSWtTfNK9v2fycLtFva235SnjZRiZM9Kce4+T/uuIZsjqmz0/Zm7u1fqnuo+B/p4AoxaagU6rpSa//QXG1uh49QmXK4cr0pO45PU/1/EW237P5OF2hFyerr7UVyLi8VsPakcJB7D58k7mBOwABSzz6WUwk0r2/Z/Jwu0Xmj2w3Zs1u3apTdvJQZk2dNUEIlpAyVKJ3AAAkkwxYlZUQlO5NGrfUhWQlJkmv/0bJIs/7dHC6fESjUH6gbJp+pdWYU/Uee3bt5okpls0z50rKUgEpXKSpBBIJ3HdnBwQRGA1ZbgQ0w84n+SG5Sf1JUJHzEHtIg1tlfVG7sbty1bsHXAgx1JSYkcj29jKT8g0/2/Q2fo3doIJ4snapgafc81//SatUNR2+mtTpIVb5qqXqp6Ep814AleF4Y/BWdrb/TGOsEc+xdunUOcyIypLgacKUAkgJSFLEAAgcJE+TudySRfpPgbHLtP/nN9XSERuoc9U+0ieBz9VPhrhqBXGaGrd2xoyChcuYaY32VzAoAc8xS1JI34KCkjOc+2CO0YXT2MYIUi3TO3YH+pmPqqBsdN4u3V1N2yJ+Ug8eJmPqv/9NYuCov51uua1Wai+q7mQ3UlK3rhU1ewkKXsBSskDm/baJgh117cOWWHaZtT0JddShYTtKSFEjbfeADESNjsSKpB+4Xj8bdv2sIUhtakwBsoJkGIgxHcGs8yKGz8ujd0+IIWmyekVI4fcjmv//Z",
+    points: [
+      [2, 2, 17, 29, 41],
+      [8, 1, 59, 35, 111],
+      [17, 14, 144, 206, 59],
+      [34, 20, 24, 65, 69],
+      [0, 20, 43, 218, 141],
+      [31, 8, 226, 183, 193],
+      [6, 10, 59, 130, 148],
+    ],
+  },
 ] as const;
 
 const ROOT = join(import.meta.dir, "../..");
@@ -224,14 +237,25 @@ function corrupt(jpeg: Buffer, marker: number, offset: number, value: number) {
   return copy;
 }
 
+test("grayscale sampling factors up to four still decode one block per MCU", () => {
+  const gray = Buffer.from(fixtures[3].data, "base64");
+  const original = decode(gray, "rgb565").raw();
+  for (const sampling of [0x14, 0x43, 0x44]) {
+    expect(decode(corrupt(gray, 0xc0, 11, sampling), "rgb565").raw()).toEqual(original);
+  }
+});
+
 test("both decoders reject every truncated prefix, progressive scans, bad tables, entropy and restarts", () => {
   const jpeg = Buffer.from(fixtures[2].data, "base64");
+  const gray = Buffer.from(fixtures[3].data, "base64");
   const invalid = [
     ...Array.from({ length: jpeg.length }, (_, n) => jpeg.subarray(0, n)),
     corrupt(jpeg, 0xd8, 0, 0),
     corrupt(jpeg, 0xe0, 3, 1),
     corrupt(jpeg, 0xc0, 1, 0xc2),
     corrupt(jpeg, 0xc0, 11, 0x33),
+    corrupt(gray, 0xc0, 11, 0x10),
+    corrupt(gray, 0xc0, 11, 0x51),
     corrupt(jpeg, 0xc4, 5, 3),
     corrupt(jpeg, 0xdb, 5, 0),
     corrupt(jpeg, 0xda, 6, 0x33),

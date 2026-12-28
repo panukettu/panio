@@ -68,7 +68,8 @@ static bool frame(decoder_t *d, stream_t s) {
       d->v = p[1] & 15;
     }
   }
-  if (d->h < 1 || d->h > 2 || d->v < 1 || d->v > d->h) return false;
+  uint8_t limit = d->count == 1 ? 4 : 2;
+  if (d->h < 1 || d->h > limit || d->v < 1 || d->v > limit) return false;
   if (d->count == 1) d->h = d->v = 1;
   return true;
 }

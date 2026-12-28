@@ -29,6 +29,7 @@ interface Message {
 type Register = readonly [number, number];
 
 const AUTO_CRC = 0x24;
+const RX_FLUSH: Register = [0x07, 0x04];
 const STARTUP: readonly Register[] = [
   [0x0c, 1],
   [0x0b, 15],
@@ -104,8 +105,11 @@ export class FUSB302 extends PowerDevice {
       if (!id.ok) {
         return id;
       }
-      if (id.value.getUint8(0) !== 0x91) {
+      if ((id.value.getUint8(0) & 0xf0) !== 0x90) {
         return err("wrong_chip_id");
+      }
+      if (!session.attached) {
+        return err("bus_error");
       }
       this.#messageId = 0;
       return this.#configure(session, STARTUP);
@@ -148,6 +152,7 @@ export class FUSB302 extends PowerDevice {
       const cc = orientation(cc1.value, cc2.value);
       const configured = await this.#configure(session, [
         [2, 3 | (cc << 2)],
+        RX_FLUSH,
         [3, AUTO_CRC | cc],
       ]);
       return configured.ok ? ok(cc) : configured;
@@ -176,6 +181,9 @@ export class FUSB302 extends PowerDevice {
       const sent = await this.send(session, request(index, maxCurrentMa, this.#messageId));
       if (!sent.ok) {
         return sent;
+      }
+      if (!session.attached) {
+        return err("bus_error");
       }
       this.#messageId = (this.#messageId + 1) & 7;
       const accept = await this.#waitFor(session, ACCEPT);
@@ -208,11 +216,22 @@ export class FUSB302 extends PowerDevice {
     session: DeviceSession,
     status: number,
   ): Promise<Result<Message | undefined, Fusb302Error>> {
-    if ((status & 0x20) === 0) {
-      return this.#receive(session);
+    if ((status & 0x20) !== 0) {
+      await session.hal.clock.sleep(ms(5));
+      return ok(undefined);
     }
-    await session.hal.clock.sleep(ms(5));
-    return ok(undefined);
+    const status0 = await this.registers(session, 0x40, 1);
+    if (!status0.ok) {
+      return status0;
+    }
+    return (status0.value.getUint8(0) & 0x10) === 0
+      ? this.#framing(session)
+      : this.#receive(session);
+  }
+
+  async #framing(session: DeviceSession): Promise<Result<never, Fusb302Error>> {
+    const flushed = await this.send(session, Uint8Array.from(RX_FLUSH));
+    return flushed.ok ? err("framing") : flushed;
   }
 
   async #receive(session: DeviceSession): Promise<Result<Message, Fusb302Error>> {
@@ -221,13 +240,13 @@ export class FUSB302 extends PowerDevice {
       return head;
     }
     const header = head.value.getUint16(1, true);
+    if ((head.value.getUint8(0) & 0xe0) !== 0xe0 || (header & 0x80_00) !== 0) {
+      return this.#framing(session);
+    }
     const count = (header >> 12) & 7;
     const body = await this.registers(session, 0x43, 4 * count + 4);
     if (!body.ok) {
       return body;
-    }
-    if ((head.value.getUint8(0) & 0xe0) !== 0xe0 || (header & 0x80_00) !== 0) {
-      return err("framing");
     }
     return messageResult({ type: header & 31, count, data: body.value });
   }

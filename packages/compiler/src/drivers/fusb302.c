@@ -42,18 +42,20 @@ static panio_poll_t panio_fusb302_finish(panio_fusb302_t *dev, panio_fusb302_op_
 static panio_poll_t panio_fusb302_transfer(panio_fusb302_t *dev, panio_fusb302_op_t *op,
                                            const panio_ctx_t *ctx, uint8_t reg, uint8_t tx_len,
                                            uint8_t rx_len) {
-  panio_err_t status = PANIO_ERR_BUSY;
-  if (op->step || !dev->busy) {
-    op->tx[0] = reg;
-    if (rx_len) {
-      status = panio_hal_i2c_write_read_async(dev->bus, dev->address, op->tx, 1, op->rx, rx_len,
-                                              ctx->task_id, &op->err);
-    } else {
-      status =
-          panio_hal_i2c_write_async(dev->bus, dev->address, op->tx, tx_len, ctx->task_id, &op->err);
-    }
-    if (status == PANIO_OK) dev->busy = true;
+  if (!op->step && dev->busy) {
+    panio_rt_sleep_ms(ctx->rt, ctx->task_id, 1);
+    return PANIO_POLL_PENDING;
   }
+  op->tx[0] = reg;
+  panio_err_t status;
+  if (rx_len) {
+    status = panio_hal_i2c_write_read_async(dev->bus, dev->address, op->tx, 1, op->rx, rx_len,
+                                            ctx->task_id, &op->err);
+  } else {
+    status =
+        panio_hal_i2c_write_async(dev->bus, dev->address, op->tx, tx_len, ctx->task_id, &op->err);
+  }
+  if (status == PANIO_OK) dev->busy = true;
   if (panio_i2c_retry(status, &op->step, &op->retries, &op->err, ctx)) return PANIO_POLL_PENDING;
   return panio_fusb302_finish(dev, op, 0);
 }
@@ -72,7 +74,9 @@ static panio_poll_t panio_fusb302_init(panio_fusb302_t *dev, panio_fusb302_op_t 
   switch (op->step) {
     case 0: return panio_fusb302_transfer(dev, op, ctx, 0x01, 1, 1);
     case 1:
-      if (op->rx[0] != 0x91) return panio_fusb302_finish(dev, op, PANIO_SYM_wrong_chip_id);
+      if ((op->rx[0] & 0xf0) != 0x90) {
+        return panio_fusb302_finish(dev, op, PANIO_SYM_wrong_chip_id);
+      }
       dev->message_id = 0;
       return panio_fusb302_set(dev, op, ctx, 0x0c, 1);
     case 2: return panio_fusb302_set(dev, op, ctx, 0x0b, 15);
@@ -105,28 +109,29 @@ static panio_poll_t panio_fusb302_detect_cc(panio_fusb302_t *dev, panio_fusb302_
     case 6:
       op->result.value.cc = panio_fusb302_orientation(op->cc1, op->rx[0] & 3);
       return panio_fusb302_set(dev, op, ctx, 2, 3 | (op->result.value.cc << 2));
-    case 7: return panio_fusb302_set(dev, op, ctx, 3, 0x24 | op->result.value.cc);
+    case 7: return panio_fusb302_set(dev, op, ctx, 0x07, 0x04);
+    case 8: return panio_fusb302_set(dev, op, ctx, 3, 0x24 | op->result.value.cc);
     default: return panio_fusb302_finish(dev, op, 0);
   }
 }
 
 /* @snippet panio_fusb302_receive */
 static panio_poll_t panio_fusb302_next(panio_fusb302_t *dev, panio_fusb302_op_t *op,
-                                       const panio_ctx_t *ctx) {
+                                       const panio_ctx_t *ctx, bool empty) {
   if (++op->polls >= 120) return panio_fusb302_finish(dev, op, PANIO_SYM_timeout);
   op->step = 1;
+  if (!empty) return panio_fusb302_transfer(dev, op, ctx, 0x41, 1, 1);
   panio_rt_sleep_ms(ctx->rt, ctx->task_id, 5);
   return PANIO_POLL_PENDING;
 }
 
 static panio_poll_t panio_fusb302_message(panio_fusb302_t *dev, panio_fusb302_op_t *op,
                                           const panio_ctx_t *ctx) {
-  if (op->type == 0xff) return panio_fusb302_finish(dev, op, PANIO_SYM_framing);
   if (!op->objects && (op->type == 4 || op->type == 12)) {
     return panio_fusb302_finish(dev, op, PANIO_SYM_rejected);
   }
   if (op->type != op->expected || (op->expected == PANIO_PD_SOURCE_CAPS) != (op->objects > 0)) {
-    return panio_fusb302_next(dev, op, ctx);
+    return panio_fusb302_next(dev, op, ctx, false);
   }
   if (op->expected != PANIO_PD_ACCEPT) return panio_fusb302_finish(dev, op, 0);
   op->expected = PANIO_PD_PS_RDY;
@@ -141,16 +146,23 @@ static panio_poll_t panio_fusb302_receive(panio_fusb302_t *dev, panio_fusb302_op
   switch (op->step) {
     case 1: return panio_fusb302_transfer(dev, op, ctx, 0x41, 1, 1);
     case 2:
-      if (op->rx[0] & 0x20) return panio_fusb302_next(dev, op, ctx);
-      return panio_fusb302_transfer(dev, op, ctx, 0x43, 1, 3);
+      if (op->rx[0] & 0x20) return panio_fusb302_next(dev, op, ctx, true);
+      return panio_fusb302_transfer(dev, op, ctx, 0x40, 1, 1);
     case 3:
+      if (!(op->rx[0] & 0x10)) break;
+      return panio_fusb302_transfer(dev, op, ctx, 0x43, 1, 3);
+    case 4:
+      if ((op->rx[0] & 0xe0) != 0xe0 || (op->rx[2] & 0x80)) break;
       op->objects = (op->rx[2] >> 4) & 7;
       op->type = op->rx[1] & 31;
-      if ((op->rx[0] & 0xe0) != 0xe0 || (op->rx[2] & 0x80)) op->type = 0xff;
       /* Four CRC bytes follow even a control message with no data objects. */
       return panio_fusb302_transfer(dev, op, ctx, 0x43, 1, 4 * (op->objects + 1));
-    default: return panio_fusb302_message(dev, op, ctx);
+    case 5: return panio_fusb302_message(dev, op, ctx);
+    case 6: break;
+    default: return panio_fusb302_finish(dev, op, PANIO_SYM_framing);
   }
+  op->step = 6;
+  return panio_fusb302_set(dev, op, ctx, 0x07, 0x04);
 }
 
 /* @snippet panio_fusb302_read_capabilities */

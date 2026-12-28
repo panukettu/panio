@@ -23,11 +23,11 @@ export interface Ap33772sStatus {
 }
 export type Ap33772sError = I2cError | "invalid" | "failed" | "not_supported";
 
-function status(flags: number, data: DataView): Ap33772sStatus {
+function status(flags: number, voltage: DataView, data: DataView): Ap33772sStatus {
   return {
-    voltageMv: data.getUint8(0) * 80,
-    currentMa: data.getUint8(1) * 24,
-    tempC: data.getUint8(2),
+    voltageMv: voltage.getUint16(0, true) * 80,
+    currentMa: data.getUint8(0) * 24,
+    tempC: data.getUint8(1),
     ready: (flags & 2) !== 0,
     newPdo: (flags & 4) !== 0,
   };
@@ -50,7 +50,7 @@ function result(code: number): Result<void, Ap33772sError> {
   if (code === 2) {
     return err("invalid");
   }
-  return err(code === 4 ? "not_supported" : "failed");
+  return err(code === 3 ? "not_supported" : "failed");
 }
 
 function inRange(index: number, min: number, max: number): boolean {
@@ -68,8 +68,12 @@ export class AP33772S extends PowerDevice {
       if (!flags.ok) {
         return flags;
       }
-      const data = await this.registers(session, 0x11, 3);
-      return data.ok ? ok(status(flags.value.getUint8(0), data.value)) : data;
+      const voltage = await this.registers(session, 0x11, 2);
+      if (!voltage.ok) {
+        return voltage;
+      }
+      const data = await this.readBytes(session, [0x12, 0x13]);
+      return data.ok ? ok(status(flags.value.getUint8(0), voltage.value, data.value)) : data;
     });
   }
 
@@ -114,16 +118,21 @@ export class AP33772S extends PowerDevice {
   }
 
   async #poll(session: DeviceSession): Promise<Result<void, Ap33772sError>> {
-    for (let i = 0; i < 100; i += 1) {
-      const response = await this.registers(session, 0x33, 1);
+    let ready = false;
+    for (let polls = 0; polls < 100;) {
+      const response = await this.registers(session, ready ? 0x33 : 0x01, 1);
       if (!response.ok) {
         return response;
       }
-      const code = response.value.getUint8(0);
-      if (code !== 0) {
+      const code = response.value.getUint8(0) & (ready ? 7 : 2);
+      if (code === 0) {
+        polls += 1;
+        await session.hal.clock.sleep(ms(5));
+      } else if (ready) {
         return result(code);
+      } else {
+        ready = true;
       }
-      await session.hal.clock.sleep(ms(5));
     }
     return err("timeout");
   }

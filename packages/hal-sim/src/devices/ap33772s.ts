@@ -14,8 +14,8 @@ export interface VirtualAP33772SOptions extends VirtualI2cOptions, Partial<Telem
   readonly result?: 0 | 1 | 2 | 3 | 4;
 }
 
-function sample(value: number): number {
-  return Math.min(255, Math.max(0, Math.round(requireFinite("ADC", value))));
+function sample(value: number, max = 255): number {
+  return Math.min(max, Math.max(0, Math.round(requireFinite("ADC", value))));
 }
 
 export class VirtualAP33772S implements VirtualI2cDevice {
@@ -23,13 +23,15 @@ export class VirtualAP33772S implements VirtualI2cDevice {
   readonly address: number;
   readonly #busyPolls: number;
   readonly #result: number | undefined;
-  readonly #adc = new Uint8Array(3);
+  readonly #voltage = new DataView(new ArrayBuffer(2));
+  #current = 0;
+  #temperature = 0;
   readonly #pdos = new DataView(new ArrayBuffer(26));
   #pointer = 0;
   #status = 2;
   #remaining = 0;
   #response = 1;
-  #voltage = 0;
+  #targetMv = 0;
   lastRequest = 0;
 
   constructor({
@@ -50,13 +52,13 @@ export class VirtualAP33772S implements VirtualI2cDevice {
 
   setReading({ voltageMv, currentMa, tempC }: Partial<Telemetry>): void {
     if (voltageMv !== undefined) {
-      this.#adc[0] = sample(voltageMv / 80);
+      this.#voltage.setUint16(0, sample(voltageMv / 80, 65_535), true);
     }
     if (currentMa !== undefined) {
-      this.#adc[1] = sample(currentMa / 24);
+      this.#current = sample(currentMa / 24);
     }
     if (tempC !== undefined) {
-      this.#adc[2] = sample(tempC);
+      this.#temperature = sample(tempC);
     }
   }
 
@@ -88,38 +90,59 @@ export class VirtualAP33772S implements VirtualI2cDevice {
     const max = pdo & 255;
     const programmable = (pdo & 0x40_00) !== 0;
     const valid = (pdo & 0x80_00) !== 0 && voltage <= max && voltage > 0 === programmable;
-    this.#voltage = (voltage || max) * (index < 8 ? 100 : 200);
+    this.#targetMv = (voltage || max) * (index < 8 ? 100 : 200);
     this.#response = this.#result ?? (valid ? 1 : 2);
     this.#remaining = this.#busyPolls;
     this.#status &= ~2;
   }
 
-  #poll(): number {
+  #poll(): void {
     if (this.#remaining > 0) {
       this.#remaining -= 1;
-      return 0;
+      return;
     }
-    if (this.#response !== 0) {
-      this.#status |= 2;
+    this.#status |= 2;
+    if (this.#response === 1) {
+      this.setReading({ voltageMv: this.#targetMv });
     }
-    if (this.#response === 1 && this.#voltage > 0) {
-      this.setReading({ voltageMv: this.#voltage });
+  }
+
+  #readStatus(): number {
+    if ((this.#status & 2) === 0) {
+      this.#poll();
     }
-    return this.#response;
+    const flags = this.#status;
+    this.#status &= ~4;
+    return flags;
+  }
+
+  #byte(): number {
+    switch (this.#pointer) {
+      case 0x01: {
+        return this.#readStatus();
+      }
+      case 0x12: {
+        return this.#current;
+      }
+      case 0x13: {
+        return this.#temperature;
+      }
+      case 0x33: {
+        return this.#response;
+      }
+      default: {
+        return 0;
+      }
+    }
   }
 
   read(into: Uint8Array): void {
     into.fill(0);
-    if (this.#pointer === 1) {
-      into[0] = this.#status;
-      this.#status = 0;
-    } else if (this.#pointer === 0x33) {
-      into[0] = this.#poll();
-    } else if (this.#pointer === 0x20) {
-      into.set(new Uint8Array(this.#pdos.buffer).subarray(0, into.length));
-    } else if (this.#pointer >= 0x11 && this.#pointer <= 0x13) {
-      const start = this.#pointer - 0x11;
-      into.set(this.#adc.subarray(start, start + into.length));
+    if (this.#pointer === 0x11 || this.#pointer === 0x20) {
+      const data = this.#pointer === 0x11 ? this.#voltage : this.#pdos;
+      into.set(new Uint8Array(data.buffer).subarray(0, into.length));
+    } else {
+      into[0] = this.#byte();
     }
   }
 }

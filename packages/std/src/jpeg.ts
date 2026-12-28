@@ -227,7 +227,7 @@ class Frame {
     const sampling = input.byte();
     const q = input.byte();
     check(q < 4 && !components.some((c) => c.id === id));
-    check(sampling === 0x11 || (index === 0 && [0x21, 0x22].includes(sampling)));
+    checkSampling(sampling, index, count);
     if (index === 0 && count === 3) {
       this.h = sampling >> 4;
       this.v = sampling & 15;
@@ -250,6 +250,14 @@ class Frame {
     }
     check(input.word() === 63 && input.byte() === 0);
   }
+}
+
+function checkSampling(sampling: number, index: number, count: number): void {
+  const h = sampling >> 4;
+  const v = sampling & 15;
+  const limit = count === 1 ? 4 : 2;
+  check(h >= 1 && h <= limit && v >= 1 && v <= limit);
+  check(index === 0 || sampling === 0x11);
 }
 
 function checkQuant(input: Reader): void {

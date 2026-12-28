@@ -151,7 +151,15 @@ export class VirtualFUSB302 implements VirtualI2cDevice {
       this.#request(data);
       return;
     }
+    this.#writeRegister(reg, value);
+  }
+
+  #writeRegister(reg: number, value: number): void {
     this.#regs[reg] = value;
+    if (reg === 0x07 && (value & 4) !== 0) {
+      this.#rx.length = 0;
+      this.#regs[reg] = value & ~4;
+    }
     if (reg === 12 && (value & 1) !== 0) {
       this.#reset();
     }
@@ -177,7 +185,7 @@ export class VirtualFUSB302 implements VirtualI2cDevice {
   #byte(): number {
     switch (this.#pointer) {
       case 0x40: {
-        return this.#level();
+        return this.#level() | (this.#rx.length === 0 ? 0 : 0x10);
       }
       case 0x41: {
         return this.#rx.length === 0 ? 0x20 : 0;

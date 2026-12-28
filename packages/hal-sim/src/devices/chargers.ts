@@ -12,6 +12,7 @@ interface Reading {
 }
 
 interface BuckReading {
+  readonly version: number;
   readonly protocol: number;
   readonly busMv: number;
   readonly busMa: number;
@@ -42,8 +43,8 @@ abstract class Charger implements VirtualI2cDevice {
   }
 }
 
-function counts(value: number, low: number, high: number): number {
-  return Math.max(low, Math.min(high, Math.round(requireFinite("reading", value))));
+function counts(value: number, high: number): number {
+  return Math.max(0, Math.min(high, Math.round(requireFinite("reading", value))));
 }
 
 abstract class VirtualIP236x extends Charger {
@@ -59,16 +60,16 @@ abstract class VirtualIP236x extends Charger {
     const r = this.registers;
     const { batteryMv, busMv, batteryMa, busMa } = change;
     if (batteryMv !== undefined) {
-      r.setUint16(0x50, counts(batteryMv, 0, 65_535), true);
+      r.setUint16(0x50, counts(batteryMv, 65_535), true);
     }
     if (busMv !== undefined) {
-      r.setUint16(0x52, counts(busMv, 0, 65_535), true);
+      r.setUint16(0x52, counts(busMv, 65_535), true);
     }
     if (batteryMa !== undefined) {
-      r.setInt16(0x6e, counts(batteryMa, -32_768, 32_767), true);
+      r.setUint16(0x6e, counts(Math.abs(batteryMa), 65_535), true);
     }
     if (busMa !== undefined) {
-      r.setInt16(0x70, counts(busMa, -32_768, 32_767), true);
+      r.setUint16(0x70, counts(Math.abs(busMa), 65_535), true);
     }
     this.#state(change);
   }
@@ -118,18 +119,21 @@ export class VirtualSW2303 extends Charger {
 
   constructor(options: VirtualSW2303Options = {}) {
     super(options.address ?? 0x3c);
-    this.setReading(options);
+    this.setReading({ version: 1, ...options });
   }
 
-  setReading({ protocol, busMv, busMa }: Partial<BuckReading>): void {
+  setReading({ version, protocol, busMv, busMa }: Partial<BuckReading>): void {
+    if (version !== undefined) {
+      this.registers.setUint8(0x01, counts(version, 255));
+    }
     if (protocol !== undefined) {
-      this.registers.setUint8(1, counts(protocol, 0, 255));
+      this.registers.setUint8(0x06, counts(protocol, 255));
     }
     if (busMv !== undefined) {
-      this.registers.setUint16(3, counts(busMv / 6, 0, 4095), true);
+      this.registers.setUint8(0x31, counts(busMv / 120, 255));
     }
     if (busMa !== undefined) {
-      this.registers.setUint16(5, counts(busMa / 2.5, 0, 4095), true);
+      this.registers.setUint8(0x33, counts(busMa / 50, 255));
     }
   }
 }
