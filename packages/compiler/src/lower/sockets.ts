@@ -7,6 +7,7 @@ import { httpWsReceiveOp, httpWsSendOp } from "../drivers/structs.ts";
 import type { Expr, FunctionScope } from "../types.ts";
 import { awaitWhile, childFrame } from "./await.ts";
 import { calledValue } from "./calls.ts";
+import { checkWait } from "./durations.ts";
 import { arrayView, lengthOf, readElement } from "./elements.ts";
 import { lowerAs } from "./expressions.ts";
 import { bodyCapacity, checkConnection } from "./http.ts";
@@ -104,11 +105,19 @@ export function lowerTimeout(
   return `(${timeout.isPresent} ? ${timeout.value.code} : ${none})`;
 }
 
+/** A WebSocket always waits for its message, unlike a UDP socket. */
+function messageTimeout(scope: FunctionScope, node: Node | undefined): string {
+  if (node !== undefined) {
+    checkWait(scope.codegen.analysis, node);
+  }
+  return lowerTimeout(scope, node, "PANIO_TCP_NO_TIMEOUT");
+}
+
 /** Without a heap, the message is only borrowed: the next call of `receive` overwrites it. */
 function awaitReceive(scope: FunctionScope, call: CallExpression): Expr {
   const { codegen } = scope;
   const { heap, project } = codegen.analysis;
-  const ms = lowerTimeout(scope, call.arguments[0], "PANIO_TCP_NO_TIMEOUT");
+  const ms = messageTimeout(scope, call.arguments[0]);
   const frame = httpWsReceiveOp(project.structs, project.facts.text);
   const op = childFrame(scope, "http_ws_receive", frame);
   scope.lines.push(`${use(codegen, "panio_http_ws_receive_begin")}(conn, &${op}, ${ms});`);

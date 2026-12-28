@@ -575,6 +575,17 @@ const REJECTIONS: Readonly<Record<string, Rejection>> = {
     code: "I2C_ADDRESS_CONFLICT",
     source: wrong(`new DS1307(board.i2c0, { ${I2C} })`, `new MPU6500(board.i2c0, { ${I2C} })`),
   },
+  "an MLX90393 at the address of the magnetometer in an MPU9250": {
+    code: "I2C_ADDRESS_CONFLICT",
+    source: wrong(`new MPU9250(board.i2c0, { ${I2C} })`, `new MLX90393(board.i2c0, { ${I2C} })`),
+  },
+  "the magnetometers of two chips on one bus": {
+    code: "I2C_ADDRESS_CONFLICT",
+    source: wrong(
+      `new MPU9250(board.i2c0, { ${I2C} })`,
+      `new MPU9255(board.i2c0, { ${I2C}, address: 0x69 })`,
+    ),
+  },
   "a state array that a timer can replace while an EEPROM fills it": {
     code: "ARRAY_REPLACED",
     source: `${PRELUDE}const p = new Program(board, {
@@ -614,4 +625,16 @@ test.concurrent.each(Object.entries(REJECTIONS))("rejects %s", async (_, rejecti
   const line = source.split("\n").findIndex((text) => text.endsWith("//!")) + 1;
   if (line > 0) expect(own[0]).toMatchObject({ line, severity: "error" });
   expect(output).toBeUndefined();
+});
+
+test.concurrent("lets chips share a bus with an MPU9250 beside its magnetometer", async () => {
+  const other = "sda: board.pins.GP2, scl: board.pins.GP3";
+  const source = program(
+    `new MPU9250(board.i2c0, { ${I2C} })`,
+    `new MLX90393(board.i2c0, { ${I2C}, address: 0x0d })`,
+    `new MPU6500(board.i2c0, { ${I2C}, address: 0x69 })`,
+    `new MPU9255(board.i2c1, { ${other} })`,
+  );
+  const { diagnostics } = await compile({ board: "pico", source });
+  expect(diagnostics).toEqual([]);
 });

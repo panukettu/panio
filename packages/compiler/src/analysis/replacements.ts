@@ -22,6 +22,7 @@ import {
   isForStatement,
   isIdentifier,
   isIfStatement,
+  isNewExpression,
   isParameterDeclaration,
   isPropertyAccessExpression,
   isSpreadElement,
@@ -45,7 +46,13 @@ import { keyOf } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { Analysis, ArrayNode, FunctionNode, ProgramModel, TypeFact } from "../types.ts";
 import { arraySource } from "./arrays.ts";
-import { holdsBorrowed, isBorrowable, messageReads, receivesBorrowed } from "./borrowed.ts";
+import {
+  type Message,
+  borrowedMessage,
+  holdsBorrowed,
+  isBorrowable,
+  messageReads,
+} from "./borrowed.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback, ownerFunction } from "./callbacks.ts";
 import { addAll } from "./length-steps.ts";
 import { arrayName, recordProperty, replacedArray, resolveRef } from "./refs.ts";
@@ -55,13 +62,13 @@ import { isInvocation, isLiveCallback, liveBody } from "./streams.ts";
 import { transferAt } from "./transfers.ts";
 import { arraysFor, callsAt } from "./usage.ts";
 
-/** The array of a state field, or the last message of a socket or list of a device. */
-type Replaced = ArrayNode | "message";
+/** The array of a state field, or what a task borrows until it gets the next one. */
+type Replaced = ArrayNode | Message;
 
 /**
  * After `program.state.xs = ...`, JavaScript lets old names keep the old array, and C has only one
  * place for both. So nothing may hold the array of a field while the field is replaced. Without a
- * heap, there also is only one place for the messages of a socket.
+ * heap, a task also has only one place for the messages of each socket.
  */
 interface Replacements {
   readonly analysis: Analysis;
@@ -70,14 +77,22 @@ interface Replacements {
   readonly all: ReadonlySet<Replaced>;
   /** The arrays that some handler replaces, and so any `await` can. */
   readonly byHandlers: ReadonlySet<Replaced>;
-  readonly isMessage: (node: Node) => boolean;
+  readonly messagesIn: (node: Node) => readonly Message[];
 }
 
 const NONE: ReadonlySet<Replaced> = new Set();
 
+function isMessage(item: Replaced): item is Message {
+  return item === "message" || isNewExpression(item);
+}
+
+function withoutMessages(items: Iterable<Replaced>): ReadonlySet<ArrayNode> {
+  return new Set([...items].flatMap((item) => (isMessage(item) ? [] : [item])));
+}
+
 function replacedBySelf(analysis: Analysis, node: Node): readonly Replaced[] {
-  const isReceived = analysis.heap === undefined && receivesBorrowed(analysis, node);
-  const replaced = isReceived ? "message" : replacedArray(analysis, node);
+  const message = analysis.heap === undefined ? borrowedMessage(analysis, node) : undefined;
+  const replaced = message ?? replacedArray(analysis, node);
   return replaced === undefined ? [] : [replaced];
 }
 
@@ -144,11 +159,11 @@ function replacedAt(replacements: Replacements, node: Node): ReadonlySet<Replace
 }
 
 /** What an expression can stand for, or have a part of, that some code replaces. */
-function heldBy({ analysis, all, isMessage }: Replacements, node: Node): ReadonlySet<Replaced> {
+function heldBy({ analysis, all, messagesIn }: Replacements, node: Node): ReadonlySet<Replaced> {
   const source = arraySource(resolveRef(analysis, isSpreadElement(node) ? node.expression : node));
   const arrays = source === undefined ? [] : arraysFor(analysis.bindings, source);
   const held = arrays.filter((array) => all.has(array));
-  return new Set(isMessage(node) ? [...held, "message"] : held);
+  return new Set([...held, ...messagesIn(node)]);
 }
 
 function reportMessage({ reporter }: Analysis, node: Node): void {
@@ -173,10 +188,10 @@ function reportArray({ analysis }: Replacements, node: Node, arrays: ReadonlySet
 }
 
 function report(replacements: Replacements, node: Node, held: ReadonlySet<Replaced>): void {
-  if (held.has("message")) {
+  if ([...held].some(isMessage)) {
     reportMessage(replacements.analysis, node);
   } else {
-    reportArray(replacements, node, new Set([...held].filter((item) => item !== "message")));
+    reportArray(replacements, node, withoutMessages(held));
   }
 }
 
@@ -238,7 +253,7 @@ function isStored(node: Node): boolean {
 /** Storing into an array of texts does not read those that are there. */
 function heldDuring(replacements: Replacements, array: Node): ReadonlySet<Replaced> {
   const held = heldBy(replacements, array);
-  return isStored(array) ? held.difference(new Set<Replaced>(["message"])) : held;
+  return isStored(array) ? withoutMessages(held) : held;
 }
 
 /** A named callback runs as a part of the call itself, unlike the arguments before it. */
@@ -352,12 +367,14 @@ function startsWith({ path }: Part, start: Part): boolean {
 
 /** The parts of a message that do not refer to it, such as its kind, stay as they are. */
 function isOutdated({ replacements, stale }: Walk, name: Node, { replaced, parts }: Held): boolean {
-  const { analysis, isMessage } = replacements;
+  const { analysis, messagesIn } = replacements;
   const access = accessOf(analysis, name);
   const isStale = parts.some(
     (part) => stale.has(part) && (startsWith(part, access) || startsWith(access, part)),
   );
-  const isRead = !replaced.has("message") || (isMessage(access.node) && !isStored(access.node));
+  const isRead =
+    ![...replaced].some(isMessage) ||
+    (messagesIn(access.node).length > 0 && !isStored(access.node));
   return isStale && isRead;
 }
 
@@ -622,8 +639,8 @@ function findReplacements(
     analysis,
     byRoot,
     all,
-    byHandlers: new Set(byHandlers.filter((item) => item !== "message")),
-    isMessage: all.has("message") ? messageReads(analysis, nodes) : () => false,
+    byHandlers: withoutMessages(byHandlers),
+    messagesIn: [...all].some(isMessage) ? messageReads(analysis, nodes) : () => [],
   };
 }
 

@@ -1,6 +1,5 @@
-import type { CallExpression, Node } from "typescript/ast";
+import type { CallExpression } from "typescript/ast";
 
-import { evaluate } from "../analysis/constants.ts";
 import { U16, VOID, isManaged, isSlice, resultOf } from "../ctypes.ts";
 import { udpPacket, udpPacketFrame, udpSendOp } from "../drivers/structs.ts";
 import type { ArrayView, Expr, FunctionScope, UdpSocketDevice } from "../types.ts";
@@ -60,7 +59,7 @@ function awaitSend(scope: FunctionScope, call: CallExpression, device: UdpSocket
   return { code: `${op}.result`, type: resultOf(structs, VOID) };
 }
 
-/** Without a heap, the sender is only borrowed: the next packet of the socket replaces it. */
+/** Without a heap, the sender is only borrowed until the task gets the next packet of the socket. */
 function senderOf(
   { codegen }: FunctionScope,
   call: CallExpression,
@@ -71,15 +70,8 @@ function senderOf(
   if (isManaged(text)) {
     return `${use(codegen, "panio_string_copy")}(${frame}.op.ip, ${heapPlace(codegen, call)})`;
   }
-  const sender = `${use(codegen, "panio_udp_sender")}(&${cName}, &${frame}.op)`;
+  const sender = `${use(codegen, "panio_udp_sender")}(&${cName}, &${frame}.op, ctx)`;
   return isSlice(text) ? `${use(codegen, "panio_slice_of")}(${sender})` : sender;
-}
-
-/** Zero only looks for a packet that is there already; no other duration can be a constant zero. */
-function receiveTimeout(scope: FunctionScope, node: Node | undefined): string {
-  const constant = node && evaluate(scope.codegen.analysis, node);
-  const isPoll = typeof constant === "object" && constant.kind === "duration" && constant.us === 0;
-  return isPoll ? "0" : lowerTimeout(scope, node, "PANIO_UDP_NO_TIMEOUT");
 }
 
 function startReceive(
@@ -91,7 +83,7 @@ function startReceive(
   const [into = call, timeout] = call.arguments;
   checkOperandOrder(scope, call, [...call.arguments]);
   const array = filledBytes(scope, into);
-  const ms = receiveTimeout(scope, timeout);
+  const ms = lowerTimeout(scope, timeout, "PANIO_UDP_NO_TIMEOUT");
   const args = [`&${cName}`, `&${frame}.op`, `${frame}.bytes`, `sizeof ${frame}.bytes`, ms, "ctx"];
   scope.lines.push(`${use(scope.codegen, "panio_udp_recv")}(${args.join(", ")});`);
   return array;

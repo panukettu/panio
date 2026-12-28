@@ -1,7 +1,7 @@
 import { type Node, isCallExpression } from "typescript/ast";
 
 import type { Analysis, Device, PinClaim, PwmTiming, PwmUser } from "../types.ts";
-import { pairs } from "./pins.ts";
+import { isDrivable, pairs } from "./pins.ts";
 import { resolveRef } from "./refs.ts";
 import { projectNodes } from "./resizes.ts";
 
@@ -39,14 +39,15 @@ function timing(device: Device, dimmed: ReadonlySet<Node>): PwmTiming | undefine
 }
 
 function pwmUser(
-  { project, reporter }: Analysis,
+  analysis: Analysis,
   device: Device,
   { pin, node }: PinClaim,
   needs: PwmTiming,
 ): PwmUser | undefined {
+  const { project, reporter } = analysis;
   const { board } = project;
   const output = board.pwm.pins[pin.id];
-  if (output === undefined) {
+  if (output === undefined && isDrivable(analysis, pin)) {
     const message = `${pin.name} of ${board.name} has no PWM, which \`${device.name}\` needs`;
     reporter.error(node, "PWM_CONFLICT", message);
   }

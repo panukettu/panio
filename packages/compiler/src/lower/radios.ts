@@ -3,6 +3,7 @@ import type { CallExpression, Node } from "typescript/ast";
 
 import { BOOL, F32, I32, STRING, U32, U8, VOID, arrayPointer, cIdentifier } from "../ctypes.ts";
 import type {
+  ArrayView,
   BleChar,
   BoundChar,
   CType,
@@ -14,11 +15,12 @@ import type {
 import { restart, slotOf } from "./arrays.ts";
 import { lengthOf } from "./elements.ts";
 import { lowerAs } from "./expressions.ts";
-import { reserve } from "./items.ts";
+import { heapPlace, reserve } from "./items.ts";
+import { heapCall } from "./managed.ts";
 import { matchTypes } from "./sizes.ts";
 import { lowerText } from "./text.ts";
 import { bytesOf, dataOf } from "./transfers.ts";
-import { INVALID, fail, use } from "./values.ts";
+import { INVALID, fail, localName, use } from "./values.ts";
 
 /** A characteristic whose value fits a variable. */
 type ScalarValue = Exclude<BleValueType, "bytes">;
@@ -56,8 +58,55 @@ export function readChar(
   return { code, type: CHAR_TYPES[type] };
 }
 
+/** Bytes that a function of the HAL copies to `into` and counts. */
+interface BytesRead {
+  /** The `u8` array on the heap that gets them. */
+  readonly array: string;
+  readonly maxLength: number;
+  readonly read: (into: string) => string;
+  /** Names that the code around it does not use. */
+  readonly names: Readonly<Record<"bytes" | "length", string>>;
+}
+
+/** The stack has room for any value, so that the heap only needs it for the one that is there. */
+export function readToHeap(
+  codegen: Codegen,
+  node: Node,
+  { array, maxLength, read, names: { bytes, length } }: BytesRead,
+): readonly string[] {
+  const extend = heapCall(codegen, "extend", U8, [array, length, heapPlace(codegen, node)]);
+  return [
+    "{",
+    `uint8_t ${bytes}[${maxLength}];`,
+    `uint16_t ${length} = ${read(bytes)};`,
+    `(void)${extend};`,
+    `if (${length} != 0) memcpy(${array}->data, ${bytes}, ${length});`,
+    "}",
+  ];
+}
+
+/** Reads the value into an array that is empty. */
+function fillBytes(
+  scope: FunctionScope,
+  call: CallExpression,
+  { id, maxLength }: BleChar,
+  array: ArrayView,
+): Expr {
+  const read = (into: string): string => `panio_hal_ble_char_read(${id}, ${into}, ${maxLength})`;
+  if (array.storage === "param" && array.isHeap) {
+    const names = { bytes: localName(scope, "bytes"), length: localName(scope, "length") };
+    const bytes = { array: array.code, maxLength, read, names };
+    scope.lines.push(...readToHeap(scope.codegen, call, bytes));
+    return { code: "", type: VOID };
+  }
+  if (array.storage === "param") {
+    reserve(scope, call, array, String(maxLength));
+  }
+  return { code: `${lengthOf(array)} = ${read(dataOf(array))}`, type: VOID };
+}
+
 /** Copies the value into the array that the call creates. */
-function getBytes(scope: FunctionScope, call: CallExpression, { id, maxLength }: BleChar): Expr {
+function getBytes(scope: FunctionScope, call: CallExpression, char: BleChar): Expr {
   const array = slotOf(scope, call);
   if (array === undefined) {
     return INVALID;
@@ -66,11 +115,7 @@ function getBytes(scope: FunctionScope, call: CallExpression, { id, maxLength }:
     return fail(scope, call, "a characteristic has bytes; declare the array as `readonly u8[]`");
   }
   restart(scope, call, array);
-  if (array.storage === "param") {
-    reserve(scope, call, array, String(maxLength));
-  }
-  const read = `panio_hal_ble_char_read(${id}, ${dataOf(array)}, ${maxLength})`;
-  return { code: `${lengthOf(array)} = ${read}`, type: VOID };
+  return fillBytes(scope, call, char, array);
 }
 
 /** The HAL leaves out what is longer than the characteristic. */

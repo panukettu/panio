@@ -1,7 +1,7 @@
 import { U16, U8, arrayPointer, headerOf } from "../ctypes.ts";
 import { heapPlace } from "../lower/items.ts";
 import { heapCall } from "../lower/managed.ts";
-import { charName } from "../lower/radios.ts";
+import { charName, readToHeap } from "../lower/radios.ts";
 import type {
   BoundChar,
   CodeUnit,
@@ -77,11 +77,14 @@ function takeLines(codegen: Codegen, delivery: Delivery): readonly string[] {
     return [`${array}.length = panio_hal_ble_char_take_write(${id}, ${bytes}, ${maxLength});`];
   }
   const { node } = handlers[0]?.registration ?? codegen.model;
-  const place = heapPlace(codegen, node);
   return [
-    `${heapCall(codegen, "renew", U8, [`&${array}`, place])};`,
-    `(void)${heapCall(codegen, "extend", U8, [array, String(maxLength), place])};`,
-    `${array}->length = panio_hal_ble_char_take_write(${id}, ${array}->data, ${maxLength});`,
+    `${heapCall(codegen, "renew", U8, [`&${array}`, heapPlace(codegen, node)])};`,
+    ...readToHeap(codegen, node, {
+      array,
+      maxLength,
+      read: (into) => `panio_hal_ble_char_take_write(${id}, ${into}, ${maxLength})`,
+      names: { bytes: "bytes", length: "length" },
+    }),
   ];
 }
 

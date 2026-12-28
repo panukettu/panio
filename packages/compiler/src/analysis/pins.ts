@@ -26,6 +26,11 @@ interface OwnedClaim {
 /** Bus lines several devices may sit on; every other role needs the pin for itself. */
 const SHARED_ROLES = new Set<PinRole>(["i2c_sda", "i2c_scl", "spi_sck", "spi_mosi", "spi_miso"]);
 
+const INPUT_ROLES = new Set<PinRole>(["input", "adc", "uart_rx", "spi_miso"]);
+
+/** The magnetometer inside these chips, which answers on the same bus. */
+const AK8963_ADDRESS = 0x0c;
+
 /** Wired to the radio chip, which offers no input or edge interrupts. */
 const RADIO_LED = "WL_LED";
 
@@ -62,9 +67,46 @@ function checkInput({ reporter }: Analysis, { pin, role, node }: PinClaim): void
   }
 }
 
-function checkClaim(analysis: Analysis, claim: PinClaim): void {
+/** Whether the board leaves `pin` to the program, and the program can drive it. */
+export function isDrivable({ project: { board } }: Analysis, pin: PinDefinition): boolean {
+  return pin.inputOnly !== true && pin.id !== board.powerHoldPin;
+}
+
+/** All chargers but the IP2363 are woken up through the pin of their interrupt. */
+function isDriven(device: Device, { pin, role }: PinClaim): boolean {
+  const isWakePin = "intPin" in device && device.intPin === pin.id && device.kind !== "IP2363";
+  return isWakePin || !INPUT_ROLES.has(role);
+}
+
+/** The pins of a bus are checked by where its signals can go. */
+function checkOutput({ reporter }: Analysis, { device, claim }: OwnedClaim): void {
+  const { pin, bus, node } = claim;
+  if (pin.inputOnly === true && bus === undefined && isDriven(device, claim)) {
+    const message = `${pin.name} can only be an input, but \`${device.name}\` has to drive it`;
+    reporter.error(node, "PIN_CAPABILITY", message);
+  }
+}
+
+function checkPull({ reporter }: Analysis, { device, claim: { pin, node } }: OwnedClaim): void {
+  if (pin.noPull === true && "pull" in device && device.pull !== "none") {
+    const message = `${pin.name} has no pull resistors; give \`${device.name}\` \`pull: "none"\` and add a resistor to the circuit`;
+    reporter.error(node, "PIN_CAPABILITY", message);
+  }
+}
+
+function checkClaim(analysis: Analysis, owned: OwnedClaim): void {
+  const { project, reporter } = analysis;
+  const { claim } = owned;
+  const { name, powerHoldPin } = project.board;
+  if (claim.pin.id === powerHoldPin) {
+    const message = `${claim.pin.name} is reserved: it holds the battery power of the ${name}`;
+    reporter.error(claim.node, "PIN_CONFLICT", message);
+    return;
+  }
   checkRouting(analysis, claim);
   checkInput(analysis, claim);
+  checkOutput(analysis, owned);
+  checkPull(analysis, owned);
 }
 
 function isShared(a: PinClaim, b: PinClaim): boolean {
@@ -102,12 +144,19 @@ function i2cOf(device: Device): I2cSettings | undefined {
   return "i2c" in device ? device.i2c : undefined;
 }
 
+function i2cAddressesOf(device: Device): readonly number[] {
+  const i2c = i2cOf(device);
+  const hasMagnetometer = device.kind === "MPU9250" || device.kind === "MPU9255";
+  return i2c === undefined ? [] : [i2c.address, ...(hasMagnetometer ? [AK8963_ADDRESS] : [])];
+}
+
 function checkAddress({ reporter }: Analysis, first: Device, second: Device): void {
-  const a = i2cOf(first);
-  const b = i2cOf(second);
-  if (a !== undefined && a.address === b?.address && isSameBus(a.bus, b.bus)) {
-    const address = `0x${a.address.toString(16)}`;
-    const message = `\`${first.name}\` already uses address ${address} on ${busName(a.bus)}`;
+  const bus = i2cOf(first)?.bus;
+  const taken = i2cAddressesOf(second);
+  const shared = i2cAddressesOf(first).find((address) => taken.includes(address));
+  if (bus !== undefined && shared !== undefined && isSameBus(bus, i2cOf(second)?.bus)) {
+    const address = `0x${shared.toString(16).padStart(2, "0")}`;
+    const message = `\`${first.name}\` already uses address ${address} on ${busName(bus)}`;
     reporter.error(second.node, "I2C_ADDRESS_CONFLICT", message);
   }
 }
@@ -180,8 +229,8 @@ function checkLogPort(analysis: Analysis, devices: readonly Device[]): void {
 /** Pins are compared by id, so aliases such as `LED` and `GP25` count as one pin. */
 export function checkPins(analysis: Analysis, devices: readonly Device[]): void {
   const claims = devices.flatMap((device) => device.pins.map((claim) => ({ device, claim })));
-  for (const { claim } of claims) {
-    checkClaim(analysis, claim);
+  for (const owned of claims) {
+    checkClaim(analysis, owned);
   }
   for (const [first, second] of pairs(claims)) {
     checkCollision(analysis, first, second);

@@ -119,7 +119,7 @@ type Files = Readonly<Record<string, string>>;
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
 import { BME280, Ble, Button, Channel, Led, NeoPixel, Program, SSD1306, ST7789, Wifi, err, isErr, isOk, log, ms, ok, rgb565, sec, sleep, type Result } from "@0xp/panio/std";
-import { ADS1115, AnalogInput, Buzzer, DS3231, INA219, MPU6050, Motor, PCA9685, RotaryEncoder, Servo, Uart, Ultrasonic, hz } from "@0xp/panio/std";
+import { ADS1115, AnalogInput, Buzzer, DS3231, DigitalIn, DigitalOut, INA219, IP2363, IP2368, MPU6050, Motor, PCA9685, RotaryEncoder, Servo, Uart, Ultrasonic, hz } from "@0xp/panio/std";
 import { asI16, asU8, type f32, type i32, type u8, type u16, type u32 } from "@0xp/panio/hal";
 `;
 
@@ -149,6 +149,7 @@ describe("Static Panio TS", () => {
   }
 
   const i2c = "sda: board.pins.GP4, scl: board.pins.GP5";
+  const ESP32_I2C = "sda: board.pins.GPIO21, scl: board.pins.GPIO22";
   const oled = `new SSD1306(board.i2c0, { ${i2c}, width: 128, height: 64 })`;
 
   const servos = (count: number): string =>
@@ -1287,6 +1288,60 @@ describe("Static Panio TS", () => {
       board: "picow",
       source: `new Program(board, { devices: { btn: new Button(board.pins.WL_LED) } }); //!`,
     },
+    ...[
+      "new DigitalOut(board.pins.GPIO34)",
+      "new Led(board.pins.GPIO39)",
+      "new Servo(board.pins.GPIO34)",
+      "new Buzzer(board.pins.GPIO34)",
+      "new NeoPixel(board.pins.GPIO34, 3)",
+      "new Motor(board.pins.GPIO25, { in1: board.pins.GPIO26, in2: board.pins.GPIO35 })",
+      "new Ultrasonic(board.pins.GPIO34, board.pins.GPIO35)",
+      `new IP2368(board.i2c0, { ${ESP32_I2C}, intPin: board.pins.GPIO34 })`,
+      'new DigitalIn(board.pins.GPIO36, { pull: "down" })',
+      'new Button(board.pins.GPIO34, { pull: "up" })',
+      "new RotaryEncoder(board.pins.GPIO32, board.pins.GPIO34)",
+    ].map((device) => ({
+      name: `a pad of an esp32 that cannot do what ${device} needs`,
+      code: "PIN_CAPABILITY",
+      board: "esp32" as const,
+      source: `new Program(board, { devices: { device: ${device} } }); //!`,
+    })),
+    {
+      name: "a dimmed LED on an input of an esp32",
+      code: "PIN_CAPABILITY",
+      board: "esp32",
+      source: `const p = new Program(board, { devices: { led: new Led(board.pins.GPIO34) } }); //!
+      p.spawn(async () => p.devices.led.setBrightness(0.5));`,
+    },
+    {
+      name: "a pull-up on a button of an m5stickc-plus2",
+      code: "PIN_CAPABILITY",
+      board: "m5stickc-plus2",
+      source: `new Program(board, { devices: { a: new Button(board.pins.BTN_A, { pull: "up" }) } }); //!`,
+    },
+    ...[
+      "new SSD1306(board.i2c0, { sda: board.pins.GPIO34, scl: board.pins.GPIO22, width: 8, height: 8 })",
+      "new Uart(board.uart1, { tx: board.pins.GPIO34, rx: board.pins.GPIO35 })",
+      "new ST7789(board.spi0, { sck: board.pins.GPIO34, mosi: board.pins.GPIO23, dc: board.pins.GPIO21, width: 8, height: 8 })",
+      "new ST7789(board.spi0, { sck: board.pins.GPIO18, mosi: board.pins.GPIO34, dc: board.pins.GPIO21, width: 8, height: 8 })",
+      "new ST7789(board.spi0, { sck: board.pins.GPIO18, mosi: board.pins.GPIO23, cs: board.pins.GPIO34, dc: board.pins.GPIO21, width: 8, height: 8 })",
+    ].map((device) => ({
+      name: `a bus signal on an input of an esp32 in ${device}`,
+      code: "BUS_PIN",
+      board: "esp32" as const,
+      source: `new Program(board, { devices: { device: ${device} } }); //!`,
+    })),
+    ...[
+      "new Led(board.pins.GPIO4)",
+      "new DigitalIn(board.pins.POWER_HOLD)",
+      "new Servo(board.pins.GPIO4)",
+      "new SSD1306(board.i2c0, { sda: board.pins.GPIO4, scl: board.pins.GPIO22, width: 8, height: 8 })",
+    ].map((device) => ({
+      name: `the battery power of an m5stickc-plus2 as a pin of ${device}`,
+      code: "PIN_CONFLICT",
+      board: "m5stickc-plus2" as const,
+      source: `new Program(board, { devices: { device: ${device} } }); //!`,
+    })),
     {
       name: "spawn1 on a single core",
       code: "SINGLE_CORE",
@@ -1873,6 +1928,35 @@ describe("Static Panio TS", () => {
       `const p = new Program(board);
       const ch = new Channel<u8, 2>(2);
       p.spawn(async () => { if (ch.isEmpty() === ch.isFull()) log("partly full"); });`,
+    ],
+    [
+      "inputs without pull resistors on an esp32, and GPIO4 of a board without a battery",
+      "esp32",
+      `new Program(board, { devices: {
+        btn: new Button(board.pins.GPIO34),
+        knob: new RotaryEncoder(board.pins.GPIO35, board.pins.GPIO36, { pull: "none" }),
+        level: new AnalogInput(board.pins.GPIO39),
+        port: new Uart(board.uart1, { tx: board.pins.GPIO4, rx: board.pins.GPIO33 }),
+        echo: new Ultrasonic(board.pins.GPIO25, board.pins.GPIO32),
+      } });`,
+    ],
+    [
+      "a received signal and an unused interrupt on inputs of an esp32",
+      "esp32",
+      `new Program(board, { devices: {
+        port: new Uart(board.uart1, { tx: board.pins.GPIO4, rx: board.pins.GPIO34 }),
+        charger: new IP2363(board.i2c0, { ${ESP32_I2C}, intPin: board.pins.GPIO35 }),
+        btn: new Button(board.pins.GPIO33, { pull: "up" }),
+      } });`,
+    ],
+    [
+      "the buttons and the light of an m5stickc-plus2",
+      "m5stickc-plus2",
+      `new Program(board, { devices: {
+        a: new Button(board.pins.BTN_A, { activeLow: true }),
+        b: new Button(board.pins.BTN_B, { activeLow: true }),
+        led: new Led(board.pins.LED),
+      } });`,
     ],
     [
       "questions about a channel from either core",

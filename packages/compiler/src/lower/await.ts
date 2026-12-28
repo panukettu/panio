@@ -10,7 +10,7 @@ import { isSocketWait } from "../analysis/sockets.ts";
 import { isWrite } from "../analysis/streams.ts";
 import { readsList, transferAt } from "../analysis/transfers.ts";
 import { unwrap } from "../ast.ts";
-import { DURATION, VOID, resultOf, valueType } from "../ctypes.ts";
+import { VOID, resultOf, valueType } from "../ctypes.ts";
 import { uartTextFrame } from "../drivers/structs.ts";
 import type {
   CType,
@@ -28,6 +28,7 @@ import type {
 import { type PreparedCall, callFunction, prepareCall, calledValue } from "./calls.ts";
 import { channelOf } from "./channels.ts";
 import { deviceArgument, deviceSpec, lowerDeviceCall, methodArguments } from "./devices.ts";
+import { lowerWait } from "./durations.ts";
 import { lowerAs } from "./expressions.ts";
 import { inputsOf } from "./functions.ts";
 import { keepList } from "./lists.ts";
@@ -63,7 +64,7 @@ export function awaitWhile(scope: FunctionScope, node: Node, isPending: string):
 
 function awaitSleep(scope: FunctionScope, call: CallExpression): Expr {
   const [duration = call] = call.arguments;
-  const ms = lowerAs(scope, duration, DURATION);
+  const ms = lowerWait(scope, duration);
   scope.lines.push(`panio_rt_sleep_ms(ctx->rt, ctx->task_id, ${ms});`);
   const resume = suspensionPoint(scope, call);
   scope.lines.push("return PANIO_POLL_PENDING;", resume);

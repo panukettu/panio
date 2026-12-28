@@ -33,8 +33,8 @@ async function receive(into: u8[], timeout?: Duration): Promise<void> {
   log(\`[\${into.join(",")}];\`);
 }
 
-async function poll(into: u8[]): Promise<void> {
-  const got = await a.recv(into, ms(0));
+async function poll(into: u8[], timeout: Duration = ms(0)): Promise<void> {
+  const got = await a.recv(into, timeout);
   log(got.ok ? "ready" : got.error);
   log(\`[\${into.join(",")}];\`);
 }
@@ -66,6 +66,8 @@ async function misuse(): Promise<void> {
   await send(LOCAL, PORT, [...LONG, 9]);
   await poll([0]);
   await receive([0], ms(5));
+  await receive([0], ms(0));
+  await receive([0], a.isOpen() ? ms(0) : ms(5));
 }
 
 async function exchange(): Promise<void> {
@@ -117,7 +119,7 @@ program.spawn(async () => {
 const EXPECTED = [
   ...["false 0", "closed[0]", "closed", "port 7001", "busy", "bound", "true 7001 true"],
   ...Array.from({ length: 7 }, () => "invalid_addr"),
-  ...["buffer_overflow", "timeout[0]", "timeout[0]"],
+  ...["buffer_overflow", ...Array.from({ length: 4 }, () => "timeout[0]")],
   ...["sent", "127.0.0.1 true 3 [1,2,255,4]", "sent", "127.0.0.1 true 1 [7]"],
   ...["sent", "127.0.0.1 true 0 [7]", "sent", "buffer_overflow[1,2]"],
   ...["sent", "buffer_overflow[1,2,3,4,5,6,0,0]", "sent", "buffer_overflow[]"],

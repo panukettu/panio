@@ -513,15 +513,20 @@ export function httpWsReceiveOp(structs: StructRegistry, text: ScalarType): Stru
 /** The longest IPv4 address and its NUL. */
 const IP_BYTES = 16;
 
-/** `ip` is the sender of the last packet, in a program that keeps no strings. */
-export const UDP = struct("udp", {
-  rx: DATA,
-  port: U16,
-  max_packet: U16,
-  depth: U8,
-  slot: U8,
-  ip: bytes(IP_BYTES, CHAR),
-});
+/** `PANIO_MAX_TASKS` of every board with Wi-Fi. */
+const UDP_TASKS = 16;
+
+/** `ip` is the sender of the last packet that each task got, for strings that borrow it. */
+export function udpSocket(lendsSenders: boolean): StructType {
+  return struct("udp", {
+    rx: DATA,
+    port: U16,
+    max_packet: U16,
+    depth: U8,
+    slot: U8,
+    ...(lendsSenders && { ip: bytes(UDP_TASKS, bytes(IP_BYTES, CHAR)) }),
+  });
+}
 
 /** `waits` until the HAL has woken the task, which it does once for each call that it accepts. */
 const UDP_CALL = struct("udp_call", { err: UDP_ERROR, refused: ERROR, waits: BOOL });

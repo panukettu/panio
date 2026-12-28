@@ -113,6 +113,7 @@ export type DiagnosticCode =
   | "NO_RADIO"
   | "NOT_CONSTANT"
   | "NUMBER_RANGE"
+  | "PIN_CAPABILITY"
   | "PIN_CONFLICT"
   | "PROGRAM_SHAPE"
   | "PWM_CONFLICT"

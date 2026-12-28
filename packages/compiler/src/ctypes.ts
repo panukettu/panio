@@ -215,7 +215,7 @@ export function declare(type: CType, name: string): string {
       return type.declaration.replace("$", name);
     }
     case "array": {
-      return `${declare(type.element, name)}[${type.length}]`;
+      return declare(type.element, `${name}[${type.length}]`);
     }
     case "struct": {
       return `${type.name} ${name}`;

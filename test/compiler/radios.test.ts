@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { compile, execute } from "./c11.ts";
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
-import { Ble, Program, UdpSocket, Wifi, log, ms, sleep } from "@0xp/panio/std";
+import { Ble, Buzzer, type Duration, Program, UdpSocket, Wifi, log, ms, sleep } from "@0xp/panio/std";
 import type { u8 } from "@0xp/panio/hal";
 `;
 
@@ -129,6 +129,31 @@ describe("BLE characteristics with bytes", () => {
     expect(log).toBe("0 1,2,3,4,5,6;21;5,6;1,2,3,4,5,6,9;2,3;0 false;1,2,3,4 2,4,6,8 0;");
   });
 
+  test("takes only as much of the heap as a value has bytes", async () => {
+    const source = `${PRELUDE}
+      const program = new Program(board, {
+        state: { last: [] as readonly u8[] },
+        devices: { ble: ${bleWith(`
+          big: { uuid: "ff01", type: "bytes", maxLength: 244, write: true },
+          copy: { uuid: "ff02", type: "bytes", maxLength: 1, write: true },
+        `)} },
+      });
+      const { big, copy } = program.devices.ble.chars;
+      function show(name: string, xs: readonly u8[]): void {
+        if (xs.length < 9) log(\`\${name} [\${xs.join(",")}];\`);
+      }
+      program.on(big.write, (data) => {
+        program.state.last = data;
+        show("write", program.state.last);
+      });
+      program.on(copy.write, () => {
+        program.state.last = big.get();
+        show("copy", program.state.last);
+      });`;
+    const harness = "test/compiler/ble-heap.c";
+    await execute({ board: "esp32-c3", source, harness, heapBytes: 4096 });
+  });
+
   test.each([
     ["keeps a write without a heap", withHandler("program.state.last = data;"), "UNSUPPORTED"],
     [
@@ -216,6 +241,23 @@ const KEEPER = udpApp(
     for (let i = 0; i < 200; i++) program.state.bytes.push(7);
   });`);
 
+/** Two tasks that keep senders of one socket while they sleep, and one that uses both sockets. */
+const SENDERS = udpApp(`
+    const { bytes } = program.state;
+    a.bind();
+    b.bind();
+    const got = await a.recv(bytes);
+    const other = await b.recv(bytes);
+    await sleep(ms(20));
+    if (got.ok && other.ok) log(\`first \${got.value.ip} \${other.value.ip};\`);`).concat(`
+  const own: u8[] = [0];
+  program.spawn(async () => {
+    await sleep(ms(5));
+    const got = await a.recv(own);
+    await sleep(ms(20));
+    if (got.ok) log(\`second \${got.value.ip};\`);
+  });`);
+
 const PACKET = "const got = await a.recv(program.state.bytes); if (!got.ok) return;";
 
 describe("UDP sockets", () => {
@@ -231,6 +273,20 @@ describe("UDP sockets", () => {
       heapBytes: 4096,
     });
     expect(log).toBe("10.0.0.1 10.0.0.22;4,5,3,0 1,1;10.0.0.1 true 202;");
+  });
+
+  test("lends each task the sender of its own packet from each socket", async () => {
+    const harness = "test/compiler/udp-senders.c";
+    await execute({ board: "esp32-c6", source: SENDERS, harness });
+  });
+
+  test("keeps no senders outside of the heap", async () => {
+    const app = { board: "esp32-c6", source: SENDERS } as const;
+    const [lent, kept] = await Promise.all([compile(app), compile({ ...app, heapBytes: 4096 })]);
+    const socketBytes = [lent, kept].map(
+      ({ memory }) => memory?.items.find(({ name }) => name === "a (UdpSocket)")?.bytes,
+    );
+    expect(socketBytes).toEqual([268, 12]);
   });
 
   test("needs neither HTTP nor TCP, and counts its queue as memory", async () => {
@@ -277,6 +333,34 @@ describe("UDP sockets", () => {
   ])("rejects a program that %s", async (_, source, code) => {
     const { diagnostics } = await compile({ board: "esp32-c3", source });
     expect(diagnostics.map((entry) => entry.code as string)).toEqual([code]);
+  });
+
+  test.each([
+    ["a choice", "await a.recv(bytes, count > 0 ? ms(0) : ms(5));"],
+    ["an argument", "await read(ms(0));"],
+    ["a default", "await read();"],
+    ["a missing option", "await a.recv(bytes, options.timeout ?? ms(0));"],
+  ])("can look for a packet without waiting through %s", async (_, body) => {
+    const source = udpApp(`
+      const { bytes, count } = program.state;
+      const options: { timeout?: Duration } = count > 0 ? { timeout: ms(5) } : {};
+      async function read(timeout: Duration = ms(0)): Promise<void> {
+        await a.recv(bytes, timeout);
+      }
+      ${body}`);
+    const { diagnostics } = await compile({ board: "esp32-c3", source });
+    expect(diagnostics).toEqual([]);
+  });
+
+  test.each([
+    udpApp("await sleep(ms(0));"),
+    udpApp("await sleep(program.state.count > 0 ? ms(5) : ms(0));"),
+    udpApp("await a.recv(program.state.bytes, ms(0.5));"),
+    udpApp("await program.devices.bz.beep(440, ms(0));", "", "bz: new Buzzer(board.pins.GPIO3)"),
+    udpApp("").concat('program.every(ms(0), () => log("tick"));'),
+  ])("cannot wait for less than 1 ms: %s", async (source) => {
+    const { diagnostics } = await compile({ board: "esp32-c3", source });
+    expect(diagnostics.map((entry) => entry.code as string)).toEqual(["DURATION_RANGE"]);
   });
 
   test("allows a port of an earlier packet, and to replace an array that is being sent", async () => {

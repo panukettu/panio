@@ -73,14 +73,17 @@ const DECLARATIONS = new Set([
   SyntaxKind.EmptyStatement,
 ]);
 
-/** Milliseconds rounded up, or `undefined` after reporting an out-of-range duration. */
+export function reportDuration({ reporter }: Analysis, node: Node): undefined {
+  reporter.error(node, "DURATION_RANGE", `durations must be in 1..${MAX_MS} ms`);
+}
+
+/**
+ * Milliseconds rounded up, or `undefined` after reporting an out-of-range duration. Zero is for the
+ * callers to check: a UDP socket takes it, but nothing can wait for it.
+ */
 export function wholeMs(analysis: Analysis, node: Node, us: number): number | undefined {
   const ms = Math.ceil(us / 1000);
-  if (us >= 1000 && ms <= MAX_MS) {
-    return ms;
-  }
-  analysis.reporter.error(node, "DURATION_RANGE", `durations must be in 1..${MAX_MS} ms`);
-  return undefined;
+  return us === 0 || (us >= 1000 && ms <= MAX_MS) ? ms : reportDuration(analysis, node);
 }
 
 /* ---- State ---- */
@@ -262,7 +265,8 @@ function registerEvery(
     analysis.reporter.error(interval, "NOT_CONSTANT", message);
     return undefined;
   }
-  const periodMs = wholeMs(analysis, interval, value.us);
+  const { us } = value;
+  const periodMs = us === 0 ? reportDuration(analysis, interval) : wholeMs(analysis, interval, us);
   return periodMs === undefined ? undefined : { kind: "every", periodMs, handler, node: call };
 }
 

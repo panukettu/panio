@@ -2,6 +2,7 @@ import {
   type BinaryExpression,
   type BindingElement,
   type CallExpression,
+  type NewExpression,
   type Node,
   type ObjectLiteralExpression,
   type VariableDeclaration,
@@ -17,6 +18,7 @@ import {
   isElementAccessExpression,
   isForOfStatement,
   isIdentifier,
+  isNewExpression,
   isObjectLiteralExpression,
   isParameterDeclaration,
   isPropertyAccessExpression,
@@ -51,12 +53,15 @@ import { arrayHome, arraySource, changeAt } from "./arrays.ts";
 import { type ArrayCall, arrayCallAt } from "./callbacks.ts";
 import { entryOf, propertyKey, resolveRef } from "./refs.ts";
 import { isRouteInput } from "./sockets.ts";
-import { readsList, receivesPacket } from "./transfers.ts";
+import { packetSocket, readsList } from "./transfers.ts";
 import { arraysFor } from "./usage.ts";
 
+/** The last packet of a UDP socket, or the last message of a WebSocket or list of a device. */
+export type Message = NewExpression | "message";
+
 /**
- * Where a text can be: a variable, an array, the result of a function, the request itself, the last
- * message of a WebSocket, or something that lives longer than those.
+ * Where a text can be: a variable, an array, the result of a function, the request itself, a
+ * `Message`, or something that lives longer than those.
  */
 type Place = Node | "message" | "request" | "static";
 
@@ -150,12 +155,17 @@ export function isTextJson({ project: { facts } }: Analysis, node: Node): boolea
 
 /** Whether `node` gets a message of a WebSocket or a UDP socket. */
 export function receivesMessage(analysis: Analysis, node: Node): boolean {
-  return analysis.project.facts.receives.has(node) || receivesPacket(analysis, node);
+  return analysis.project.facts.receives.has(node) || packetSocket(analysis, node) !== undefined;
 }
 
-/** Whether `node` gets something that is only there until the next call replaces it. */
-export function receivesBorrowed(analysis: Analysis, node: Node): boolean {
-  return receivesMessage(analysis, node) || readsList(analysis, node);
+/** What `node` gets that is only there until the same task replaces it. */
+export function borrowedMessage(analysis: Analysis, node: Node): Message | undefined {
+  const isMessage = analysis.project.facts.receives.has(node) || readsList(analysis, node);
+  return isMessage ? "message" : packetSocket(analysis, node);
+}
+
+function borrowedMessages(analysis: Analysis, nodes: readonly Node[]): ReadonlySet<Message> {
+  return new Set(nodes.flatMap((node) => borrowedMessage(analysis, node) ?? []));
 }
 
 /** Whether `node` reads a text of the request. */
@@ -274,8 +284,9 @@ function sourcesOf(analysis: Analysis, node: Node): readonly Place[] {
     return ["request"];
   }
   const { facts } = analysis.project;
-  if (receivesBorrowed(analysis, target)) {
-    return ["message"];
+  const message = borrowedMessage(analysis, target);
+  if (message !== undefined) {
+    return [message];
   }
   const fact = facts.ofNode.get(target);
   if (fact !== undefined && !holdsBorrowed(fact) && !isNamedArray(analysis, target)) {
@@ -447,7 +458,9 @@ function textFlows(analysis: Analysis, nodes: readonly Node[]): readonly TextFlo
 /* ---- Origins ---- */
 
 function isOrigin(place: Place): boolean {
-  return typeof place === "string" ? place !== "static" : isParameterDeclaration(place);
+  return typeof place === "string"
+    ? place !== "static"
+    : isParameterDeclaration(place) || isNewExpression(place);
 }
 
 function originsAt(origins: Origins, places: readonly Place[]): readonly Place[] {
@@ -486,11 +499,11 @@ function findOrigins(flows: readonly TextFlow[]): Origins {
   return origins;
 }
 
-/** What does not last, and every parameter that gets a text of it from some call. */
+/** The `sources`, and every parameter that gets a text of them from some call. */
 function borrowedOrigins(
   flows: readonly TextFlow[],
   origins: Origins,
-  sources: readonly Place[] = ["message", "request"],
+  sources: Iterable<Place>,
 ): ReadonlySet<Place> {
   const borrowed = new Set<Place>(sources);
   const passed = flows.flatMap((entry) => [...(entry.passed ?? [])]);
@@ -512,7 +525,7 @@ export function readsRequest(analysis: Analysis, nodes: readonly Node[]): boolea
   return nodes.some(
     (node) =>
       isRequestText(analysis, node) ||
-      receivesBorrowed(analysis, node) ||
+      borrowedMessage(analysis, node) !== undefined ||
       [...bindingFlows(analysis, node), ...parameterFlows(analysis, node)].some(({ from }) =>
         from.includes("request"),
       ),
@@ -526,20 +539,31 @@ export function escapingTexts(analysis: Analysis, nodes: readonly Node[]): reado
   }
   const flows = textFlows(analysis, nodes);
   const origins = findOrigins(flows);
-  const borrowed = borrowedOrigins(flows, origins);
+  const sources = [...borrowedMessages(analysis, nodes), "request"] as const;
+  const borrowed = borrowedOrigins(flows, origins, sources);
   return flows
     .filter(({ to }) => to.includes("static"))
     .filter((entry) => flowOrigins(origins, entry).some((origin) => borrowed.has(origin)))
     .map(({ node }) => node);
 }
 
-/** Finds out which expressions have something of the last message of a WebSocket in them. */
-export function messageReads(analysis: Analysis, nodes: readonly Node[]): (node: Node) => boolean {
+/** Finds out which messages an expression has something of. */
+export function messageReads(
+  analysis: Analysis,
+  nodes: readonly Node[],
+): (node: Node) => readonly Message[] {
   const flows = textFlows(analysis, nodes);
   const origins = findOrigins(flows);
-  const borrowed = borrowedOrigins(flows, origins, ["message"]);
-  return (node) =>
-    originsAt(origins, sourcesOf(analysis, node)).some((origin) => borrowed.has(origin));
+  const messages = [...borrowedMessages(analysis, nodes)].map((message) => ({
+    message,
+    borrowed: borrowedOrigins(flows, origins, [message]),
+  }));
+  return (node) => {
+    const found = originsAt(origins, sourcesOf(analysis, node));
+    return messages
+      .filter(({ borrowed }) => found.some((origin) => borrowed.has(origin)))
+      .map(({ message }) => message);
+  };
 }
 
 function reportEscape({ project, reporter }: Analysis, node: Node, isSent: boolean): void {
@@ -557,8 +581,7 @@ export function checkBorrowed(analysis: Analysis, nodes: readonly Node[]): boole
   const { heap, project } = analysis;
   const canBorrow =
     isSlice(project.facts.text) ||
-    (heap === undefined &&
-      nodes.some((node) => receivesPacket(analysis, node) || readsList(analysis, node)));
+    (heap === undefined && nodes.some((node) => borrowedMessage(analysis, node) !== undefined));
   const escaping = canBorrow ? escapingTexts(analysis, nodes) : [];
   for (const node of new Set(escaping)) {
     reportEscape(analysis, node, isCallExpression(node.parent) && isSend(analysis, node.parent));

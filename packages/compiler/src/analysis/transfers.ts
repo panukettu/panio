@@ -1,12 +1,13 @@
 import {
   type CallExpression,
   type Expression,
+  type NewExpression,
   type Node,
   isCallExpression,
   isPropertyAccessExpression,
 } from "typescript/ast";
 
-import type { Analysis } from "../types.ts";
+import type { Analysis, InstanceRef } from "../types.ts";
 import { resolveRef } from "./refs.ts";
 
 /** The arrays that a method sends or fills, and where their bytes are in the memory of a chip. */
@@ -30,6 +31,8 @@ const METHODS = new Set(Object.values(TRANSFERS).flatMap((methods) => Object.key
 /** A call that sends the bytes of one array, fills another one, or both. */
 export interface BusTransfer {
   readonly call: CallExpression;
+  /** Where the program creates the device. */
+  readonly device: NewExpression;
   readonly method: string;
   readonly at: Expression | undefined;
   readonly tx: Expression | undefined;
@@ -38,16 +41,17 @@ export interface BusTransfer {
   readonly waits: boolean;
 }
 
-/** The class of the device that `node` calls a method of. */
-function calledClass(analysis: Analysis, { expression }: CallExpression): string | undefined {
+/** The device that `node` calls a method of. */
+function calledDevice(analysis: Analysis, { expression }: CallExpression): InstanceRef | undefined {
   const callee = resolveRef(analysis, expression);
   const owner = callee?.kind === "member" ? callee.owner : undefined;
-  return owner?.kind === "instance" ? owner.className : undefined;
+  return owner?.kind === "instance" ? owner : undefined;
 }
 
-/** Whether `node` waits for a UDP packet, whose sender the next one replaces. */
-export function receivesPacket(analysis: Analysis, node: Node): boolean {
-  return transferAt(analysis, node)?.method === "recv";
+/** The UDP socket that `node` waits for, whose next packet replaces the sender of this one. */
+export function packetSocket(analysis: Analysis, node: Node): NewExpression | undefined {
+  const transfer = transferAt(analysis, node);
+  return transfer?.method === "recv" ? transfer.device : undefined;
 }
 
 export function transferAt(analysis: Analysis, node: Node): BusTransfer | undefined {
@@ -55,16 +59,17 @@ export function transferAt(analysis: Analysis, node: Node): BusTransfer | undefi
     return undefined;
   }
   const method = node.expression.name.text;
-  const className = METHODS.has(method) ? calledClass(analysis, node) : undefined;
-  const shape = className === undefined ? undefined : TRANSFERS[className]?.[method];
+  const device = METHODS.has(method) ? calledDevice(analysis, node) : undefined;
+  const shape = device && TRANSFERS[device.className]?.[method];
   return (
     shape && {
       call: node,
+      device: device.node,
       method,
       at: node.arguments[shape.indexOf("at")],
       tx: node.arguments[shape.indexOf("tx")],
       rx: node.arguments[shape.indexOf("rx")],
-      waits: !IMMEDIATE.has(className ?? ""),
+      waits: !IMMEDIATE.has(device.className),
     }
   );
 }
@@ -75,6 +80,6 @@ export function readsList(analysis: Analysis, node: Node): boolean {
     isCallExpression(node) &&
     isPropertyAccessExpression(node.expression) &&
     node.expression.name.text === "readCapabilities" &&
-    calledClass(analysis, node) === "FUSB302"
+    calledDevice(analysis, node)?.className === "FUSB302"
   );
 }

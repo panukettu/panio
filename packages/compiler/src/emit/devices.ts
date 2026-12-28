@@ -33,8 +33,8 @@ import {
   SSD1306_MIN_TX,
   ST7789,
   UART,
-  UDP,
   ULTRASONIC,
+  udpSocket,
   wifiStruct,
 } from "../drivers/structs.ts";
 import { type WaveDevice, isWaveDevice } from "../drivers/wave-methods.ts";
@@ -385,11 +385,12 @@ function udpObjects(device: UdpSocketDevice, codegen: Codegen): readonly StaticO
     depth: queueDepth,
     slot: sockets.indexOf(device),
   };
+  const type = udpSocket(snippets.has("panio_udp_sender"));
   if (!snippets.has("panio_udp_bind")) {
-    return [deviceObject(device, UDP, values)];
+    return [deviceObject(device, type, values)];
   }
   const queue = buffer(device, "rx", maxPacketSize * queueDepth, "receive queue");
-  return [queue, deviceObject(device, UDP, { rx: queue.name, ...values })];
+  return [queue, deviceObject(device, type, { rx: queue.name, ...values })];
 }
 
 function charTable({ name }: BleDevice): string {

@@ -10,7 +10,7 @@ import { namedOption } from "../analysis/radios.ts";
 import { entryOf, resolveRef } from "../analysis/refs.ts";
 import { transferAt } from "../analysis/transfers.ts";
 import { unwrap } from "../ast.ts";
-import { I32, U16, VOID } from "../ctypes.ts";
+import { I32, U16, VOID, isScalar } from "../ctypes.ts";
 import { canvasMethod, canvasOf, defaultInk, deviceMethod } from "../drivers/methods.ts";
 import type {
   CanvasInfo,
@@ -23,6 +23,7 @@ import type {
   ParamSpec,
   ProgramDevice,
 } from "../types.ts";
+import { lowerWait } from "./durations.ts";
 import { lowerAs } from "./expressions.ts";
 import { checkOperandOrder } from "./order.ts";
 import { isUndefined } from "./presence.ts";
@@ -88,9 +89,10 @@ function lowerParam(
   if (spec.isOption === true) {
     return lowerOption(scope, argument, spec);
   }
-  return buffer === undefined
-    ? lowerAs(scope, argument, type)
-    : lowerBuffered(scope, argument, device, buffer);
+  if (buffer !== undefined) {
+    return lowerBuffered(scope, argument, device, buffer);
+  }
+  return isScalar(type, "duration") ? lowerWait(scope, argument) : lowerAs(scope, argument, type);
 }
 
 export function methodArguments(

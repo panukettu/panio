@@ -35,7 +35,8 @@ async function compile({
 }: App): Promise<CompileResult> {
   const entry = "src/main.ts";
   const main = `import { board } from "@0xp/panio/board";
-    import { Channel, Led, Program, Wifi, ms, sleep } from "@0xp/panio/std";
+    import { Channel, Led, Program, UdpSocket, Wifi, ms, sleep } from "@0xp/panio/std";
+    import type { u8 } from "@0xp/panio/hal";
     import { HttpServer } from "@0xp/panio/std/http";
     export const program = new Program(board, { devices: { ${devices} }, state: { ${state} } });
     ${extra}`;
@@ -1069,6 +1070,32 @@ test.each([
 ])("only a heap can keep what a WebSocket got: %s", async (body, state, code) => {
   const app = socketApp(body, state);
   expect(await socketCodes(app)).toEqual([code]);
+  expect(await socketCodes({ ...app, heapBytes: 4096 })).toEqual([]);
+});
+
+const PACKETS = "server: new HttpServer(board.wifi), udp: new UdpSocket(board.wifi)";
+
+test.each([
+  ["program.state.note = got.value.ip; return new Response();", ["BORROWED_TEXT"]],
+  [
+    "await program.devices.udp.recv(program.state.bytes); return new Response(got.value.ip);",
+    ["BORROWED_TEXT"],
+  ],
+  ["return new Response(got.value.ip);", []],
+])("a route can only borrow the sender of a packet: %s", async (body, codes) => {
+  const app: App = {
+    devices: PACKETS,
+    state: 'note: "none", bytes: [0, 0] as u8[]',
+    files: {
+      "peer.ts": `${HTTP} import { program } from "../main.ts";
+        export async function GET() {
+          const got = await program.devices.udp.recv(program.state.bytes);
+          if (!got.ok) return new Response("none");
+          ${body}
+        }`,
+    },
+  };
+  expect(await socketCodes(app)).toEqual(codes);
   expect(await socketCodes({ ...app, heapBytes: 4096 })).toEqual([]);
 });
 

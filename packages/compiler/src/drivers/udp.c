@@ -86,8 +86,13 @@ static bool panio_udp_received(panio_udp_recv_op_t *op, const uint8_t *bytes, ui
 }
 
 /* @snippet panio_udp_sender */
-/* The address outlives the operation, until the next packet of the socket. */
-static const char *panio_udp_sender(panio_udp_t *udp, const panio_udp_recv_op_t *op) {
-  memcpy(udp->ip, op->ip, sizeof udp->ip);
-  return udp->ip;
+_Static_assert(sizeof((panio_udp_t *)0)->ip / sizeof((panio_udp_t *)0)->ip[0] == PANIO_MAX_TASKS,
+               "each task keeps the address of a sender");
+
+/* The address outlives the operation, until the same task gets the next packet of the socket. */
+static const char *panio_udp_sender(panio_udp_t *udp, const panio_udp_recv_op_t *op,
+                                    const panio_ctx_t *ctx) {
+  char *ip = udp->ip[ctx->task_id];
+  memcpy(ip, op->ip, sizeof op->ip);
+  return ip;
 }
