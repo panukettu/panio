@@ -36,7 +36,7 @@ The optional [VS Code extension](editors/vscode/) checks on save, ranks pins by 
 | Command             | Does                                       |
 | ------------------- | ------------------------------------------ |
 | `panio init [name]` | Create a project (`--board`, `--template`) |
-| `panio check`       | Type check and estimate SRAM               |
+| `panio check`       | Check types, SRAM and HTTP resources       |
 | `panio build`       | Compile the firmware                       |
 | `panio flash`       | Build and flash                            |
 | `panio monitor`     | Stream the serial log                      |
@@ -48,32 +48,73 @@ The optional [VS Code extension](editors/vscode/) checks on save, ranks pins by 
 
 ## Boards
 
-| Family       | IDs                                                                  |
-| ------------ | -------------------------------------------------------------------- |
-| Raspberry Pi | `pico` `picow` `pico2` `pico2w`                                      |
-| ESP32        | `esp32` `m5stickc-plus2` `esp32-s3` `esp32-c3` `esp32-c5` `esp32-c6` |
-| Arduino      | `arduino-nano` `arduino-micro` `arduino-uno-v2`                      |
+The 24 board IDs below work with `--board`. Run `panio boards <id>` for pin names and bus routes.
 
-See the [full board matrix](specs/spec-v0.md#2-target-board-matrix) for variants and memory sizes.
+| MCU              | Board IDs                                                  | Flash  | PSRAM |
+| ---------------- | ---------------------------------------------------------- | ------ | ----- |
+| RP2040           | `pico`, `picow`, `maker-pi-pico-mini-w`, `ws-rp2040-round` | 2 MiB  | —     |
+| RP2040           | `feather-rp2040`                                           | 8 MiB  | —     |
+| RP2040           | `pico-lipo`                                                | 16 MiB | —     |
+| RP2350           | `pico2`, `pico2w`                                          | 4 MiB  | —     |
+| RP2350           | `beetle-rp2350`                                            | 2 MiB  | —     |
+| ESP32-C3         | `esp32-c3`, `esp32-c3-supermini`, `esp32-c3-oled`          | 4 MiB  | —     |
+| ESP32-C5, C6     | `esp32-c5`, `esp32-c6`, `esp32-c6-supermini`               | 4 MiB  | —     |
+| ESP32-S3         | `esp32-s3`, `xiao-esp32-s3`                                | 8 MiB  | —     |
+| ESP32-S3         | `esp32-s3-n16r8`                                           | 16 MiB | 8 MiB |
+| ESP32-S3         | `esp32-s3-supermini`                                       | 4 MiB  | 2 MiB |
+| ESP32-WROOM-32   | `esp32`                                                    | 4 MiB  | —     |
+| ESP32-PICO-V3-02 | `m5stickc-plus2`                                           | 8 MiB  | 2 MiB |
+| AVR              | `arduino-nano`, `arduino-micro`                            | 32 KiB | —     |
+| AVR              | `arduino-uno-v2`                                           | 48 KiB | —     |
+
+See the [board matrix](specs/spec-v0.md#2-target-board-matrix) for SRAM, radio support and pin restrictions.
+
+## Web server
+
+Start with a Wi-Fi board. The `web-server` template serves an LED toggle at `/`. `GET /api/status` reads the LED state and `POST /api/status` toggles it.
+
+```sh
+bunx @0xp/panio@latest init my-web --board picow --template web-server
+cd my-web
+bun run sim --http-port 0
+```
+
+Open the HTTP server URL printed by the simulator. The app runs on a separate port from the workbench. On hardware, the starter creates a `panio-web` access point with password `panio1234` and logs the URL.
+
+Add handlers under `src/api/` and static files under `src/public/`. The [web server reference](specs/spec-v0.md#file-based-web-server) covers typed JSON, streaming, server-sent events and WebSockets.
 
 ## Library
 
-| Import from `@0xp/panio/std` | Has                                                                                |
-| ---------------------------- | ---------------------------------------------------------------------------------- |
-| `/core`                      | `Program`, `Channel`, `sleep`, `log`, `now`, `nowUs`, `clamp`, `mapRange`          |
-| `/input`, `/led`             | `Button`, `RotaryEncoder`, `Led`, `NeoPixel`                                       |
-| `/analog`, `/uart`           | `AnalogInput`, `Uart`                                                              |
-| `/motor`, `/buzzer`          | `Servo`, `Motor`, `Buzzer`                                                         |
-| `/ultrasonic`                | `Ultrasonic`                                                                       |
-| `/gfx`                       | `Canvas`                                                                           |
-| `/wifi`, `/ble`              | `Wifi`, `Ble`                                                                      |
-| `/drivers/*`                 | `SSD1306`, `ST7789`, `BME280`, `MPU6050`, `DS3231`, `INA219`, `ADS1115`, `PCA9685` |
+Import by name from `@0xp/panio/std` or a subpath. The [driver table](specs/spec-v0.md#device-drivers) lists module names for imports such as `@0xp/panio/std/drivers/ssd1306`.
+
+| Subpath                            | Exports                                                                                                                      |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `/core`                            | `Program`, `Channel`, `us`, `ms`, `sec`, `hz`, `sleep`, `log`, `now`, `nowUs`, `clamp`, `mapRange`                           |
+| `/sleep`                           | `deepSleep`, `wakeReason`                                                                                                    |
+| `/input`, `/led`, `/gpio`          | `Button`, `RotaryEncoder`, `Led`, `NeoPixel`, `DigitalIn`, `DigitalOut`                                                      |
+| `/bus`, `/shift`                   | `I2cDevice`, `SpiDevice`, `ShiftIn`, `ShiftOut`                                                                              |
+| `/analog`, `/uart`, `/ultrasonic`  | `AnalogInput`, `Uart`, `Ultrasonic`                                                                                          |
+| `/motor`, `/stepper`, `/buzzer`    | `Servo`, `Motor` (2 or 3 pins), `Stepper`, `Buzzer`                                                                          |
+| `/gfx`, `/jpeg`                    | `Canvas`, `rgb565`, `decodeJpegToCanvas`                                                                                     |
+| `/camera`, `/sd`                   | `Camera`, `SdCard`                                                                                                           |
+| `/wifi`, `/http`, `/udp`, `/ble`   | `Wifi`, `HttpServer`, `Response`, `UdpSocket`, `Ble`                                                                         |
+| `/drivers/` displays               | `SSD1306` (including 72×40), `ST7789`, `GC9A01`, `ST7735S`, `MAX7219`, `ILI9341`, `ILI9486` (`shift16` or `spi8`), `SSD1680` |
+| `/drivers/` touch and RFID         | `XPT2046`, `FT6336U`, `RC522`                                                                                                |
+| `/drivers/` sensors                | `BME280`, `HX711`, `MT6701`, `AS5600`, `LD2410C`, `MMC5603`, `MLX90393`                                                      |
+| `/drivers/` IMUs and GY-85         | `MPU6050`, `MPU6500`, `MPU9250`, `MPU9255`, `MPU6886`, `ADXL345`, `QMC5883L`, `ITG3205`, `BMP085`                            |
+| `/drivers/` clocks, memory and I/O | `DS3231`, `DS1307`, `BM8563`, `AT24C32`, `ADS1115`, `PCA9685`                                                                |
+| `/drivers/` power                  | `INA219`, `INA226`, `INA3221`, `AP33772S`, `FUSB302`, `IP2368`, `IP2366`, `IP2363`, `IP2369`, `SW2303`                       |
+| `/pulse`                           | `PulsePin`, `DShot`, `IrNec`, `DHT11`, `DS18B20`, `Ook433`                                                                   |
+| `/ble-central`, `/audio`           | `BleCentral`, `AudioInput`, `AudioOutput`                                                                                    |
+
+`/pulse`, `/ble-central` and `/audio` have simulator and C11 HAL support. The firmware compiler does not yet lower these TypeScript devices.
 
 Use plain `T[]` for parameters, return values and reactive state. panio infers capacity for bounded growth. Set `memory.heap` to a byte count in `panio.config.ts` for arrays with no inferred bound, nested arrays or strings you build and keep at runtime.
 
 ## Limits
 
-- Firmware uses a typed subset of TypeScript without arbitrary npm packages or dynamic JavaScript
-- Wi-Fi on CYW43 and ESP32 boards. Bluetooth LE is available on those boards except `esp32` and `m5stickc-plus2`. HTTPS requires ESP32
+- Firmware uses a typed subset of TypeScript without arbitrary npm packages or dynamic JavaScript.
+- Wi-Fi works on all ESP32 boards and the CYW43 boards (`picow`, `pico2w`, `maker-pi-pico-mini-w`). These boards also support BLE except `esp32` and `m5stickc-plus2`.
+- The HTTP server uses plain HTTP. HTTPS client requests require ESP32.
 
 MIT

@@ -14,16 +14,16 @@ Strict unidirectional dependency graph enforced by `oxlint.config.mts`. Never we
 
 | Package              | Owns                                                                          | Allowed Package Deps                              | Forbidden                                                     |
 | -------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------- |
-| `packages/hal`       | Pure HAL contracts, sized primitives, fixed containers                        | _(none)_                                          | `node:*`, `bun:*`, all other packages                         |
+| `packages/hal`       | Pure HAL contracts, route matching, sized primitives, fixed containers        | _(none)_                                          | `node:*`, `bun:*`, all other packages                         |
 | `packages/boards`    | Declarative board pinouts, capabilities, memory/SDK metadata                  | `hal`                                             | `node:*`, `bun:*`, compiler/builder/flasher/core/cli/std      |
-| `packages/std`       | Portable embedded TS stdlib (GFX, displays, sensors, inputs, LEDs)            | `hal`                                             | `node:*`, `bun:*`, boards/compiler/builder/flasher/core/cli   |
-| `packages/compiler`  | Static Panio TS validator, async→C11 lowering, RAM analyzer, `board.d.ts` gen | `hal`, `boards`                                   | `node:child_process`, `bun:ffi`, builder/flasher/core/cli/std |
+| `packages/std`       | Portable TS stdlib, device drivers, graphics, networking and web server API   | `hal`                                             | `node:*`, `bun:*`, boards/compiler/builder/flasher/core/cli   |
+| `packages/compiler`  | Static TS checks, async→C11 lowering, routing, RAM analysis, `board.d.ts` gen | `hal`, `boards`                                   | `node:child_process`, `bun:ffi`, builder/flasher/core/cli/std |
 | `packages/builder`   | Toolchain/SDK cache, HAL `.a` build, GCC compile & link                       | `boards`                                          | `bun:ffi`, compiler/flasher/core/cli/std/hal                  |
 | `packages/flasher`   | TS wrapper over Rust `native/flasher` (detect, flash, serial)                 | `boards`                                          | compiler/builder/core/cli/std/hal                             |
-| `packages/core`      | Headless orchestrator, config loader, typed event stream                      | `hal`, `boards`, `compiler`, `builder`, `flasher` | `bun:ffi`, cli/std/desktop/hal-sim                            |
+| `packages/core`      | Headless orchestrator, config, route and asset discovery, typed events        | `hal`, `boards`, `compiler`, `builder`, `flasher` | `bun:ffi`, cli/std/desktop/hal-sim                            |
 | `packages/cli`       | Thin terminal UI only (zero business logic)                                   | `core`                                            | `node:child_process`, `bun:ffi`, all lower packages directly  |
-| `packages/hal-sim`   | Virtual Bun HAL, device models and browser workbench                          | `hal`, `boards`                                   | compiler/builder/flasher/core/cli/std/desktop                 |
-| `editors/vscode/src` | VS Code extension and TypeScript Language Service plugin (Node)               | `hal`, `boards`                                   | `bun`, `bun:*`, compiler/builder/flasher/core/cli/std/hal-sim |
+| `packages/hal-sim`   | Virtual Bun HAL, device models, live HTTP server and browser workbench        | `hal`, `boards`                                   | compiler/builder/flasher/core/cli/std/desktop                 |
+| `editors/vscode/src` | VS Code extension with native completion, hover and diagnostics (Node)        | `hal`, `boards`                                   | `bun`, `bun:*`, compiler/builder/flasher/core/cli/std/hal-sim |
 | `desktop/` _(v1)_    | Electrobun 2 desktop UI                                                       | `core`, `hal-sim`                                 | `node:child_process`, `bun:ffi`, compiler/builder/flasher/cli |
 
 - **Native layers**: `runtime/` is pure C11 (`-std=c11 -Os`, zero C++, zero Arduino Core). `native/flasher/` is Rust. **Zero Python anywhere.**

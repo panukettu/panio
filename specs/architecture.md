@@ -7,11 +7,11 @@ Event-driven, zero-`loop()`, zero-GC TypeScript toolchain and runtime for 8-bit 
 **Goals**
 
 - **No `loop()` paradigm**: `async`/`await`, concurrent static tasks, timers, and hardware-IRQ events across every board.
-- **Unified across MCU tiers**: Same language, stdlib, and async model from ATmega328P (2 KB SRAM) to ESP32-S3 (512 KB) and Pico 2 W (520 KB).
-- **Zero GC, deterministic memory**: Stackless AOT state machines; static SRAM usage known at compile time. No heap unless a project reserves one (§3 Arrays).
+- **One programming model** spans ATmega328P (2 KiB SRAM), ESP32-S3 (512 KiB) and Pico 2 W (520 KiB).
+- **Static task frames** and reference-counted arrays and strings avoid garbage collection. The heap is opt-in (§3).
 - **Zero Python**: Bun (TypeScript) host + Rust native flasher/serial + C11 device runtime.
-- **VS Code** uses generated board types for pin completion and capability checks. The optional extension adds CLI commands and a TypeScript Language Service plugin (§8).
-- **Tiny HAL, TS-native stdlib**: Drivers (GFX, displays, sensors, inputs) are written once in panio TS against `@0xp/panio/hal`; firmware uses the C11 equivalents that `#compiler` emits for them.
+- **VS Code** uses generated board types for pin completion and capability checks. The optional extension adds CLI commands and native completion, hover and diagnostic providers (§8).
+- **Portable drivers** use `@0xp/panio/hal` in the simulator. Firmware uses C11 routines emitted by `#compiler` and the target HAL (§5).
 - **Headless core**: CLI wraps programmatic APIs so the Electrobun 2 desktop UI plugs in later without architectural rework.
 
 **Non-Goals**
@@ -34,7 +34,7 @@ flowchart LR
   Boards["boards (TS)"] --> Compiler
   Compiler -->|"C11 + reports"| Core
   Core -->|"app.c + features"| Builder["builder (Bun TS)"]
-  Cache["Prebuilt HAL .a + GCC Toolchains"] --> Builder
+  Cache["Cached HAL .a + GCC toolchains"] --> Builder
   Builder -->|"firmware"| Core
   Core -->|"BIN / UF2 / HEX"| Flasher["panio-flasher (Rust)"]
   Flasher -->|"USB / Serial / UF2 / UPDI"| MCU["MCU: panio-rt + hal-{avr,rp2,esp32} (C11)"]
@@ -46,18 +46,25 @@ The root `package.json` publishes the toolchain, libraries, simulator and runtim
 
 | Path                | Language          | Allowed Package Deps                              | Responsibility                                                                                                                                           |
 | ------------------- | ----------------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `packages/hal`      | TypeScript        | _(none)_                                          | Typed `@0xp/panio/hal` contracts, sized primitives, fixed containers (pure leaf; simulator swap seam).                                                   |
+| `packages/hal`      | TypeScript        | _(none)_                                          | HAL contracts, sized primitives, fixed containers and shared route matching.                                                                             |
 | `packages/boards`   | TypeScript        | `hal`                                             | Board manifests with MCU, pin and bus mappings, PWM resources, memory limits and SDK/flasher config.                                                     |
-| `packages/std`      | TypeScript        | `hal`                                             | Portable stdlib for time, inputs, outputs, UART, GFX, displays, sensors, Wi-Fi and BLE (§5).                                                             |
-| `packages/compiler` | TypeScript (Bun)  | `hal`, `boards`                                   | TS AST loader, static-TS validator, async state-machine lowering, C11 emitter + device drivers, static RAM/task analyzer, `.panio/board.d.ts` gen.       |
+| `packages/std`      | TypeScript        | `hal`                                             | Portable stdlib, device drivers, graphics, Wi-Fi, BLE, UDP and HTTP server API (§5).                                                                     |
+| `packages/compiler` | TypeScript (Bun)  | `hal`, `boards`                                   | TS validation, async lowering, C11 drivers and route dispatch, memory and task analysis, `.panio/board.d.ts` generation.                                 |
 | `packages/builder`  | TypeScript (Bun)  | `boards`                                          | Managed toolchain/SDK cache, HAL `.a` compilation, incremental GCC compile & link.                                                                       |
 | `packages/flasher`  | TypeScript (Bun)  | `boards`                                          | Thin TS wrapper spawning Rust `native/flasher` (NDJSON over stdio) (port detection, flashing, serial stream).                                            |
-| `packages/core`     | TypeScript (Bun)  | `hal`, `boards`, `compiler`, `builder`, `flasher` | Headless orchestrator & public API (config loader, typed event/diagnostic stream). Shared by CLI and future Electrobun 2 app.                            |
+| `packages/core`     | TypeScript (Bun)  | `hal`, `boards`, `compiler`, `builder`, `flasher` | Headless API, project config, route discovery, static assets, templates, typed events and diagnostics.                                                   |
 | `packages/cli`      | TypeScript (Bun)  | `core`                                            | Thin CLI wrapper over `@0xp/panio` (zero business logic).                                                                                                |
-| `packages/hal-sim`  | TypeScript (Bun)  | `hal`, `boards`                                   | Virtual `Hal` that runs user TS on the host (clock, pins, buses, device models, Wi-Fi, BLE), project runner and live web workbench (`bun run sim`).      |
+| `packages/hal-sim`  | TypeScript (Bun)  | `hal`, `boards`                                   | Virtual hardware, project runner, live app server and browser workbench (§8).                                                                            |
 | `editors/vscode/`   | TypeScript (Node) | `hal`, `boards`                                   | VS Code extension with native TS7-compatible providers. Runs panio through the CLI.                                                                      |
-| `runtime/include`   | C11               | —                                                 | `panio_hal.h`: the async HAL ABI every `runtime/hal-*` implements, plus the `panio_rt_isr_push` upcall for ISR events.                                   |
+| `runtime/include`   | C11               | —                                                 | `panio_hal.h` defines the common and feature-specific HAL ABI and the `panio_rt_isr_push` upcall.                                                        |
 | `runtime/rt`        | C11               | —                                                 | Cooperative executor, timers, ISR ring buffer, channels and optional reference-counted heap.                                                             |
+| `runtime/http`      | C11               | —                                                 | HTTP parsing and framing, typed JSON helpers and optional WebSocket codec.                                                                               |
+| `runtime/net`       | C11               | —                                                 | lwIP TCP server and UDP sockets, plus the RP2 SoftAP DHCP server.                                                                                        |
+| `runtime/gfx`       | C11               | —                                                 | `panio_jpeg` decoder for monochrome and RGB565 canvases.                                                                                                 |
+| `runtime/motion`    | C11               | —                                                 | `panio_stepper_ramp` motion planner shared by the three HALs.                                                                                            |
+| `runtime/sd`        | C11               | —                                                 | `panio_sd_spi` SD block protocol used on RP2.                                                                                                            |
+| `runtime/pulse`     | C11               | —                                                 | `panio_pulse_proto` pulse encoders and decoders.                                                                                                         |
+| `runtime/audio`     | C11               | —                                                 | `panio_pdm_cic` PDM decimator.                                                                                                                           |
 | `runtime/hal-avr`   | C11               | —                                                 | Bare-register HAL over `avr-libc` (ATmega328P, ATmega32U4, ATmega4809).                                                                                  |
 | `runtime/hal-rp2`   | C11               | —                                                 | HAL over Pico SDK + PIO/DMA (RP2040, RP2350); Wi-Fi and BLE over CYW43 + lwIP + BTstack.                                                                 |
 | `runtime/hal-esp32` | C11               | —                                                 | ESP-IDF C drivers, DMA/RMT, one FreeRTOS task per executor, Wi-Fi and HTTP on ESP32, S3, C3, C6 and C5. NimBLE on S3, C3, C6 and C5.                     |
@@ -65,14 +72,29 @@ The root `package.json` publishes the toolchain, libraries, simulator and runtim
 
 Package boundaries are enforced mechanically via `no-restricted-imports` overrides in `oxlint.config.mts` (blocking forbidden package deps, deep `/src` or `/dist` imports, relative cross-package escapes, and `node:*`/`bun:*` in pure packages).
 
+### Board manifests
+
+`#boards` maps 24 IDs to three HALs. The registry combines 11 original targets, ten iStash variants, `esp32-s3-supermini`, `esp32` and `m5stickc-plus2`. Variants reuse MCU definitions and override pin maps, aliases, USB IDs or memory sizes. `sdkBoard` selects the Pico SDK board header when its name differs from the ID.
+
+| HAL     | Architecture                       | Cores | Board IDs                                                                                       |
+| ------- | ---------------------------------- | ----- | ----------------------------------------------------------------------------------------------- |
+| `rp2`   | RP2040 Cortex-M0+                  | 2     | `pico`, `picow`, `pico-lipo`, `maker-pi-pico-mini-w`, `feather-rp2040`, `ws-rp2040-round`       |
+| `rp2`   | RP2350 Cortex-M33                  | 2     | `pico2`, `pico2w`, `beetle-rp2350`                                                              |
+| `esp32` | Xtensa LX6                         | 2     | `esp32` (WROOM-32), `m5stickc-plus2` (PICO-V3-02)                                               |
+| `esp32` | Xtensa LX7                         | 2     | `esp32-s3`, `xiao-esp32-s3`, `esp32-s3-n16r8`, `esp32-s3-supermini`                             |
+| `esp32` | RISC-V                             | 1     | `esp32-c3`, `esp32-c3-supermini`, `esp32-c3-oled`, `esp32-c5`, `esp32-c6`, `esp32-c6-supermini` |
+| `avr`   | ATmega328P, ATmega32U4, ATmega4809 | 1     | `arduino-nano`, `arduino-micro`, `arduino-uno-v2`                                               |
+
+`flashBytes` sizes the RP2 linker region and the ESP32 image headers, partition table and ROM flash geometry. The [board matrix](spec-v0.md#2-target-board-matrix) lists each capacity. Only `esp32-s3-n16r8` (8 MiB), `esp32-s3-supermini` and `m5stickc-plus2` (2 MiB each) declare `psramBytes`.
+
 ### Project Checks
 
-`check()` in `@0xp/panio` reads the project config and updates `.panio/board.d.ts`. `CheckOptions.virtualFiles` maps project-relative paths to unsaved source text. These files shadow disk contents for that check only.
+`check()` and `build()` read the project config and refresh `.panio/board.d.ts`. `virtualFiles` maps project-relative paths to unsaved text, including routes and assets, for one invocation.
 
-When analysis completes, the core `check()` and `build()` results include two fields from `CheckResult`. Both are present if `SRAM_OVERFLOW` is the only error. Earlier failures omit both.
+When analysis completes, the core `check()` and `build()` results include two fields from `CheckResult`. Both survive `SRAM_OVERFLOW` and `FLASH_OVERFLOW` diagnostics. Earlier failures omit both.
 
 - `memory` holds the detailed `MemoryReport` (§4), also sent in the `memory_report` event.
-- `report` holds a `ProgramReport` with the active core count, Wi-Fi/BLE flags, devices (name, kind, core, pins), channels (name, element type, capacity) and SRAM summary. Each of `tasks`, `watchers`, `events` and `timers` is the maximum needed on any one core.
+- `report` holds a `ProgramReport` with the active core count, build features, optional `HttpReport` (§5), devices (name, kind, core, pins), channels (name, element type, capacity) and SRAM summary. Each of `tasks`, `watchers`, `events` and `timers` is the maximum needed on any one core.
 
 ---
 
@@ -89,7 +111,7 @@ panio compiles a strict, statically analyzable TypeScript subset so standard TS 
 - **Value types**: `interface` / `type` plain structs, discriminated unions of them (see Unions below), `Result<T, E>`.
 - **Arrays** use ordinary `T[]` for parameters, results and reactive state. `#compiler` infers capacity and selects storage (see Arrays below).
 - **Strings**: literals, which stay in flash, and strings that the program builds with templates, `+`, `+=` and `xs.join(separator)` (see Strings below).
-- **Optional values**: `T | undefined` for variables, parameters and results, with `??`, `?.`, `!` and comparison to `undefined`.
+- **Optional values** include `T | undefined` and optional struct fields (`field?: T`). They support `??`, `?.`, `!` and comparisons to `undefined`.
 - **Channels** use a static single-producer, single-consumer ring buffer. `Channel.length`, `isFull()` and `isEmpty()` read the queued count through `panio_channel_len`. `Channel<T, N>` copies elements between cores, so `T` cannot contain array references or managed strings, even inside structs or unions.
 - **Concurrency**: `async function`, `await`, `program.spawn(...)`, `program.spawn1(...)` (dual-core boards only), `program.on(event, handler)`, `program.watch(stateKey, handler)`, `program.every(duration, handler)`, `sleep(duration)`.
 - **Modules** use static ES imports and exports. Project modules are bundled. Use named imports for compiler intrinsics from `@0xp/panio/board`, `@0xp/panio/hal`, `@0xp/panio/std` and its exported subpaths.
@@ -98,7 +120,7 @@ panio compiles a strict, statically analyzable TypeScript subset so standard TS 
 
 ### Arrays
 
-Plain `T[]` replaces `FixedArray`. Create an array with a literal (including spread) or `new Array<T>(length).fill(value)` with a constant length. Arrays support indexing, `length`, `for...of`, `const` aliases and these methods.
+Create a `T[]` with a literal (including spread) or `new Array<T>(length).fill(value)` with a constant length. `new Uint8Array(length)` creates a zeroed byte buffer of constant length. Arrays support indexing, `length`, `for...of`, `const` aliases and these methods.
 
 - `at`, `forEach`, `find`, `findIndex`, `some`, `every`, `includes`, `indexOf`, `reduce` and `join` read elements.
 - `map`, `filter`, `slice` and `concat` produce new arrays. `fill`, `reverse` and `sort` modify the receiver.
@@ -179,7 +201,7 @@ Each `Program` and `async function` compiles to:
 2. Static peripheral instances for `program.devices` with compile-time pin collision and cross-core peripheral ownership checks, plus only the C11 driver functions the app uses.
 3. For each `async function`, a flat frame `struct` containing `uint8_t state`, locals live across `await` points, and a `union` of awaited child frames, paired with `panio_poll_t fn_poll(void *frame, const panio_ctx_t *ctx)`.
 4. Every `program.spawn(...)`, `program.spawn1(...)`, `program.on(...)`, `program.watch(...)`, and `program.every(...)` registration emits statically allocated frames in BSS.
-5. An `async` handler has one frame, so its runs never overlap. While it runs, `on` handlers without a parameter queue every trigger (up to 255); `on` handlers that take the value, `every`, and `watch` coalesce into one more run with the latest value.
+5. An `async` handler has one frame, so its runs never overlap. Parameterless `on` handlers count up to 255 pending triggers. Value handlers, `every` and `watch` coalesce pending runs. BLE byte writes use a FIFO (§5).
 
 ### Dual-Core Execution (`spawn1`)
 
@@ -191,19 +213,30 @@ On all RP2 and Xtensa boards, `.panio/board.d.ts` exposes `program.spawn1(...)`.
 
 ### Static Memory Budget
 
-`#compiler` checks the SRAM budget before invoking GCC. `MemoryReport` counts task frames, device buffers, channels, array capacities, the largest buffer in each shared pool and the full heap region when emitted. HAL and radio overheads are estimates. On AVR, `stackBytes` adds a 256 B stack margin to `totalSramBytes`. Deep calls that build long strings can need more.
+`#compiler` checks the SRAM budget before invoking GCC. `MemoryReport` counts task frames, device buffers, channels, array capacities, the largest buffer in each shared pool and the full heap region when emitted. `memory.ts` accounts for these additional costs.
+
+- The HAL and enabled stacks use manifest estimates. `httpOverheadBytes` (8192 B on ESP32, 16896 B on CYW43) adds to `wifiOverheadBytes` and the per-connection buffers. BLE adds `bleOverheadBytes`.
+- A camera uses one frame in SRAM or two in PSRAM. Only PSRAM frames add `MemoryReport.psramBytes` and `psramLimitBytes`. Each frame costs two bytes per pixel for RGB565, one for grayscale or an estimated one per five pixels for JPEG.
+- On AVR, `stackBytes` adds a 256 B stack margin to `totalSramBytes`. Deep calls that build long strings can need more.
 
 ### Cooperative Executor Loop
 
 ```
-boot -> hal_init() -> init devices & static tasks -> loop forever:
-  1. Drain lock-free SPSC ISR ring buffer (GPIO edges, timer expiry, DMA/UART/I2C/SPI IRQs)
-  2. Dispatch dirty state-watcher bitmask (from program.state.* mutations)
-  3. Mark waiting tasks runnable via bitmask
-  4. Poll runnable tasks until no task makes progress
-  5. Arm next hardware timer wakeup
-  6. Enter MCU sleep until next IRQ (AVR sleep_cpu / RP2 __WFI / ESP32 light-sleep or FreeRTOS notify)
+boot -> panio_hal_init() -> init devices and tasks -> repeat:
+  1. Drain the ISR ring and dispatch dirty state watchers
+  2. Fire due timers and wake sleeping tasks
+  3. Poll runnable tasks and repeat while work remains
+  4. Arm the next deadline, mask IRQs and recheck pending work
+  5. Wait for an interrupt or task notification
 ```
+
+### Deep sleep and wake
+
+`deepSleep({ after, pin, level })` ends the current boot. Timer and pin wake can be armed together. Either starts a cold boot, and `wakeReason()` reports the cause. With neither source, only reset wakes the board.
+
+- ESP32 uses ESP-IDF timer and GPIO wake sources. The compiler validates the wake pin against the chip. On M5StickC Plus2 the HAL latches `POWER_HOLD` high with pad hold through deep sleep.
+- RP2 uses dormant mode for pin-only wake. Timed sleep uses `sleep_ms` (WFE) on RP2040 and a POWMAN alarm on RP2350. Watchdog scratch registers carry the reason across reboot.
+- AVR uses watchdog interrupts on ATmega328P and ATmega32U4, or the RTC periodic interrupt on ATmega4809. A marker in `.noinit` survives the reset on wake.
 
 ### Executor Sizing
 
@@ -214,71 +247,97 @@ boot -> hal_init() -> init devices & static tasks -> loop forever:
 | `avr`          | 8                 | 8                    | 8                  | 4                  | 16                   | 313 B                |
 | `rp2`, `esp32` | 16                | 16                   | 16                 | 8                  | 32                   | 916 B per core       |
 
-Each `spawn`, `spawn1`, suspending handler and `Button` takes one task slot on its core. Event slots are counted per source.
+Each `spawn`, `spawn1`, suspending handler and `Button` takes one task slot on its core. `HttpServer` reserves an additional `maxConnections` tasks on core 0. Event slots are counted per source.
 
-- One per `Button` or `Ultrasonic`, two per `RotaryEncoder`
+- One per `Button` or `Ultrasonic` and two per `RotaryEncoder`
+- One per `DigitalIn` with edge handlers
 - One per `Wifi` or `Ble` device with a `connected` or `disconnected` handler, shared by both events
 - One per BLE characteristic with a `write` handler, shared by all its handlers
 
 ### Hard Real-Time Boundary
 
-Timing-critical waveforms never execute in user TS:
-
-- Hardware timers, PWM, WS2812/NeoPixel bit-timing (RP2 PIO, ESP32 RMT, AVR cycle-accurate C/asm), and SPI/I2C DMA live inside `runtime/hal-*`.
-- User TS only initiates transfers and `await`s IRQ completion.
+The HAL drives timers, PWM and NeoPixel output (RP2 PIO, ESP32 RMT, AVR cycle-timed C and assembly). Driver calls start async transfers. IRQs or worker tasks signal completion to the executor.
 
 ---
 
 ## 5. HAL Boundary (`@0xp/panio/hal` ↔ `panio_hal_*`)
 
-Every MCU family implements the same minimal async C11 surface:
+All three HALs implement the common functions in `runtime/include/panio_hal.h`. A successful async start returns `PANIO_OK`. Buffers stay valid until the HAL writes the result and posts one `PANIO_EVENT_TASK_WAKE`. A rejected start produces no wake.
 
-| Primitive                    | Async / IRQ Mechanism                                                   |
-| ---------------------------- | ----------------------------------------------------------------------- |
-| `clock`                      | Monotonic `u32` ms/us tick + one-shot hardware alarm IRQ                |
-| `gpio`                       | Digital in/out, pull-up/down, edge-triggered IRQ (`rise`/`fall`/`both`) |
-| `pwm`                        | Duty cycle & frequency via HW timer/PWM slices                          |
-| `adc`                        | Single-channel async read scaled to `0..65535`                          |
-| `i2c`                        | Async master `write`, `read`, `writeRead` (IRQ/DMA)                     |
-| `spi`                        | Async master `transfer` / `write` (DMA on RP2/ESP32, IRQ on AVR)        |
-| `uart`                       | Ring-buffered async TX/RX + structured `log()` sink                     |
-| `neopixel` _(opt primitive)_ | Raw RGB/RGBW buffer transmit via PIO / RMT / AVR asm                    |
-| `wifi` _(capability-gated)_  | Station join, link events, one HTTP GET/POST at a time                  |
-| `ble` _(capability-gated)_   | GATT server with a static characteristic table, notify, write events    |
+| API             | Implementation                                                                               |
+| --------------- | -------------------------------------------------------------------------------------------- |
+| Clock and sleep | Wrapping `u32` ms/µs ticks, one-shot alarm, IRQ wait, reset, deep sleep and wake reason (§4) |
+| GPIO and PWM    | Digital input/output, pad-dependent pulls, edge IRQs and timer-driven duty cycles            |
+| ADC             | Async single-channel read scaled to 0..65535                                                 |
+| I2C and SPI     | Async master transfers. SPI lengths use `size_t` to accommodate full framebuffers.           |
+| UART            | Async TX/RX and `log()`                                                                      |
+| NeoPixel        | RGB/RGBW buffers via PIO, RMT or cycle-timed AVR output                                      |
 
-ESP32 and CYW43 boards support Wi-Fi. The pinned ESP-IDF build for the classic ESP32 lacks NimBLE, so `esp32` and `m5stickc-plus2` expose Wi-Fi only. The other wireless boards also expose BLE. `hal-sim` follows the board manifest. `#compiler` reports `NO_RADIO` for unsupported radios.
+### Radios
 
-- **Types**: `Hal.wifi` and `Hal.ble` are optional. `WifiRef` and `BleRef` are distinct types, so `new Wifi(...)` and `new Ble(...)` take only their own radio. A program has at most one of each.
-- **Opt-in**: `#compiler` reports the radios a program uses as `features`, and `packages/core` passes them to `#builder`, which compiles with `-DPANIO_USE_WIFI=1` / `-DPANIO_USE_BLE=1` and links only those stacks. The C11 functions do not exist without their flag, and an app without radios pays nothing for them.
-- **Core 0 owns the radios**: `Wifi` and `Ble` cannot be used in `spawn1` (`CROSS_CORE_DEVICE`); the HAL functions that start an operation return `PANIO_ERR_INVALID` on core 1.
-- **Events**: Link changes arrive as `PANIO_EVENT_WIFI` / `PANIO_EVENT_BLE`, writes by a central as `PANIO_EVENT_BLE_WRITE`; none of them changes `sizeof(panio_rt_t)`.
-- **HTTP**: `hal-esp32` uses `esp_http_client`, with HTTPS against the certificate bundle of ESP-IDF (`esp_crt_bundle`). `hal-rp2` has its own HTTP/1.0 client over raw lwIP TCP; `https://` fails with `tls_unsupported`.
-- **GATT server**: `hal-esp32` registers a static NimBLE table, `hal-rp2` builds its table with BTstack's `att_db_util`. Bonds are not stored.
-- **Static BLE limits** allow 16 characteristics, 1024 bytes for all values together, 244 bytes per `text` or `bytes` value, and a device name of 1 to 29 UTF-8 bytes.
-- **Values** belong to the HAL. `bool` occupies one byte, numbers use 4 bytes little-endian, `text` uses UTF-8 without a NUL and `bytes` carries raw data.
-- **SRAM report**: `wifiOverheadBytes` and `bleOverheadBytes` in `BoardManifest` estimate the SRAM of each stack. Boards without a usable radio omit them.
+All ESP32 and CYW43 boards support Wi-Fi. The pinned ESP-IDF build lacks NimBLE on `esp32` and `m5stickc-plus2`. The other wireless boards expose both radios. The compiler reports `NO_RADIO` for missing capabilities. Core 0 supports one `Wifi`, one `HttpServer`, one `Ble` and up to four `UdpSocket` devices per program.
+
+- `PANIO_USE_WIFI` enables station and SoftAP modes. `wifi.setPowerSave(enabled)` selects modem sleep on ESP32 or the CYW43 power management policy. `wifi.startAp` accepts a 1..32 byte SSID, an empty password for an open AP or 8..63 UTF-8 bytes for WPA2, and channel 1..13 (default 1). `wifi.isApActive()` and `wifi.apIp()` report state. `wifi.stopAp()` shuts down the AP.
+- One station connection attempt or HTTP client request runs at a time. ESP32 uses `esp_http_client` and the ESP-IDF certificate bundle for HTTPS. RP2 uses HTTP/1.0 over raw lwIP TCP and returns `tls_unsupported` for HTTPS.
+- `PANIO_USE_UDP` adds `panio_udp_lwip`, with four slots and bounded receive queues. A full queue drops new arrivals. UDP-only builds link no `panio_http_*` or `panio_hal_tcp_*` server symbols.
+- `PANIO_USE_BLE` enables the GATT server. ESP32 registers a NimBLE table and RP2 builds one with BTstack’s `att_db_util`. Device names take 1..29 UTF-8 bytes. Up to 16 characteristics share 1024 B for values. A `bool` takes one byte, numbers take four little-endian bytes and `text` or `bytes` values have `maxLength` 1..244 B.
+- `PANIO_EVENT_WIFI` and `PANIO_EVENT_BLE` report link changes. A central write updates the value and posts `PANIO_EVENT_BLE_WRITE`. For `bytes` characteristics with write handlers, `PANIO_BLE_PROP_WRITE_FIFO` queues each payload with a 3 B header in a shared 1024 B RX FIFO. A full FIFO or ISR ring drops the newest event. `panio_hal_ble_char_take_write` delivers queued writes in order per characteristic.
+
+### File-based web server
+
+`packages/core/src/api.ts` discovers route modules and static files from `api.path`, `api.static` and `api.prefix`. The compiler and simulator use `createRouteTable` from `@0xp/panio/hal`. It strips terminal `route` and `index` names, sorts literal segments before `[param]` and detects conflicts. Only modules with handler exports become routes. Firmware supports up to 255 route handlers. See the [server API and defaults](spec-v0.md#file-based-web-server).
+
+- `check` reads asset sizes. `build` embeds each file once with a MIME type and ETag, using gzip only if smaller. A directory and its `index.html` share the same bytes. `FLASH_OVERFLOW` warns for oversized raw assets and fails the build if the stored bytes exceed application flash.
+- `HttpReport` counts routes and asset URLs, sums unique file bytes and reports the connection and buffer limits. The CLI prints it after `check` and `build` in text mode.
+- `PANIO_USE_HTTP` adds the HTTP and JSON runtime and the lwIP TCP server. Generated C11 keeps route and asset tables in flash. Each connection owns a task, handler frame, RX/TX buffers and scratch space. Framing reserves 16 RX and 10 TX bytes, limiting `rxBufferSize` to 65519 and `txBufferSize` to 65525.
+- The dispatcher matches routes before files. `GET` and `HEAD` serve flash assets directly and honor `If-None-Match`. `req.json<T>()` decodes against a compile-time schema. `Response.json` writes typed values into the reply buffer. Keeping borrowed request data beyond the request needs `memory.heap`.
+- `Response.text`, `Response.html`, `Response.json` and `Response.redirect` produce a single reply. `Response.stream` and `Response.sse` send chunks as the writer runs.
+- An exported `WS` handler enables `PANIO_USE_WS`, which adds `panio_ws` and socket state only for those builds. With more than one slot, firmware reserves the last one for short requests and rejects excess streams or upgrades with 503.
+
+### Optional runtime modules
+
+`#compiler` reports the features needed by generated C11. Core passes them to `#builder`. WebSockets imply HTTP, HTTP and UDP each imply Wi-Fi, and BLE central implies BLE. `flags.ts` emits `PANIO_USE_*` defines and `runtime.ts` selects matching sources.
+
+| Feature             | Runtime                                                                                                                                                                                                                     |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PANIO_USE_STEPPER` | Four STEP/DIR slots share the fixed-point trapezoidal `panio_stepper_ramp` planner. Short moves can be triangular. ESP32 uses GPTimer, RP2 uses hardware alarms, and AVR uses Timer1 or TCB2 on ATmega4809.                 |
+| `PANIO_USE_PSRAM`   | The S3 N16R8 uses the `dio_opi` SDK for octal PSRAM. Quad modules use `dio_qspi` and early `ESP_SYSTEM_INIT_FN` hooks to initialize PSRAM and add it to the ESP-IDF heap. LX6 also enables the PSRAM cache workaround.      |
+| `PANIO_USE_CAMERA`  | `espressif__esp32-camera` drives DVP on classic ESP32 and ESP32-S3. `Camera` uses I2C1 for OV2640, OV3660 or OV5640 sensor control. `usePsram` also enables `PANIO_USE_PSRAM`.                                              |
+| `PANIO_USE_SD`      | ESP-IDF mounts FATFS over SPI on all ESP32 boards and over 1-bit SDMMC on classic ESP32 and ESP32-S3. RP2 uses pure C11 `panio_sd_spi` with CMD59 and CRC16 verification, plus ChaN FatFs from the Pico SDK’s TinyUSB tree. |
+| `PANIO_USE_JPEG`    | `decodeJpegToCanvas` calls the pure C11 `panio_jpeg` decoder. It draws to `"rgb565"` or `"mono1"` with threshold or 4×4 Bayer dithering.                                                                                    |
+
+The builder, HAL and simulator support three more Track B features. The compiler cannot yet lower their TypeScript classes to C11.
+
+| Feature                 | Runtime                                                                                                                                                                                              |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PANIO_USE_PULSE`       | `PulsePin` TX, RX and TX/RX use ESP32 RMT or RP2 PIO. `panio_pulse_proto` covers `DShot` 150/300/600 with bidirectional GCR and extended telemetry (EDT), `IrNec`, `DHT11`, `DS18B20` and `Ook433`.  |
+| `PANIO_USE_BLE_CENTRAL` | `BleCentral` uses NimBLE GATTC on ESP32 and BTstack `gatt_client` on CYW43. Peripheral-only firmware incurs 0 B of central overhead.                                                                 |
+| `PANIO_USE_AUDIO`       | `AudioInput` and `AudioOutput` use ESP32 `esp_driver_i2s` or RP2 PIO with chained ping-pong DMA. I2S carries 16-bit PCM. Raw PDM input uses the shared third-order `panio_pdm_cic` decimator (64:1). |
+
+### Board-specific I/O
 
 `log()` ends every message with a line break and writes to USART0 on Nano, USART1 (D0/D1) on Micro, USART3 behind the mEDBG bridge on Uno WiFi Rev2, USB CDC on RP2, and UART0 on ESP32. ESP32 targets with USB-Serial-JTAG also log there. RP2 firmware accepts the 1200-baud reset into BOOTSEL on its USB port. Micro firmware has no USB stack.
 
-On ESP32 boards with an onboard WS2812, GPIO and PWM drive it like a plain LED until `neopixel` or an input takes its pin over.
+On ESP32 boards with `rgbLedPin`, GPIO and PWM drive the onboard WS2812 like a plain LED until `neopixel` or an input takes its pin over.
 
-Classic ESP32 GPIO34–39 have no output driver or internal pulls. They can receive SPI MISO and UART RX. The board manifests expose ADC1 pins so ADC reads work alongside Wi-Fi. On the M5StickC Plus2, the HAL drives GPIO4 high before device initialization to hold battery power. SPI0 uses VSPI and leaves HSPI to PSRAM.
+Classic ESP32 manifests mark exposed GPIO34–39 `inputOnly` and `noPull`. They can receive SPI MISO and UART RX. The board manifests expose ADC1 pins so ADC reads work alongside Wi-Fi. On M5StickC Plus2, `powerHoldPin` sets `PANIO_ESP32_POWER_HOLD_PIN` to GPIO4. The HAL drives it high before device initialization and the compiler reserves it. SPI0 uses VSPI and leaves HSPI to PSRAM.
 
 ### Stdlib Lowering
 
-`@0xp/panio/std` and its subpaths expose the same devices to firmware and the simulator. The compiler emits the C11 routines used by the program from `packages/compiler/src/drivers/`.
+The compiler registers [62 hardware drivers and four network devices](spec-v0.md#portable-stdlib) in `analysis/devices.ts`. These include the 11 iStash drivers and the 30 Track C drivers from Waves 1 and 2 in `analysis/wave-devices.ts`. The compiler emits only the C11 routines the program uses from `packages/compiler/src/drivers/`.
 
 - `@0xp/panio/std/core` provides `now()` and `nowUs()` for the HAL’s wrapping `u32` millisecond and microsecond clocks. `clamp` bounds a number. `mapRange` returns an `f32` and uses `outMin` when the input endpoints coincide.
 - `Math.exp`, `Math.log`, `Math.log10`, `Math.asin`, `Math.acos`, `Math.atan` and `Math.hypot` use single-precision math. `Math.sign` handles integers and floats. `Math.random()` uses a separate xorshift generator per core.
 - `AnalogInput` averages 1–64 ADC samples and returns a `u16` or a ratio. `Uart` reads bytes or lines and writes bytes or text using bounded buffers (§3 Strings).
 - `Servo`, `Motor` and `Buzzer` use PWM. `RotaryEncoder` decodes two GPIO inputs and emits `turn` deltas. `Ultrasonic` measures echo width from the low 16 bits of the microsecond timestamp in each GPIO edge event.
-- Each I2C bus runs on its owning core at the lowest frequency requested by its devices. The `BME280`, `MPU6050`, `DS3231`, `INA219`, `ADS1115` and `PCA9685` drivers retry a busy bus at 1 ms intervals up to 100 times before reporting a timeout.
+- `I2cDevice` and `SpiDevice` expose raw bus transfers. `DigitalIn` and `DigitalOut` expose GPIO. `Motor` accepts two PWM inputs or a separate PWM pin and two direction inputs.
+- Each I2C bus runs at the lowest frequency requested by its devices. Firmware drivers including `SSD1306`, `BME280`, `MPU6050`, `DS3231`, `INA219`, `ADS1115` and `PCA9685` retry a busy bus at 1 ms intervals up to 100 times before reporting a timeout. The 72×40 `SSD1306` uses internal IREF and centered columns.
 
 ### Compile-Time Pin Safety
 
 `panio init`, `check` and `build` refresh `.panio/board.d.ts` from the selected board. Pin types encode capabilities. Generated JSDoc describes the board, pin aliases and bus routes. The compiler checks bus wiring, pin ownership and duplicate I2C addresses on each bus. On Nano and Micro it warns if `Uart` and `log` share `uart0`.
 
-`#compiler` checks `Servo` (50 Hz), `Buzzer` (variable frequency), `Motor` and LEDs using `setBrightness` against `board.pwm`. `PWM_CONFLICT` reports missing PWM outputs, fixed frequencies where the device needs to set one, conflicting timer frequencies or channels, incompatible AVR prescalers and exhausted ESP32 LEDC timers or channels.
+`#compiler` checks `Servo` (50 Hz), `Buzzer` (variable frequency), `Motor` and LEDs using `setBrightness` against `board.pwm`. `PWM_CONFLICT` reports missing PWM outputs, fixed frequencies where the device needs to set one, conflicting timer frequencies or channels, incompatible AVR prescalers and exhausted ESP32 LEDC timers or channels. On Nano and Micro, a `Stepper` also conflicts with PWM on Timer1.
 
 ---
 
@@ -287,11 +346,11 @@ Classic ESP32 GPIO34–39 have no output driver or internal pulls. They can rece
 Zero reliance on Python, SCons, or PlatformIO Core.
 
 - **Cache root**: `$PANIO_CACHE_DIR`, default `~/.panio/cache/`
-  - `toolchains/` holds prebuilt GCC archives for AVR, Arm, RISC-V and Xtensa. A single Xtensa installation supplies `xtensa-esp32-elf-gcc` and `xtensa-esp32s3-elf-gcc`.
+  - `toolchains/` holds prebuilt GCC archives for AVR, Arm, RISC-V and Xtensa. One `xtensa-esp-elf` archive supplies `xtensa-esp32-elf-gcc` and `xtensa-esp32s3-elf-gcc`. Both reuse `toolchains/xtensa-esp32s3-elf-gcc-<version>`.
   - `sdks/`: Pinned `pico-sdk` (with TinyUSB, the CYW43 driver, lwIP and BTstack) and prebuilt `esp-idf` static component archives. `avr-libc` ships inside the `avr-gcc` archive.
   - `bin/`: The `panio-flasher` binary, which `dist/panio` extracts when it embeds one. A release build in `native/flasher` and then the npm package `@0xp/panio-flasher-<platform>-<arch>` come before it, `PATH` after it; `$PANIO_FLASHER_BIN` replaces the whole lookup.
   - `runtime/`, `tsgo/`, `sim-pkgs/`: What standalone binaries extract (see below). Unused when running from source.
-  - `hal/`: Content-hash cached static libraries (`libpanio_hal_<board>_<hash12>.a`), holding the HAL, `panio-rt` and, on RP2, the Pico SDK sources. The hash covers `runtime/include`, `runtime/rt`, `runtime/hal-<family>`, all flags and the toolchain and SDK in use. The radio flags are among them and `hal_*_{wifi,ble}.c` count only when used, so each combination of radios has its own archive.
+  - `hal/` caches static libraries (`libpanio_hal_<board>_<hash12>.a`) containing the HAL, `panio-rt` and, on RP2, Pico SDK objects. The hash covers the selected runtime sources and headers, target flags, toolchain and SDK inputs. Different feature sets use separate archives.
 - **Lookup order**: cache, then `PATH` (`PICO_SDK_PATH` for the Pico SDK), then existing arduino-cli / Homebrew installations. Downloads are pinned by SHA-256.
 - **No vendor build system**: `#builder` calls GCC directly. It generates the Pico SDK version headers, linker regions and boot2 checksum, and converts ELF to UF2, Intel HEX and ESP32 images (bootloader, partition table, application) in TypeScript.
 - **Xtensa memory maps** depend on the target. ESP32-S3 IRAM (`0x40370000..0x403e0000`) overlaps classic ESP32 flash IROM (`0x400d0000..0x40400000`). SRAM accounting uses the architecture and image packing uses the MCU's flash windows. Classic ESP32 images put the bootloader at `0x1000`, partitions at `0x8000` and the app at `0x10000`.
@@ -301,7 +360,7 @@ Zero reliance on Python, SCons, or PlatformIO Core.
   3. Link against cached `libpanio_hal_<board>_<hash>.a` (`--gc-sections`).
   4. Convert ELF to target artifact (`.uf2` for RP2, merged `.bin` flash image for ESP32, `.hex` for AVR).
   - Target incremental compile+link time: **< 1.5 s**.
-- **Staleness**: `build/<board>/manifest.json` records the artifact, its target, the radio `features` and a content hash of `panio.config.*` and `src/**/*.ts`. `flash` rebuilds when the hash differs; `dev` ignores file events that leave it unchanged.
+- **Build freshness** depends on a fingerprint of `panio.config.*` and `src/**/*`, including route modules and static assets. `build/<board>/manifest.json` records the fingerprint, artifact, target and `features`. `flash` rebuilds when the hash differs. `dev` ignores file events that leave it unchanged.
 - **Standalone binaries**: `bun run build:aot` (`scripts/build-aot.ts`) compiles `dist/panio` (CLI) and `dist/panio-sim` (simulator and workbench) with Bun 1.5.0 `--compile --aot --trim`. `--aot-allow-code-from-disk` stays on because both import `panio.config.ts` at run time, and the simulator also the modules of the app. GCC, the OS and apps cannot use files inside the executable, so the first use extracts them:
   - `runtime/` → `runtime/<hash12>/`, by content hash.
   - The TypeScript compiler and its `lib.*.d.ts` → `tsgo/<version>-<platform>-<arch>-<size>/`. `$PANIO_TSGO_BIN` replaces it.
@@ -312,7 +371,7 @@ Zero reliance on Python, SCons, or PlatformIO Core.
 
 ## 7. Flashing & Serial (`native/flasher`, Rust)
 
-Single Rust binary `panio-flasher` handles all USB/Serial/bootloader protocols without Python (`esptool.py` is never used). `packages/flasher` drives it over NDJSON on stdin/stdout; the contract is `native/flasher/PROTOCOL.md`:
+The Rust binary `panio-flasher` handles USB, serial and bootloader protocols. `packages/flasher` drives it over [NDJSON on stdin/stdout](../native/flasher/PROTOCOL.md).
 
 | Family                    | Protocol / Crate                              | Auto-Reset / Bootloader Entry                         |
 | ------------------------- | --------------------------------------------- | ----------------------------------------------------- |
@@ -321,6 +380,10 @@ Single Rust binary `panio-flasher` handles all USB/Serial/bootloader protocols w
 | **Arduino Nano (328P)**   | STK500v1 over UART                            | DTR pulse                                             |
 | **Arduino Micro (32U4)**  | AVR109 / Caterina                             | 1200-baud open/close touch + wait for bootloader port |
 | **Arduino Uno v2 (4809)** | UPDI via mEDBG (`hidapi`) or jtag2updi serial | Programmer sign-on                                    |
+
+`packages/flasher` forwards `flashBytes` to the Rust flasher for the ESP ROM’s `SPI_SET_PARAMS` command. The merged image is written at offset zero. The bootloader starts at `0x1000` on classic ESP32, `0x2000` on C5 and `0x0` on S3, C3 and C6. The ROM writer rejects images over the configured capacity or 16 MiB, whichever is smaller.
+
+On classic ESP32, the flasher reads the `SPI_PAD_CONFIG_*` eFuses for CLK, Q, D, CS and HD before `SPI_ATTACH`. It compensates for `CK_8M` drift when changing the UART baud rate and sends a four-word `FLASH_BEGIN`. Verification compares the flash MD5.
 
 `listPorts(board?, options?)` in `@0xp/panio` asks the flasher for serial ports and UF2 volumes, optionally filtered by board. `panio ports [--board <id>]` works outside a project. With `--json` it emits one `ports` record on success. The serial monitor shares the Rust port layer across `panio dev` flash cycles.
 
@@ -339,19 +402,33 @@ Single Rust binary `panio-flasher` handles all USB/Serial/bootloader protocols w
 
 `@0xp/panio/hal-sim` runs user TS on the host. `createSimBoard(boardId, options?)` returns the `board` for `new Program(board, ...)` and a `SimController`.
 
-- **Time**: `stepped` (moves only through `advance` / `advanceUs`) or `realtime` (follows the host clock times `speed`; `pause`, `resume`, `setSpeed`). HAL transfers take no virtual time.
-- **Outside world**: `setPin`, `releasePin`, `pulsePin`, `setAdc`, `injectUartRx`, `attachI2c`, `attachSpi`; `onUnmatchedI2c` / `onUnmatchedSpi` supply a device for traffic that has no receiver. SPI requests name the output that the app drove low last, which is the DC pin of a display.
-- **Radios**, on boards that have them: `configureWifi` (IP address, RSSI, `joinError`, `allowRealFetch`), `setWifiRoute` (answers HTTP requests by URL prefix; others fail with `dns_failed` unless `allowRealFetch` is set), `dropWifi`, `bleConnect`, `bleDisconnect`, `bleWrite`. The one central subscribes to every notification.
-- **Devices** decode bus traffic. SPI has `VirtualST7789`. I2C has `VirtualSSD1306`, `VirtualBME280`, `VirtualMPU6050`, `VirtualDS3231`, `VirtualINA219`, `VirtualADS1115` and `VirtualPCA9685`.
-- **Peripheral inputs** use `setMpu6050`, `setDs3231`, `setIna219` and `setAds1115` with the device ID.
-- **State** is available as JSON from `snapshot()`, including `peripherals`. `subscribe()` streams typed `SimEvent`s.
+The controller defaults to a `stepped` clock (`advance`, `advanceUs`). A `realtime` clock follows the host at the selected speed. `snapshot()` includes pins, displays, sensors, peripherals, logs, sleep and available radio state. `subscribe()` streams typed `SimEvent`s.
+
+| Controller API                 | Availability and use                                                                              |
+| ------------------------------ | ------------------------------------------------------------------------------------------------- |
+| `sim.stepper`                  | All boards. Read axis positions and stop moves.                                                   |
+| `sim.camera`                   | Classic ESP32 and ESP32-S3. `setNextFrame` supplies the next capture.                             |
+| `sim.sd`                       | Non-AVR. `setCardPresent` and `setCapacityBytes` control the virtual card. SDMMC requires Xtensa. |
+| `sim.pulse`                    | Non-AVR. `inject`, `respond` and `loopback` drive pulse inputs.                                   |
+| `sim.audio`                    | Non-AVR. `setInput` feeds PCM and `output` returns recorded samples.                              |
+| `sim.bleCentral`               | BLE boards. `addPeripheral` and `pushNotification` simulate a GATT peer.                          |
+| `sim.injectUdp`, `sim.udpSent` | Wi-Fi boards. Inject datagrams and inspect sent packets.                                          |
+| `sim.wake(reason?)`            | All boards. Wake a sleeping board manually. Omitting the reason selects `"reset"`.                |
+
+`deepSleep` throws `SimDeepSleepError` to end a simulated boot. The external clock keeps running. The test harness can advance time or drive the wake pin, then run the next boot. Card files, virtual BLE peers, audio inputs and recordings survive sleep.
+
+- `setPin`, `releasePin`, `pulsePin`, `setAdc` and `injectUartRx` drive inputs. `attachI2c`, `attachSpi`, `attachHx711` and `attachLd2410c` wire [device models](spec-v0.md#device-drivers) explicitly.
+- `configureWifi` sets IP, RSSI, join failures and `allowRealFetch`. `setWifiRoute` matches outgoing HTTP by longest URL prefix. Unmatched requests fail with `dns_failed` unless real fetch is enabled. `dropWifi` and `stopWifiAp` control the station and AP separately.
+- `bleConnect`, `bleDisconnect` and `bleWrite` simulate a central interacting with the app’s GATT server. Device setters include `setMpu6050`, `setDs3231`, `setIna219`, `setIna226`, `setIna3221`, `setMt6701`, `setAs5600` and `setAds1115`.
 
 ### Live Workbench (`bun run sim`)
 
-`bun run sim [dir] [--board <id>] [--entry <path>] [--port <n>] [--no-watch] [--no-auto-devices] [--headless]` runs an unmodified project and serves a workbench for it on `http://127.0.0.1:7264`. `--headless` prints the serial log only.
+`bun run sim [dir] [--board <id>] [--entry <path>] [--port <n>] [--http-port <n>] [--no-watch] [--no-auto-devices] [--headless]` runs an unmodified project and serves a workbench for it on `http://127.0.0.1:7264`. `--headless` skips the workbench and keeps the serial log and app server.
 
-- **Runner** (`SimRunner`, `startSimProject`): runs the app in a Bun `Worker` on a `realtime` clock. The worker provides `@0xp/panio/board` and the `defineConfig` of `@0xp/panio` as virtual modules; other `@0xp/panio/*` imports resolve from the project, then from the installation of `@0xp/panio/hal-sim` (`sim-pkgs/` in the cache for `dist/panio-sim`), so a project needs no `node_modules`. A reload replaces the worker: on request, on `switchBoard`, and when sources or the config change. App errors are reported as `app_error` and end neither the runner nor the server.
-- **Automatic detection** uses `AutoDevices` to match the I2C address and first register or command to a model. At `0x68` it distinguishes `MPU6050` from `DS3231`, and at `0x40` it distinguishes `INA219` from `PCA9685`. On SPI it recognizes an ST7789 `SWRESET` or `CASET`.
+The simulated app runs a separate live `Bun.serve` HTTP server on `127.0.0.1` with static files, streaming, SSE and WebSockets. The runner uses the requested firmware port if it is at least 1024. For lower ports it prefers 8080, then a free port. `--http-port` overrides this choice and `--http-port 0` requests a free port. The CLI prints the URL. `snapshot().httpServer` includes the URL, routes, active connections and last 50 requests.
+
+- `startSimProject` runs the app in a Bun worker on a realtime clock by default. It supplies virtual `@0xp/panio/board` and `defineConfig` modules and resolves stdlib imports from the project or the simulator installation. Reloading, switching boards or editing source, routes or config replaces the worker. Static file edits emit `assets_changed` without restarting the app.
+- `AutoDevices` handles unmatched bus traffic. I2C detection uses the address, opening bytes and transfer lengths. `rxLength` prevents a two-byte AT24C32 address followed by a read from matching a PCA9685 write. Internal IREF identifies the 72×40 SSD1306. SPI detection uses the last output driven low as DC and recognizes ST7789 reset or column commands and the GC9A01 unlock command.
 - **Server** (`startSimServer`) serves the workbench at `/`, snapshots at `/api/snapshot`, board data at `/api/boards` and a WebSocket at `/ws`. It rejects WebSocket requests with a different origin host. Clients receive `boards` and a `snapshot`, then simulator events and `app_error` messages. A fresh `snapshot` follows `reloaded`.
-- **Commands** include pin and peripheral inputs, `setBme280`, `injectUartRx`, `pause`, `resume`, `step`, `setSpeed`, `wifiDrop`, `wifiSetRssi`, `wifiMockHttp`, `bleConnect`, `bleDisconnect`, `bleWrite`, `reload` and `switchBoard`. Routes set by `wifiMockHttp` survive a reload.
-- **Radio panels**: On wireless boards the workbench shows a Wi-Fi panel (link, SSID, IP address, RSSI slider, HTTP routes, request log, Drop Link) and a BLE panel (advertising and link state, characteristics with their values and notification counts, writes by the central).
+- **Commands** include pin and peripheral inputs, `setBme280`, `injectUartRx`, `pause`, `resume`, `step`, `setSpeed`, `wifiDrop`, `wifiStopAp`, `wifiSetRssi`, `wifiMockHttp`, `bleConnect`, `bleDisconnect`, `bleWrite`, `reload` and `switchBoard`. Routes set by `wifiMockHttp` survive a reload.
+- The workbench shows station and SoftAP state, the live server URL, routes and request log. On BLE boards it also shows advertising, link state, characteristic values and notification counts.
