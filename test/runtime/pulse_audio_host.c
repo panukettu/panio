@@ -97,19 +97,36 @@ static int32_t fir(const uint8_t *bytes, size_t end_bit, bool msb_first) {
     unsigned shift = msb_first ? 7 - i % 8 : i % 8;
     sum += (bytes[i / 8] >> shift) & 1 ? taps[k] : -taps[k];
   }
-  double scaled = floor((double)sum / 8 + 0.5);
-  return (int32_t)(scaled > 32767 ? 32767 : scaled);
+  return (int32_t)sum;
 }
 
+static int16_t fir_to_pcm(double value) {
+  double sample = floor(value / 8 + 0.5);
+  if (sample > INT16_MAX) return INT16_MAX;
+  return (int16_t)(sample < INT16_MIN ? INT16_MIN : sample);
+}
+
+static void filter(const uint8_t *bytes, size_t len, bool msb_first, bool dc_block, int16_t *out) {
+  panio_pdm_cic_t cic;
+  panio_pdm_cic_init(&cic, msb_first, dc_block);
+  assert(panio_pdm_cic_process(&cic, bytes, len, out, len / 8) == len / 8);
+}
+
+/* The DC blocker rounds down, for negative values too. */
 static void pdm_matches_the_fir_in_both_bit_orders(void) {
   static uint8_t noise[8 * 200];
   for (size_t i = 0; i < sizeof noise; i++) noise[i] = (uint8_t)(i < 800 ? 0xff : next_random());
   for (int msb_first = 0; msb_first < 2; msb_first++) {
-    int16_t out[200];
-    panio_pdm_cic_t cic;
-    panio_pdm_cic_init(&cic, msb_first, false);
-    assert(panio_pdm_cic_process(&cic, noise, sizeof noise, out, 200) == 200);
-    for (size_t n = 0; n < 200; n++) assert(out[n] == fir(noise, 64 * (n + 1), msb_first));
+    int16_t plain[200], blocked[200];
+    double before = 0, y = 0;
+    filter(noise, sizeof noise, msb_first, false, plain);
+    filter(noise, sizeof noise, msb_first, true, blocked);
+    for (size_t n = 0; n < 200; n++) {
+      double x = fir(noise, 64 * (n + 1), msb_first);
+      y += (x - before) * 256 - floor(y / 256);
+      before = x;
+      assert(plain[n] == fir_to_pcm(x) && blocked[n] == fir_to_pcm(floor(y / 256)));
+    }
   }
 }
 
@@ -141,6 +158,16 @@ static void pdm_full_output_drops_samples_and_keeps_the_phase(void) {
   assert(panio_pdm_cic_process(&cic, NULL, 0, NULL, 0) == 0);
   assert(panio_pdm_cic_process(&cic, pdm + 803, 8 * 8 - 3, some, 8) == 8);
   assert(memcmp(some, pcm + 100, sizeof some) == 0);
+}
+
+static void pdm_discards_samples_without_an_output(void) {
+  int16_t sample;
+  modulate(0.5, 0);
+  decimate(false);
+  panio_pdm_cic_t cic;
+  panio_pdm_cic_init(&cic, false, false);
+  assert(panio_pdm_cic_process(&cic, pdm, 80, NULL, 0) == 0);
+  assert(panio_pdm_cic_process(&cic, pdm + 80, 8, &sample, 1) == 1 && sample == pcm[10]);
 }
 
 static void pdm_full_scale_saturates(void) {
@@ -265,7 +292,9 @@ static void expect_telemetry(const panio_pulse_t *pulses, size_t count, uint32_t
   uint32_t period = 0xdeadbeef;
   assert(panio_dshot_decode_gcr(pulses, count, tick_hz, rate_hz, &frame, &period));
   assert(frame == payload);
-  assert(period == (payload == 0xfff ? 0 : (payload & 0x1ffu) << (payload >> 9)));
+  uint32_t mantissa = payload & 0x1ff, exponent = payload >> 9;
+  bool has_period = payload != 0xfff && (exponent == 0 || mantissa >= 0x100);
+  assert(period == (has_period ? mantissa << exponent : 0));
 }
 
 static bool is_telemetry(uint32_t line) {
@@ -282,7 +311,10 @@ static void telemetry_periods(void) {
   static const struct {
     uint16_t payload;
     uint32_t period_us;
-  } cases[] = {{0xfff, 0}, {0xffe, 65280}, {0x001, 1}, {0x1ff, 511}, {0x3ff, 1022}, {0xe01, 128}};
+  } cases[] = {{0xfff, 0},     {0xffe, 65280}, {0x001, 1},   {0x080, 128},
+               {0x1ff, 511},   {0x300, 512},   {0x3ff, 1022}, {0xf01, 32896},
+               {0x219, 0}, /* EDT: 25 C */
+               {0xe01, 0} /* EDT: status */};
   assert(to_gcr(0x82c6) == 0xd4bd6 && to_line(0xaaaaa) == 0x0ccccc);
   for (size_t c = 0; c < COUNT(cases); c++) {
     panio_pulse_t pulses[21];
@@ -292,6 +324,7 @@ static void telemetry_periods(void) {
     uint32_t period;
     assert(panio_dshot_decode_gcr(pulses, count, 80 * US, 300000, &frame, &period));
     assert(frame == cases[c].payload && period == cases[c].period_us);
+    assert(panio_dshot_decode_gcr(pulses, count, 80 * US, 300000, NULL, NULL));
   }
 }
 
@@ -354,6 +387,51 @@ static void telemetry_rejects_bad_lengths(void) {
   assert(!panio_dshot_decode_gcr(pulses, count, 80 * US, 150000, &frame, &period));
   pulses[2] = PANIO_PULSE(0, 20);
   assert(!panio_dshot_decode_gcr(pulses, count, 80 * US, 600000, &frame, &period));
+}
+
+static bool is_gcr_reply(const panio_pulse_t *pulses, size_t count) {
+  return panio_dshot_decode_gcr(pulses, count, 80 * US, 600000, NULL, NULL);
+}
+
+static void telemetry_rejects_an_inverted_frame_after_a_glitch(void) {
+  for (uint32_t payload = 0; payload <= 0xfff; payload++) {
+    panio_pulse_t pulses[24] = {PANIO_PULSE(1, 2400), PANIO_PULSE(0, 20)};
+    uint32_t line = to_line(to_gcr(with_checksum((uint16_t)payload)));
+    size_t count = 2 + line_to_pulses(line ^ 0x1fffff, 80 * US, 600000, pulses + 2);
+    assert(!is_gcr_reply(pulses, count) && !is_gcr_reply(pulses + 1, count - 1));
+    pulses[1] = PANIO_PULSE(0, 0);
+    assert(!is_gcr_reply(pulses, count));
+  }
+}
+
+static void telemetry_rejects_a_glitch_inside_a_frame(void) {
+  for (uint32_t payload = 0; payload <= 0xfff; payload++) {
+    panio_pulse_t pulses[24];
+    uint32_t line = to_line(to_gcr(with_checksum((uint16_t)payload)));
+    size_t count = 1 + line_to_pulses(line, 80 * US, 600000, pulses + 1);
+    pulses[0] = pulses[1];
+    pulses[1] = PANIO_PULSE(1, 20);
+    assert(!is_gcr_reply(pulses, count));
+    pulses[1] = PANIO_PULSE(1, 0);
+    assert(!is_gcr_reply(pulses, count));
+  }
+}
+
+static void telemetry_rejects_pulses_after_the_idle(void) {
+  for (uint32_t payload = 0; payload <= 0xfff; payload++) {
+    panio_pulse_t pulses[24];
+    uint32_t line = to_line(to_gcr(with_checksum((uint16_t)payload)));
+    size_t end = line_to_pulses(line, 80 * US, 600000, pulses);
+    if (line & 1) end--;
+    pulses[end] = PANIO_PULSE(1, 2400);
+    pulses[end + 1] = PANIO_PULSE(0, 0);
+    pulses[end + 2] = PANIO_PULSE(1, 0);
+    assert(is_gcr_reply(pulses, end + 2) && !is_gcr_reply(pulses, end + 3));
+    pulses[end + 1] = PANIO_PULSE(0, 107);
+    assert(!is_gcr_reply(pulses, end + 2));
+    pulses[end + 1] = PANIO_PULSE(0, 20);
+    assert(!is_gcr_reply(pulses, end + 2));
+  }
 }
 
 /* ---- NEC ---- */
@@ -439,6 +517,24 @@ static void nec_rejects_damaged_frames(void) {
     p[i] = good;
   }
   assert(out.address == 0xdead);
+}
+
+static void nec_accepts_only_idle_after_a_frame(void) {
+  for (int repeat = 0; repeat < 2; repeat++) {
+    for (int active_low = 0; active_low < 2; active_low++) {
+      panio_pulse_t p[PANIO_IR_NEC_PULSES + 1];
+      size_t count = repeat ? panio_ir_nec_encode_repeat(p, 67)
+                            : panio_ir_nec_encode(0x04, 0x08, false, p, 67);
+      if (active_low) invert(p, count);
+      panio_ir_nec_t out;
+      p[count] = PANIO_PULSE(active_low, 40);
+      assert(panio_ir_nec_decode(p, count + 1, US, &out) && out.repeat == repeat);
+      p[count] = PANIO_PULSE(!active_low, 0);
+      assert(panio_ir_nec_decode(p, count + 1, US, &out) && out.repeat == repeat);
+      p[count] = PANIO_PULSE(!active_low, 562);
+      assert(!panio_ir_nec_decode(p, count + 1, US, &out));
+    }
+  }
 }
 
 /* ---- 1-Wire and DHT11 ---- */
@@ -542,6 +638,32 @@ static void dht11_rejects_damaged_frames(void) {
   assert(!dht_reads(p, count, 530, 244));
 }
 
+static void dht11_accepts_only_the_end_low_and_idle(void) {
+  static const struct {
+    size_t extra;
+    panio_pulse_t end[2];
+    bool ok;
+  } cases[] = {
+      {1, {PANIO_PULSE(0, 54)}, true},
+      {1, {PANIO_PULSE(0, 0)}, true},
+      {1, {PANIO_PULSE(1, 0)}, true},
+      {2, {PANIO_PULSE(0, 54), PANIO_PULSE(1, 5000)}, true},
+      {2, {PANIO_PULSE(0, 54), PANIO_PULSE(0, 0)}, true},
+      {1, {PANIO_PULSE(1, 54)}, false},
+      {1, {PANIO_PULSE(0, 14)}, false},
+      {1, {PANIO_PULSE(0, 69)}, false},
+      {2, {PANIO_PULSE(0, 54), PANIO_PULSE(0, 54)}, false},
+      {2, {PANIO_PULSE(0, 0), PANIO_PULSE(1, 5000)}, false},
+      {2, {PANIO_PULSE(1, 54), PANIO_PULSE(1, 5000)}, false},
+  };
+  for (size_t c = 0; c < COUNT(cases); c++) {
+    panio_pulse_t p[82];
+    size_t count = dht_pulses(DHT_WARM, DHT_TYPICAL, p);
+    memcpy(p + count, cases[c].end, sizeof cases[c].end);
+    assert(dht_reads(p, count + cases[c].extra, 530, 244) == cases[c].ok);
+  }
+}
+
 /* ---- 433 MHz OOK ---- */
 
 enum { EV_SHORT = 350, EV_LONG = 1050, EV_SYNC = 10850, EV_BITS = 24 };
@@ -558,11 +680,12 @@ static void ook_pulses_follow_ev1527(void) {
   panio_pulse_t p[6];
   assert(panio_ook_encode(0xfe, 2, EV_SHORT, EV_LONG, EV_SYNC, p, 6) == 6);
   static const panio_pulse_t want[6] = {
-      PANIO_PULSE(1, EV_SHORT), PANIO_PULSE(0, EV_SYNC), PANIO_PULSE(1, EV_LONG),
-      PANIO_PULSE(0, EV_SHORT), PANIO_PULSE(1, EV_SHORT), PANIO_PULSE(0, EV_LONG)};
+      PANIO_PULSE(1, EV_LONG),  PANIO_PULSE(0, EV_SHORT), PANIO_PULSE(1, EV_SHORT),
+      PANIO_PULSE(0, EV_LONG),  PANIO_PULSE(1, EV_SHORT), PANIO_PULSE(0, EV_SYNC)};
   assert(memcmp(p, want, sizeof want) == 0);
+  p[4] = 0;
   assert(panio_ook_encode(2, 2, EV_SHORT, EV_LONG, 0, p, 4) == 4);
-  assert(memcmp(p, want + 2, 4 * sizeof *want) == 0);
+  assert(memcmp(p, want, 4 * sizeof *want) == 0 && p[4] == 0);
 }
 
 static void ook_round_trips_with_jitter(void) {
@@ -570,31 +693,81 @@ static void ook_round_trips_with_jitter(void) {
   for (size_t j = 0; j < COUNT(jitter); j++) {
     for (uint8_t bits = 1; bits <= 32; bits++) {
       uint32_t code = next_random() >> (32 - bits);
-      panio_pulse_t p[68];
-      size_t count = panio_ook_encode(code, bits, EV_SHORT, EV_LONG, EV_SYNC, p, COUNT(p));
+      panio_pulse_t stream[68], *p = stream + 2;
+      size_t count = panio_ook_encode(code, bits, EV_SHORT, EV_LONG, EV_SYNC, p, 66);
       assert(count == 2u * bits + 2);
-      p[count] = p[0];
-      p[count + 1] = p[1];
-      distort(p, count + 2, jitter[j][0], jitter[j][1]);
+      memcpy(stream, p + count - 2, 2 * sizeof *p);
+      distort(stream, count + 2, jitter[j][0], jitter[j][1]);
       assert(ook_reads(p, count, bits, code));
-      assert(ook_reads(p + 2, count - 2, bits, code));
-      assert(ook_reads(p + 2, count, bits, code));
-      assert(ook_reads(p + 2, count - 1, bits, code));
-      p[count + 1] = 0;
-      assert(ook_reads(p, count + 2, bits, code));
+      assert(ook_reads(p, count - 1, bits, code));
+      assert(ook_reads(p, count - 2, bits, code));
+      assert(ook_reads(stream, count, bits, code));
+      assert(ook_reads(stream, count + 2, bits, code));
     }
   }
 }
 
+static void ook_single_frames_run_into_idle(void) {
+  static const uint16_t idle_ticks[] = {EV_SYNC, 0x7fff, 0};
+  for (uint8_t bits = 1; bits <= 4; bits++) {
+    for (uint32_t code = 0; code < 1u << bits; code++) {
+      panio_pulse_t p[10];
+      size_t count = panio_ook_encode(code, bits, EV_SHORT, EV_LONG, EV_SYNC, p, COUNT(p));
+      for (uint8_t expected = 1; expected <= 6; expected++) {
+        assert(ook_reads(p, count - 1, expected, code) == (expected == bits));
+        for (size_t i = 0; i < COUNT(idle_ticks); i++) {
+          p[count - 1] = PANIO_PULSE(0, idle_ticks[i]);
+          assert(ook_reads(p, count, expected, code) == (expected == bits));
+        }
+      }
+    }
+  }
+}
+
+/* Without a sync, short high + idle could be a final 0 or the sync of a shorter frame. */
+static void ook_only_a_final_one_runs_into_idle_without_a_sync(void) {
+  static const uint16_t idle_ticks[] = {EV_SYNC, 0x7fff, 0};
+  panio_pulse_t p[50] = {PANIO_PULSE(1, EV_SHORT), PANIO_PULSE(0, EV_SYNC)};
+  for (size_t i = 0; i < COUNT(idle_ticks); i++) {
+    assert(panio_ook_encode(EV_CODE, 24, EV_SHORT, EV_LONG, 0, p + 2, 48) == 48);
+    p[49] = PANIO_PULSE(0, idle_ticks[i]);
+    for (uint8_t bits = 23; bits <= 25; bits++) {
+      assert(ook_reads(p + 2, 48, bits, EV_CODE) == (bits == 24));
+      assert(ook_reads(p, 50, bits, EV_CODE) == (bits == 24));
+    }
+    assert(panio_ook_encode(EV_CODE - 1, 24, EV_SHORT, EV_LONG, 0, p + 2, 48) == 48);
+    p[49] = PANIO_PULSE(0, idle_ticks[i]);
+    assert(!ook_reads(p + 2, 48, 24, EV_CODE - 1) && !ook_reads(p, 50, 24, EV_CODE - 1));
+  }
+}
+
+static void ook_rejects_gaps_inside_a_frame(void) {
+  panio_pulse_t p[54] = {PANIO_PULSE(1, EV_SHORT), PANIO_PULSE(0, 0)};
+  assert(panio_ook_encode(EV_CODE, 24, EV_SHORT, EV_LONG, EV_SYNC, p + 2, 50) == 50);
+  assert(!ook_reads(p, 50, 24, EV_CODE) && !ook_reads(p, 52, 24, EV_CODE));
+  p[1] = PANIO_PULSE(0, EV_SYNC);
+  assert(ook_reads(p, 50, 24, EV_CODE) && ook_reads(p, 52, 24, EV_CODE));
+  panio_pulse_t low = p[49];
+  p[49] = PANIO_PULSE(0, EV_SYNC);
+  assert(ook_reads(p, 50, 24, EV_CODE) && !ook_reads(p, 52, 24, EV_CODE));
+  p[49] = low;
+  p[3] = PANIO_PULSE(0, 0);
+  assert(!ook_reads(p, 52, 24, EV_CODE));
+  p[3] = PANIO_PULSE(0, EV_SYNC);
+  assert(!ook_reads(p, 52, 24, EV_CODE));
+}
+
 static void ook_rejects_other_frames(void) {
-  panio_pulse_t p[100];
+  panio_pulse_t p[100], *sync = p + 2 * EV_BITS;
   size_t count = panio_ook_encode(EV_CODE, EV_BITS, EV_SHORT, EV_LONG, EV_SYNC, p, COUNT(p));
   assert(panio_ook_encode(EV_CODE, EV_BITS, EV_SHORT, EV_LONG, EV_SYNC, p + count, 50) == 50);
   for (size_t n = 0; n <= 2 * count; n++)
-    assert(ook_reads(p, n, EV_BITS, EV_CODE) == (n >= count && n <= count + 2));
+    assert(ook_reads(p, n, EV_BITS, EV_CODE) == (n >= count - 2 && n <= count));
   for (unsigned bits = 0; bits <= 40; bits++)
-    for (size_t extra = 0; extra < 3; extra++)
-      assert(ook_reads(p, count + extra, (uint8_t)bits, EV_CODE) == (bits == EV_BITS));
+    for (size_t extra = 0; extra < 3; extra++) {
+      assert(ook_reads(p, count - extra, (uint8_t)bits, EV_CODE) == (bits == EV_BITS));
+      assert(ook_reads(sync, count + extra, (uint8_t)bits, EV_CODE) == (bits == EV_BITS));
+    }
   p[7] = p[6] ^ 0x8000u;
   assert(!ook_reads(p, count, EV_BITS, EV_CODE));
   assert(panio_ook_encode(EV_CODE, 17, EV_SHORT, EV_LONG, 0, p, 34) == 34);
@@ -602,8 +775,10 @@ static void ook_rejects_other_frames(void) {
   assert(!ook_reads(p, 66, 33, EV_CODE));
 }
 
-static void ook_rejects_what_it_cannot_send(void) {
+static void ook_rejects_unusable_timings(void) {
+  enum { SHORTEST_SYNC = EV_LONG + EV_LONG / 2 + 1 };
   panio_pulse_t p[80] = {0};
+  uint32_t code;
   assert(panio_ook_encode(1, 0, EV_SHORT, EV_LONG, 0, p, 80) == 0);
   assert(panio_ook_encode(1, 33, EV_SHORT, EV_LONG, 0, p, 80) == 0);
   assert(panio_ook_encode(1, 24, EV_SHORT, EV_LONG, EV_SYNC, p, 49) == 0);
@@ -611,7 +786,14 @@ static void ook_rejects_what_it_cannot_send(void) {
   assert(panio_ook_encode(1, 24, 0, EV_LONG, 0, p, 80) == 0);
   assert(panio_ook_encode(1, 24, EV_SHORT, 0x8000, 0, p, 80) == 0);
   assert(panio_ook_encode(1, 24, EV_SHORT, EV_LONG, 0x8000, p, 80) == 0);
+  assert(panio_ook_encode(1, 24, EV_SHORT, EV_LONG, 1, p, 80) == 0);
+  assert(panio_ook_encode(1, 24, EV_SHORT, EV_LONG, SHORTEST_SYNC - 1, p, 80) == 0);
+  assert(panio_ook_encode(1, 24, EV_SHORT, 0x7fff, 0x7fff, p, 80) == 0);
   assert(total_ticks(p, COUNT(p)) == 0);
+  size_t count = panio_ook_encode(EV_CODE, 24, EV_SHORT, EV_LONG, SHORTEST_SYNC, p, 80);
+  assert(count == 50 && ook_reads(p, count, 24, EV_CODE));
+  assert(!panio_ook_decode(p, count, US, 0, EV_LONG, 24, &code));
+  assert(!panio_ook_decode(p, count, US, EV_LONG, EV_LONG, 24, &code));
 }
 
 /* ---- Hostile input ---- */
@@ -622,6 +804,40 @@ static size_t random_frame(panio_pulse_t *p) {
   if (kind == 1) return panio_ook_encode(rng, 24, EV_SHORT, EV_LONG, EV_SYNC, p, 90);
   if (kind == 2) return dht_pulses(DHT_WARM, DHT_TYPICAL, p);
   return line_to_pulses(to_line(to_gcr(with_checksum(rng & 0xfff))), US, 150000, p);
+}
+
+static void null_arguments_fail(void) {
+  static const uint8_t bytes[9] = {0x50, 0x05, 0x4b, 0x46, 0x7f, 0xff, 0x0c, 0x10, 0x1c};
+  panio_pulse_t p[80];
+  panio_pdm_cic_t cic;
+  panio_ir_nec_t nec;
+  panio_dht11_t dht;
+  int16_t samples[2];
+  int32_t temperature;
+  uint32_t code;
+  panio_pdm_cic_init(NULL, false, false);
+  panio_pdm_cic_init(&cic, false, false);
+  assert(panio_pdm_cic_process(NULL, bytes, 8, samples, 2) == 0);
+  assert(panio_pdm_cic_process(&cic, NULL, 8, samples, 2) == 0);
+  assert(panio_pdm_cic_process(&cic, bytes, 8, NULL, 2) == 0);
+  assert(panio_dshot_encode(0x82c6, 80 * US, 600000, false, NULL, 32) == 0);
+  assert(!panio_dshot_decode_gcr(NULL, 21, 80 * US, 600000, NULL, NULL));
+  assert(panio_ir_nec_encode(1, 2, false, NULL, 67) == 0);
+  assert(panio_ir_nec_encode_repeat(NULL, 3) == 0);
+  assert(!panio_ir_nec_decode(NULL, 67, US, &nec));
+  size_t count = panio_ir_nec_encode(1, 2, false, p, 67);
+  assert(!panio_ir_nec_decode(p, count, US, NULL));
+  assert(panio_onewire_crc8(NULL, 8) == 0);
+  assert(!panio_dht11_decode(NULL, 80, US, &dht));
+  count = dht_pulses(DHT_WARM, DHT_TYPICAL, p);
+  assert(!panio_dht11_decode(p, count, US, NULL));
+  assert(!panio_ds18b20_parse_scratchpad(NULL, &temperature));
+  assert(panio_ds18b20_parse_scratchpad(bytes, &temperature));
+  assert(!panio_ds18b20_parse_scratchpad(bytes, NULL));
+  assert(panio_ook_encode(1, 24, EV_SHORT, EV_LONG, 0, NULL, 48) == 0);
+  assert(!panio_ook_decode(NULL, 48, US, EV_SHORT, EV_LONG, 24, &code));
+  count = panio_ook_encode(1, 24, EV_SHORT, EV_LONG, 0, p, 48);
+  assert(!panio_ook_decode(p, count, US, EV_SHORT, EV_LONG, 24, NULL));
 }
 
 static void decoders_survive_noise(void) {
@@ -657,6 +873,7 @@ int main(void) {
   RUN(pdm_matches_the_fir_in_both_bit_orders);
   RUN(pdm_chunks_match_one_buffer);
   RUN(pdm_full_output_drops_samples_and_keeps_the_phase);
+  RUN(pdm_discards_samples_without_an_output);
   RUN(pdm_full_scale_saturates);
   RUN(dshot_checksums);
   RUN(dshot_bit_timings);
@@ -666,20 +883,29 @@ int main(void) {
   RUN(telemetry_accepts_the_idle_around_a_frame);
   RUN(telemetry_rejects_bad_codes_and_checksums);
   RUN(telemetry_rejects_bad_lengths);
+  RUN(telemetry_rejects_an_inverted_frame_after_a_glitch);
+  RUN(telemetry_rejects_a_glitch_inside_a_frame);
+  RUN(telemetry_rejects_pulses_after_the_idle);
   RUN(nec_frames_follow_the_protocol);
   RUN(nec_round_trips_with_jitter);
   RUN(nec_reads_other_tick_rates);
   RUN(nec_rejects_damaged_frames);
+  RUN(nec_accepts_only_idle_after_a_frame);
   RUN(onewire_crc8_vectors);
   RUN(ds18b20_temperatures);
   RUN(ds18b20_rejects_bad_scratchpads);
   RUN(dht11_reads_the_datasheet_frames);
   RUN(dht11_accepts_the_response_and_idle);
   RUN(dht11_rejects_damaged_frames);
+  RUN(dht11_accepts_only_the_end_low_and_idle);
   RUN(ook_pulses_follow_ev1527);
   RUN(ook_round_trips_with_jitter);
+  RUN(ook_single_frames_run_into_idle);
+  RUN(ook_only_a_final_one_runs_into_idle_without_a_sync);
+  RUN(ook_rejects_gaps_inside_a_frame);
   RUN(ook_rejects_other_frames);
-  RUN(ook_rejects_what_it_cannot_send);
+  RUN(ook_rejects_unusable_timings);
+  RUN(null_arguments_fail);
   RUN(decoders_survive_noise);
   printf("sizeof(panio_pdm_cic_t)=%zu\nPASS pulse_audio\n", sizeof(panio_pdm_cic_t));
   return 0;

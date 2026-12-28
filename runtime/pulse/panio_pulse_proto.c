@@ -13,6 +13,11 @@ static uint32_t pulse_us(panio_pulse_t pulse, uint32_t tick_hz) {
   return div_round((uint64_t)PANIO_PULSE_TICKS(pulse) * 1000000u, tick_hz);
 }
 
+/* The given level, or the 0 ticks that end a capture. */
+static bool is_idle(panio_pulse_t pulse, bool level) {
+  return PANIO_PULSE_LEVEL(pulse) == level || PANIO_PULSE_TICKS(pulse) == 0;
+}
+
 /* DShot */
 
 uint16_t panio_dshot_pack(uint16_t throttle, bool telemetry, bool bidirectional) {
@@ -28,7 +33,7 @@ size_t panio_dshot_encode(uint16_t frame, uint32_t tick_hz, uint32_t rate_hz, bo
   uint32_t period = div_round(tick_hz, rate_hz);
   uint32_t zero = div_round(scaled, (uint64_t)rate_hz * 8);
   uint32_t one = div_round(scaled, (uint64_t)rate_hz * 4);
-  if (cap < PANIO_DSHOT_PULSES || period > MAX_TICKS) return 0;
+  if (out == NULL || cap < PANIO_DSHOT_PULSES || period > MAX_TICKS) return 0;
   if (zero == 0 || zero >= one || one >= period) return 0;
   for (unsigned mask = 0x8000u; mask != 0; mask >>= 1) {
     uint32_t active = frame & mask ? one : zero;
@@ -46,8 +51,12 @@ static const uint8_t GCR_NIBBLES[32] = {
     BAD, BAD, 0x2, 0x3, BAD, 0x5, 0x6, 0x7, BAD, 0x0, 0x8, 0x1, BAD, 0x4, 0xC, BAD,
 };
 
-/* Samples the line into 21 bits. High bits at the end merge into the idle level, so missing bits
- * are 1. More than 3 of them make an invalid code. */
+static bool is_capture_end(const panio_pulse_t *pulses, size_t count) {
+  return count == 0 || (count == 1 && PANIO_PULSE_TICKS(pulses[0]) == 0);
+}
+
+/* Samples the line into 21 bits, of which the first is low. High bits at the end merge into the
+ * idle level, so missing bits are 1. More than 3 of them make an invalid code. */
 static bool gcr_line(const panio_pulse_t *pulses, size_t count, uint32_t tick_hz, uint32_t rate_hz,
                      uint32_t *out) {
   uint32_t line = 0, bits = 0;
@@ -57,22 +66,30 @@ static bool gcr_line(const panio_pulse_t *pulses, size_t count, uint32_t tick_hz
     uint64_t scaled = (uint64_t)PANIO_PULSE_TICKS(pulses[i]) * 5 * rate_hz;
     uint32_t run = div_round(scaled, (uint64_t)tick_hz * 4);
     bool level = PANIO_PULSE_LEVEL(pulses[i]);
+    if (run == 0 && !is_capture_end(pulses + i, count - i)) return false;
     if (run > GCR_LINE_BITS - bits) {
-      if (!level) return false;
+      if (!level || !is_capture_end(pulses + i + 1, count - i - 1)) return false;
       break;
     }
-    line = line << run | (level ? (1u << run) - 1 : 0);
+    line = line << run | (level ? (UINT32_C(1) << run) - 1 : 0);
     bits += run;
   }
   uint32_t missing = GCR_LINE_BITS - bits;
-  *out = line << missing | ((1u << missing) - 1);
-  return true;
+  *out = line << missing | ((UINT32_C(1) << missing) - 1);
+  return *out >> (GCR_LINE_BITS - 1) == 0;
+}
+
+/* Only a period with exponent 0 may lack the top mantissa bit. The rest is extended telemetry. */
+static uint32_t erpm_period_us(uint32_t payload) {
+  uint32_t mantissa = payload & 0x1FFu, exponent = payload >> 9;
+  bool extended = exponent != 0 && (mantissa & 0x100u) == 0;
+  return payload == 0xFFFu || extended ? 0 : mantissa << exponent;
 }
 
 bool panio_dshot_decode_gcr(const panio_pulse_t *pulses, size_t count, uint32_t tick_hz,
                             uint32_t rate_hz, uint16_t *out_erpm_frame, uint32_t *out_period_us) {
   uint32_t line, value = 0;
-  if (!gcr_line(pulses, count, tick_hz, rate_hz, &line)) return false;
+  if (pulses == NULL || !gcr_line(pulses, count, tick_hz, rate_hz, &line)) return false;
   uint32_t gcr = line ^ line >> 1;
   for (unsigned shift = 20; shift > 0; shift -= 5) {
     uint8_t nibble = GCR_NIBBLES[(gcr >> (shift - 5)) & 0x1Fu];
@@ -81,8 +98,8 @@ bool panio_dshot_decode_gcr(const panio_pulse_t *pulses, size_t count, uint32_t 
   }
   if (((value ^ value >> 4 ^ value >> 8 ^ value >> 12) & 0xFu) != 0xFu) return false;
   uint32_t payload = value >> 4;
-  *out_erpm_frame = (uint16_t)payload;
-  *out_period_us = payload == 0xFFFu ? 0 : (payload & 0x1FFu) << (payload >> 9);
+  if (out_erpm_frame != NULL) *out_erpm_frame = (uint16_t)payload;
+  if (out_period_us != NULL) *out_period_us = erpm_period_us(payload);
   return true;
 }
 
@@ -96,9 +113,9 @@ bool panio_dshot_decode_gcr(const panio_pulse_t *pulses, size_t count, uint32_t 
 
 size_t panio_ir_nec_encode(uint16_t address, uint8_t command, bool extended, panio_pulse_t *out,
                            size_t cap) {
-  if (cap < PANIO_IR_NEC_PULSES) return 0;
+  if (out == NULL || cap < PANIO_IR_NEC_PULSES) return 0;
   uint32_t low = address & 0xFFu, high = extended ? address >> 8 : low ^ 0xFFu;
-  uint32_t data = low | high << 8 | (uint32_t)command << 16 | (command ^ 0xFFu) << 24;
+  uint32_t data = low | high << 8 | (uint32_t)command << 16 | (uint32_t)(command ^ 0xFFu) << 24;
   *out++ = PANIO_PULSE(1, NEC_LEAD_US);
   *out++ = PANIO_PULSE(0, NEC_SPACE_US);
   for (unsigned i = 0; i < 32; i++) {
@@ -110,7 +127,7 @@ size_t panio_ir_nec_encode(uint16_t address, uint8_t command, bool extended, pan
 }
 
 size_t panio_ir_nec_encode_repeat(panio_pulse_t *out, size_t cap) {
-  if (cap < PANIO_IR_NEC_REPEAT_PULSES) return 0;
+  if (out == NULL || cap < PANIO_IR_NEC_REPEAT_PULSES) return 0;
   out[0] = PANIO_PULSE(1, NEC_LEAD_US);
   out[1] = PANIO_PULSE(0, NEC_REPEAT_SPACE_US);
   out[2] = PANIO_PULSE(1, NEC_SHORT_US);
@@ -139,17 +156,19 @@ static bool nec_data(const panio_pulse_t *pulses, bool mark, uint32_t tick_hz, u
 
 bool panio_ir_nec_decode(const panio_pulse_t *pulses, size_t count, uint32_t tick_hz,
                          panio_ir_nec_t *out) {
-  if (count < PANIO_IR_NEC_REPEAT_PULSES) return false;
+  if (pulses == NULL || out == NULL || count < PANIO_IR_NEC_REPEAT_PULSES) return false;
   bool mark = PANIO_PULSE_LEVEL(pulses[0]);
+  bool repeat = count <= PANIO_IR_NEC_REPEAT_PULSES + 1;
+  size_t length = repeat ? PANIO_IR_NEC_REPEAT_PULSES : PANIO_IR_NEC_PULSES;
+  if (count != length && (count != length + 1 || !is_idle(pulses[length], !mark))) return false;
   if (!is_pulse(pulses[0], mark, tick_hz, NEC_LEAD_US)) return false;
-  if (count <= PANIO_IR_NEC_REPEAT_PULSES + 1) {
+  if (repeat) {
     if (!is_pulse(pulses[1], !mark, tick_hz, NEC_REPEAT_SPACE_US)) return false;
     if (!is_pulse(pulses[2], mark, tick_hz, NEC_SHORT_US)) return false;
     *out = (panio_ir_nec_t){.repeat = true};
     return true;
   }
   uint32_t data;
-  if (count != PANIO_IR_NEC_PULSES && count != PANIO_IR_NEC_PULSES + 1) return false;
   if (!is_pulse(pulses[1], !mark, tick_hz, NEC_SPACE_US)) return false;
   if (!nec_data(pulses + 2, mark, tick_hz, &data)) return false;
   if (((data >> 16 ^ data >> 24) & 0xFFu) != 0xFFu) return false;
@@ -163,6 +182,7 @@ bool panio_ir_nec_decode(const panio_pulse_t *pulses, size_t count, uint32_t tic
 /* 1-Wire and DHT11 */
 
 uint8_t panio_onewire_crc8(const uint8_t *data, size_t len) {
+  if (data == NULL) return 0;
   unsigned crc = 0;
   for (size_t i = 0; i < len; i++) {
     crc ^= data[i];
@@ -178,12 +198,23 @@ uint8_t panio_onewire_crc8(const uint8_t *data, size_t len) {
 #define DHT_MAX_US 100u
 #define DHT_BIT_PULSES 80u
 
+static bool is_dht_low(panio_pulse_t pulse, uint32_t tick_hz) {
+  uint32_t us = pulse_us(pulse, tick_hz);
+  return !PANIO_PULSE_LEVEL(pulse) && us >= DHT_MIN_US && us <= DHT_RESPONSE_US;
+}
+
+/* The sensor ends with one more low before the line idles high. */
+static bool is_dht_end(const panio_pulse_t *pulses, size_t count, uint32_t tick_hz) {
+  if (is_capture_end(pulses, count)) return true;
+  if (count > 2 || !is_dht_low(pulses[0], tick_hz)) return false;
+  return count == 1 || is_idle(pulses[1], true);
+}
+
 static bool dht_bytes(const panio_pulse_t *pulses, uint32_t tick_hz, uint8_t bytes[5]) {
   for (unsigned bit = 0; bit < 40; bit++) {
     panio_pulse_t low = *pulses++, high = *pulses++;
-    uint32_t low_us = pulse_us(low, tick_hz), high_us = pulse_us(high, tick_hz);
-    if (PANIO_PULSE_LEVEL(low) || !PANIO_PULSE_LEVEL(high)) return false;
-    if (low_us < DHT_MIN_US || low_us > DHT_RESPONSE_US) return false;
+    uint32_t high_us = pulse_us(high, tick_hz);
+    if (!is_dht_low(low, tick_hz) || !PANIO_PULSE_LEVEL(high)) return false;
     if (high_us < DHT_MIN_US || high_us > DHT_MAX_US) return false;
     bytes[bit / 8] = (uint8_t)(bytes[bit / 8] << 1 | (high_us > DHT_ONE_US));
   }
@@ -192,6 +223,7 @@ static bool dht_bytes(const panio_pulse_t *pulses, uint32_t tick_hz, uint8_t byt
 
 bool panio_dht11_decode(const panio_pulse_t *pulses, size_t count, uint32_t tick_hz,
                         panio_dht11_t *out) {
+  if (pulses == NULL || out == NULL) return false;
   size_t start = count > 0 && PANIO_PULSE_LEVEL(pulses[0]) ? 1 : 0;
   if (count < start + DHT_BIT_PULSES) return false;
   if (pulse_us(pulses[start], tick_hz) > DHT_RESPONSE_US) {
@@ -200,8 +232,8 @@ bool panio_dht11_decode(const panio_pulse_t *pulses, size_t count, uint32_t tick
     start += 2;
   }
   uint8_t bytes[5] = {0};
-  /* The sensor ends with one more low before the line idles. */
-  if (count < start + DHT_BIT_PULSES || count > start + DHT_BIT_PULSES + 2) return false;
+  size_t end = start + DHT_BIT_PULSES;
+  if (count < end || !is_dht_end(pulses + end, count - end, tick_hz)) return false;
   if (!dht_bytes(pulses + start, tick_hz, bytes)) return false;
   if (((bytes[0] + bytes[1] + bytes[2] + bytes[3]) & 0xFF) != bytes[4]) return false;
   int tenths = bytes[2] * 10 + (bytes[3] & 0x7F);
@@ -211,73 +243,91 @@ bool panio_dht11_decode(const panio_pulse_t *pulses, size_t count, uint32_t tick
 }
 
 bool panio_ds18b20_parse_scratchpad(const uint8_t scratchpad[9], int32_t *out_millicelsius) {
+  if (scratchpad == NULL || out_millicelsius == NULL) return false;
   uint8_t config = scratchpad[4];
   if (panio_onewire_crc8(scratchpad, 8) != scratchpad[8]) return false;
   if ((config & 0x9Fu) != 0x1Fu) return false;
   unsigned undefined_bits = 3u - (config >> 5);
-  unsigned raw = (unsigned)scratchpad[1] << 8 | scratchpad[0];
-  int32_t sixteenths = (int16_t)(raw >> undefined_bits << undefined_bits);
+  uint32_t raw = (uint32_t)scratchpad[1] << 8 | scratchpad[0];
+  raw = raw >> undefined_bits << undefined_bits;
+  int32_t sixteenths = (int32_t)(raw ^ 0x8000u) - INT32_C(0x8000);
   *out_millicelsius = sixteenths * 125 / 2;
   return true;
 }
 
 /* 433 MHz OOK */
 
+/* Longer lows are gaps. */
+static uint32_t longest_low_us(uint32_t long_us) { return long_us + long_us / 2; }
+
 size_t panio_ook_encode(uint32_t code, uint8_t bits, uint16_t short_us, uint16_t long_us,
                         uint16_t sync_low_us, panio_pulse_t *out, size_t cap) {
   size_t count = 2u * bits + (sync_low_us != 0 ? 2u : 0u);
-  if (bits == 0 || bits > 32 || cap < count) return 0;
+  if (out == NULL || bits == 0 || bits > 32 || cap < count) return 0;
   if (short_us == 0 || short_us >= long_us || long_us > MAX_TICKS) return 0;
+  if (sync_low_us != 0 && sync_low_us <= longest_low_us(long_us)) return 0;
   if (sync_low_us > MAX_TICKS) return 0;
-  if (sync_low_us != 0) {
-    *out++ = PANIO_PULSE(1, short_us);
-    *out++ = PANIO_PULSE(0, sync_low_us);
-  }
   for (unsigned bit = bits; bit-- > 0;) {
     bool one = (code >> bit) & 1u;
     *out++ = PANIO_PULSE(1, one ? long_us : short_us);
     *out++ = PANIO_PULSE(0, one ? short_us : long_us);
   }
+  if (sync_low_us != 0) {
+    *out++ = PANIO_PULSE(1, short_us);
+    *out = PANIO_PULSE(0, sync_low_us);
+  }
   return count;
 }
 
 typedef struct {
+  const panio_pulse_t *end; /* of the capture */
   uint32_t tick_hz, short_us, long_us;
-} ook_timing_t;
+} ook_capture_t;
 
 typedef enum { OOK_SHORT, OOK_LONG, OOK_GAP, OOK_INVALID } ook_width_t;
 
-static ook_width_t ook_width(panio_pulse_t pulse, const ook_timing_t *t) {
-  uint32_t us = pulse_us(pulse, t->tick_hz);
-  if (PANIO_PULSE_TICKS(pulse) == 0 || us > t->long_us + t->long_us / 2) return OOK_GAP;
-  if (us <= t->short_us / 2) return OOK_INVALID;
-  return us > (t->short_us + t->long_us) / 2 ? OOK_LONG : OOK_SHORT;
+static ook_width_t ook_width(const panio_pulse_t *pulse, const ook_capture_t *c) {
+  uint32_t us = pulse_us(*pulse, c->tick_hz);
+  if (PANIO_PULSE_TICKS(*pulse) == 0 && pulse + 1 == c->end) return OOK_GAP;
+  if (us > longest_low_us(c->long_us)) return OOK_GAP;
+  if (us <= c->short_us / 2) return OOK_INVALID;
+  return us > (c->short_us + c->long_us) / 2 ? OOK_LONG : OOK_SHORT;
 }
 
-/* pulses holds 1 or 2 entries: the low is missing if the capture ended there. */
-static bool is_ook_sync(const panio_pulse_t *pulses, size_t count, const ook_timing_t *t) {
-  if (!PANIO_PULSE_LEVEL(pulses[0]) || ook_width(pulses[0], t) != OOK_SHORT) return false;
-  return count == 1 || (!PANIO_PULSE_LEVEL(pulses[1]) && ook_width(pulses[1], t) == OOK_GAP);
+/* The low is missing if the capture ended there. */
+static bool is_ook_sync(const panio_pulse_t *pulses, const ook_capture_t *c) {
+  if (!PANIO_PULSE_LEVEL(pulses[0]) || ook_width(pulses, c) != OOK_SHORT) return false;
+  if (pulses + 1 == c->end) return true;
+  return !PANIO_PULSE_LEVEL(pulses[1]) && ook_width(pulses + 1, c) == OOK_GAP;
+}
+
+/* A final 1 may run into idle. A final 0 that does reads as a sync. */
+static bool ook_bit(const panio_pulse_t *pulses, const ook_capture_t *c, bool *one) {
+  ook_width_t high = ook_width(pulses, c), low = ook_width(pulses + 1, c);
+  if (!PANIO_PULSE_LEVEL(pulses[0]) || PANIO_PULSE_LEVEL(pulses[1])) return false;
+  *one = high == OOK_LONG;
+  if (high == OOK_SHORT) return low == OOK_LONG;
+  return *one && (low == OOK_SHORT || (low == OOK_GAP && pulses + 2 == c->end));
 }
 
 bool panio_ook_decode(const panio_pulse_t *pulses, size_t count, uint32_t tick_hz,
                       uint16_t short_us, uint16_t long_us, uint8_t expected_bits,
                       uint32_t *out_code) {
-  const ook_timing_t timing = {tick_hz, short_us, long_us};
-  if (expected_bits == 0 || expected_bits > 32 || short_us >= long_us) return false;
-  if (count >= 2 && is_ook_sync(pulses, 2, &timing)) {
+  if (pulses == NULL || out_code == NULL || expected_bits == 0 || expected_bits > 32) return false;
+  if (short_us == 0 || short_us >= long_us) return false;
+  const ook_capture_t capture = {pulses + count, tick_hz, short_us, long_us};
+  size_t data = 2u * expected_bits;
+  if (count > data && is_ook_sync(pulses, &capture)) {
     pulses += 2;
     count -= 2;
   }
-  size_t data = 2u * expected_bits;
   if (count < data || count > data + 2) return false;
-  if (count > data && !is_ook_sync(pulses + data, count - data, &timing)) return false;
+  if (count > data && !is_ook_sync(pulses + data, &capture)) return false;
   uint32_t code = 0;
   for (size_t i = 0; i < data; i += 2) {
-    ook_width_t high = ook_width(pulses[i], &timing), low = ook_width(pulses[i + 1], &timing);
-    if (!PANIO_PULSE_LEVEL(pulses[i]) || PANIO_PULSE_LEVEL(pulses[i + 1])) return false;
-    if (high > OOK_LONG || low > OOK_LONG || high == low) return false;
-    code = code << 1 | (high == OOK_LONG);
+    bool one;
+    if (!ook_bit(pulses + i, &capture, &one)) return false;
+    code = code << 1 | one;
   }
   *out_code = code;
   return true;

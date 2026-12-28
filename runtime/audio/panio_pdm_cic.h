@@ -16,13 +16,15 @@ typedef struct {
   bool msb_first, dc_block;
 } panio_pdm_cic_t;
 
-/* msb_first: bit 7 of each byte was sampled first.
+/* A NULL argument does nothing and returns 0.
+ * msb_first: bit 7 of each byte was sampled first.
  * dc_block: high-pass with a corner of 1/1608 of the PCM rate, 10 Hz at 16 kHz. */
 void panio_pdm_cic_init(panio_pdm_cic_t *cic, bool msb_first, bool dc_block);
 
 /* Writes one sample per 8 bytes and returns the count. A constant 1 or 0 input is full scale.
  * Always consumes all of pdm_bytes: a partial sample carries over to the next call, and samples
- * beyond pcm_cap are lost. A pcm_cap of pdm_len / 8 + 1 always fits. */
+ * beyond pcm_cap are lost. A pcm_cap of pdm_len / 8 + 1 always fits. pcm_out may be NULL if pcm_cap
+ * is 0. */
 size_t panio_pdm_cic_process(panio_pdm_cic_t *cic, const uint8_t *pdm_bytes, size_t pdm_len,
                              int16_t *pcm_out, size_t pcm_cap);
 

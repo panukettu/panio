@@ -14,7 +14,8 @@ typedef uint16_t panio_pulse_t;
 
 /* Encoders return the pulse count, or 0 without writing if cap is too small or a duration does not
  * fit the tick rate. Decoders return false without writing if the pulses are not one valid frame.
- * They accept the idle level after a frame as a pulse of any length, of 0 ticks, or not at all. */
+ * They accept the idle level after a frame as a pulse of any length, of 0 ticks, or not at all.
+ * A NULL argument returns 0 or false. */
 
 #define PANIO_DSHOT_PULSES 32u
 
@@ -24,8 +25,10 @@ uint16_t panio_dshot_pack(uint16_t throttle, bool telemetry, bool bidirectional)
 size_t panio_dshot_encode(uint16_t frame, uint32_t tick_hz, uint32_t rate_hz, bool bidirectional,
                           panio_pulse_t *out, size_t cap);
 /* Decodes the reply of the ESC, with or without the idle high before it. rate_hz is the rate of the
- * request. out_erpm_frame is the 12-bit eeem mmmm mmmm payload, which extended telemetry shares.
- * out_period_us is the electrical period m << e, or 0 for a stopped motor (payload 0xFFF). */
+ * request. Pulses under half a bit are invalid, except for 0 ticks at the end.
+ * out_erpm_frame is the 12-bit eeem mmmm mmmm payload. out_period_us is the electrical period
+ * m << e, or 0 for a stopped motor (0xFFF) and for extended telemetry (EDT: e != 0 without the top
+ * bit of m). Either output may be NULL. */
 bool panio_dshot_decode_gcr(const panio_pulse_t *pulses, size_t count, uint32_t tick_hz,
                             uint32_t rate_hz, uint16_t *out_erpm_frame, uint32_t *out_period_us);
 
@@ -63,12 +66,13 @@ bool panio_dht11_decode(const panio_pulse_t *pulses, size_t count, uint32_t tick
 /* Also rejects a bus stuck low, whose all-zero scratchpad has a valid CRC. */
 bool panio_ds18b20_parse_scratchpad(const uint8_t scratchpad[9], int32_t *out_millicelsius);
 
-/* EV1527 / PT2262 at 1 us ticks. Sends the low bits (1..32) of code, MSB first. A sync of
- * short high + sync_low_us precedes them unless sync_low_us is 0. */
+/* EV1527 / PT2262 at 1 us ticks. Sends the low bits (1..32) of code, MSB first, then a sync of
+ * short high + sync_low_us, which has to exceed 1.5 * long_us. 0 leaves the sync out. When a frame
+ * repeats, its sync is the preamble of the next one. */
 size_t panio_ook_encode(uint32_t code, uint8_t bits, uint16_t short_us, uint16_t long_us,
                         uint16_t sync_low_us, panio_pulse_t *out, size_t cap);
-/* Accepts a sync on either side, with a low above 1.5 * long_us. The last low must end in an edge:
- * if it runs into idle, a final 0 bit looks the same as a sync. */
+/* Accepts a sync on either side. Short high + a low above 1.5 * long_us, or of 0 ticks at the end,
+ * is always a sync. So without a sync after it, a final 1 may run into idle, a final 0 may not. */
 bool panio_ook_decode(const panio_pulse_t *pulses, size_t count, uint32_t tick_hz,
                       uint16_t short_us, uint16_t long_us, uint8_t expected_bits,
                       uint32_t *out_code);
