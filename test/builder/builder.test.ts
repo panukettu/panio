@@ -1061,3 +1061,189 @@ describe("doctor", () => {
     expect(await located(added)).toEqual({ root, origin: "cache" });
   });
 });
+
+const TRACK_B: BuildFeatures = {
+  stepper: true,
+  psram: true,
+  camera: true,
+  sd: true,
+  pulse: true,
+  bleCentral: true,
+  audio: true,
+  jpeg: true,
+};
+
+test("track B flags are opt-in and central includes the BLE stack", () => {
+  const board = getBoard("picow");
+  const off = Object.fromEntries(Object.keys(TRACK_B).map((key) => [key, false]));
+  expect(boardFlags(board, off)).toEqual(boardFlags(board));
+  for (const [feature, flag] of Object.entries({
+    stepper: "STEPPER",
+    psram: "PSRAM",
+    camera: "CAMERA",
+    sd: "SD",
+    pulse: "PULSE",
+    bleCentral: "BLE_CENTRAL",
+    audio: "AUDIO",
+    jpeg: "JPEG",
+  })) {
+    const base = boardFlags(board, { ble: feature === "bleCentral" }).defines;
+    expect(boardFlags(board, { [feature]: true }).defines).toEqual([
+      ...base,
+      `-DPANIO_USE_${flag}=1`,
+    ]);
+  }
+});
+
+test("host archives isolate portable features and reuse an identical selection", async () => {
+  const outDir = path.join(workDir, "portable");
+  const appSource = path.join(outDir, "portable.c");
+  await Bun.write(
+    appSource,
+    `#include "panio_rt.h"
+#if PANIO_USE_PULSE
+#include "panio_pulse_proto.h"
+#endif
+int main(void) {
+#if PANIO_USE_PULSE
+  return panio_dshot_pack(0, false, false);
+#else
+  return 0;
+#endif
+}`,
+  );
+  const options = {
+    outDir,
+    appSource,
+    target: "host",
+    board: "pico",
+    halSources: [MOCK_HAL],
+  } as const;
+  const off = await buildFirmware(options);
+  const events: BuildEvent[] = [];
+  const selected = { ...options, features: { pulse: true } };
+  const on = await buildFirmware({ ...selected, onEvent: (event) => events.push(event) });
+  expect(off.halArchive).not.toEqual(on.halArchive);
+  expect(compiledFiles(events).toSorted()).toEqual([
+    "mock_hal.c",
+    "panio_heap.c",
+    "panio_pulse_proto.c",
+    "panio_rt.c",
+    "portable.c",
+  ]);
+  expect((await buildFirmware(selected)).halCacheHit).toBe(true);
+});
+
+const sleepBoards = readyBoards.filter((board) =>
+  [
+    "arduino-nano",
+    "arduino-micro",
+    "arduino-uno-v2",
+    "pico",
+    "picow",
+    "pico2",
+    "pico2w",
+    "esp32",
+    "esp32-s3",
+    "esp32-c3",
+    "esp32-c6",
+    "esp32-c5",
+  ].includes(board),
+);
+
+test.skipIf(!sleepBoards.length).each(sleepBoards)(
+  "%s links timer and pin wake",
+  async (board) => {
+    const { wireless, hal } = getBoard(board);
+    const outDir = path.join(workDir, board, "sleep");
+    const appSource = path.join(outDir, "sleep.c");
+    await Bun.write(
+      appSource,
+      `#include "panio_rt.h"
+_Static_assert(sizeof(panio_rt_t) == ${hal === "avr" ? 313 : 916}, "executor size");
+int main(void) {
+  panio_hal_init();
+  panio_sleep_cfg_t cfg = { .timer_ms = 1000, .wake_pin = 2, .wake_level = PANIO_WAKE_LEVEL_HIGH };
+  if (panio_hal_wake_reason() == PANIO_WAKE_PIN) cfg.wake_pin = PANIO_PIN_NONE;
+  panio_hal_deep_sleep(&cfg);
+}`,
+    );
+    const features = { wifi: wireless.includes("wifi"), ble: wireless.includes("ble") };
+    const result = await buildFirmware({ board, appSource, outDir, features });
+    expect(result.flashBytes).toBeGreaterThan(0);
+    expect(result.flashBytes).toBeLessThan(getBoard(board).flashBytes);
+  },
+  60_000,
+);
+
+const sdkProbes = {
+  "hal-rp2/probe_ble_central.c": `#include "hal_rp2_internal.h"
+#include "ble/gatt_client.h"
+int probe(void) {
+  gatt_client_init();
+  return 0;
+}`,
+  "hal-esp32/probe_camera.c": `#include "hal_esp32_internal.h"
+#include "esp_camera.h"
+#include "esp_vfs_fat.h"
+#include "driver/gptimer.h"
+#include "driver/i2s_std.h"
+int probe(void) {
+  return esp_camera_init(NULL) + esp_vfs_fat_sdspi_mount("/sdcard", NULL, NULL, NULL, NULL)
+       + gptimer_new_timer(NULL, NULL) + i2s_new_channel(NULL, NULL, NULL);
+}`,
+};
+
+async function writeProbeRuntime(outDir: string): Promise<string> {
+  const runtimeDir = path.join(outDir, "runtime");
+  await cp(path.join(ROOT, "runtime"), runtimeDir, { recursive: true });
+  for (const [file, code] of Object.entries(sdkProbes)) {
+    await Bun.write(path.join(runtimeDir, file), code);
+  }
+  return runtimeDir;
+}
+
+test.each(["picow", "esp32-s3"] as const)(
+  "%s selects portable sources and SDK components",
+  async (board) => {
+    if (!readyBoards.includes(board)) return;
+    const outDir = path.join(workDir, board, "track-b");
+    const appSource = path.join(outDir, "features.c");
+    const events: BuildEvent[] = [];
+    await Bun.write(
+      appSource,
+      `#include "panio_rt.h"
+#include "panio_stepper_ramp.h"
+#include "panio_sd_spi.h"
+#include "panio_pulse_proto.h"
+#include "panio_pdm_cic.h"
+#include "panio_jpeg.h"
+_Static_assert(sizeof(panio_rt_t) == 916 && PANIO_STEPPER_MAX_SLOTS == 4, "layout");
+int probe(void);
+int main(void) {
+  panio_hal_init();
+  return probe() + panio_dshot_pack(1, false, false) + panio_sd_crc7(NULL, 0);
+}`,
+    );
+    const result = await buildFirmware({
+      board,
+      appSource,
+      outDir,
+      runtimeDir: await writeProbeRuntime(outDir),
+      features: { ...TRACK_B, bleCentral: board === "picow" },
+      onEvent: (event) => events.push(event),
+    });
+    expect(compiledFiles(events)).toEqual(
+      expect.arrayContaining([
+        "panio_stepper_ramp.c",
+        "panio_sd_spi.c",
+        "panio_pulse_proto.c",
+        "panio_pdm_cic.c",
+        "panio_jpeg.c",
+        ...(board === "picow" ? ["ff.c", "ffunicode.c", "gatt_client.c"] : []),
+      ]),
+    );
+    expect(result.flashBytes).toBeLessThan(getBoard(board).flashBytes);
+  },
+  60_000,
+);

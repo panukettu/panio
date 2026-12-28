@@ -70,6 +70,7 @@ export { startSimServer } from "./server.ts";
 export type { SimServer } from "./server.ts";
 export { SimController, createSimBoard } from "./sim.ts";
 export type { Simulation } from "./sim.ts";
+export { SimDeepSleepError } from "./sleep.ts";
 export type { UdpSent } from "./udp.ts";
 export type * from "./types.ts";
 export type {

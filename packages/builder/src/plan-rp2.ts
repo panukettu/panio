@@ -41,6 +41,7 @@ const SDK_SOURCES = [
   "rp2_common/hardware_irq/irq_handler_chain.S",
   "rp2_common/hardware_pio/pio.c",
   "rp2_common/hardware_pll/pll.c",
+  "rp2_common/hardware_rosc/rosc.c",
   "rp2_common/hardware_spi/spi.c",
   "rp2_common/hardware_sync/sync.c",
   "rp2_common/hardware_sync_spin_lock/sync_spin_lock.c",
@@ -69,6 +70,12 @@ const SDK_SOURCES = [
   "rp2_common/pico_unique_id/unique_id.c",
   "rp2_common/pico_usb_reset/usb_reset.c",
 ] as const;
+
+const SLEEP_SOURCES = {
+  rp2040: ["rp2_common/hardware_rtc/rtc.c"],
+  rp2350: ["rp2_common/hardware_powman/powman.c", "rp2_common/pico_aon_timer/aon_timer.c"],
+};
+const FATFS = "lib/tinyusb/lib/fatfs/source";
 
 const TINYUSB_SOURCES = [
   "class/cdc/cdc_device.c",
@@ -202,11 +209,16 @@ function sdkBoardName({ id, sdkBoard }: BoardManifest): string {
   return sdkBoard ?? (id.endsWith("w") ? `${id.slice(0, -1)}_w` : id);
 }
 
-function wirelessDefines({ wifi = false, ble = false }: BuildFeatures): readonly string[] {
+function wirelessDefines({
+  wifi = false,
+  ble = false,
+  bleCentral,
+}: BuildFeatures): readonly string[] {
   return [
     `-DCYW43_LWIP=${wifi ? 1 : 0}`,
     "-DPICO_CYW43_ARCH_THREADSAFE_BACKGROUND=1",
     ...(ble ? ["-DCYW43_ENABLE_BLUETOOTH=1", "-DENABLE_BLE=1"] : []),
+    ...(bleCentral ? ["-DENABLE_LE_CENTRAL", "-DMAX_NR_GATT_CLIENTS=1"] : []),
   ];
 }
 
@@ -240,6 +252,7 @@ async function sdkIncludes(context: Rp2Context, generated: string): Promise<stri
     path.join(src, "rp2_common", "cmsis", "stub", "CMSIS", "Core", "Include"),
     path.join(src, "rp2_common", "cmsis", "stub", "CMSIS", "Device", chip.toUpperCase(), "Include"),
     path.join(sdk, "lib", "tinyusb", "src"),
+    ...(features.sd ? [path.join(sdk, FATFS)] : []),
     path.join(sdk, "lib", "cyw43-driver", "src"),
     path.join(sdk, "lib", "cyw43-driver", "firmware"),
     ...radioIncludes(features).map((directory) => path.join(sdk, directory)),
@@ -323,11 +336,14 @@ function sdkFiles({ sdk, chip, board, features }: Rp2Context): readonly string[]
   const int64 = chip === "rp2040" ? ["src/rp2_common/pico_int64_ops/pico_int64_ops_aeabi.S"] : [];
   return [
     ...SDK_SOURCES.map((file) => `src/${file}`),
+    ...SLEEP_SOURCES[chip].map((file) => `src/${file}`),
     `src/${chip}/pico_platform/platform.c`,
     ...int64,
     ...TINYUSB_SOURCES.map((file) => `lib/tinyusb/src/${file}`),
     ...(board.wireless.length > 0 ? WIRELESS_SOURCES : []),
     ...radioSources(features),
+    ...(features.sd ? [`${FATFS}/ff.c`, `${FATFS}/ffunicode.c`] : []),
+    ...(features.bleCentral ? ["lib/btstack/src/ble/gatt_client.c"] : []),
   ].map((file) => path.join(sdk, file));
 }
 

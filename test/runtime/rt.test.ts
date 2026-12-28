@@ -226,3 +226,37 @@ test.each(BUILDS)(
   },
   30_000,
 );
+
+test("deep sleep reboots on the first armed source, even across clock wrap", async () => {
+  const source = join(outDir, "sleep.c");
+  const binary = join(outDir, "sleep");
+  await Bun.write(
+    source,
+    `
+#include "mock_hal.h"
+#include <assert.h>
+
+_Static_assert(sizeof(panio_rt_t) == 1560, "executor size");
+int main(void) {
+  jmp_buf reboot;
+  mock_reset(UINT32_MAX - 2);
+  assert(panio_hal_wake_reason() == PANIO_WAKE_POWER_ON);
+  mock.reset_jmp = &reboot;
+  mock_gpio_edge_at(1, 2, true);
+  panio_sleep_cfg_t cfg = {.timer_ms = 9, .wake_pin = 2, .wake_level = PANIO_WAKE_LEVEL_HIGH};
+  if (setjmp(reboot) == 0) panio_hal_deep_sleep(&cfg);
+  assert(mock.reset && mock.now_ms == 1 && mock.sleep.wake_pin == 2);
+  assert(panio_hal_wake_reason() == PANIO_WAKE_PIN);
+  cfg.wake_pin = PANIO_PIN_NONE;
+  if (setjmp(reboot) == 0) panio_hal_deep_sleep(&cfg);
+  assert(mock.now_ms == 10 && panio_hal_wake_reason() == PANIO_WAKE_TIMER);
+  if (setjmp(reboot) == 0) panio_hal_reset();
+  assert(panio_hal_wake_reason() == PANIO_WAKE_RESET);
+}
+`,
+  );
+  const sources = ["runtime/rt/panio_rt.c", "test/runtime/mock_hal.c", source];
+  const compiled = run(["cc", ...FLAGS, ...INCLUDES, ...sources, "-o", binary]);
+  expect(compiled).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+  expect(run([binary])).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+});

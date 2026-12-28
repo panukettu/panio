@@ -141,6 +141,13 @@ export { Motor, Servo } from "./motor.ts";
 export type { MotorOptions, ServoOptions, TwoPinMotorOptions } from "./motor.ts";
 export { ShiftIn, ShiftOut } from "./shift.ts";
 export type { BitOrder, ShiftInOptions, ShiftOutOptions } from "./shift.ts";
+export {
+  deepSleep,
+  wakeReason,
+  type DeepSleepOptions,
+  type WakeLevel,
+  type WakeReason,
+} from "./sleep.ts";
 export { Uart, type UartOptions, type UartError } from "./uart.ts";
 export { UdpSocket, type UdpError, type UdpPacket, type UdpSocketOptions } from "./udp.ts";
 export { Ultrasonic, type UltrasonicOptions } from "./ultrasonic.ts";

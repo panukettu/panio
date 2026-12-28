@@ -1,3 +1,5 @@
+import type { SleepHal } from "./types.ts";
+
 export { Bytes, Channel, FixedString } from "./containers.ts";
 export {
   asF32,
@@ -19,3 +21,10 @@ export {
 export { err, isErr, isOk, ok } from "./result.ts";
 export { createRouteTable, matchRoute } from "./routes.ts";
 export type * from "./types.ts";
+
+/** Host binding for the board-wide sleep functions, which can run before Program starts. */
+export let activeSleepHal: SleepHal | undefined;
+
+export function bindSleepHal(hal: SleepHal | undefined): void {
+  activeSleepHal = hal;
+}

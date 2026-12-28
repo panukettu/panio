@@ -9,6 +9,7 @@ import type {
   BusKind,
   GpioMode,
   GpioPull,
+  Hal,
   HttpMethod,
   HttpRequest,
   HttpResponse,
@@ -19,8 +20,11 @@ import type {
   Result,
   RouteMatch,
   ServerRequest,
+  SleepHal,
   SpiBusRef,
   UartBusRef,
+  WakeLevel,
+  WakeReason,
   WifiAccessPoint,
   WifiError,
   WifiRef,
@@ -98,6 +102,7 @@ export type SimPin = Pin;
 
 export interface SimBoard<Cores extends 1 | 2 = 1 | 2>
   extends BoardHandle<Cores>, RadioRefs, BusesOf<BoardsWithCores<Cores>> {
+  readonly hal: Hal & { readonly sleep: SleepHal };
   readonly i2c0: I2cBusRef<0>;
   readonly i2c1: DualCoreBus<Cores, I2cBusRef<1>>;
   readonly spi0: SpiBusRef<0>;
@@ -629,9 +634,22 @@ export interface BleSnapshot {
 
 export type BoardSnapshot = Pick<BoardSpec, "id" | "name" | "mcu" | "hal" | "cores">;
 
+export interface SleepRequest {
+  readonly timerMs: number;
+  readonly wakePin?: number;
+  readonly wakeLevel: WakeLevel;
+}
+
+export interface SleepSnapshot {
+  readonly sleeping: boolean;
+  readonly wakeReason: WakeReason;
+  readonly request?: SleepRequest;
+}
+
 /** Plain JSON: survives `JSON.stringify` unchanged. */
 export interface SimSnapshot {
   readonly board: BoardSnapshot;
+  readonly sleep: SleepSnapshot;
   readonly nowMs: number;
   readonly clock: ClockState;
   readonly pins: readonly PinSnapshot[];

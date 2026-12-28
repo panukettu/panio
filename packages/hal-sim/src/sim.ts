@@ -1,4 +1,10 @@
-import { type BleValue, type BoardId, type HttpMethod, asU16 } from "@0xp/panio/hal";
+import {
+  type BleValue,
+  type BoardId,
+  type HttpMethod,
+  type WakeReason,
+  asU16,
+} from "@0xp/panio/hal";
 
 import { getBoard, getPinById } from "#boards";
 
@@ -15,6 +21,7 @@ import { VirtualLD2410C } from "./devices/ld2410c.ts";
 import { VirtualMPU6050 } from "./devices/mpu6050.ts";
 import { VirtualMT6701 } from "./devices/mt6701.ts";
 import { VirtualHardware } from "./hal.ts";
+import { VirtualSleep } from "./sleep.ts";
 import type {
   BleCharRef,
   CoresOf,
@@ -51,11 +58,21 @@ export class SimController {
   readonly #hardware: VirtualHardware;
   readonly #pins: Readonly<Record<string, SimPin>>;
   readonly #chips: WiredChips;
+  readonly #sleep: VirtualSleep;
 
-  constructor(hardware: VirtualHardware, pins: Readonly<Record<string, SimPin>>) {
+  constructor(
+    hardware: VirtualHardware,
+    pins: Readonly<Record<string, SimPin>>,
+    sleep: VirtualSleep,
+  ) {
     this.#hardware = hardware;
     this.#pins = pins;
     this.#chips = new WiredChips(hardware);
+    this.#sleep = sleep;
+  }
+
+  wake(reason: WakeReason = "reset"): void {
+    this.#sleep.wake(reason);
   }
 
   /** Throws `RangeError` when the board has no pin or alias called `name`. */
@@ -79,6 +96,7 @@ export class SimController {
     const { id, name, mcu, hal, cores } = manifest;
     return {
       board: { id, name, mcu, hal, cores },
+      sleep: this.#sleep.snapshot(),
       nowMs: clock.hal.nowMs(),
       clock: clock.state(),
       pins: pins.snapshot(),
@@ -276,6 +294,7 @@ export class SimController {
    * never settle. Resolves once the port of the HTTP server is free.
    */
   async dispose(): Promise<void> {
+    this.#sleep.dispose();
     this.#chips.dispose();
     await this.#hardware.dispose();
   }
@@ -323,6 +342,7 @@ export function createSimBoard<Id extends BoardId>(
 ): Simulation<CoresOf<Id>, RadiosOf<Id>>;
 export function createSimBoard(boardId: BoardId, options: SimOptions = {}): Simulation {
   const hardware = new VirtualHardware(getBoard(boardId), options);
-  const board = createBoard(hardware.manifest, hardware.hal);
-  return { board, sim: new SimController(hardware, board.pins) };
+  const sleep = new VirtualSleep(hardware);
+  const board = createBoard(hardware.manifest, hardware.hal, sleep);
+  return { board, sim: new SimController(hardware, board.pins, sleep) };
 }

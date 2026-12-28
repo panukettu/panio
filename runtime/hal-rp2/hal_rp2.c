@@ -8,18 +8,26 @@
 #include <string.h>
 
 #include "hardware/adc.h"
+#include "hardware/claim.h"
 #include "hardware/clocks.h"
 #include "hardware/dma.h"
 #include "hardware/gpio.h"
 #include "hardware/i2c.h"
 #include "hardware/irq.h"
-#include "hardware/pio.h"
+#include "hardware/pll.h"
 #include "hardware/pwm.h"
+#include "hardware/rosc.h"
 #include "hardware/spi.h"
 #include "hardware/sync.h"
 #include "hardware/timer.h"
 #include "hardware/uart.h"
 #include "hardware/watchdog.h"
+#include "hardware/xosc.h"
+#if PICO_RP2040
+#include "hardware/structs/vreg_and_chip_reset.h"
+#else
+#include "hardware/powman.h"
+#endif
 #include "pico/multicore.h"
 #include "pico/stdio/driver.h"
 #include "pico/stdio_usb.h"
@@ -214,13 +222,15 @@ static bool is_gpio(uint8_t pin) { return pin < NUM_BANK0_GPIOS && pin < 32; }
 #ifdef PANIO_BOARD_CYW43
 
 /* The first use of the chip loads its firmware, which takes a few hundred milliseconds. */
+static bool cyw43_ready;
+
 bool panio_rp2_cyw43_init(void) {
-  static bool attempted, ready;
+  static bool attempted;
   if (!attempted) {
     attempted = true;
-    ready = cyw43_arch_init() == 0;
+    cyw43_ready = cyw43_arch_init() == 0;
   }
-  return ready;
+  return cyw43_ready;
 }
 
 static bool wireless_pin(uint8_t pin) { return pin == WIRELESS_LED_PIN; }
@@ -568,31 +578,73 @@ panio_err_t panio_hal_i2c_read_async(uint8_t bus, uint8_t addr, uint8_t *rx, uin
   return panio_hal_i2c_write_read_async(bus, addr, NULL, 0, rx, rx_len, task_id, out_err);
 }
 
-/* ---- DMA ---- */
+/* ---- Shared PIO and DMA resources ---- */
 
-static void on_dma_irq(void);
+bool panio_rp2_pio_claim(const pio_program_t *prog, PIO *out_pio, uint *out_sm, uint *out_offset) {
+  return pio_claim_free_sm_and_add_program(prog, out_pio, out_sm, out_offset);
+}
+
+void panio_rp2_pio_release(const pio_program_t *prog, PIO pio, uint sm, uint offset) {
+  pio_sm_set_enabled(pio, sm, false);
+  pio_remove_program_and_unclaim_sm(prog, pio, sm, offset);
+}
+
+typedef struct {
+  panio_rp2_dma_cb_t callback;
+  void *ctx;
+} dma_handler_t;
+
+static dma_handler_t dma_handlers[NUM_DMA_CHANNELS];
+
+static void on_dma_irq(void) {
+  uint core = get_core_num();
+  for (uint8_t ch = 0; ch < NUM_DMA_CHANNELS; ch++) {
+    if (!dma_irqn_get_channel_status(core, ch)) continue;
+    dma_handler_t handler = dma_handlers[ch];
+    if (!handler.callback) continue;
+    dma_irqn_acknowledge_channel(core, ch);
+    handler.callback(ch, handler.ctx);
+  }
+}
 
 static void dma_setup(void) {
   static bool ready;
-  if (ready) return;
-  ready = true;
-  irq_add_shared_handler(DMA_IRQ_0, on_dma_irq, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
-  irq_add_shared_handler(DMA_IRQ_1, on_dma_irq, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
+  uint32_t irq = hw_claim_lock();
+  if (!ready) {
+    irq_add_shared_handler(DMA_IRQ_0, on_dma_irq, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
+    irq_add_shared_handler(DMA_IRQ_1, on_dma_irq, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
+    ready = true;
+  }
+  hw_claim_unlock(irq);
 }
 
 /* DMA_IRQ_n belongs to core n. */
 static void dma_notify_this_core(uint channel) {
   uint core = get_core_num();
+  dma_irqn_set_channel_enabled(core ^ 1u, channel, false);
   dma_irqn_acknowledge_channel(core, channel);
   dma_irqn_set_channel_enabled(core, channel, true);
   irq_set_enabled(DMA_IRQ_0 + core, true);
 }
 
-static bool dma_take_done(uint channel) {
-  uint core = get_core_num();
-  if (!dma_irqn_get_channel_status(core, channel)) return false;
-  dma_irqn_acknowledge_channel(core, channel);
-  return true;
+int panio_rp2_dma_claim(panio_rp2_dma_cb_t cb, void *ctx) {
+  int ch = dma_claim_unused_channel(false);
+  if (ch < 0) return ch;
+  dma_channel_cleanup(ch);
+  if (cb) {
+    dma_setup();
+    dma_handlers[ch] = (dma_handler_t){cb, ctx};
+    __dmb();
+    dma_notify_this_core(ch);
+  }
+  return ch;
+}
+
+void panio_rp2_dma_release(int ch) {
+  if ((uint)ch >= NUM_DMA_CHANNELS) return;
+  dma_channel_cleanup(ch);
+  dma_handlers[ch] = (dma_handler_t){0};
+  dma_channel_unclaim(ch);
 }
 
 /* ---- SPI: a receive channel always runs, because its last byte marks the end of the clock ---- */
@@ -606,6 +658,28 @@ typedef struct {
 } spi_transfer_t;
 
 static spi_transfer_t spi_transfers[BUSES];
+
+static void spi_finish(uint8_t ch, void *ctx) {
+  spi_transfer_t *transfer = ctx;
+  dma_irqn_set_channel_enabled(get_core_num(), ch, false);
+  panio_hal_gpio_write(transfer->cs, true);
+  complete(&transfer->op, PANIO_OK);
+}
+
+static bool spi_claim(spi_transfer_t *transfer) {
+  if (transfer->claimed) return true;
+  int tx = panio_rp2_dma_claim(NULL, NULL);
+  if (tx < 0) return false;
+  int rx = panio_rp2_dma_claim(spi_finish, transfer);
+  if (rx < 0) {
+    panio_rp2_dma_release(tx);
+    return false;
+  }
+  transfer->tx_channel = (uint)tx;
+  transfer->rx_channel = (uint)rx;
+  transfer->claimed = true;
+  return true;
+}
 
 static bool spi_pin_ok(uint bus, uint8_t pin, uint role) {
   return is_gpio(pin) && ((pin >> 3) & 1u) == bus && (pin & 3u) == role;
@@ -634,7 +708,7 @@ panio_err_t panio_hal_spi_configure(uint8_t bus, uint8_t mosi, uint8_t miso, uin
   if (!spi_config_ok(bus, mosi, miso, sck, freq_hz, mode)) return PANIO_ERR_INVALID;
   if (cs != PANIO_PIN_NONE && !is_gpio(cs)) return PANIO_ERR_INVALID;
   spi_transfer_t *transfer = &spi_transfers[bus];
-  if (transfer->op.owner != 0) return PANIO_ERR_BUSY;
+  if (transfer->op.owner != 0 || !spi_claim(transfer)) return PANIO_ERR_BUSY;
   spi_inst_t *spi = SPI_INSTANCE(bus);
   spi_init(spi, freq_hz);
   spi_set_format(spi, 8, mode >> 1 ? SPI_CPOL_1 : SPI_CPOL_0, mode & 1 ? SPI_CPHA_1 : SPI_CPHA_0,
@@ -647,11 +721,6 @@ panio_err_t panio_hal_spi_configure(uint8_t bus, uint8_t mosi, uint8_t miso, uin
   }
   spi_configure_cs(cs);
   transfer->cs = cs;
-  if (transfer->claimed) return PANIO_OK;
-  transfer->tx_channel = (uint)dma_claim_unused_channel(true);
-  transfer->rx_channel = (uint)dma_claim_unused_channel(true);
-  transfer->claimed = true;
-  dma_setup();
   return PANIO_OK;
 }
 
@@ -688,12 +757,6 @@ panio_err_t panio_hal_spi_write_async(uint8_t bus, const uint8_t *tx, size_t len
   return panio_hal_spi_transfer_async(bus, tx, NULL, len, task_id, out_err);
 }
 
-static void spi_finish(spi_transfer_t *transfer) {
-  dma_irqn_set_channel_enabled(get_core_num(), transfer->rx_channel, false);
-  panio_hal_gpio_write(transfer->cs, true);
-  complete(&transfer->op, PANIO_OK);
-}
-
 /* ---- NeoPixel: PIO shifts out 24 or 32 bit pixels, DMA feeds it in encoded chunks ---- */
 
 /* 16 cycles per bit at 12.8 MHz: high for 4 (312 ns) is a 0, high for 9 (703 ns) is a 1. */
@@ -720,13 +783,25 @@ static struct {
   uint32_t words[NEOPIXEL_CHUNK];
 } neopixel;
 
-static bool neopixel_claim(uint8_t pin) {
+static void neopixel_send_chunk(void);
+
+static void neopixel_dma_done(uint8_t ch, void *ctx) {
+  (void)ch, (void)ctx;
+  neopixel_send_chunk();
+}
+
+static bool neopixel_claim(void) {
   if (neopixel.claimed) return true;
-  neopixel.claimed = pio_claim_free_sm_and_add_program_for_gpio_range(
-      &ws2812_program, &neopixel.pio, &neopixel.sm, &neopixel.offset, pin, 1, true);
-  if (neopixel.claimed) neopixel.channel = (uint)dma_claim_unused_channel(true);
-  dma_setup();
-  return neopixel.claimed;
+  if (!panio_rp2_pio_claim(&ws2812_program, &neopixel.pio, &neopixel.sm, &neopixel.offset))
+    return false;
+  int ch = panio_rp2_dma_claim(neopixel_dma_done, NULL);
+  if (ch < 0) {
+    panio_rp2_pio_release(&ws2812_program, neopixel.pio, neopixel.sm, neopixel.offset);
+    return false;
+  }
+  neopixel.channel = (uint)ch;
+  neopixel.claimed = true;
+  return true;
 }
 
 static void neopixel_attach(uint8_t pin) {
@@ -781,7 +856,7 @@ panio_err_t panio_hal_neopixel_write_async(uint8_t pin, const uint8_t *buf, uint
                                            panio_neopixel_order_t order, uint8_t task_id) {
   uint8_t stride = order >= PANIO_NEOPIXEL_GRBW ? 4 : 3;
   if (!is_gpio(pin) || order > PANIO_NEOPIXEL_RGBW || len % stride != 0) return PANIO_ERR_INVALID;
-  if (neopixel.op.owner != 0 || !neopixel_claim(pin)) return PANIO_ERR_BUSY;
+  if (neopixel.op.owner != 0 || !neopixel_claim()) return PANIO_ERR_BUSY;
   begin(&neopixel.op, task_id, NULL);
   neopixel.pixel = buf;
   neopixel.left = len;
@@ -791,14 +866,6 @@ panio_err_t panio_hal_neopixel_write_async(uint8_t pin, const uint8_t *buf, uint
   dma_notify_this_core(neopixel.channel);
   neopixel_send_chunk();
   return PANIO_OK;
-}
-
-static void on_dma_irq(void) {
-  for (uint bus = 0; bus < BUSES; bus++) {
-    spi_transfer_t *transfer = &spi_transfers[bus];
-    if (transfer->op.owner != 0 && dma_take_done(transfer->rx_channel)) spi_finish(transfer);
-  }
-  if (neopixel.op.owner != 0 && dma_take_done(neopixel.channel)) neopixel_send_chunk();
 }
 
 /* ---- UART ---- */
@@ -953,10 +1020,130 @@ static void log_flush(void) {
 
 /* ---- Lifecycle & dual-core ---- */
 
-_Noreturn void panio_hal_reset(void) {
-  log_flush();
+#define SLEEP_MARKER 0x50414e00u
+
+static _Noreturn void reboot(panio_wake_reason_t reason) {
+  watchdog_hw->scratch[0] = SLEEP_MARKER | reason;
   watchdog_reboot(0, 0, 0);
   for (;;) __wfi();
+}
+
+_Noreturn void panio_hal_reset(void) {
+  log_flush();
+  reboot(PANIO_WAKE_RESET);
+}
+
+static panio_wake_reason_t reset_reason(void) {
+  uint32_t marker = watchdog_hw->scratch[0];
+  watchdog_hw->scratch[0] = 0;
+  if (watchdog_caused_reboot()) {
+    if (watchdog_hw->reason & WATCHDOG_REASON_TIMER_BITS) return PANIO_WAKE_WATCHDOG;
+    if (marker == (SLEEP_MARKER | PANIO_WAKE_TIMER)) return PANIO_WAKE_TIMER;
+    if (marker == (SLEEP_MARKER | PANIO_WAKE_PIN)) return PANIO_WAKE_PIN;
+    return PANIO_WAKE_RESET;
+  }
+#if PICO_RP2040
+  if (vreg_and_chip_reset_hw->chip_reset & VREG_AND_CHIP_RESET_CHIP_RESET_HAD_POR_BITS)
+    return PANIO_WAKE_POWER_ON;
+#else
+  uint32_t reset = powman_hw->chip_reset;
+  if (reset & POWMAN_CHIP_RESET_HAD_BOR_BITS) return PANIO_WAKE_BROWNOUT;
+  if (reset & POWMAN_CHIP_RESET_HAD_POR_BITS) return PANIO_WAKE_POWER_ON;
+#endif
+  return PANIO_WAKE_RESET;
+}
+
+panio_wake_reason_t panio_hal_wake_reason(void) {
+  static int reason = -1;
+  uint32_t irq = hw_claim_lock();
+  if (reason < 0) reason = reset_reason();
+  hw_claim_unlock(irq);
+  return (panio_wake_reason_t)reason;
+}
+
+static void quiesce(void) {
+  log_flush();
+  for (uint bus = 0; bus < BUSES; bus++) {
+    if (!uart_ports[bus].configured) continue;
+    while (uart_ports[bus].tx_op.owner) tight_loop_contents();
+    uart_tx_wait_blocking(uart_get_instance(bus));
+    uart_deinit(uart_get_instance(bus));
+  }
+#ifdef PANIO_BOARD_CYW43
+  if (cyw43_ready) cyw43_arch_deinit();
+#endif
+  stdio_usb_deinit();
+  if (get_core_num() == 0) multicore_reset_core1();
+}
+
+static void dormant_clocks(void) {
+  clock_configure_undivided(clk_ref, CLOCKS_CLK_REF_CTRL_SRC_VALUE_XOSC_CLKSRC, 0, XOSC_HZ);
+  clock_configure_undivided(clk_sys, CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLK_REF, 0, XOSC_HZ);
+  clock_stop(clk_usb);
+  clock_stop(clk_adc);
+  clock_stop(clk_peri);
+#if PICO_RP2040
+  clock_stop(clk_rtc);
+#else
+  clock_stop(clk_hstx);
+#endif
+  pll_deinit(pll_sys);
+  pll_deinit(pll_usb);
+}
+
+#if PICO_RP2040
+static void wake_on_level(uint pin, uint32_t events) {
+  (void)pin;
+  if (events & (GPIO_IRQ_LEVEL_HIGH | GPIO_IRQ_LEVEL_LOW)) reboot(PANIO_WAKE_PIN);
+}
+
+/* Dormant stops XOSC, so a timed RP2040 sleep without an external RTC clock uses WFE. */
+static _Noreturn void timed_sleep(uint32_t ms, uint8_t pin, uint32_t level) {
+  if (pin != PANIO_PIN_NONE) gpio_set_irq_enabled_with_callback(pin, level, true, wake_on_level);
+  sleep_ms(ms);
+  reboot(PANIO_WAKE_TIMER);
+}
+#else
+/* Keep POWMAN on LPOSC while the switched core runs from the stoppable ring oscillator. */
+static _Noreturn void timed_sleep(uint32_t ms, uint8_t pin, uint32_t level) {
+  powman_timer_set_1khz_tick_source_lposc();
+  powman_timer_start();
+  uint32_t rosc_hz = rosc_measure_freq_khz() * 1000;
+  clock_configure_undivided(clk_ref, CLOCKS_CLK_REF_CTRL_SRC_VALUE_LPOSC_CLKSRC, 0, 32000);
+  clock_configure_undivided(clk_sys, CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,
+                            CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_ROSC_CLKSRC, rosc_hz);
+  xosc_disable();
+  if (pin != PANIO_PIN_NONE) gpio_set_dormant_irq_enabled(pin, level, true);
+  powman_enable_alarm_wakeup_at_ms(powman_timer_get_ms() + ms);
+  rosc_set_dormant();
+  bool timer = powman_hw->timer & POWMAN_TIMER_ALARM_BITS;
+  powman_disable_alarm_wakeup();
+  xosc_init();
+  reboot(timer ? PANIO_WAKE_TIMER : PANIO_WAKE_PIN);
+}
+#endif
+
+_Noreturn void panio_hal_deep_sleep(const panio_sleep_cfg_t *cfg) {
+  uint8_t pin = cfg->wake_pin;
+  uint32_t level = cfg->wake_level == PANIO_WAKE_LEVEL_HIGH ? GPIO_IRQ_LEVEL_HIGH : GPIO_IRQ_LEVEL_LOW;
+  quiesce();
+  if (pin != PANIO_PIN_NONE) {
+    if (!is_gpio(pin)) reboot(PANIO_WAKE_RESET);
+    gpio_init(pin);
+  }
+#if PICO_RP2040
+  if (cfg->timer_ms) timed_sleep(cfg->timer_ms, pin, level);
+#endif
+  save_and_disable_interrupts();
+  dormant_clocks();
+#if PICO_RP2350
+  if (cfg->timer_ms) timed_sleep(cfg->timer_ms, pin, level);
+#endif
+  if (pin != PANIO_PIN_NONE) gpio_set_dormant_irq_enabled(pin, level, true);
+  rosc_disable();
+  xosc_dormant();
+  rosc_restart();
+  reboot(PANIO_WAKE_PIN);
 }
 
 void panio_hal_init(void) {

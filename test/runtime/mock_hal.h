@@ -93,6 +93,8 @@ typedef struct {
   mock_capture_t neopixel_tx;
   mock_capture_t log;
   bool reset;
+  panio_sleep_cfg_t sleep;
+  panio_wake_reason_t wake_reason;
   /* Where panio_hal_reset lands on the thread that called mock_reset. With NULL or on any other
    * thread it prints the log and exits with 2. */
   jmp_buf *reset_jmp;

@@ -76,11 +76,22 @@ export async function resolveRuntimeDir(cacheDir: string): Promise<string> {
   return target;
 }
 
+function portableDirectories(features: BuildFeatures): string[] {
+  return [
+    ...(features.http ? ["http"] : []),
+    ...(features.jpeg ? ["gfx"] : []),
+    ...(features.stepper ? ["motion"] : []),
+    ...(features.sd ? ["sd"] : []),
+    ...(features.pulse ? ["pulse"] : []),
+    ...(features.audio ? ["audio"] : []),
+  ];
+}
+
 export function runtimeIncludes(
   runtimeDir: string,
-  { http = false }: BuildFeatures = {},
+  features: BuildFeatures = {},
 ): readonly string[] {
-  const directories = ["include", "rt", ...(http ? ["http"] : [])];
+  const directories = ["include", "rt", ...portableDirectories(features)];
   return directories.map((directory) => `-I${path.join(runtimeDir, directory)}`);
 }
 
@@ -101,20 +112,31 @@ export async function executorFiles(runtimeDir: string): Promise<HalFiles> {
   return { inputs, sources: inputs.filter((file) => file.endsWith(".c")) };
 }
 
-function isEnabled(file: string, { wifi = false, ble = false }: BuildFeatures): boolean {
-  if (file.endsWith("_wifi.c")) {
-    return wifi;
-  }
-  return ble || !file.endsWith("_ble.c");
+const HAL_MODULES: readonly (readonly [string, keyof BuildFeatures])[] = [
+  ["_wifi.c", "wifi"],
+  ["_ble.c", "ble"],
+  ["_stepper.c", "stepper"],
+  ["_psram.c", "psram"],
+  ["_camera.c", "camera"],
+  ["_sd.c", "sd"],
+  ["_pulse.c", "pulse"],
+  ["_ble_central.c", "bleCentral"],
+  ["_audio.c", "audio"],
+];
+
+function isEnabled(file: string, features: BuildFeatures): boolean {
+  const module = HAL_MODULES.find(([suffix]) => file.endsWith(suffix));
+  return module === undefined || features[module[1]] === true;
 }
 
-/** The portable HTTP server, and its WebSocket part with `ws`. */
+/** The host and MCU plans both collect portable modules here, including HTTP and WebSocket. */
 export async function httpFiles(
   runtimeDir: string,
-  { http = false, ws = false }: BuildFeatures,
+  features: BuildFeatures,
 ): Promise<readonly string[]> {
-  const files = http ? await filesIn(path.join(runtimeDir, "http")) : [];
-  return files.filter((file) => ws || path.parse(file).name !== "panio_ws");
+  const dirs = portableDirectories(features);
+  const groups = await Promise.all(dirs.map(async (dir) => filesIn(path.join(runtimeDir, dir))));
+  return groups.flat().filter((file) => features.ws || path.parse(file).name !== "panio_ws");
 }
 
 function netModules(family: HalFamily, { wifi, http, udp }: BuildFeatures): readonly string[] {
@@ -146,13 +168,13 @@ export async function halFiles(
   family: HalFamily,
   features: BuildFeatures = {},
 ): Promise<HalFiles> {
-  const [executor, hal, http, net] = await Promise.all([
+  const [executor, hal, portable, net] = await Promise.all([
     executorFiles(runtimeDir),
     filesIn(path.join(runtimeDir, `hal-${family}`)),
     httpFiles(runtimeDir, features),
     netFiles(runtimeDir, family, features),
   ]);
   const enabled = hal.filter((file) => isEnabled(file, features));
-  const inputs = [...executor.inputs, ...enabled, ...http, ...net];
+  const inputs = [...executor.inputs, ...enabled, ...portable, ...net];
   return { inputs, sources: inputs.filter((file) => file.endsWith(".c")) };
 }

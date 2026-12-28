@@ -34,6 +34,7 @@
     "./hal-sim": "./packages/hal-sim/src/index.ts",
     "./std": "./packages/std/src/index.ts",
     "./std/core": "./packages/std/src/core.ts",
+    "./std/sleep": "./packages/std/src/sleep.ts",
     "./std/input": "./packages/std/src/input.ts",
     "./std/led": "./packages/std/src/led.ts",
     "./std/gfx": "./packages/std/src/gfx.ts",

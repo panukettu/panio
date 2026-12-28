@@ -576,6 +576,232 @@ export interface RouteMatch {
   readonly params: Readonly<Record<string, string>>;
 }
 
+export type WakeReason = "power_on" | "reset" | "timer" | "pin" | "watchdog" | "brownout";
+export type WakeLevel = "low" | "high";
+type GpioPin = Pin<number, "gpio">;
+
+export interface SleepConfig {
+  readonly timerMs: u32;
+  readonly wakePin?: GpioPin;
+  readonly wakeLevel: WakeLevel;
+}
+
+export interface SleepHal {
+  readonly wakeReason: () => WakeReason;
+  readonly deepSleep: (config: SleepConfig) => never;
+}
+
+export type HalError =
+  | "nack"
+  | "bus"
+  | "timeout"
+  | "arbitration_lost"
+  | "framing"
+  | "overrun"
+  | "invalid"
+  | "busy";
+
+export interface StepperConfig {
+  readonly stepPin: GpioPin;
+  readonly dirPin: GpioPin;
+  readonly enablePin?: GpioPin;
+  readonly invertDir: bool;
+  readonly invertEnable: bool;
+}
+
+export interface StepperHal {
+  readonly configure: (slot: u8, config: StepperConfig) => Result<void, HalError>;
+  readonly setEnabled: (slot: u8, enabled: bool) => void;
+  readonly position: (slot: u8) => i32;
+  readonly setPosition: (slot: u8, position: i32) => void;
+  readonly move: (
+    slot: u8,
+    deltaSteps: i32,
+    maxSpeedSps: u32,
+    accelSps2: u32,
+  ) => Promise<Result<void, HalError>>;
+  readonly stop: (slot: u8, smooth: bool) => void;
+}
+
+export interface PsramHal {
+  readonly alloc: (bytes: u32) => Uint8Array | null;
+  readonly free: (buffer: Uint8Array) => void;
+  readonly freeBytes: () => u32;
+}
+
+export type CameraFormat = "jpeg" | "rgb565" | "gray8";
+export type CameraControl =
+  | "hmirror"
+  | "vflip"
+  | "quality"
+  | "brightness"
+  | "contrast"
+  | "saturation";
+
+export interface CameraConfig {
+  readonly xclk: GpioPin;
+  readonly siod: GpioPin;
+  readonly sioc: GpioPin;
+  readonly vsync: GpioPin;
+  readonly href: GpioPin;
+  readonly pclk: GpioPin;
+  readonly pwdn?: GpioPin;
+  readonly reset?: GpioPin;
+  readonly data: readonly [GpioPin, GpioPin, GpioPin, GpioPin, GpioPin, GpioPin, GpioPin, GpioPin];
+  readonly width: u16;
+  readonly height: u16;
+  readonly format: CameraFormat;
+  readonly jpegQuality: u8;
+  readonly xclkHz: u32;
+  readonly usePsram: bool;
+}
+
+export interface CameraFrame {
+  readonly length: u32;
+  readonly width: u16;
+  readonly height: u16;
+}
+
+export interface CameraHal {
+  readonly init: (config: CameraConfig) => Result<void, HalError>;
+  readonly deinit: () => void;
+  readonly capture: (into: Uint8Array) => Promise<Result<CameraFrame, HalError>>;
+  readonly setControl: (control: CameraControl, value: i32) => Result<void, HalError>;
+}
+
+export type SdError =
+  | "no_card"
+  | "not_mounted"
+  | "not_found"
+  | "exists"
+  | "no_space"
+  | "buffer_overflow"
+  | "io_error"
+  | "invalid";
+
+export interface SdSpiConfig {
+  readonly sdmmc: false;
+  readonly bus: SpiBusRef;
+  readonly sck: Pin<number, "spi_sck">;
+  readonly mosi: Pin<number, "spi_mosi">;
+  readonly miso: Pin<number, "spi_miso">;
+  readonly cs: Pin<number, "spi_cs">;
+  readonly freqHz: u32;
+}
+
+export interface SdMmcConfig {
+  readonly sdmmc: true;
+  readonly bus: u8;
+  readonly cmd: GpioPin;
+  readonly clk: GpioPin;
+  readonly d0: GpioPin;
+  readonly freqHz: u32;
+}
+
+export type SdConfig = SdSpiConfig | SdMmcConfig;
+
+export interface SdStat {
+  readonly size: u32;
+  readonly isDir: bool;
+}
+
+export interface SdHal {
+  readonly mount: (config: SdConfig) => Promise<Result<void, SdError>>;
+  readonly unmount: () => void;
+  readonly isMounted: () => bool;
+  readonly read: (path: string, offset: u32, into: Uint8Array) => Promise<Result<u32, SdError>>;
+  readonly write: (path: string, data: Uint8Array, append: bool) => Promise<Result<void, SdError>>;
+  readonly remove: (path: string) => Promise<Result<void, SdError>>;
+  readonly stat: (path: string) => Promise<Result<SdStat, SdError>>;
+  readonly mkdir: (path: string) => Promise<Result<void, SdError>>;
+}
+
+export interface PulseRxConfig {
+  readonly idleTicks: u16;
+  readonly timeoutMs: u32;
+}
+
+/** Bit 15 holds the level, the lower 15 bits hold the duration in ticks. */
+export interface PulseHal {
+  readonly tx: (
+    pin: GpioPin,
+    tickHz: u32,
+    carrierHz: u32,
+    idleLevel: bool,
+    pulses: Uint16Array,
+  ) => Promise<Result<void, HalError>>;
+  readonly rx: (
+    pin: GpioPin,
+    tickHz: u32,
+    idleLevel: bool,
+    config: PulseRxConfig,
+    into: Uint16Array,
+  ) => Promise<Result<u16, HalError>>;
+  readonly txRx: (
+    pin: GpioPin,
+    tickHz: u32,
+    idleLevel: bool,
+    pulses: Uint16Array,
+    config: PulseRxConfig,
+    into: Uint16Array,
+  ) => Promise<Result<u16, HalError>>;
+}
+
+export type BleAddress = readonly [u8, u8, u8, u8, u8, u8];
+
+export interface BleScanResult {
+  readonly addr: BleAddress;
+  readonly addrType: u8;
+  readonly rssi: i8;
+  readonly name: string;
+}
+
+export interface BleCentralHal {
+  readonly scan: (durationMs: u32, cap: u8) => Promise<Result<readonly BleScanResult[], BleError>>;
+  readonly connect: (
+    addr: BleAddress,
+    addrType: u8,
+    timeoutMs: u32,
+  ) => Promise<Result<void, BleError>>;
+  readonly disconnect: () => void;
+  readonly isConnected: () => bool;
+  readonly gattRead: (
+    serviceUuid: string,
+    charUuid: string,
+    into: Uint8Array,
+  ) => Promise<Result<u16, BleError>>;
+  readonly gattWrite: (
+    serviceUuid: string,
+    charUuid: string,
+    data: Uint8Array,
+    withResponse: bool,
+  ) => Promise<Result<void, BleError>>;
+  readonly gattSubscribe: (
+    serviceUuid: string,
+    charUuid: string,
+    into: Uint8Array,
+    timeoutMs: u32,
+  ) => Promise<Result<u16, BleError>>;
+}
+
+export type AudioMode = "i2s_tx" | "i2s_rx" | "pdm_rx";
+
+export interface AudioConfig {
+  readonly mode: AudioMode;
+  readonly sampleRateHz: u32;
+  readonly channels: u8;
+  readonly clkPin: GpioPin;
+  readonly wsPin?: GpioPin;
+  readonly dataPin: GpioPin;
+}
+
+export interface AudioHal {
+  readonly open: (slot: u8, config: AudioConfig) => Result<void, HalError>;
+  readonly close: (slot: u8) => void;
+  readonly read: (slot: u8, samples: Int16Array) => Promise<Result<void, HalError>>;
+  readonly write: (slot: u8, samples: Int16Array) => Promise<Result<void, HalError>>;
+}
+
 export interface Hal {
   readonly clock: ClockHal;
   readonly gpio: GpioHal;
@@ -585,6 +811,14 @@ export interface Hal {
   readonly spi: SpiHal;
   readonly uart: UartHal;
   readonly neopixel: NeoPixelHal;
+  readonly sleep?: SleepHal;
+  readonly stepper?: StepperHal;
+  readonly psram?: PsramHal;
+  readonly camera?: CameraHal;
+  readonly sd?: SdHal;
+  readonly pulse?: PulseHal;
+  readonly bleCentral?: BleCentralHal;
+  readonly audio?: AudioHal;
   /** Radios are absent on boards without the capability. */
   readonly wifi?: WifiHal;
   readonly udp?: UdpHal;

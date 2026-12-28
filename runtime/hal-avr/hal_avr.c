@@ -91,6 +91,17 @@ static void log_service(void);
 /* Pulse width in timer steps: 0 is always low, `steps` is always high. */
 static uint32_t pwm_level(uint16_t duty, uint32_t steps) { return (duty * steps + 65535) >> 16; }
 
+/* Runs before avr_classic.h's .init3 watchdog shutdown clears MCUSR. */
+__attribute__((naked, used, section(".init3"))) static void save_reset_flags(void) {
+#if defined(__AVR_ATmega4809__)
+  uint8_t flags = RSTCTRL.RSTFR;
+  GPIOR0 = flags;
+  RSTCTRL.RSTFR = flags;
+#else
+  GPIOR0 = MCUSR;
+#endif
+}
+
 #if defined(__AVR_ATmega4809__)
 #include "avr_mega0.h"
 #elif defined(__AVR_ATmega328P__) || defined(__AVR_ATmega32U4__)
@@ -258,7 +269,7 @@ void panio_hal_gpio_toggle(uint8_t id) {
   panio_hal_irq_restore(irq);
 }
 
-static void set_watch(uint8_t *masks, avr_pin_t pin, bool on) {
+static void set_watch(uint8_t *masks, avr_pin_t pin, uint8_t on) {
   masks[pin.port] &= (uint8_t)~pin.mask;
   if (on) masks[pin.port] |= pin.mask;
 }
@@ -268,8 +279,8 @@ void panio_hal_gpio_watch_edge(uint8_t id, panio_gpio_edge_t edge) {
   if (!find_pin(id, &pin)) return;
   uint32_t irq = panio_hal_irq_save();
   set_watch(edge_level, pin, port_read(pin.port) & pin.mask);
-  set_watch(edge_rise, pin, edge == PANIO_GPIO_EDGE_RISE || edge == PANIO_GPIO_EDGE_BOTH);
-  set_watch(edge_fall, pin, edge == PANIO_GPIO_EDGE_FALL || edge == PANIO_GPIO_EDGE_BOTH);
+  set_watch(edge_rise, pin, edge & PANIO_GPIO_EDGE_RISE);
+  set_watch(edge_fall, pin, edge & PANIO_GPIO_EDGE_FALL);
   edge_irq(pin, edge != PANIO_GPIO_EDGE_NONE);
   panio_hal_irq_restore(irq);
 }
@@ -277,7 +288,7 @@ void panio_hal_gpio_watch_edge(uint8_t id, panio_gpio_edge_t edge) {
 static void push_edges(uint8_t port, uint8_t fired, uint8_t levels, uint16_t now_us) {
   for (uint8_t id = 0; id < sizeof pin_slots; id++) {
     uint8_t slot = pgm_read_byte(&pin_slots[id]);
-    if (slot == NO_SLOT || slot >> 3 != port) continue;
+    if (slot >> 3 != port) continue;
     uint8_t mask = (uint8_t)_BV(slot & 7);
     if ((fired & mask) == 0) continue;
     push((panio_isr_event_t){.type = PANIO_EVENT_GPIO_EDGE,
@@ -295,7 +306,7 @@ static void scan_edges(void) {
     uint8_t levels = port_read(port);
     uint8_t changed = levels ^ edge_level[port];
     edge_level[port] = levels;
-    uint8_t fired = (changed & levels & edge_rise[port]) | (changed & ~levels & edge_fall[port]);
+    uint8_t fired = changed & ((levels & edge_rise[port]) | (~levels & edge_fall[port]));
     if (fired != 0) push_edges(port, fired, levels, now_us);
   }
 }
@@ -469,7 +480,12 @@ static void uart_service(void) {
     uart_tx_irq(false);
     return;
   }
+#if LOG_SHARES_UART
+  log_send(*uart_tx.tx++);
+#else
   uart_send(*uart_tx.tx++);
+  USART1.STATUS = USART_TXCIF_bm;
+#endif
   if (--uart_tx.left == 0) complete(&uart_tx.owner, uart_tx.out_err, PANIO_OK);
 }
 
@@ -566,6 +582,174 @@ static void log_flush(void) {
 _Noreturn void panio_hal_reset(void) {
   log_flush();
   mcu_reset();
+}
+
+/* ---- Cold-boot sleep ---- */
+
+#define SLEEP_MARKER 0xA510u
+static volatile uint16_t sleep_marker __attribute__((section(".noinit")));
+
+#if defined(__AVR_ATmega4809__)
+#define POWER_ON_FLAG RSTCTRL_PORF_bm
+#define BROWNOUT_FLAG RSTCTRL_BORF_bm
+#define WATCHDOG_FLAG RSTCTRL_WDRF_bm
+#else
+#define POWER_ON_FLAG _BV(PORF)
+#define BROWNOUT_FLAG _BV(BORF)
+#define WATCHDOG_FLAG _BV(WDRF)
+#endif
+
+static panio_wake_reason_t boot_reason(void) {
+  uint16_t marker = sleep_marker;
+  sleep_marker = 0;
+  if (GPIOR0 & POWER_ON_FLAG) return PANIO_WAKE_POWER_ON;
+  if (GPIOR0 & BROWNOUT_FLAG) return PANIO_WAKE_BROWNOUT;
+  /* Some bootloaders hand off with MCUSR already cleared. */
+  if ((GPIOR0 & WATCHDOG_FLAG) || !GPIOR0) {
+    if (marker == (SLEEP_MARKER | PANIO_WAKE_TIMER)) return PANIO_WAKE_TIMER;
+    if (marker == (SLEEP_MARKER | PANIO_WAKE_PIN)) return PANIO_WAKE_PIN;
+  }
+  return GPIOR0 & WATCHDOG_FLAG ? PANIO_WAKE_WATCHDOG : PANIO_WAKE_RESET;
+}
+
+panio_wake_reason_t panio_hal_wake_reason(void) {
+  static uint8_t reason;
+  if (!reason) reason = (uint8_t)boot_reason() + 1;
+  return (panio_wake_reason_t)(reason - 1);
+}
+
+static void sleep_flush(void) {
+  cli();
+  while (uart_tx.owner) {
+#if LOG_SHARES_UART
+    if (log_can_send()) uart_service();
+#else
+    if (USART1.STATUS & USART_DREIF_bm) uart_service();
+#endif
+  }
+  log_flush();
+#if defined(__AVR_ATmega4809__)
+  if (uart_tx.tx) while (!(USART1.STATUS & USART_TXCIF_bm)) {}
+  USART1.CTRLB = USART3.CTRLB = 0;
+  ADC0.CTRLA = TCB3.CTRLA = SPI0.CTRLA = TWI0.MCTRLA = 0;
+#else
+  UART_CONTROL = ADCSRA = TIMSK0 = SPCR = TWCR = 0;
+  PCICR = EIMSK = 0;
+#endif
+}
+
+#if defined(__AVR_ATmega4809__)
+/* The 4809 watchdog can only reset. Its RTC periodic interrupt runs in power-down. */
+ISR(RTC_PIT_vect, ISR_NAKED) {
+  /* Acknowledge and signal the sleeping CPU without touching SREG. */
+  __asm__ volatile("push r24\n"
+                   "ldi r24, %[flag]\n"
+                   "sts %[flags], r24\n"
+                   "out %[done], r24\n"
+                   "pop r24\n"
+                   "reti"
+                   :: [flag] "M"(RTC_PI_bm), [flags] "n"(_SFR_MEM_ADDR(RTC.PITINTFLAGS)),
+                      [done] "I"(_SFR_IO_ADDR(GPIOR0)));
+}
+
+typedef struct {
+  uint32_t ms;
+  uint16_t ticks;
+} sleep_timer_t;
+
+/* Convert only the fractional second to 1/1024 s ticks, rounding once. */
+static bool arm_sleep_timer(sleep_timer_t *timer) {
+  if (timer->ms >= 1000) {
+    timer->ms -= 1000;
+    timer->ticks = 1024;
+  } else if (timer->ms) {
+    timer->ticks = (uint16_t)((timer->ms * 1024 + 999) / 1000);
+    timer->ms = 0;
+  }
+  if (!timer->ticks) return false;
+  uint8_t period = RTC_PERIOD_CYC32768_gc;
+  uint16_t chunk = 1024;
+  while (chunk > timer->ticks) {
+    chunk >>= 1;
+    period -= 1 << RTC_PERIOD_gp;
+  }
+  while (RTC.PITSTATUS & RTC_CTRLBUSY_bm) {}
+  RTC.PITINTFLAGS = RTC_PI_bm;
+  RTC.PITINTCTRL = RTC_PI_bm;
+  RTC.PITCTRLA = period | RTC_PITEN_bm;
+  timer->ticks -= chunk;
+  return true;
+}
+
+static _Noreturn void sleep_reset(void) {
+  while (WDT.STATUS & WDT_SYNCBUSY_bm) {}
+  _PROTECTED_WRITE(WDT.CTRLA, WDT_PERIOD_8CLK_gc);
+  for (;;) {}
+}
+#else
+ISR(WDT_vect, ISR_NAKED) {
+  __asm__ volatile("sbi %0, 0\nreti" :: "I"(_SFR_IO_ADDR(GPIOR0)));
+}
+
+typedef struct {
+  uint32_t ms;
+} sleep_timer_t;
+
+static bool arm_sleep_timer(sleep_timer_t *timer) {
+  if (!timer->ms) return false;
+  uint8_t period = WDTO_8S;
+  uint16_t chunk = 8000;
+  while (period && chunk > timer->ms) {
+    chunk >>= 1;
+    period--;
+  }
+  uint8_t config = _BV(WDIF) | _BV(WDIE) | (period & 7);
+  if (period & 8) config |= _BV(WDP3);
+  wdt_reset();
+  WDTCSR = _BV(WDCE) | _BV(WDE);
+  WDTCSR = config;
+  timer->ms = timer->ms > chunk ? timer->ms - chunk : 0;
+  return true;
+}
+
+static _Noreturn void sleep_reset(void) { mcu_reset(); }
+#endif
+
+static void sleep_until_wake(const panio_sleep_cfg_t *cfg) {
+  avr_pin_t pin;
+  bool armed = find_pin(cfg->wake_pin, &pin);
+  if (armed) {
+    pin_release(pin);
+    edge_irq(pin, true);
+  }
+  sleep_timer_t timer = {.ms = cfg->timer_ms};
+  arm_sleep_timer(&timer);
+  set_sleep_mode(SLEEP_MODE_PWR_DOWN);
+  GPIOR0 = 0;
+  for (;;) {
+    if (armed && !!(port_read(pin.port) & pin.mask) == (cfg->wake_level == PANIO_WAKE_LEVEL_HIGH)) {
+      sleep_marker = SLEEP_MARKER | PANIO_WAKE_PIN;
+      return;
+    }
+    if (GPIOR0) {
+      if (!arm_sleep_timer(&timer)) {
+        sleep_marker = SLEEP_MARKER | PANIO_WAKE_TIMER;
+        return;
+      }
+      GPIOR0 = 0;
+    }
+    sleep_enable();
+    sei();
+    sleep_cpu();
+    cli();
+    sleep_disable();
+  }
+}
+
+_Noreturn void panio_hal_deep_sleep(const panio_sleep_cfg_t *cfg) {
+  sleep_flush();
+  sleep_until_wake(cfg);
+  sleep_reset();
 }
 
 /* ---- NeoPixel: bit-banged with IRQs masked, 20 cycles (1.25 us) per bit ----

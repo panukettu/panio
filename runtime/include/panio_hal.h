@@ -67,6 +67,28 @@ bool panio_rt_isr_push(panio_isr_event_t event);
 void panio_hal_init(void);
 /* Sends any buffered log output, then resets the MCU. */
 _Noreturn void panio_hal_reset(void);
+
+typedef enum {
+  PANIO_WAKE_POWER_ON = 0,
+  PANIO_WAKE_RESET,
+  PANIO_WAKE_TIMER,
+  PANIO_WAKE_PIN,
+  PANIO_WAKE_WATCHDOG,
+  PANIO_WAKE_BROWNOUT
+} panio_wake_reason_t;
+
+typedef enum { PANIO_WAKE_LEVEL_LOW = 0, PANIO_WAKE_LEVEL_HIGH = 1 } panio_wake_level_t;
+
+typedef struct {
+  uint32_t timer_ms; /* 0 disables the timer */
+  uint8_t wake_pin;  /* PANIO_PIN_NONE disables pin wake */
+  panio_wake_level_t wake_level;
+} panio_sleep_cfg_t;
+
+/* Either source starts a fresh boot. With neither source armed only a reset can wake the board. */
+panio_wake_reason_t panio_hal_wake_reason(void);
+_Noreturn void panio_hal_deep_sleep(const panio_sleep_cfg_t *cfg);
+
 uint32_t panio_hal_now_ms(void);
 uint32_t panio_hal_now_us(void);
 
@@ -271,11 +293,8 @@ bool panio_hal_tcp_is_open(uint8_t slot);
  * PANIO_EVENT_BLE. A central write always updates the value. Only FIFO characteristics reserve
  * payloads for their events. A full RX or ISR ring drops the newest queued write. */
 
-#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
-#define PANIO_BLE_MAX_LENGTH 244
-#define PANIO_BLE_VALUE_BYTES 1024
-#define PANIO_BLE_RX_RING_BYTES 1024
-
+#if (defined(PANIO_USE_BLE) && PANIO_USE_BLE) || \
+    (defined(PANIO_USE_BLE_CENTRAL) && PANIO_USE_BLE_CENTRAL)
 typedef enum {
   PANIO_BLE_OK = 0,
   PANIO_BLE_INIT_FAILED,
@@ -285,6 +304,12 @@ typedef enum {
   PANIO_BLE_BUFFER_OVERFLOW,
   PANIO_BLE_IO_ERROR
 } panio_ble_err_t;
+#endif
+
+#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
+#define PANIO_BLE_MAX_LENGTH 244
+#define PANIO_BLE_VALUE_BYTES 1024
+#define PANIO_BLE_RX_RING_BYTES 1024
 
 typedef enum {
   PANIO_BLE_PROP_READ = 1,
@@ -408,6 +433,152 @@ uint16_t panio_hal_ble_char_take_write(uint8_t char_id, uint8_t *out, uint16_t c
   return copied;
 }
 #endif
+#endif
+
+#if defined(PANIO_USE_STEPPER) && PANIO_USE_STEPPER
+#define PANIO_STEPPER_MAX_SLOTS 4
+panio_err_t panio_hal_stepper_configure(uint8_t slot, uint8_t step_pin, uint8_t dir_pin,
+                                        uint8_t enable_pin, bool invert_dir, bool invert_enable);
+void panio_hal_stepper_set_enabled(uint8_t slot, bool enabled);
+int32_t panio_hal_stepper_position(uint8_t slot);
+void panio_hal_stepper_set_position(uint8_t slot, int32_t pos);
+panio_err_t panio_hal_stepper_move_async(uint8_t slot, int32_t delta_steps, uint32_t max_speed_sps,
+                                         uint32_t accel_sps2, uint8_t task_id, panio_err_t *out_err);
+void panio_hal_stepper_stop(uint8_t slot, bool smooth);
+#endif
+
+#if defined(PANIO_USE_PSRAM) && PANIO_USE_PSRAM
+void *panio_hal_psram_alloc(size_t bytes);
+void panio_hal_psram_free(void *ptr);
+size_t panio_hal_psram_free_bytes(void);
+#endif
+
+#if defined(PANIO_USE_CAMERA) && PANIO_USE_CAMERA
+typedef enum {
+  PANIO_CAM_FMT_JPEG = 0,
+  PANIO_CAM_FMT_RGB565 = 1,
+  PANIO_CAM_FMT_GRAY8 = 2
+} panio_cam_format_t;
+
+typedef struct {
+  uint8_t xclk, siod, sioc, vsync, href, pclk, pwdn, reset;
+  uint8_t data[8];
+  uint16_t width, height;
+  panio_cam_format_t format;
+  uint8_t jpeg_quality;
+  uint32_t xclk_hz;
+  bool use_psram;
+} panio_cam_cfg_t;
+
+panio_err_t panio_hal_camera_init(const panio_cam_cfg_t *cfg);
+void panio_hal_camera_deinit(void);
+panio_err_t panio_hal_camera_capture_async(uint8_t *dst, size_t cap, size_t *out_len,
+                                          uint16_t *out_w, uint16_t *out_h, uint8_t task_id,
+                                          panio_err_t *out_err);
+/* IDs 0..5 are hmirror, vflip, quality, brightness, contrast and saturation. */
+panio_err_t panio_hal_camera_set_control(uint8_t control_id, int32_t value);
+#endif
+
+#if defined(PANIO_USE_SD) && PANIO_USE_SD
+typedef enum {
+  PANIO_SD_OK_ERR = 0,
+  PANIO_SD_NO_CARD,
+  PANIO_SD_NOT_MOUNTED,
+  PANIO_SD_NOT_FOUND,
+  PANIO_SD_EXISTS,
+  PANIO_SD_NO_SPACE,
+  PANIO_SD_BUFFER_OVERFLOW,
+  PANIO_SD_IO_ERROR,
+  PANIO_SD_INVALID
+} panio_sd_fs_err_t;
+
+typedef struct {
+  bool sdmmc;
+  uint8_t bus;
+  uint8_t sck, mosi, miso, cs;
+  uint8_t cmd, clk, d0;
+  uint32_t freq_hz;
+} panio_sd_cfg_t;
+
+panio_err_t panio_hal_sd_mount_async(const panio_sd_cfg_t *cfg, uint8_t task_id,
+                                     panio_sd_fs_err_t *out_err);
+void panio_hal_sd_unmount(void);
+bool panio_hal_sd_is_mounted(void);
+panio_err_t panio_hal_sd_read_async(const char *path, uint32_t offset, uint8_t *buf, size_t cap,
+                                    size_t *out_len, uint8_t task_id, panio_sd_fs_err_t *out_err);
+panio_err_t panio_hal_sd_write_async(const char *path, const uint8_t *data, size_t len, bool append,
+                                     uint8_t task_id, panio_sd_fs_err_t *out_err);
+panio_err_t panio_hal_sd_remove_async(const char *path, uint8_t task_id, panio_sd_fs_err_t *out_err);
+panio_err_t panio_hal_sd_stat_async(const char *path, uint32_t *out_size, bool *out_is_dir,
+                                    uint8_t task_id, panio_sd_fs_err_t *out_err);
+panio_err_t panio_hal_sd_mkdir_async(const char *path, uint8_t task_id, panio_sd_fs_err_t *out_err);
+#endif
+
+#if defined(PANIO_USE_PULSE) && PANIO_USE_PULSE
+/* Each word packs (level << 15) | (ticks & 0x7fff), as in panio_pulse_proto.h. */
+panio_err_t panio_hal_pulse_tx_async(uint8_t pin, uint32_t tick_hz, uint32_t carrier_hz,
+                                     bool idle_level, const uint16_t *pulses, uint16_t count,
+                                     uint8_t task_id, panio_err_t *out_err);
+panio_err_t panio_hal_pulse_rx_async(uint8_t pin, uint32_t tick_hz, bool idle_level,
+                                     uint16_t idle_ticks, uint32_t timeout_ms, uint16_t *out_pulses,
+                                     uint16_t cap, uint16_t *out_count, uint8_t task_id,
+                                     panio_err_t *out_err);
+panio_err_t panio_hal_pulse_tx_rx_async(uint8_t pin, uint32_t tick_hz, bool idle_level,
+                                        const uint16_t *tx_pulses, uint16_t tx_count,
+                                        uint16_t rx_idle_ticks, uint32_t rx_timeout_ms,
+                                        uint16_t *rx_pulses, uint16_t rx_cap, uint16_t *out_rx_count,
+                                        uint8_t task_id, panio_err_t *out_err);
+#endif
+
+#if defined(PANIO_USE_BLE_CENTRAL) && PANIO_USE_BLE_CENTRAL
+typedef struct {
+  uint8_t addr[6];
+  uint8_t addr_type;
+  int8_t rssi;
+  char name[32];
+} panio_ble_scan_result_t;
+
+panio_err_t panio_hal_ble_scan_async(uint32_t duration_ms, panio_ble_scan_result_t *out_results,
+                                     uint8_t cap, uint8_t *out_count, uint8_t task_id,
+                                     panio_ble_err_t *out_err);
+panio_err_t panio_hal_ble_connect_async(const uint8_t addr[6], uint8_t addr_type, uint32_t timeout_ms,
+                                        uint8_t task_id, panio_ble_err_t *out_err);
+void panio_hal_ble_disconnect_central(void);
+bool panio_hal_ble_central_is_connected(void);
+panio_err_t panio_hal_ble_gatt_read_async(const char *service_uuid, const char *char_uuid,
+                                          uint8_t *buf, uint16_t cap, uint16_t *out_len,
+                                          uint8_t task_id, panio_ble_err_t *out_err);
+panio_err_t panio_hal_ble_gatt_write_async(const char *service_uuid, const char *char_uuid,
+                                           const uint8_t *data, uint16_t len, bool with_response,
+                                           uint8_t task_id, panio_ble_err_t *out_err);
+panio_err_t panio_hal_ble_gatt_subscribe_async(const char *service_uuid, const char *char_uuid,
+                                               uint8_t *buf, uint16_t cap, uint16_t *out_len,
+                                               uint32_t timeout_ms, uint8_t task_id,
+                                               panio_ble_err_t *out_err);
+#endif
+
+#if defined(PANIO_USE_AUDIO) && PANIO_USE_AUDIO
+typedef enum {
+  PANIO_AUDIO_I2S_TX = 0,
+  PANIO_AUDIO_I2S_RX = 1,
+  PANIO_AUDIO_PDM_RX = 2
+} panio_audio_mode_t;
+
+typedef struct {
+  panio_audio_mode_t mode;
+  uint32_t sample_rate_hz;
+  uint8_t channels;
+  uint8_t clk_pin;
+  uint8_t ws_pin;
+  uint8_t data_pin;
+} panio_audio_cfg_t;
+
+panio_err_t panio_hal_audio_open(uint8_t slot, const panio_audio_cfg_t *cfg);
+void panio_hal_audio_close(uint8_t slot);
+panio_err_t panio_hal_audio_read_async(uint8_t slot, int16_t *samples, uint16_t count,
+                                       uint8_t task_id, panio_err_t *out_err);
+panio_err_t panio_hal_audio_write_async(uint8_t slot, const int16_t *samples, uint16_t count,
+                                        uint8_t task_id, panio_err_t *out_err);
 #endif
 
 /* ---- Dual-core ---- */

@@ -249,13 +249,17 @@ static uint32_t next_irq_ms(void) {
   return next;
 }
 
-void mock_reset(uint32_t now_ms) {
-  memset(&mock, 0, sizeof mock);
+static void reset_interrupts(void) {
   memset(irqs, 0, sizeof irqs);
   memset(watched, 0, sizeof watched);
   before_sleep.pending = false;
   alarm_armed = false;
   irq_depth = 0;
+}
+
+void mock_reset(uint32_t now_ms) {
+  memset(&mock, 0, sizeof mock);
+  reset_interrupts();
   mock.now_ms = now_ms;
 #if defined(PANIO_USE_UDP) && PANIO_USE_UDP
   memset(udp_slots, 0, sizeof udp_slots);
@@ -317,12 +321,42 @@ static bool can_jump_to_reset(void) {
   return mock.reset_jmp != NULL;
 }
 
-_Noreturn void panio_hal_reset(void) {
+static _Noreturn void reboot(panio_wake_reason_t reason) {
+  reset_interrupts();
+  mock.wake_reason = reason;
   mock.reset = true;
   if (can_jump_to_reset()) longjmp(*mock.reset_jmp, 1);
   fwrite(mock.log.bytes, 1, mock.log.len, stderr);
   fflush(stderr);
   _Exit(2);
+}
+
+_Noreturn void panio_hal_reset(void) { reboot(PANIO_WAKE_RESET); }
+
+panio_wake_reason_t panio_hal_wake_reason(void) { return mock.wake_reason; }
+
+_Noreturn void panio_hal_deep_sleep(const panio_sleep_cfg_t *cfg) {
+  mock.sleep = *cfg;
+  uint8_t pin = cfg->wake_pin;
+  bool high = cfg->wake_level == PANIO_WAKE_LEVEL_HIGH;
+  uint32_t delay = cfg->timer_ms;
+  panio_wake_reason_t reason = delay ? PANIO_WAKE_TIMER : PANIO_WAKE_RESET;
+  if (pin != PANIO_PIN_NONE) {
+    require(pin < MOCK_PINS, "invalid wake pin");
+    if (mock.levels[pin] == high) reboot(PANIO_WAKE_PIN);
+    for (uint8_t i = 0; i < MOCK_IRQ_QUEUE; i++) {
+      mock_irq_t *irq = &irqs[i];
+      if (!irq->pending || irq->event.type != PANIO_EVENT_GPIO_EDGE || irq->event.id != pin ||
+          irq->event.arg0 != high) continue;
+      uint32_t wait = irq->at_ms - mock.now_ms;
+      if (reason != PANIO_WAKE_RESET && wait > delay) continue;
+      delay = wait;
+      reason = PANIO_WAKE_PIN;
+    }
+    if (reason == PANIO_WAKE_PIN) mock.levels[pin] = high;
+  }
+  mock.now_ms += delay;
+  reboot(reason);
 }
 
 uint32_t panio_hal_now_ms(void) { return mock.now_ms; }

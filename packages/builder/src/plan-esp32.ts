@@ -87,6 +87,26 @@ const WIRED: ComponentSet = {
   ],
 };
 
+const STEPPER: ComponentSet = {
+  headers: /^esp_driver_gptimer\//u,
+  libraries: ["esp_driver_gptimer"],
+};
+
+const CAMERA: ComponentSet = {
+  headers: /^(?:espressif__esp32-camera|esp32-camera|espressif__esp_jpeg)\//u,
+  libraries: ["espressif__esp32-camera"],
+};
+
+const SD: ComponentSet = {
+  headers: /^(?:fatfs|sdmmc|wear_levelling|esp_partition)\//u,
+  libraries: ["fatfs", "sdmmc", "esp_driver_sdmmc", "esp_driver_sdspi"],
+};
+
+const AUDIO: ComponentSet = {
+  headers: /^esp_driver_i2s\//u,
+  libraries: ["esp_driver_i2s"],
+};
+
 /** Shared by Wi-Fi and BLE. */
 const RADIO: ComponentSet = {
   headers: /^(?:esp_coex|esp_event|esp_partition|esp_phy|mbedtls|nvs_flash|wpa_supplicant)\//u,
@@ -161,13 +181,29 @@ interface Esp32Context {
   readonly features: BuildFeatures;
 }
 
-function componentSets(mcu: string, { wifi, ble }: BuildFeatures): readonly ComponentSet[] {
+function componentSets(mcu: string, features: BuildFeatures): readonly ComponentSet[] {
+  const { wifi, ble } = features;
   const wifiStack = mcu === "esp32" ? LX6_WIFI : WIFI;
   return [
     WIRED,
     ...(wifi || ble ? [RADIO] : []),
     ...(wifi ? [wifiStack] : []),
     ...(ble ? [BLE] : []),
+    ...peripheralComponents(features),
+  ];
+}
+
+function peripheralComponents({
+  stepper,
+  camera,
+  sd,
+  audio,
+}: BuildFeatures): readonly ComponentSet[] {
+  return [
+    ...(stepper ? [STEPPER] : []),
+    ...(camera ? [CAMERA] : []),
+    ...(sd ? [SD] : []),
+    ...(audio ? [AUDIO] : []),
   ];
 }
 

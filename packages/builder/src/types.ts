@@ -125,6 +125,14 @@ export interface BuildFeatures {
   readonly http?: boolean;
   /** WebSocket upgrades; needs `http`. */
   readonly ws?: boolean;
+  readonly stepper?: boolean;
+  readonly psram?: boolean;
+  readonly camera?: boolean;
+  readonly sd?: boolean;
+  readonly pulse?: boolean;
+  readonly bleCentral?: boolean;
+  readonly audio?: boolean;
+  readonly jpeg?: boolean;
 }
 
 interface BaseBuildOptions {

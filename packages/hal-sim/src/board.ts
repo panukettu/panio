@@ -2,6 +2,7 @@ import {
   type BusKind,
   type BusRef,
   type Hal,
+  bindSleepHal,
   createBleRef,
   createPin,
   createWifiRef,
@@ -9,6 +10,7 @@ import {
 
 import type { BoardManifest } from "#boards";
 
+import type { VirtualSleep } from "./sleep.ts";
 import type { SimBoard, SimPin } from "./types.ts";
 
 function optionalBus<Kind extends BusKind, Id extends number>(
@@ -27,11 +29,12 @@ function createPins({ pins, pinAliases }: BoardManifest): Readonly<Record<string
   return Object.fromEntries([...named.map((pin): [string, SimPin] => [pin.name, pin]), ...aliased]);
 }
 
-export function createBoard(manifest: BoardManifest, hal: Hal): SimBoard {
+export function createBoard(manifest: BoardManifest, hal: Hal, sleep: VirtualSleep): SimBoard {
+  bindSleepHal(sleep);
   return {
     id: manifest.id,
     cores: manifest.cores,
-    hal,
+    hal: { ...hal, sleep, clock: sleep.clock },
     i2c0: { __kind: "i2c", id: 0 },
     i2c1: optionalBus(manifest, "i2c", 1),
     spi0: { __kind: "spi", id: 0 },

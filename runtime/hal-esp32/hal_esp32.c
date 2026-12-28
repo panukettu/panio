@@ -8,22 +8,22 @@
 #include "hal_esp32_internal.h"
 
 #include <stdio.h>
+#include <sys/lock.h>
 #include <unistd.h>
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
-#include "driver/ledc.h"
-#include "driver/rmt_tx.h"
-#include "driver/spi_master.h"
 #include "driver/uart.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_log.h"
 #include "esp_rom_gpio.h"
 #include "esp_rom_uart.h"
+#include "esp_sleep.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "soc/gpio_sig_map.h"
 #include "soc/soc_caps.h"
@@ -32,6 +32,17 @@
 #if (defined(PANIO_USE_WIFI) && PANIO_USE_WIFI) || (defined(PANIO_USE_BLE) && PANIO_USE_BLE)
 #include "esp_event.h"
 #include "nvs_flash.h"
+#endif
+
+#if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
+#include "esp_wifi.h"
+#endif
+
+#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
+#include "esp_bt.h"
+#include "host/ble_hs.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
 #endif
 
 #define I2C_BUSES SOC_HP_I2C_NUM
@@ -191,7 +202,6 @@ static const rmt_symbol_word_t ws2812_latch = {
 typedef struct {
   rmt_channel_handle_t channel; /* NULL = closed */
   rmt_encoder_handle_t encoder;
-  uint8_t pin;
   panio_neopixel_order_t order;
 } ws2812_t;
 
@@ -223,18 +233,23 @@ static size_t ws2812_encode(const void *data, size_t size, size_t written, size_
   return 8;
 }
 
+esp_err_t panio_esp32_rmt_tx_acquire(const rmt_tx_channel_config_t *config,
+                                      rmt_channel_handle_t *out) {
+  return rmt_new_tx_channel(config, out);
+}
+
+void panio_esp32_rmt_tx_release(rmt_channel_handle_t channel) {
+  rmt_disable(channel);
+  rmt_del_channel(channel);
+}
+
 static void ws2812_close(ws2812_t *strip) {
-  if (strip->channel == NULL) return;
-  rmt_tx_wait_all_done(strip->channel, 1000);
-  rmt_disable(strip->channel);
-  rmt_del_channel(strip->channel);
+  panio_esp32_rmt_tx_release(strip->channel);
   rmt_del_encoder(strip->encoder);
   strip->channel = NULL;
 }
 
-static bool ws2812_open(ws2812_t *strip, uint8_t pin, rmt_tx_done_callback_t on_done) {
-  if (strip->channel != NULL && strip->pin == pin) return true;
-  ws2812_close(strip);
+static bool ws2812_open(ws2812_t *strip, uint8_t pin) {
   rmt_tx_channel_config_t channel = {
       .gpio_num = (gpio_num_t)pin,
       .clk_src = RMT_CLK_SRC_DEFAULT,
@@ -244,16 +259,15 @@ static bool ws2812_open(ws2812_t *strip, uint8_t pin, rmt_tx_done_callback_t on_
   };
   rmt_simple_encoder_config_t encoder = {
       .callback = ws2812_encode, .arg = strip, .min_chunk_size = 8};
-  if (rmt_new_tx_channel(&channel, &strip->channel) != ESP_OK) {
-    strip->channel = NULL;
+  if (panio_esp32_rmt_tx_acquire(&channel, &strip->channel) != ESP_OK) return false;
+  if (rmt_new_simple_encoder(&encoder, &strip->encoder) != ESP_OK) {
+    rmt_del_channel(strip->channel);
     return false;
   }
-  rmt_tx_event_callbacks_t callbacks = {.on_trans_done = on_done};
-  ESP_ERROR_CHECK(rmt_new_simple_encoder(&encoder, &strip->encoder));
-  ESP_ERROR_CHECK(rmt_tx_register_event_callbacks(strip->channel, &callbacks, NULL));
-  ESP_ERROR_CHECK(rmt_enable(strip->channel));
-  strip->pin = pin;
-  return true;
+  if (rmt_enable(strip->channel) == ESP_OK) return true;
+  rmt_del_channel(strip->channel);
+  rmt_del_encoder(strip->encoder);
+  return false;
 }
 
 static bool ws2812_send(ws2812_t *strip, const uint8_t *pixels, size_t len,
@@ -269,30 +283,34 @@ static bool ws2812_send(ws2812_t *strip, const uint8_t *pixels, size_t len,
 
 #define RGB_LED_FULL 64 /* full brightness of the on-board LEDs is blinding */
 
-static ws2812_t rgb_led;
+static bool rgb_led_claimed;
 static uint8_t rgb_led_level;
 
 static bool rgb_led_active(uint8_t pin) {
-  return pin == PANIO_ESP32_RGB_LED_PIN && rgb_led.channel != NULL;
+  return pin == PANIO_ESP32_RGB_LED_PIN && rgb_led_claimed;
 }
 
 /* Blocks for the 330 us that one pixel and its latch take. */
 static void rgb_led_set(uint8_t level) {
   uint8_t pixel[3] = {level, level, level};
-  rgb_led_level = level;
+  ws2812_t rgb_led;
+  if (!ws2812_open(&rgb_led, PANIO_ESP32_RGB_LED_PIN)) return;
   if (ws2812_send(&rgb_led, pixel, sizeof pixel, PANIO_NEOPIXEL_GRB)) {
-    rmt_tx_wait_all_done(rgb_led.channel, 10);
+    rmt_tx_wait_all_done(rgb_led.channel, -1);
+    rgb_led_level = level;
   }
+  ws2812_close(&rgb_led);
 }
 
 static bool rgb_led_claim(uint8_t pin) {
-  if (pin != PANIO_ESP32_RGB_LED_PIN || !ws2812_open(&rgb_led, pin, NULL)) return false;
+  if (pin != PANIO_ESP32_RGB_LED_PIN) return false;
+  rgb_led_claimed = true;
   rgb_led_set(0);
   return true;
 }
 
 static void rgb_led_release(uint8_t pin) {
-  if (rgb_led_active(pin)) ws2812_close(&rgb_led);
+  if (rgb_led_active(pin)) rgb_led_claimed = false;
 }
 
 #else
@@ -311,14 +329,40 @@ static void rgb_led_release(uint8_t pin) { (void)pin; }
 static struct {
   uint32_t freq_hz;
   uint8_t bits;
-  uint8_t users;
 } pwm_timers[LEDC_TIMER_MAX];
+static uint8_t pwm_users[LEDC_TIMER_MAX];
 
 static struct {
   bool active;
   uint8_t pin;
   uint8_t timer;
 } pwm_channels[SOC_LEDC_CHANNEL_NUM];
+
+/* Each entry is zero or an exclusively reserved channel plus one. */
+static uint8_t reserved[LEDC_SPEED_MODE_MAX][LEDC_TIMER_MAX];
+static _lock_t ledc_lock;
+
+bool panio_esp32_ledc_reserve(ledc_mode_t mode, ledc_timer_t timer, ledc_channel_t ch) {
+  if ((unsigned)mode >= LEDC_SPEED_MODE_MAX || (unsigned)timer >= LEDC_TIMER_MAX ||
+      (unsigned)ch >= SOC_LEDC_CHANNEL_NUM) return false;
+  _lock_acquire(&ledc_lock);
+  bool free = !reserved[mode][timer];
+  for (int i = 0; i < LEDC_TIMER_MAX; i++) {
+    if (reserved[mode][i] == ch + 1) free = false;
+  }
+  if (mode == LEDC_LOW_SPEED_MODE && (pwm_channels[ch].active || pwm_users[timer]))
+    free = false;
+  if (free) reserved[mode][timer] = ch + 1;
+  _lock_release(&ledc_lock);
+  return free;
+}
+
+void panio_esp32_ledc_release(ledc_mode_t mode, ledc_timer_t timer, ledc_channel_t ch) {
+  if ((unsigned)mode >= LEDC_SPEED_MODE_MAX || (unsigned)timer >= LEDC_TIMER_MAX) return;
+  _lock_acquire(&ledc_lock);
+  if (reserved[mode][timer] == ch + 1) reserved[mode][timer] = 0;
+  _lock_release(&ledc_lock);
+}
 
 static int pwm_channel_of(uint8_t pin) {
   for (int i = 0; i < SOC_LEDC_CHANNEL_NUM; i++) {
@@ -328,16 +372,22 @@ static int pwm_channel_of(uint8_t pin) {
 }
 
 static void pwm_release(uint8_t pin) {
+  if (pwm_channel_of(pin) < 0) return;
+  _lock_acquire(&ledc_lock);
   int channel = pwm_channel_of(pin);
-  if (channel < 0) return;
-  ledc_stop(LEDC_LOW_SPEED_MODE, (ledc_channel_t)channel, 0);
-  pwm_timers[pwm_channels[channel].timer].users--;
-  pwm_channels[channel].active = false;
+  if (channel >= 0) {
+    ledc_stop(LEDC_LOW_SPEED_MODE, (ledc_channel_t)channel, 0);
+    pwm_users[pwm_channels[channel].timer]--;
+    pwm_channels[channel].active = false;
+  }
+  _lock_release(&ledc_lock);
 }
 
 static int pwm_free_channel(void) {
+  uint32_t taken = 0;
+  for (int i = 0; i < LEDC_TIMER_MAX; i++) taken |= 1u << reserved[LEDC_LOW_SPEED_MODE][i];
   for (int i = 0; i < SOC_LEDC_CHANNEL_NUM; i++) {
-    if (!pwm_channels[i].active) return i;
+    if (!pwm_channels[i].active && !(taken & (2u << i))) return i;
   }
   return -1;
 }
@@ -345,14 +395,15 @@ static int pwm_free_channel(void) {
 static int pwm_timer_for(uint32_t freq_hz) {
   int unused = -1;
   for (int i = 0; i < LEDC_TIMER_MAX; i++) {
-    if (pwm_timers[i].users > 0 && pwm_timers[i].freq_hz == freq_hz) return i;
-    if (pwm_timers[i].users == 0) unused = i;
+    if (reserved[LEDC_LOW_SPEED_MODE][i]) continue;
+    if (pwm_users[i] > 0 && pwm_timers[i].freq_hz == freq_hz) return i;
+    if (pwm_users[i] == 0) unused = i;
   }
   return unused;
 }
 
 static panio_err_t pwm_start_timer(int timer, uint32_t freq_hz) {
-  if (pwm_timers[timer].users > 0) return PANIO_OK;
+  if (pwm_users[timer] > 0) return PANIO_OK;
   uint32_t bits = ledc_find_suitable_duty_resolution(PWM_CLOCK_HZ, freq_hz);
   if (bits > PWM_MAX_BITS) bits = PWM_MAX_BITS;
   ledc_timer_config_t config = {
@@ -368,10 +419,7 @@ static panio_err_t pwm_start_timer(int timer, uint32_t freq_hz) {
   return PANIO_OK;
 }
 
-panio_err_t panio_hal_pwm_configure(uint8_t pin, uint32_t freq_hz) {
-  if (!is_output(pin) || freq_hz == 0) return PANIO_ERR_INVALID;
-  if (rgb_led_claim(pin)) return PANIO_OK;
-  panio_hal_gpio_configure(pin, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
+static panio_err_t pwm_claim(uint8_t pin, uint32_t freq_hz) {
   int channel = pwm_free_channel();
   int timer = pwm_timer_for(freq_hz);
   if (channel < 0 || timer < 0) return PANIO_ERR_BUSY;
@@ -384,11 +432,21 @@ panio_err_t panio_hal_pwm_configure(uint8_t pin, uint32_t freq_hz) {
       .timer_sel = (ledc_timer_t)timer,
   };
   if (ledc_channel_config(&config) != ESP_OK) return PANIO_ERR_INVALID;
-  pwm_timers[timer].users++;
+  pwm_users[timer]++;
   pwm_channels[channel].active = true;
   pwm_channels[channel].pin = pin;
   pwm_channels[channel].timer = (uint8_t)timer;
   return PANIO_OK;
+}
+
+panio_err_t panio_hal_pwm_configure(uint8_t pin, uint32_t freq_hz) {
+  if (!is_output(pin) || freq_hz == 0) return PANIO_ERR_INVALID;
+  if (rgb_led_claim(pin)) return PANIO_OK;
+  panio_hal_gpio_configure(pin, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
+  _lock_acquire(&ledc_lock);
+  panio_err_t result = pwm_claim(pin, freq_hz);
+  _lock_release(&ledc_lock);
+  return result;
 }
 
 void panio_hal_pwm_set_duty_u16(uint8_t pin, uint16_t duty) {
@@ -413,10 +471,9 @@ void panio_hal_pwm_stop(uint8_t pin) {
 
 static uint64_t output_levels;
 static struct {
-  uint8_t core;
-  uint8_t edge;
+  uint8_t core : 1;
+  uint8_t edge : 2;
 } watches[GPIO_NUM_MAX];
-static ws2812_t strip;
 
 static gpio_mode_t gpio_mode_of(panio_gpio_mode_t mode) {
   if (mode == PANIO_GPIO_OUTPUT) return GPIO_MODE_INPUT_OUTPUT;
@@ -434,7 +491,6 @@ void panio_hal_gpio_configure(uint8_t pin, panio_gpio_mode_t mode, panio_gpio_pu
   if (mode == PANIO_GPIO_INPUT ? !is_gpio(pin) : !is_output(pin)) return;
   if (mode == PANIO_GPIO_OUTPUT && rgb_led_claim(pin)) return;
   rgb_led_release(pin);
-  if (strip.pin == pin) ws2812_close(&strip);
   pwm_release(pin);
   gpio_num_t gpio = (gpio_num_t)pin;
   gpio_reset_pin(gpio);
@@ -502,12 +558,18 @@ void panio_hal_gpio_watch_edge(uint8_t pin, panio_gpio_edge_t edge) {
 /* ---- NeoPixel ---- */
 
 static operation_t strip_op;
+static ws2812_t strip;
+static TaskHandle_t strip_worker;
 
-static bool on_strip_done(rmt_channel_handle_t channel, const rmt_tx_done_event_data_t *event,
-                          void *context) {
-  (void)channel, (void)event, (void)context;
-  complete(&strip_op, PANIO_OK);
-  return false;
+/* Deleting a channel requires task context. Release it before waking the writer. */
+static void finish_strip(void *context) {
+  (void)context;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    esp_err_t result = rmt_tx_wait_all_done(strip.channel, -1);
+    ws2812_close(&strip);
+    complete(&strip_op, result == ESP_OK ? PANIO_OK : PANIO_ERR_BUS);
+  }
 }
 
 panio_err_t panio_hal_neopixel_write_async(uint8_t pin, const uint8_t *buf, uint16_t len,
@@ -517,9 +579,14 @@ panio_err_t panio_hal_neopixel_write_async(uint8_t pin, const uint8_t *buf, uint
   if (strip_op.owner != 0) return PANIO_ERR_BUSY;
   rgb_led_release(pin);
   pwm_release(pin);
-  if (!ws2812_open(&strip, pin, on_strip_done)) return PANIO_ERR_BUSY;
+  if (!start_worker(&strip_worker, finish_strip, NULL)) return PANIO_ERR_BUS;
+  if (!ws2812_open(&strip, pin)) return PANIO_ERR_BUSY;
   begin(&strip_op, task_id, NULL);
-  if (ws2812_send(&strip, buf, len, order)) return PANIO_OK;
+  if (ws2812_send(&strip, buf, len, order)) {
+    xTaskNotifyGive(strip_worker);
+    return PANIO_OK;
+  }
+  ws2812_close(&strip);
   strip_op.owner = 0;
   return PANIO_ERR_BUS;
 }
@@ -689,7 +756,7 @@ static spi_bus_t spi_buses[SPI_BUSES];
 #if CONFIG_IDF_TARGET_ESP32
 
 /* Bus 0 is VSPI: boards expose its direct pins, and PSRAM takes HSPI. */
-static spi_host_device_t spi_host_of(uint8_t bus) { return (spi_host_device_t)(SPI3_HOST - bus); }
+spi_host_device_t panio_esp32_spi_host_of(uint8_t bus) { return (spi_host_device_t)(SPI3_HOST - bus); }
 
 /* Through the GPIO matrix, MISO arrives too late for the driver to accept faster clocks. */
 static int spi_max_hz(spi_host_device_t host, uint8_t mosi, uint8_t miso, uint8_t sck) {
@@ -701,7 +768,7 @@ static int spi_max_hz(spi_host_device_t host, uint8_t mosi, uint8_t miso, uint8_
 
 #else
 
-static spi_host_device_t spi_host_of(uint8_t bus) { return (spi_host_device_t)(SPI2_HOST + bus); }
+spi_host_device_t panio_esp32_spi_host_of(uint8_t bus) { return (spi_host_device_t)(SPI2_HOST + bus); }
 
 static int spi_max_hz(spi_host_device_t host, uint8_t mosi, uint8_t miso, uint8_t sck) {
   (void)host, (void)mosi, (void)miso, (void)sck;
@@ -744,24 +811,16 @@ static bool spi_pins_ok(uint8_t mosi, uint8_t miso, uint8_t sck, uint8_t cs) {
   return cs == PANIO_PIN_NONE || is_output(cs);
 }
 
-static void spi_close(spi_host_device_t host, spi_bus_t *bus) {
-  if (bus->device == NULL) return;
-  spi_bus_remove_device(bus->device);
-  spi_bus_free(host);
-  bus->device = NULL;
-}
+typedef struct {
+  uint8_t mosi, miso, sck;
+  unsigned users;
+} spi_host_t;
 
-/* The clock is the fastest supported one that does not exceed freq_hz. */
-panio_err_t panio_hal_spi_configure(uint8_t bus, uint8_t mosi, uint8_t miso, uint8_t sck,
-                                    uint8_t cs, uint32_t freq_hz, uint8_t mode) {
-  if (bus >= SPI_BUSES || mode > 3 || freq_hz < MIN_BUS_HZ) return PANIO_ERR_INVALID;
-  if (!spi_pins_ok(mosi, miso, sck, cs)) return PANIO_ERR_INVALID;
-  spi_bus_t *state = &spi_buses[bus];
-  if (state->op.owner != 0) return PANIO_ERR_BUSY;
-  spi_host_device_t host = spi_host_of(bus);
-  int max_hz = spi_max_hz(host, mosi, miso, sck);
-  spi_close(host, state);
-  uint8_t pins[] = {mosi, miso, sck, cs};
+static spi_host_t spi_hosts[SPI_BUSES];
+static _lock_t spi_lock;
+
+static esp_err_t spi_open_host(spi_host_device_t host, uint8_t mosi, uint8_t miso, uint8_t sck) {
+  uint8_t pins[] = {mosi, miso, sck};
   for (size_t i = 0; i < sizeof pins; i++) {
     panio_hal_gpio_configure(pins[i], PANIO_GPIO_INPUT, PANIO_GPIO_PULL_NONE);
   }
@@ -773,6 +832,62 @@ panio_err_t panio_hal_spi_configure(uint8_t bus, uint8_t mosi, uint8_t miso, uin
       .quadhd_io_num = -1,
       .max_transfer_sz = SPI_CHUNK,
   };
+  return spi_bus_initialize(host, &bus_config, SPI_DMA_CH_AUTO);
+}
+
+esp_err_t panio_esp32_spi_host_acquire(spi_host_device_t host, uint8_t mosi, uint8_t miso,
+                                       uint8_t sck) {
+  if (host < SPI2_HOST || host >= SOC_SPI_PERIPH_NUM ||
+      !spi_pins_ok(mosi, miso, sck, PANIO_PIN_NONE)) return ESP_ERR_INVALID_ARG;
+  _lock_acquire(&spi_lock);
+  spi_host_t *state = &spi_hosts[host - SPI2_HOST];
+  esp_err_t result = ESP_OK;
+  if (!state->users) {
+    result = spi_open_host(host, mosi, miso, sck);
+    if (result == ESP_OK) *state = (spi_host_t){mosi, miso, sck, 1};
+  } else if (mosi != state->mosi || sck != state->sck ||
+             (miso != PANIO_PIN_NONE && state->miso != PANIO_PIN_NONE && miso != state->miso)) {
+    result = ESP_ERR_INVALID_STATE;
+  } else {
+    /* A write-only display may have opened the bus before the SD reader. */
+    if (state->miso == PANIO_PIN_NONE && miso != PANIO_PIN_NONE) {
+      panio_hal_gpio_configure(miso, PANIO_GPIO_INPUT, PANIO_GPIO_PULL_NONE);
+      esp_rom_gpio_connect_in_signal(miso, spi_periph_signal[host].spiq_in, false);
+      state->miso = miso;
+    }
+    state->users++;
+  }
+  _lock_release(&spi_lock);
+  return result;
+}
+
+void panio_esp32_spi_host_release(spi_host_device_t host) {
+  if (host < SPI2_HOST || host >= SOC_SPI_PERIPH_NUM) return;
+  _lock_acquire(&spi_lock);
+  spi_host_t *state = &spi_hosts[host - SPI2_HOST];
+  if (state->users && --state->users == 0) ESP_ERROR_CHECK(spi_bus_free(host));
+  _lock_release(&spi_lock);
+}
+
+static void spi_close(spi_host_device_t host, spi_bus_t *bus) {
+  if (bus->device == NULL) return;
+  spi_bus_remove_device(bus->device);
+  panio_esp32_spi_host_release(host);
+  bus->device = NULL;
+}
+
+/* The clock is the fastest supported one that does not exceed freq_hz. */
+panio_err_t panio_hal_spi_configure(uint8_t bus, uint8_t mosi, uint8_t miso, uint8_t sck,
+                                    uint8_t cs, uint32_t freq_hz, uint8_t mode) {
+  if (bus >= SPI_BUSES || mode > 3 || freq_hz < MIN_BUS_HZ) return PANIO_ERR_INVALID;
+  if (!spi_pins_ok(mosi, miso, sck, cs)) return PANIO_ERR_INVALID;
+  spi_bus_t *state = &spi_buses[bus];
+  if (state->op.owner != 0) return PANIO_ERR_BUSY;
+  spi_host_device_t host = panio_esp32_spi_host_of(bus);
+  int max_hz = spi_max_hz(host, mosi, miso, sck);
+  spi_close(host, state);
+  if (panio_esp32_spi_host_acquire(host, mosi, miso, sck) != ESP_OK) return PANIO_ERR_INVALID;
+  panio_hal_gpio_configure(cs, PANIO_GPIO_INPUT, PANIO_GPIO_PULL_NONE);
   spi_device_interface_config_t device_config = {
       .mode = mode,
       .clock_speed_hz = freq_hz < (uint32_t)max_hz ? (int)freq_hz : max_hz,
@@ -781,13 +896,14 @@ panio_err_t panio_hal_spi_configure(uint8_t bus, uint8_t mosi, uint8_t miso, uin
       .flags = miso == PANIO_PIN_NONE ? SPI_DEVICE_NO_DUMMY : 0,
       .queue_size = 1,
   };
-  if (spi_bus_initialize(host, &bus_config, SPI_DMA_CH_AUTO) != ESP_OK) return PANIO_ERR_INVALID;
   if (spi_bus_add_device(host, &device_config, &state->device) != ESP_OK) {
     state->device = NULL;
-    spi_bus_free(host);
+    panio_esp32_spi_host_release(host);
     return PANIO_ERR_INVALID;
   }
-  return start_worker(&state->worker, spi_worker, state) ? PANIO_OK : PANIO_ERR_BUS;
+  if (start_worker(&state->worker, spi_worker, state)) return PANIO_OK;
+  spi_close(host, state);
+  return PANIO_ERR_BUS;
 }
 
 panio_err_t panio_hal_spi_transfer_async(uint8_t bus, const uint8_t *tx, uint8_t *rx, size_t len,
@@ -975,11 +1091,94 @@ void panio_hal_init(void) {
 }
 
 /* fsync waits for UART0 and USB-Serial-JTAG alike and needs no installed driver. */
-_Noreturn void panio_hal_reset(void) {
+static void flush_console(void) {
   fflush(stdout);
   fsync(fileno(stdout));
   esp_rom_output_tx_wait_idle(0);
+}
+
+_Noreturn void panio_hal_reset(void) {
+  flush_console();
   esp_restart();
+}
+
+panio_wake_reason_t panio_hal_wake_reason(void) {
+  switch (esp_sleep_get_wakeup_cause()) {
+    case ESP_SLEEP_WAKEUP_TIMER:
+      return PANIO_WAKE_TIMER;
+    case ESP_SLEEP_WAKEUP_EXT0:
+    case ESP_SLEEP_WAKEUP_EXT1:
+    case ESP_SLEEP_WAKEUP_GPIO:
+      return PANIO_WAKE_PIN;
+    default:
+      break;
+  }
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:
+      return PANIO_WAKE_POWER_ON;
+    case ESP_RST_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_INT_WDT:
+      return PANIO_WAKE_WATCHDOG;
+    case ESP_RST_BROWNOUT:
+      return PANIO_WAKE_BROWNOUT;
+    default:
+      return PANIO_WAKE_RESET;
+  }
+}
+
+#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
+static void ble_stopped(int status, void *ctx) {
+  (void)status;
+  xSemaphoreGive((SemaphoreHandle_t)ctx);
+}
+
+static void stop_ble(void) {
+  if (esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_ENABLED) return;
+  panio_hal_ble_stop_adv();
+  struct ble_hs_stop_listener listener;
+  StaticSemaphore_t storage;
+  SemaphoreHandle_t stopped = xSemaphoreCreateBinaryStatic(&storage);
+  int result = ble_hs_stop(&listener, ble_stopped, stopped);
+  if (result == 0 || result == BLE_HS_EBUSY) xSemaphoreTake(stopped, portMAX_DELAY);
+  nimble_port_freertos_deinit();
+  nimble_port_deinit();
+}
+#endif
+
+static esp_err_t arm_wake_pin(uint8_t pin, panio_wake_level_t level) {
+  gpio_num_t gpio = (gpio_num_t)pin;
+  if (!is_gpio(pin) || !esp_sleep_is_valid_wakeup_gpio(gpio)) return ESP_ERR_INVALID_ARG;
+  bool high = level == PANIO_WAKE_LEVEL_HIGH;
+#if SOC_PM_SUPPORT_EXT0_WAKEUP
+  return esp_sleep_enable_ext0_wakeup(gpio, high);
+#elif SOC_PM_SUPPORT_EXT1_WAKEUP
+  return esp_sleep_enable_ext1_wakeup_io(UINT64_C(1) << pin,
+                                          high ? ESP_EXT1_WAKEUP_ANY_HIGH : ESP_EXT1_WAKEUP_ANY_LOW);
+#else
+  return esp_deep_sleep_enable_gpio_wakeup(UINT64_C(1) << pin,
+                                            high ? ESP_GPIO_WAKEUP_GPIO_HIGH : ESP_GPIO_WAKEUP_GPIO_LOW);
+#endif
+}
+
+_Noreturn void panio_hal_deep_sleep(const panio_sleep_cfg_t *cfg) {
+  for (uint8_t bus = 0; bus < UART_BUSES; bus++) {
+    if (!uart_buses[bus].events) continue;
+    while (uart_buses[bus].tx_op.owner) vTaskDelay(1);
+    uart_wait_tx_done(uart_buses[bus].port, portMAX_DELAY);
+  }
+#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
+  stop_ble();
+#endif
+#if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
+  esp_wifi_stop();
+#endif
+  flush_console();
+  if (cfg->timer_ms)
+    ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup((uint64_t)cfg->timer_ms * 1000ULL));
+  if (cfg->wake_pin != PANIO_PIN_NONE)
+    ESP_ERROR_CHECK(arm_wake_pin(cfg->wake_pin, cfg->wake_level));
+  esp_deep_sleep_start();
 }
 
 /* Weak, so that an application may define app_main itself. */

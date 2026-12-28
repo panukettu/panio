@@ -58,16 +58,29 @@ function hardwareDefines(board: BoardManifest): readonly string[] {
   }
 }
 
+const DEFAULT_FEATURES: Required<BuildFeatures> = {
+  wifi: false,
+  ble: false,
+  udp: false,
+  http: false,
+  ws: false,
+  stepper: false,
+  psram: false,
+  camera: false,
+  sd: false,
+  pulse: false,
+  bleCentral: false,
+  audio: false,
+  jpeg: false,
+};
+
 /** Adds what the requested features need themselves. */
-export function normalizeFeatures({
-  wifi = false,
-  ble = false,
-  udp = false,
-  http,
-  ws = false,
-}: BuildFeatures): Required<BuildFeatures> {
-  const needsHttp = http || ws;
-  return { wifi: wifi || needsHttp || udp, ble, udp, http: needsHttp, ws };
+export function normalizeFeatures(requested: BuildFeatures): Required<BuildFeatures> {
+  const features = { ...DEFAULT_FEATURES, ...requested };
+  features.http ||= features.ws;
+  features.wifi ||= features.http || features.udp;
+  features.ble ||= features.bleCentral;
+  return features;
 }
 
 /** Fails when a feature needs a radio that the board does not have. */
@@ -80,15 +93,10 @@ export function requireRadios({ name, wireless }: BoardManifest, features: Build
   }
 }
 
-function radioDefines(features: BuildFeatures): readonly string[] {
-  const { wifi, ble, udp, http, ws } = normalizeFeatures(features);
-  return [
-    ...(wifi ? ["-DPANIO_USE_WIFI=1"] : []),
-    ...(ble ? ["-DPANIO_USE_BLE=1"] : []),
-    ...(udp ? ["-DPANIO_USE_UDP=1"] : []),
-    ...(http ? ["-DPANIO_USE_HTTP=1"] : []),
-    ...(ws ? ["-DPANIO_USE_WS=1"] : []),
-  ];
+function featureDefines(features: BuildFeatures): readonly string[] {
+  return Object.entries(normalizeFeatures(features))
+    .filter(([, enabled]) => enabled)
+    .map(([name]) => `-DPANIO_USE_${name.replace(/[A-Z]/gu, "_$&").toUpperCase()}=1`);
 }
 
 function riscvArch({ mcu }: BoardManifest): string {
@@ -131,7 +139,7 @@ const BOOT_SECTION_LINK = [
 
 export function boardFlags(board: BoardManifest, features: BuildFeatures = {}): BoardFlags {
   return {
-    defines: [...executorDefines(board), ...hardwareDefines(board), ...radioDefines(features)],
+    defines: [...executorDefines(board), ...hardwareDefines(board), ...featureDefines(features)],
     cpu: cpuFlags(board),
     link: ["-Wl,--gc-sections", ...(board.mcu === "atmega4809" ? BOOT_SECTION_LINK : [])],
   };

@@ -2,6 +2,22 @@
 #define PANIO_HAL_ESP32_INTERNAL_H
 
 #include "panio_hal.h"
+#include "driver/ledc.h"
+#include "driver/rmt_tx.h"
+#include "driver/spi_master.h"
+
+bool panio_esp32_ledc_reserve(ledc_mode_t mode, ledc_timer_t timer, ledc_channel_t ch);
+void panio_esp32_ledc_release(ledc_mode_t mode, ledc_timer_t timer, ledc_channel_t ch);
+
+/* The caller enables the TX channel after configuring its encoder and callbacks. */
+esp_err_t panio_esp32_rmt_tx_acquire(const rmt_tx_channel_config_t *config,
+                                      rmt_channel_handle_t *out);
+void panio_esp32_rmt_tx_release(rmt_channel_handle_t channel);
+
+spi_host_device_t panio_esp32_spi_host_of(uint8_t bus);
+esp_err_t panio_esp32_spi_host_acquire(spi_host_device_t host, uint8_t mosi, uint8_t miso,
+                                       uint8_t sck);
+void panio_esp32_spi_host_release(spi_host_device_t host);
 
 /* Hands an event to the executor of core and ends its sleep. Callable from tasks and ISRs. */
 void panio_esp32_push(uint8_t core, panio_isr_event_t event);
