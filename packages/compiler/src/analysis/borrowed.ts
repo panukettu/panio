@@ -36,7 +36,14 @@ import {
   isFunctionNode,
   unwrap,
 } from "../ast.ts";
-import { headerElement, isManaged, isSlice, isString } from "../ctypes.ts";
+import {
+  headerElement,
+  isManaged,
+  isOptional,
+  isSlice,
+  isString,
+  optionalPlace,
+} from "../ctypes.ts";
 import { httpType } from "../facts.ts";
 import { resolveBinding } from "../scope.ts";
 import type { Analysis, ArraySource, FunctionNode, TypeFact } from "../types.ts";
@@ -97,8 +104,9 @@ function holdsText(fact: TypeFact): boolean {
 }
 
 /** Whether a value can hold a text, or the bytes of a message. */
-function holdsBorrowed(fact: TypeFact): boolean {
-  return holdsText(fact) || (fact.kind === "struct" && isManaged(fact));
+export function holdsBorrowed(fact: TypeFact): boolean {
+  const canHoldBytes = fact.kind === "struct" || fact.kind === "pointer";
+  return holdsText(fact) || fact.kind === "maybeArray" || (canHoldBytes && isManaged(fact));
 }
 
 /* ---- Places ---- */
@@ -235,6 +243,17 @@ function elementSources(analysis: Analysis, node: Node): readonly Place[] {
 function isNamedArray(analysis: Analysis, node: Node): boolean {
   const array = arraySource(resolveRef(analysis, node));
   return array !== undefined && !isCreatedArray(array);
+}
+
+/** Whether `node` is a text or a named array, whose members are read from its memory. */
+export function isBorrowable(analysis: Analysis, node: Node): boolean {
+  const fact = analysis.project.facts.ofNode.get(node);
+  const value = isOptional(fact) ? optionalPlace(fact) : fact;
+  return (
+    value?.kind === "maybeArray" ||
+    (value !== undefined && isString(value)) ||
+    isNamedArray(analysis, node)
+  );
 }
 
 /** Where the texts in the value of an expression come from; those that it builds are new. */

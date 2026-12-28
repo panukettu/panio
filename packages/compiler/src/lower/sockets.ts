@@ -1,14 +1,16 @@
 import type { CallExpression, Node } from "typescript/ast";
 
 import { socketMethod } from "../analysis/sockets.ts";
-import { BOOL, DURATION, U8, VOID, resultOf } from "../ctypes.ts";
-import { httpWriteOp, httpWsReceiveOp } from "../drivers/structs.ts";
+import { unwrap } from "../ast.ts";
+import { BOOL, DURATION, U8, VOID, isMaybe, optionalOf, resultOf } from "../ctypes.ts";
+import { httpWsReceiveOp, httpWsSendOp } from "../drivers/structs.ts";
 import type { Expr, FunctionScope } from "../types.ts";
 import { awaitWhile, childFrame } from "./await.ts";
 import { calledValue } from "./calls.ts";
 import { arrayView, lengthOf, readElement } from "./elements.ts";
 import { lowerAs } from "./expressions.ts";
 import { bodyCapacity, checkConnection } from "./http.ts";
+import { evaluatedOnce } from "./optionals.ts";
 import { isUndefined } from "./presence.ts";
 import { formatText, lowerParts } from "./text.ts";
 import { INVALID, coerce, fail, use } from "./values.ts";
@@ -41,6 +43,7 @@ function outgoingText(scope: FunctionScope, value: Node): Outgoing {
 }
 
 function outgoingBytes(scope: FunctionScope, value: Node): Outgoing | undefined {
+  scope.expected.set(unwrap(value), U8);
   const view = arrayView(scope, value);
   if (view === undefined) {
     return undefined;
@@ -66,18 +69,13 @@ function awaitSent(
 ): Expr {
   const { codegen } = scope;
   const { structs } = codegen.analysis.project;
-  const type = httpWriteOp(structs);
-  const op = childFrame(scope, "http_write", type);
-  scope.lines.push(
-    "{",
-    ...lines,
-    `${op} = (${type.name}){0};`,
-    `${use(codegen, "panio_http_ws_send")}(conn, &${op}, ${kind}, ${size}, ${isCut});`,
-    "}",
-  );
-  const poll = `${use(codegen, "panio_http_write")}(conn, &${op}, ctx)`;
+  const type = httpWsSendOp(structs);
+  const op = childFrame(scope, "http_ws_send", type);
+  const poll = `${use(codegen, "panio_http_ws_send")}(conn, &${op}, ctx)`;
+  const fields = `.size = ${size}, .kind = ${kind}, .step = PANIO_HTTP_WS_READ, .is_cut = ${isCut}`;
+  scope.lines.push("{", ...lines, `${op} = (${type.name}){${fields}};`, "}");
   awaitWhile(scope, call, `${poll} == PANIO_POLL_PENDING`);
-  return { code: `${op}.result`, type: resultOf(structs, VOID) };
+  return { code: `${op}.write.result`, type: resultOf(structs, VOID) };
 }
 
 function awaitSend(scope: FunctionScope, call: CallExpression, isText: boolean): Expr {
@@ -88,10 +86,18 @@ function awaitSend(scope: FunctionScope, call: CallExpression, isText: boolean):
 
 /* ---- Receiving ---- */
 
+/** A timeout that is missing when the program runs counts as none, too. */
 function lowerTimeout(scope: FunctionScope, node: Node | undefined): string {
-  return node === undefined || isUndefined(scope, node)
-    ? "PANIO_TCP_NO_TIMEOUT"
-    : lowerAs(scope, node, DURATION);
+  if (node === undefined || isUndefined(scope, node)) {
+    return "PANIO_TCP_NO_TIMEOUT";
+  }
+  const { facts, structs } = scope.codegen.analysis.project;
+  if (!isMaybe(facts.ofNode.get(unwrap(node)))) {
+    return lowerAs(scope, node, DURATION);
+  }
+  const type = optionalOf(structs, DURATION);
+  const timeout = evaluatedOnce(scope, { code: lowerAs(scope, node, type), type });
+  return `(${timeout.isPresent} ? ${timeout.value.code} : PANIO_TCP_NO_TIMEOUT)`;
 }
 
 /** Without a heap, the message is only borrowed: the next call of `receive` overwrites it. */

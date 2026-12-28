@@ -8,7 +8,7 @@ import { startSimProject } from "@0xp/panio/hal-sim";
 type Files = Readonly<Record<string, string>>;
 
 const HTTP = `import { Response, type Request, type RouteContext, type WsMessage, type WsSocket } from "@0xp/panio/std/http";
-  import { log, ms, sleep } from "@0xp/panio/std";\n`;
+  import { type Duration, log, ms, sleep } from "@0xp/panio/std";\n`;
 
 /** Bytes of a message that the server can receive and send. */
 const CAPACITY = 256;
@@ -102,6 +102,44 @@ const ROUTES: Files = {
       const bytes = await socket.sendBytes(LARGE);
       await socket.sendBytes(SMALL);
       await socket.send(\`\${text.ok ? "sent" : text.error} \${bytes.ok ? "sent" : bytes.error}\`);
+    }`,
+  "src/api/optional.ts": `${HTTP}
+    interface Settings { readonly timeout?: Duration }
+    async function next(socket: WsSocket, timeout?: Duration) {
+      return await socket.receive(timeout);
+    }
+    export async function WS(socket: WsSocket) {
+      const settings: Settings = {};
+      const omitted = await next(socket);
+      const missing = await next(socket, undefined);
+      const field = await socket.receive(settings.timeout);
+      const other = await socket.receive(field.ok ? undefined : ms(1));
+      const late = await socket.receive(other.ok ? ms(20) : undefined);
+      await socket.send(\`\${omitted.ok} \${missing.ok} \${field.ok} \${other.ok} \${late.ok ? "late" : late.error}\`);
+    }`,
+  "src/api/ticks.ts": `${HTTP}
+    export async function WS(socket: WsSocket) {
+      while (true) {
+        const tick = await socket.send("tick");
+        if (!tick.ok) {
+          log(\`ticks \${tick.error} \${socket.isOpen()}\`);
+          return;
+        }
+        await sleep(ms(5));
+      }
+    }`,
+  "src/api/ahead.ts": `${HTTP}
+    export async function WS(socket: WsSocket) {
+      const first = await socket.receive();
+      if (!first.ok || first.value.kind !== "text") return;
+      await socket.sendBytes([]);
+      await sleep(ms(50));
+      await socket.send("busy");
+      await socket.send(first.value.data);
+      const second = await socket.receive();
+      if (second.ok && second.value.kind === "text") await socket.send(second.value.data);
+      while ((await socket.send("tick")).ok) await sleep(ms(5));
+      log(\`ahead \${socket.isOpen()}\`);
     }`,
   "src/api/both.ts": `${HTTP}
     export const GET = () => new Response("page");
@@ -318,10 +356,14 @@ const UPGRADE = [
   "Sec-WebSocket-Version: 13",
 ];
 
+const KEY = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==";
+const ACCEPTED = `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n`;
+
 /** Sends the bytes at once, and returns what the server says until it closes the connection. */
 async function exchange(url: string, head: readonly string[], rest: Uint8Array): Promise<Buffer> {
   const chunks: Uint8Array[] = [];
   let isClosed = false;
+  let failure: Error | undefined;
   const { hostname, port } = new URL(url);
   const socket = await Bun.connect({
     hostname,
@@ -329,6 +371,7 @@ async function exchange(url: string, head: readonly string[], rest: Uint8Array):
     socket: {
       data: (_, chunk) => void chunks.push(new Uint8Array(chunk)),
       close: () => void (isClosed = true),
+      error: (_, error) => void (failure = error),
     },
   });
   socket.write(Buffer.concat([Buffer.from(`${head.join("\r\n")}\r\n\r\n`), rest]));
@@ -336,6 +379,7 @@ async function exchange(url: string, head: readonly string[], rest: Uint8Array):
     () => isClosed,
     () => `still open: ${Buffer.concat(chunks).toString()}`,
   );
+  expect(failure).toBeUndefined();
   return Buffer.concat(chunks);
 }
 
@@ -412,6 +456,35 @@ describe.each([
     await closed(client);
   });
 
+  test("a timeout that is missing waits like none", async () => {
+    const client = await connect(`${url}/api/optional`);
+    for (const text of ["a", "b", "c", "d"]) {
+      await Bun.sleep(30);
+      client.socket.send(text);
+    }
+    expect(await received(client, 1)).toEqual(["true true true true timeout"]);
+    expect(await closed(client)).toBe(1000);
+  });
+
+  test("a program that only sends notices that the client leaves", async () => {
+    const client = await connect(`${url}/api/ticks`);
+    await received(client, 3);
+    client.socket.close(1000);
+    expect(await closed(client)).toBe(1000);
+    expect(await logged(server, /^ticks /u)).toEqual(["ticks closed false"]);
+  });
+
+  test("sending keeps the message that the program uses, and those that it has not received", async () => {
+    const client = await connect(`${url}/api/ahead`);
+    client.socket.send("first");
+    await received(client, 1);
+    client.socket.send("second");
+    expect(await received(client, 5)).toEqual([[], "busy", "first", "second", "tick"]);
+    client.socket.close(1000);
+    expect(await closed(client)).toBe(1000);
+    expect(await logged(server, /^ahead /u)).toEqual(["ahead false"]);
+  });
+
   test("ends connections with messages that are too long, and takes new ones", async () => {
     for (const size of [CAPACITY + 1, 20 * CAPACITY, 300 * CAPACITY, CAPACITY + 1]) {
       const client = await connect(`${url}/api/rooms/large`);
@@ -461,8 +534,7 @@ describe.each([
       clients.push(await connect(`${url}/api/rooms/full`));
     }
     const head = ["GET /api/rooms/full HTTP/1.1", ...UPGRADE, "Connection: close"];
-    const key = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==";
-    const refused = await exchange(url, [...head, key], new Uint8Array());
+    const refused = await exchange(url, [...head, KEY], new Uint8Array());
     expect(refused.toString()).toStartWith("HTTP/1.1 503 ");
     const ping = await fetch(`${url}/api/ping`);
     expect([ping.status, await ping.text()]).toEqual([200, "pong"]);
@@ -482,14 +554,38 @@ describe.each([
         frame(0x80, "llo"),
         frame(0x81, "leave"),
       ]);
-      const key = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==";
-      const reply = await exchange(url, [...head, key], frames);
-      const answer = `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n`;
+      const reply = await exchange(url, [...head, KEY], frames);
       expect(reply.toString("latin1")).toBe(
-        `${answer}\x8A\x0Dare you there\x81\x0Araw: hello\x81\x0Araw: leave\x88\x02\x03\xE8`,
+        `${ACCEPTED}\x8A\x0Dare you there\x81\x0Araw: hello\x81\x0Araw: leave\x88\x02\x03\xE8`,
       );
     },
   );
+
+  test.skipIf(!isFirmware)("answers pings between the messages that it sends", async () => {
+    const head = ["GET /api/ahead HTTP/1.1", ...UPGRADE, KEY];
+    const frames = Buffer.concat([
+      frame(0x81, "first"),
+      frame(0x89, "1"),
+      frame(0x8a, "unasked"),
+      frame(0x81, "second"),
+      frame(0x89, "2"),
+      frame(0x88, [3, 232]),
+    ]);
+    const reply = await exchange(url, head, frames);
+    expect(reply.toString("latin1")).toBe(
+      `${ACCEPTED}\x8A\x011\x82\x00\x81\x04busy\x81\x05first\x8A\x012\x88\x02\x03\xE8`,
+    );
+  });
+
+  test.skipIf(!isFirmware).each([
+    ["code", [0, 5], "\x03\xEA"],
+    ["reason", [3, 232, 255], "\x03\xEF"],
+  ])("the client gets the answer to a close with an invalid %s", async (_, payload, code) => {
+    const head = ["GET /api/rooms/invalid HTTP/1.1", ...UPGRADE, KEY];
+    const rest = Buffer.concat([frame(0x88, payload), Buffer.alloc(4 * CAPACITY)]);
+    const reply = await exchange(url, head, rest);
+    expect(reply.toString("latin1")).toBe(`${ACCEPTED}\x88\x02${code}`);
+  });
 
   test.skipIf(!hasHeap)(
     "keeps messages on the heap for as long as something needs them",

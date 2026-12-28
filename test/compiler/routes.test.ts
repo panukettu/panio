@@ -314,6 +314,20 @@ test("checks all four constant option ranges", async () => {
   expect(diagnostics.map(({ code }) => code)).toEqual(Array(4).fill("DEVICE_OPTION"));
 });
 
+test.each([
+  ["rxBufferSize", 65_519],
+  ["txBufferSize", 65_525],
+])("the largest %s leaves room for its framing in 16 bits", async (option, max) => {
+  const codesFor = async (size: number) => {
+    const { diagnostics } = await compile({
+      devices: `web: new HttpServer(board.wifi, { maxConnections: 1, ${option}: ${size} })`,
+    });
+    return diagnostics.map(({ code }) => code);
+  };
+  expect(await codesFor(max)).toEqual([]);
+  expect(await codesFor(max + 1)).toEqual(["DEVICE_OPTION"]);
+});
+
 test("keeps the radio and devices reached from handlers on core 0", async () => {
   const { diagnostics } = await compile({
     devices: `${SERVER}, led: new Led(board.pins.GP15)`,
@@ -353,7 +367,7 @@ test("multiple connection slots can wait on the same channel through a helper", 
     expect.objectContaining({ code: "CHANNEL_SPSC", file: "src/api/read.ts" }),
   ]);
   const devices =
-    "web: new HttpServer(board.wifi, { maxConnections: 1, port: 0, rxBufferSize: 256, txBufferSize: 65534 })";
+    "web: new HttpServer(board.wifi, { maxConnections: 1, port: 0, rxBufferSize: 256, txBufferSize: 65525 })";
   const single = await compile({ extra, files, devices });
   expect(single.diagnostics).toEqual([]);
 });
@@ -981,7 +995,7 @@ function socketApp(body: string, state = "count: 0"): App {
     state,
     extra: "export const queue = new Channel<string, 2>(2);",
     files: {
-      "echo.ts": `${HTTP} import { program, queue } from "../main.ts";
+      "echo.ts": `${HTTP} import type { u8 } from "@0xp/panio/hal"; import { program, queue } from "../main.ts";
         const names = ["nobody"];
         const kept: (readonly number[])[] = [];
         async function next(socket: WsSocket) { const got = await socket.receive(); return got.ok; }
@@ -1005,6 +1019,7 @@ async function socketCodes(app: App): Promise<readonly string[]> {
 
 const IF_TEXT = 'if (msg.value.kind === "text")';
 const IF_BYTES = 'if (msg.value.kind === "binary")';
+const BYTES = 'const bytes = msg.value.kind === "binary" ? msg.value : undefined;';
 
 test.each([
   [`${IF_TEXT} program.state.note = msg.value.data;`, 'note: "none"', "BORROWED_TEXT"],
@@ -1034,6 +1049,14 @@ test.each([
   `${IF_BYTES} for (const byte of msg.value.data) { program.state.count += byte; await next(socket); }`,
   `${IF_TEXT} await late(socket, msg.value.data);`,
   `await socket.send(last); ${IF_TEXT} last = msg.value.data;`,
+  `${IF_BYTES} { await next(socket); program.state.count += msg.value.data.length; }`,
+  `${IF_BYTES} { const { data } = msg.value; await next(socket); program.state.count += data.length; }`,
+  `${IF_TEXT} { const box = { text: msg.value.data }; await next(socket); program.state.count += box.text.length; }`,
+  `${BYTES} await next(socket); program.state.count += bytes?.data?.length ?? 0;`,
+  `${BYTES} await next(socket); program.state.count += bytes?.data?.[0] ?? 0;`,
+  `const box = { last: "" }; ${IF_TEXT} box.last = msg.value.data; await next(socket); await socket.send(box.last);`,
+  `const box = { a: "", b: "" }; ${IF_TEXT} { box.a = msg.value.data; box.b = msg.value.data; }
+    const more = await socket.receive(); if (more.ok && more.value.kind === "text") { box.a = more.value.data; await socket.send(box.b); }`,
 ])("only a heap has room for a message besides the next one: %s", async (body) => {
   const app = socketApp(body);
   expect(await socketCodes(app)).toEqual(["BORROWED_TEXT"]);
@@ -1046,8 +1069,26 @@ test.each([
   `${IF_BYTES} { const size = msg.value.data.length; await next(socket); await socket.send(\`\${size}\`); }`,
   `${IF_TEXT} { if (msg.value.data === "skip") { await next(socket); } else { await socket.send(msg.value.data); } }`,
   `let more = await socket.receive(); while (more.ok) { more = await socket.receive(); }`,
+  `const old = msg.value; await next(socket); if (msg.ok && old.kind === "text") program.state.count += 1;`,
+  `${BYTES} const size = (bytes?.data?.length ?? 0) + (bytes?.data?.[0] ?? 0); await next(socket); program.state.count += size;`,
+  `const box = { last: "" }; while (true) { const m = await socket.receive(); if (!m.ok) return;
+    if (m.value.kind === "text") { box.last = m.value.data; await socket.send(box.last); } }`,
+  `const box = { in: { last: "" }, count: 1 }; while (true) { const m = await socket.receive(); if (!m.ok) return;
+    if (m.value.kind === "text") { box.in.last = m.value.data; await socket.send(box.in.last); } }`,
+  `${IF_TEXT} { const texts = [msg.value.data, ""]; texts[1] = (await next(socket)) ? "more" : "end"; }`,
+  `await socket.sendBytes([]);`,
 ])("a WebSocket needs no heap for %s", async (body) => {
   expect(await socketCodes(socketApp(body, "count: 0, bytes: [1]"))).toEqual([]);
+});
+
+test.each([
+  `${IF_BYTES} { const xs = msg.value.data as u8[]; xs.push(1); }`,
+  `${IF_BYTES} { const xs = msg.value.data as u8[]; xs[0] = 1; }`,
+  `${BYTES} { const xs = bytes!.data as u8[]; xs.push(1); }`,
+])("a cast does not let a program change a message: %s", async (body) => {
+  const app = socketApp(body);
+  expect(await socketCodes(app)).toEqual(["UNSUPPORTED"]);
+  expect(await socketCodes({ ...app, heapBytes: 4096 })).toEqual(["UNSUPPORTED"]);
 });
 
 test("only programs with a WebSocket route contain any code for one", async () => {

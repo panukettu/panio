@@ -721,6 +721,9 @@ export function isReadonlyName({ project }: Analysis, name: Node | undefined): b
 /** Whether a name between `node` and the array it stands for is declared readonly. */
 export function namesReadonly(analysis: Analysis, node: Node): boolean {
   const target = unwrap(node);
+  if (isReadonlyName(analysis, target)) {
+    return true;
+  }
   const binding = isIdentifier(target) ? resolveBinding(analysis.project, target) : undefined;
   if (binding?.kind !== "declaration") {
     return false;

@@ -6,6 +6,7 @@ import {
   isComputedPropertyName,
 } from "typescript/ast";
 
+import { RX_FRAMING_BYTES, TX_FRAMING_BYTES } from "../drivers/structs.ts";
 import { unalias } from "../scope.ts";
 import type {
   Analysis,
@@ -38,6 +39,9 @@ const RADIO_NAMES: Readonly<Record<RadioKind, string>> = { wifi: "Wi-Fi", ble: "
 
 /** With its NUL, a buffer has to fit the `uint16_t` capacities of the HAL. */
 const MAX_BUFFER_BYTES = 0xff_fe;
+/** The buffers of a server have to fit them together with their framing. */
+const MAX_SERVER_RX_BYTES = 0xff_ff - RX_FRAMING_BYTES;
+const MAX_SERVER_TX_BYTES = 0xff_ff - TX_FRAMING_BYTES;
 
 const UUID = /^(?:[\dA-Fa-f]{4}|[\dA-Fa-f]{8}(?:-[\dA-Fa-f]{4}){3}-[\dA-Fa-f]{12})$/u;
 const MAX_CHARS = 16;
@@ -157,13 +161,13 @@ export function buildHttpServer(context: DeviceContext): HttpServerDevice {
     rxBufferSize: intOption(context, {
       key: "rxBufferSize",
       min: 256,
-      max: 65_535,
+      max: MAX_SERVER_RX_BYTES,
       fallback: 2048,
     }),
     txBufferSize: intOption(context, {
       key: "txBufferSize",
       min: 256,
-      max: MAX_BUFFER_BYTES,
+      max: MAX_SERVER_TX_BYTES,
       fallback: 1024,
     }),
   };

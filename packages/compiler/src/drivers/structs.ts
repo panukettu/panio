@@ -305,8 +305,8 @@ const WS: StructType = {
 const HTTP_SCRATCH_BYTES = 512;
 const HTTP_HEADER_BYTES = 256;
 /** What the frame of a chunk or a WebSocket message adds to its buffer. */
-const RX_FRAMING_BYTES = 16;
-const TX_FRAMING_BYTES = 10;
+export const RX_FRAMING_BYTES = 16;
+export const TX_FRAMING_BYTES = 10;
 /** The longest head of a stream and its NUL: status 431, an event stream and full headers. */
 const STREAM_HEAD_BYTES = 384;
 
@@ -420,6 +420,17 @@ export function httpWriteOp(structs: StructRegistry): StructType {
     result: resultOf(structs, VOID),
     is_split: BOOL,
     is_idle: BOOL,
+  });
+}
+
+/** What a WebSocket sends after it has looked at what the client has sent. */
+export function httpWsSendOp(structs: StructRegistry): StructType {
+  return struct("http_ws_send_op", {
+    write: httpWriteOp(structs),
+    size: U16,
+    kind: U8,
+    step: U8,
+    is_cut: BOOL,
   });
 }
 

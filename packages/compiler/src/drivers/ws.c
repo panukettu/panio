@@ -63,7 +63,7 @@ static void panio_http_ws_receive_begin(panio_http_conn_t *conn, panio_http_ws_r
   op->is_idle = conn->ws_pos == conn->ws_size && !panio_http_is_open(conn);
 }
 
-/* @snippet panio_http_ws_receive */
+/* @snippet panio_http_ws_reply */
 enum {
   PANIO_HTTP_WS_FEED,
   PANIO_HTTP_WS_READ,
@@ -73,6 +73,25 @@ enum {
   PANIO_HTTP_WS_DONE
 };
 
+/* Whether the client has said goodbye as it should, and so sends nothing else. */
+static bool panio_http_ws_has_left(const panio_http_conn_t *conn) {
+  const uint8_t *reply = conn->ws.reply;
+  bool is_error = conn->ws.reply_len == 4 && reply[2] == 0x03 &&
+                  (reply[3] == 0xEA || reply[3] == 0xEF); /* 1002 or 1007 */
+  bool is_close = (conn->ws.header[0] & 0x0F) == PANIO_WS_CLOSE;
+  return is_close && !is_error && conn->ws_pos == conn->ws_size;
+}
+
+/* Prepares the answer to a ping or to the end, and returns the next step. */
+static uint8_t panio_http_ws_reply(panio_http_conn_t *conn, panio_ws_result_t found) {
+  conn->send = (panio_http_send_t){.data = conn->ws.reply, .remaining = conn->ws.reply_len};
+  if (found == PANIO_WS_REPLY) return PANIO_HTTP_WS_REPLY;
+  conn->drains = panio_http_ws_has_left(conn) ? 0 : PANIO_HTTP_DRAINS;
+  conn->err = PANIO_TCP_OK;
+  return PANIO_HTTP_WS_LEAVE;
+}
+
+/* @snippet panio_http_ws_receive */
 /* Decodes what has arrived, and returns the next step. */
 static uint8_t panio_http_ws_feed(panio_http_conn_t *conn, panio_http_ws_receive_op_t *op) {
   size_t used;
@@ -86,12 +105,7 @@ static uint8_t panio_http_ws_feed(panio_http_conn_t *conn, panio_http_ws_receive
     op->result.ok = true;
     return PANIO_HTTP_WS_DONE;
   }
-  conn->send = (panio_http_send_t){.data = conn->ws.reply, .remaining = conn->ws.reply_len};
-  if (found == PANIO_WS_REPLY) return PANIO_HTTP_WS_REPLY;
-  bool has_left = (conn->ws.header[0] & 0x0F) == PANIO_WS_CLOSE;
-  conn->drains = has_left ? 0 : PANIO_HTTP_DRAINS;
-  conn->err = PANIO_TCP_OK;
-  return PANIO_HTTP_WS_LEAVE;
+  return panio_http_ws_reply(conn, found);
 }
 
 /* Everything is decoded, so new bytes go right behind the part of the message that is there. Any
@@ -108,9 +122,9 @@ static uint8_t panio_http_ws_read(panio_http_conn_t *conn, panio_http_ws_receive
   if (op->has_deadline) timeout_ms = left > 0 ? (uint32_t)left : 0;
   op->has_read = true;
   conn->ws_pos = conn->ws_size = (uint16_t)conn->ws.len;
-  panio_err_t err = panio_hal_tcp_recv_async(
-      conn->slot, conn->rx_buf + conn->ws_size, (uint16_t)(sizeof conn->rx_buf - conn->ws_size),
-      timeout_ms, &conn->drained, ctx->task_id, &conn->err);
+  uint16_t cap = panio_http_room(sizeof conn->rx_buf - conn->ws_size);
+  panio_err_t err = panio_hal_tcp_recv_async(conn->slot, conn->rx_buf + conn->ws_size, cap,
+                                             timeout_ms, &conn->drained, ctx->task_id, &conn->err);
   return err == PANIO_OK ? PANIO_HTTP_WS_ARRIVED : PANIO_HTTP_WS_LEAVE;
 }
 
@@ -210,19 +224,86 @@ static void panio_http_ws_copy(const panio_http_conn_t *conn, panio_http_ws_rece
 }
 
 /* @snippet panio_http_ws_send */
-/* Frames what is in the buffer already, or says why not. */
-static void panio_http_ws_send(panio_http_conn_t *conn, panio_http_write_op_t *op,
-                               panio_ws_result_t kind, uint16_t size, bool cut) {
-  size_t len = 0;
-  if (cut) {
-    op->result.error = PANIO_SYM_buffer_overflow;
-  } else if (!panio_http_is_open(conn)) {
-    op->result.error = PANIO_SYM_closed;
-  } else {
-    len = panio_ws_encode((uint8_t *)conn->tx_buf, sizeof conn->tx_buf, kind, conn->tx_buf, size);
-    op->result.ok = len > 0;
-    op->result.error = PANIO_SYM_io_error;
+/* Asks for what has arrived, without waiting for more. The program can still use the message at the
+ * start of the buffer, so everything else goes behind it. */
+static bool panio_http_ws_look(panio_http_conn_t *conn, const panio_ctx_t *ctx) {
+  uint16_t left = (uint16_t)(conn->ws_size - conn->ws_pos);
+  memmove(conn->rx_buf + conn->ws.len, conn->rx_buf + conn->ws_pos, left);
+  conn->ws_pos = (uint16_t)conn->ws.len;
+  conn->ws_size = (uint16_t)(conn->ws_pos + left);
+  conn->drained = 0;
+  uint16_t cap = panio_http_room(sizeof conn->rx_buf - conn->ws_size);
+  return cap > 0 && panio_hal_tcp_recv_async(conn->slot, conn->rx_buf + conn->ws_size, cap, 0,
+                                             &conn->drained, ctx->task_id,
+                                             &conn->err) == PANIO_OK;
+}
+
+/* The size of the ping, pong or close that comes next, or 0 if that is something else or has not
+ * arrived as a whole. */
+static uint16_t panio_http_ws_control(const panio_http_conn_t *conn) {
+  const uint8_t *next = conn->rx_buf + conn->ws_pos;
+  uint16_t left = (uint16_t)(conn->ws_size - conn->ws_pos);
+  if (conn->ws.used > 0 || left < 2 || (next[0] & 0x08) == 0) return 0;
+  uint16_t size = (uint16_t)(6 + (next[1] & 0x7F));
+  return size <= left ? size : 0;
+}
+
+/* Answers the client up to its next message, which stays in the buffer for the next receive. */
+static uint8_t panio_http_ws_answer(panio_http_conn_t *conn) {
+  uint16_t size;
+  while ((size = panio_http_ws_control(conn)) > 0) {
+    size_t used;
+    panio_ws_result_t found = panio_ws_feed(&conn->ws, conn->rx_buf + conn->ws_pos, size, &used);
+    conn->ws_pos = (uint16_t)(conn->ws_pos + used);
+    if (found != PANIO_WS_MORE) return panio_http_ws_reply(conn, found);
   }
-  op->is_idle = len == 0;
+  return PANIO_HTTP_WS_DONE;
+}
+
+/* Frames what is in the buffer already, or says why not. */
+static void panio_http_ws_frame(panio_http_conn_t *conn, panio_http_ws_send_op_t *op) {
+  size_t len = 0;
+  if (op->is_cut) {
+    op->write.result.error = PANIO_SYM_buffer_overflow;
+  } else if (!panio_http_is_open(conn)) {
+    op->write.result.error = PANIO_SYM_closed;
+  } else {
+    len = panio_ws_encode((uint8_t *)conn->tx_buf, sizeof conn->tx_buf,
+                          (panio_ws_result_t)op->kind, conn->tx_buf, op->size);
+    op->write.result.ok = len > 0;
+    op->write.result.error = PANIO_SYM_io_error;
+  }
+  op->write.is_idle = len == 0;
   panio_http_send_piece(conn, len);
+}
+
+/* A program that only sends would not notice pings, or that the client has left. */
+static panio_poll_t panio_http_ws_send(panio_http_conn_t *conn, panio_http_ws_send_op_t *op,
+                                       const panio_ctx_t *ctx) {
+  for (;;) {
+    switch (op->step) {
+      case PANIO_HTTP_WS_READ:
+        op->step = PANIO_HTTP_WS_ARRIVED;
+        if (panio_http_ws_look(conn, ctx)) return PANIO_POLL_PENDING;
+        break;
+      case PANIO_HTTP_WS_ARRIVED:
+        conn->ws_size = (uint16_t)(conn->ws_size + conn->drained);
+        op->step = PANIO_HTTP_WS_FEED;
+        break;
+      case PANIO_HTTP_WS_FEED:
+        op->step = panio_http_ws_answer(conn);
+        if (op->step == PANIO_HTTP_WS_DONE) panio_http_ws_frame(conn, op);
+        break;
+      case PANIO_HTTP_WS_REPLY:
+        if (panio_http_is_sending(conn, ctx)) return PANIO_POLL_PENDING;
+        op->step = PANIO_HTTP_WS_FEED;
+        break;
+      case PANIO_HTTP_WS_LEAVE:
+        if (panio_http_ws_leaves(conn, ctx)) return PANIO_POLL_PENDING;
+        op->step = PANIO_HTTP_WS_FEED;
+        break;
+      default:
+        return panio_http_write(conn, &op->write, ctx);
+    }
+  }
 }

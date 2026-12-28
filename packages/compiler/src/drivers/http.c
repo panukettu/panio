@@ -154,6 +154,12 @@ static bool panio_http_is_full(const panio_http_server_t *server) {
   return count > 1 && server->live_streams >= count - 1;
 }
 
+/* @snippet panio_http_room */
+/* What the HAL can receive at once into a buffer with this much room. */
+static uint16_t panio_http_room(size_t size) {
+  return size > UINT16_MAX ? UINT16_MAX : (uint16_t)size;
+}
+
 /* @snippet panio_http_drain */
 #define PANIO_HTTP_DRAIN_MS 100
 #define PANIO_HTTP_DRAINS 16
@@ -162,9 +168,9 @@ static bool panio_http_is_full(const panio_http_server_t *server) {
 static bool panio_http_drain(panio_http_conn_t *conn, const panio_ctx_t *ctx) {
   if (conn->drains == 0) return false;
   conn->drains--;
-  return panio_hal_tcp_recv_async(conn->slot, (uint8_t *)conn->tx_buf, sizeof conn->tx_buf,
-                                  PANIO_HTTP_DRAIN_MS, &conn->drained, ctx->task_id,
-                                  &conn->err) == PANIO_OK;
+  return panio_hal_tcp_recv_async(conn->slot, (uint8_t *)conn->tx_buf,
+                                  panio_http_room(sizeof conn->tx_buf), PANIO_HTTP_DRAIN_MS,
+                                  &conn->drained, ctx->task_id, &conn->err) == PANIO_OK;
 }
 
 /* @snippet panio_http_stream_begin */

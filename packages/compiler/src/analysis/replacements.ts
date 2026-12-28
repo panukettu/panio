@@ -12,6 +12,7 @@ import {
   SyntaxKind,
   isAwaitExpression,
   isBinaryExpression,
+  isBindingElement,
   isCallExpression,
   isCaseClause,
   isConditionalExpression,
@@ -21,6 +22,7 @@ import {
   isForStatement,
   isIdentifier,
   isIfStatement,
+  isParameterDeclaration,
   isPropertyAccessExpression,
   isSpreadElement,
   isSwitchStatement,
@@ -36,12 +38,14 @@ import {
   isFunctionNode,
   isMemberName,
   outermost,
+  unwrap,
   writtenTarget,
 } from "../ast.ts";
+import { keyOf } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
-import type { Analysis, ArrayNode, FunctionNode, ProgramModel } from "../types.ts";
+import type { Analysis, ArrayNode, FunctionNode, ProgramModel, TypeFact } from "../types.ts";
 import { arraySource } from "./arrays.ts";
-import { messageReads } from "./borrowed.ts";
+import { holdsBorrowed, isBorrowable, messageReads } from "./borrowed.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback, ownerFunction } from "./callbacks.ts";
 import { addAll } from "./length-steps.ts";
 import { arrayName, recordProperty, replacedArray, resolveRef } from "./refs.ts";
@@ -210,6 +214,26 @@ function holdsAt(analysis: Analysis, node: Node): readonly Hold[] {
     : [];
 }
 
+/** Whether `node` only leads to what an assignment changes: `names` in `names[0] = "me"`. */
+function isStored(node: Node): boolean {
+  const outer = outermost(node);
+  const { parent } = outer;
+  if (isPropertyAccessExpression(parent) || isElementAccessExpression(parent)) {
+    return parent.expression === outer && isStored(parent);
+  }
+  return (
+    isBinaryExpression(parent) &&
+    parent.operatorToken.kind === SyntaxKind.EqualsToken &&
+    parent.left === outer
+  );
+}
+
+/** Storing into an array of texts does not read those that are there. */
+function heldDuring(replacements: Replacements, array: Node): ReadonlySet<Replaced> {
+  const held = heldBy(replacements, array);
+  return isStored(array) ? held.difference(new Set<Replaced>(["message"])) : held;
+}
+
 /** A named callback runs as a part of the call itself, unlike the arguments before it. */
 function checkCallback(replacements: Replacements, node: Node): void {
   const receiver = arrayCallAt(replacements.analysis.project, node)?.receiver;
@@ -223,7 +247,7 @@ function checkHolds(replacements: Replacements, node: Node): void {
   const { analysis } = replacements;
   checkCallback(replacements, node);
   for (const { array, during } of holdsAt(analysis, node)) {
-    const held = heldBy(replacements, array);
+    const held = heldDuring(replacements, array);
     const nodes = held.size === 0 ? [] : during;
     const replacement = nodes
       .flatMap((part) => [part, ...bodyDescendants(analysis.project, part)])
@@ -236,24 +260,34 @@ function checkHolds(replacements: Replacements, node: Node): void {
 
 /* ---- Names ---- */
 
-/** Names whose value was replaced since they got it; `undefined` where no code can run. */
-type Stale = ReadonlySet<Node> | undefined;
+/** What gets new values on its own: a variable, or a field of the object in it. */
+interface Part {
+  readonly path: readonly string[];
+}
+
+/** What is behind a name that some code replaces. */
+interface Held {
+  readonly replaced: ReadonlySet<Replaced>;
+  readonly parts: readonly Part[];
+}
+
+/** Parts whose value was replaced since they got it; `undefined` where no code can run. */
+type Stale = ReadonlySet<Part> | undefined;
 
 /** What `break`, `continue` or the `return` of a callback leaves. */
 interface Target {
   readonly kind: "loop" | "switch" | "callback";
-  /** The stale names at the start of the next round. */
+  /** What is stale at the start of the next round. */
   next?: Stale;
-  /** The stale names behind it. */
+  /** What is stale behind it. */
   end?: Stale;
 }
 
 interface Walk {
   readonly replacements: Replacements;
-  /** What is behind each name that some code replaces. */
-  readonly names: ReadonlyMap<Node, ReadonlySet<Replaced>>;
+  readonly names: ReadonlyMap<Node, Held>;
   readonly targets: Target[];
-  readonly stale: ReadonlySet<Node>;
+  readonly stale: ReadonlySet<Part>;
 }
 
 function join(a: Stale, b: Stale): Stale {
@@ -272,25 +306,60 @@ function declarationOf(analysis: Analysis, node: Identifier): Node | undefined {
   return binding?.kind === "declaration" ? binding.node : undefined;
 }
 
-/** The `msg.value.data` that the name `msg` is a part of. */
-function readValue(node: Node): Node {
+/** The paths of all fields that can hold a part of a message; a union only changes as a whole. */
+function fieldPaths(fact: TypeFact | undefined): readonly (readonly string[])[] {
+  const fields = fact?.kind === "struct" && fact.role === "record" ? fact.fields : [];
+  const paths = fields
+    .filter(({ type }) => holdsBorrowed(type))
+    .flatMap((field) => fieldPaths(field.type).map((path) => [keyOf(field), ...path]));
+  return paths.length === 0 ? [[]] : paths;
+}
+
+function partsIn({ project }: Analysis, declaration: Node): readonly Part[] {
+  const isVariable =
+    isVariableDeclaration(declaration) ||
+    isBindingElement(declaration) ||
+    isParameterDeclaration(declaration);
+  const name = isVariable ? declaration.name : undefined;
+  return fieldPaths(name && project.facts.ofNode.get(name)).map((path) => ({ path }));
+}
+
+/** The `msg.value.data` in `msg.value.data.length` for the name `msg`, and the path to it. */
+interface Access extends Part {
+  readonly node: Node;
+}
+
+function accessOf(analysis: Analysis, node: Node, path: readonly string[] = []): Access {
   const outer = outermost(node);
   const { parent } = outer;
-  const isOwner = isPropertyAccessExpression(parent) && parent.expression === outer;
-  return isOwner ? readValue(parent) : node;
+  const isOwner =
+    isPropertyAccessExpression(parent) &&
+    parent.expression === outer &&
+    !isBorrowable(analysis, node);
+  return isOwner ? accessOf(analysis, parent, [...path, parent.name.text]) : { node, path };
+}
+
+function startsWith({ path }: Part, start: Part): boolean {
+  return start.path.every((name, index) => path[index] === name);
 }
 
 /** The parts of a message that do not refer to it, such as its kind, stay as they are. */
-function isOutdated({ isMessage }: Replacements, node: Node, held: ReadonlySet<Replaced>): boolean {
-  return !held.has("message") || isMessage(readValue(node));
+function isOutdated({ replacements, stale }: Walk, name: Node, { replaced, parts }: Held): boolean {
+  const { analysis, isMessage } = replacements;
+  const access = accessOf(analysis, name);
+  const isStale = parts.some(
+    (part) => stale.has(part) && (startsWith(part, access) || startsWith(access, part)),
+  );
+  const isRead = !replaced.has("message") || (isMessage(access.node) && !isStored(access.node));
+  return isStale && isRead;
 }
 
 function walkName(walk: Walk, node: Identifier): Stale {
   const { replacements, names, stale } = walk;
   const declaration = declarationOf(replacements.analysis, node);
-  const held = declaration && stale.has(declaration) ? names.get(declaration) : undefined;
-  if (held !== undefined && isOutdated(replacements, node, held)) {
-    report(replacements, node, held);
+  const held = declaration && names.get(declaration);
+  if (held !== undefined && isOutdated(walk, node, held)) {
+    report(replacements, node, held.replaced);
   }
   return stale;
 }
@@ -307,9 +376,10 @@ function follow(walk: Walk, nodes: readonly (Node | undefined)[], start: Stale):
 /** The names get their arrays again when their declaration runs. */
 function walkDeclaration(walk: Walk, node: Node): Stale {
   const isVariable = isVariableDeclaration(node);
-  const declared = new Set(isVariable ? [node, ...descendants(node.name)] : [node]);
-  const parts = isVariable ? [node.initializer] : children(node);
-  return follow(walk, parts, walk.stale)?.difference(declared);
+  const declared = isVariable ? [node, ...descendants(node.name)] : [node];
+  const fresh = declared.flatMap((name) => walk.names.get(name)?.parts ?? []);
+  const values = isVariable ? [node.initializer] : children(node);
+  return follow(walk, values, walk.stale)?.difference(new Set(fresh));
 }
 
 /** Two rounds are enough: a name that the first one leaves alone stays as it is. */
@@ -337,10 +407,26 @@ function walkBranches(walk: Walk, test: Node, yes: Node | undefined, no: Node | 
   return stale && join(follow(walk, [yes], stale), follow(walk, [no], stale));
 }
 
-/** A variable gets a value that is not stale. */
-function walkAssignment(walk: Walk, target: Identifier, value: Node): Stale {
-  const declaration = declarationOf(walk.replacements.analysis, target);
-  return follow(walk, [value], walk.stale)?.difference(new Set([declaration]));
+/** The parts that an assignment to `target` replaces: those of `box.last`, or all of `box`. */
+function storedParts({ replacements, names }: Walk, target: Node): readonly Part[] {
+  const { analysis } = replacements;
+  let name = target;
+  while (isPropertyAccessExpression(name)) {
+    name = unwrap(name.expression);
+  }
+  const declaration = isIdentifier(name) ? declarationOf(analysis, name) : undefined;
+  const access = accessOf(analysis, name);
+  const parts = declaration && access.node === target ? names.get(declaration)?.parts : undefined;
+  return parts?.filter((part) => startsWith(part, access)) ?? [];
+}
+
+/** What is stored is not stale. */
+function walkAssignment(walk: Walk, node: BinaryExpression): Stale {
+  const target = unwrap(node.left);
+  const stale = isIdentifier(target)
+    ? follow(walk, [node.right], walk.stale)
+    : walkParts(walk, node);
+  return stale?.difference(new Set(storedParts(walk, target)));
 }
 
 const SHORT_CIRCUITS = new Set([
@@ -351,8 +437,8 @@ const SHORT_CIRCUITS = new Set([
 
 function walkBinary(walk: Walk, node: BinaryExpression): Stale {
   const { left, operatorToken, right } = node;
-  if (operatorToken.kind === SyntaxKind.EqualsToken && isIdentifier(left)) {
-    return walkAssignment(walk, left, right);
+  if (operatorToken.kind === SyntaxKind.EqualsToken) {
+    return walkAssignment(walk, node);
   }
   return SHORT_CIRCUITS.has(operatorToken.kind)
     ? walkBranches(walk, left, right, undefined)
@@ -448,11 +534,11 @@ const HANDLERS: NodeHandlers<Walk, Stale> = {
 /** The names of what was replaced become stale too. */
 function outdate(
   { names }: Walk,
-  stale: ReadonlySet<Node>,
+  stale: ReadonlySet<Part>,
   replaced: ReadonlySet<Replaced>,
-): ReadonlySet<Node> {
-  const changed = [...names].filter(([, held]) => !held.isDisjointFrom(replaced));
-  return stale.union(new Set(changed.map(([name]) => name)));
+): ReadonlySet<Part> {
+  const changed = [...names.values()].filter((held) => !held.replaced.isDisjointFrom(replaced));
+  return stale.union(new Set(changed.flatMap(({ parts }) => parts)));
 }
 
 /** The function of a response runs after everything else in the call that creates it. */
@@ -490,14 +576,14 @@ function walkNode(walk: Walk, node: Node): Stale {
   return handler === undefined ? walkParts(walk, node) : handler(walk, node);
 }
 
-function namesIn(
-  replacements: Replacements,
-  nodes: readonly Node[],
-): ReadonlyMap<Node, ReadonlySet<Replaced>> {
+function namesIn(replacements: Replacements, nodes: readonly Node[]): ReadonlyMap<Node, Held> {
+  const { analysis } = replacements;
   const entries = nodes.filter(isIdentifier).flatMap((node) => {
-    const declaration = declarationOf(replacements.analysis, node);
-    const held = heldBy(replacements, isMemberName(node) ? node.parent : node);
-    return declaration === undefined || held.size === 0 ? [] : [[declaration, held] as const];
+    const declaration = declarationOf(analysis, node);
+    const replaced = heldBy(replacements, isMemberName(node) ? node.parent : node);
+    return declaration === undefined || replaced.size === 0
+      ? []
+      : [[declaration, { replaced, parts: partsIn(analysis, declaration) }] as const];
   });
   return new Map(entries);
 }
@@ -511,8 +597,8 @@ function checkNames(
   const { project } = replacements.analysis;
   const nodes = parts.flatMap((part) => [part, ...bodyDescendants(project, part)]);
   const names = namesIn(replacements, nodes);
-  const outer = [...names.keys()].filter((name) => ownerFunction(project, name) !== home);
-  const stale = new Set(outer);
+  const outer = [...names].filter(([name]) => ownerFunction(project, name) !== home);
+  const stale = new Set(outer.flatMap(([, held]) => held.parts));
   follow({ replacements, names, targets: [], stale }, parts, stale);
 }
 
