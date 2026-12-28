@@ -91,18 +91,13 @@ static void log_service(void);
 /* Pulse width in timer steps: 0 is always low, `steps` is always high. */
 static uint32_t pwm_level(uint16_t duty, uint32_t steps) { return (duty * steps + 65535) >> 16; }
 
-/* Runs before avr_classic.h's .init3 watchdog shutdown clears MCUSR. */
-__attribute__((naked, used, section(".init3"))) static void save_reset_flags(void) {
 #if defined(__AVR_ATmega4809__)
+__attribute__((naked, used, section(".init3"))) static void save_reset_flags(void) {
   uint8_t flags = RSTCTRL.RSTFR;
   GPIOR0 = flags;
   RSTCTRL.RSTFR = flags;
-#else
-  GPIOR0 = MCUSR;
-#endif
 }
 
-#if defined(__AVR_ATmega4809__)
 #include "avr_mega0.h"
 #elif defined(__AVR_ATmega328P__) || defined(__AVR_ATmega32U4__)
 #include "avr_classic.h"
@@ -120,7 +115,7 @@ uint32_t panio_hal_irq_save(void) {
 
 void panio_hal_irq_restore(uint32_t state) { SREG = (uint8_t)state; }
 
-static void push(panio_isr_event_t event) {
+void panio_avr_push(panio_isr_event_t event) {
   panio_rt_isr_push(event);
   woken = true;
 }
@@ -129,7 +124,7 @@ static void complete(volatile uint8_t *owner, panio_err_t *out_err, panio_err_t 
   uint8_t task_id = (uint8_t)(*owner - 1);
   if (out_err != NULL) *out_err = err;
   *owner = 0;
-  push((panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = task_id});
+  panio_avr_push((panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = task_id});
 }
 
 /* ---- Clock & sleep ---- */
@@ -229,17 +224,20 @@ static void configure_gpio(uint8_t id, panio_gpio_mode_t mode, panio_gpio_pull_t
   avr_pin_t pin;
   if (!find_pin(id, &pin)) return;
   uint32_t irq = panio_hal_irq_save();
+  pin_pull_up(pin, pull == PANIO_GPIO_PULL_UP && mode != PANIO_GPIO_OUTPUT);
+  if (mode != PANIO_GPIO_OUTPUT) pin_release(pin);
   pwm_release(id);
   open_drain[pin.port] &= (uint8_t)~pin.mask;
   if (mode == PANIO_GPIO_OPEN_DRAIN) open_drain[pin.port] |= pin.mask;
-  pin_pull_up(pin, pull == PANIO_GPIO_PULL_UP && mode != PANIO_GPIO_OUTPUT);
   if (mode == PANIO_GPIO_OUTPUT) {
     pin_drive(pin, initial_high);
     pin_output(pin);
-  } else {
-    pin_release(pin);
   }
   panio_hal_irq_restore(irq);
+}
+
+void panio_avr_output(uint8_t id, bool initial_high) {
+  configure_gpio(id, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE, initial_high);
 }
 
 /* Outputs start low, open-drain pins start released. AVR has no pull-downs. */
@@ -291,10 +289,10 @@ static void push_edges(uint8_t port, uint8_t fired, uint8_t levels, uint16_t now
     if (slot >> 3 != port) continue;
     uint8_t mask = (uint8_t)_BV(slot & 7);
     if ((fired & mask) == 0) continue;
-    push((panio_isr_event_t){.type = PANIO_EVENT_GPIO_EDGE,
-                             .id = id,
-                             .arg0 = (levels & mask) != 0,
-                             .arg1 = now_us});
+    panio_avr_push((panio_isr_event_t){.type = PANIO_EVENT_GPIO_EDGE,
+                                       .id = id,
+                                       .arg0 = (levels & mask) != 0,
+                                       .arg1 = now_us});
   }
 }
 
@@ -412,7 +410,7 @@ panio_err_t panio_hal_spi_configure(uint8_t bus, uint8_t mosi, uint8_t miso, uin
   /* Classic AVR drops out of master mode when SS is an input and reads low. */
   uint8_t outputs[] = {PIN_SS, cs, mosi, sck};
   for (uint8_t i = 0; i < sizeof outputs; i++) {
-    configure_gpio(outputs[i], PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE, i < 2);
+    panio_avr_output(outputs[i], i < 2);
   }
   if (!spi_enable(freq_hz, mode)) return PANIO_ERR_INVALID;
   if (miso == PIN_MISO) panio_hal_gpio_configure(miso, PANIO_GPIO_INPUT, PANIO_GPIO_PULL_NONE);
@@ -618,6 +616,24 @@ panio_wake_reason_t panio_hal_wake_reason(void) {
   return (panio_wake_reason_t)(reason - 1);
 }
 
+#if defined(__AVR_ATmega4809__)
+static void irqs_stop(void) {
+  USART1.CTRLB = USART3.CTRLB = 0;
+  TCB2.INTCTRL = TCB2.CTRLA = 0;
+  ADC0.CTRLA = TCB3.CTRLA = SPI0.CTRLA = TWI0.MCTRLA = 0;
+  for (avr_pin_t pin = {0}; pin.port < AVR_PORTS; pin.port++) {
+    for (pin.bit = 0; pin.bit < 8; pin.bit++) edge_irq(pin, false);
+  }
+  edges_ack();
+}
+
+static uint8_t arm_wake_pin(avr_pin_t pin, bool level) {
+  (void)level;
+  edge_irq(pin, true);
+  return SLEEP_MODE_PWR_DOWN;
+}
+#endif
+
 static void sleep_flush(void) {
   cli();
   while (uart_tx.owner) {
@@ -630,12 +646,8 @@ static void sleep_flush(void) {
   log_flush();
 #if defined(__AVR_ATmega4809__)
   if (uart_tx.tx) while (!(USART1.STATUS & USART_TXCIF_bm)) {}
-  USART1.CTRLB = USART3.CTRLB = 0;
-  ADC0.CTRLA = TCB3.CTRLA = SPI0.CTRLA = TWI0.MCTRLA = 0;
-#else
-  UART_CONTROL = ADCSRA = TIMSK0 = SPCR = TWCR = 0;
-  PCICR = EIMSK = 0;
 #endif
+  irqs_stop();
 }
 
 #if defined(__AVR_ATmega4809__)
@@ -657,6 +669,12 @@ typedef struct {
   uint16_t ticks;
 } sleep_timer_t;
 
+/* The write takes up to three 32 kHz cycles to arrive, and power-down would cut it off. */
+static void set_pit(uint8_t control) {
+  RTC.PITCTRLA = control;
+  while (RTC.PITSTATUS & RTC_CTRLBUSY_bm) {}
+}
+
 /* Convert only the fractional second to 1/1024 s ticks, rounding once. */
 static bool arm_sleep_timer(sleep_timer_t *timer) {
   if (timer->ms >= 1000) {
@@ -673,15 +691,16 @@ static bool arm_sleep_timer(sleep_timer_t *timer) {
     chunk >>= 1;
     period -= 1 << RTC_PERIOD_gp;
   }
-  while (RTC.PITSTATUS & RTC_CTRLBUSY_bm) {}
+  set_pit(0);
   RTC.PITINTFLAGS = RTC_PI_bm;
   RTC.PITINTCTRL = RTC_PI_bm;
-  RTC.PITCTRLA = period | RTC_PITEN_bm;
+  set_pit(period | RTC_PITEN_bm);
   timer->ticks -= chunk;
   return true;
 }
 
 static _Noreturn void sleep_reset(void) {
+  set_pit(0);
   while (WDT.STATUS & WDT_SYNCBUSY_bm) {}
   _PROTECTED_WRITE(WDT.CTRLA, WDT_PERIOD_8CLK_gc);
   for (;;) {}
@@ -718,16 +737,18 @@ static _Noreturn void sleep_reset(void) { mcu_reset(); }
 static void sleep_until_wake(const panio_sleep_cfg_t *cfg) {
   avr_pin_t pin;
   bool armed = find_pin(cfg->wake_pin, &pin);
+  bool level = cfg->wake_level == PANIO_WAKE_LEVEL_HIGH;
+  uint8_t mode = SLEEP_MODE_PWR_DOWN;
   if (armed) {
     pin_release(pin);
-    edge_irq(pin, true);
+    mode = arm_wake_pin(pin, level);
   }
   sleep_timer_t timer = {.ms = cfg->timer_ms};
   arm_sleep_timer(&timer);
-  set_sleep_mode(SLEEP_MODE_PWR_DOWN);
+  set_sleep_mode(mode);
   GPIOR0 = 0;
   for (;;) {
-    if (armed && !!(port_read(pin.port) & pin.mask) == (cfg->wake_level == PANIO_WAKE_LEVEL_HIGH)) {
+    if (armed && !!(port_read(pin.port) & pin.mask) == level) {
       sleep_marker = SLEEP_MARKER | PANIO_WAKE_PIN;
       return;
     }
@@ -815,7 +836,7 @@ panio_err_t panio_hal_neopixel_write_async(uint8_t id, const uint8_t *buf, uint1
   panio_hal_gpio_configure(id, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
   uint32_t irq = panio_hal_irq_save();
   ws2812_send(pin, buf, len, order);
-  push((panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = task_id});
+  panio_avr_push((panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = task_id});
   panio_hal_irq_restore(irq);
   return PANIO_OK;
 }

@@ -135,6 +135,31 @@ async function linkFirmware(board: BoardId) {
 }
 
 for (const { board, ready } of report.boards) {
+  if (getBoard(board).hal === "avr") {
+    test.skipIf(!ready)(
+      `${board} links PWM without the stepper with -Werror`,
+      async () => {
+        const outDir = join(workDir, board, "wired");
+        const appSource = join(outDir, "app.c");
+        await Bun.write(
+          appSource,
+          `#include "panio_rt.h"
+int main(void) {
+  panio_hal_init();
+  return panio_hal_pwm_configure(9, 1000);
+}
+`,
+        );
+        const { elfPath } = await buildFirmware({ board, appSource, outDir, search });
+        expect(strictSources).toContain("hal_avr.c");
+        const elf = Buffer.from(await Bun.file(elfPath).arrayBuffer());
+        expect(elf.includes("panio_hal_pwm_configure")).toBe(true);
+        expect(elf.includes("panio_hal_stepper_")).toBe(false);
+      },
+      60_000,
+    );
+  }
+
   test.skipIf(!ready)(
     `${board} links the stepper HAL and ramp with -Werror`,
     async () => {
@@ -149,7 +174,7 @@ for (const { board, ready } of report.boards) {
   );
 }
 
-async function runHost(hal: "esp32" | "rp2", headers: string[], source: string) {
+async function runHost(hal: "esp32" | "rp2" | "avr", headers: string[], source: string) {
   const dir = join(workDir, `host-${hal}`);
   const runtime = join(import.meta.dir, "../../runtime");
   for (const header of headers) await Bun.write(join(dir, header), "");
@@ -161,7 +186,7 @@ async function runHost(hal: "esp32" | "rp2", headers: string[], source: string) 
     ...COMMON_FLAGS,
     ...STRICT,
     "-DPANIO_USE_STEPPER=1",
-    "-DPANIO_CORES=2",
+    `-DPANIO_CORES=${hal === "avr" ? 1 : 2}`,
     `-I${dir}`,
     `-I${runtime}/include`,
     `-I${runtime}/motion`,
@@ -176,6 +201,77 @@ async function runHost(hal: "esp32" | "rp2", headers: string[], source: string) 
   expect(run.stderr.toString()).toBe("");
   expect(run.exitCode).toBe(0);
 }
+
+const AVR_HOST = `#include <assert.h>
+#include "panio_hal.h"
+
+#define __AVR_ATmega328P__ 1
+#define F_CPU 16000000UL
+#define _BV(bit) (1u << (bit))
+#define ISR(vector) void vector(void)
+#define _delay_us(us) (now += (us))
+#define cli() ((void)0)
+#define sei() ((void)0)
+enum { OCIE1A = 1, OCF1A = 1, CS11 = 1, WGM12 = 3, EN = 4 };
+static uint8_t TIMSK1, TIFR1, TCCR1A, TCCR1B;
+static uint16_t TCNT1, OCR1A;
+static uint32_t now, alarm;
+static bool pwm, woken, driven, latch, glitched;
+static int wakes;
+
+uint32_t panio_hal_irq_save(void) { return 0; }
+void panio_hal_irq_restore(uint32_t state) { (void)state; }
+uint32_t panio_hal_now_us(void) { return now; }
+uint32_t panio_hal_now_ms(void) { return now / 1000; }
+void panio_hal_arm_alarm_ms(uint32_t ms) { alarm = ms; }
+bool panio_avr_timer1_pwm_claimed(void) { return pwm; }
+bool panio_rt_isr_push(panio_isr_event_t event) {
+  assert(event.type == PANIO_EVENT_TASK_WAKE && event.id == 7);
+  wakes++;
+  return true;
+}
+void panio_avr_push(panio_isr_event_t event) {
+  panio_rt_isr_push(event);
+  woken = true;
+}
+void panio_avr_output(uint8_t pin, bool high) {
+  if (pin != EN) return;
+  latch = high;
+  driven = true;
+  if (!latch) glitched = true;
+}
+void panio_hal_gpio_configure(uint8_t pin, panio_gpio_mode_t mode, panio_gpio_pull_t pull) {
+  (void)pull;
+  if (mode == PANIO_GPIO_OUTPUT) panio_avr_output(pin, false);
+  else if (pin == EN) driven = false;
+}
+void panio_hal_gpio_write(uint8_t pin, bool high) {
+  if (pin == EN) latch = high;
+}
+
+#include "hal_avr_stepper.c"
+
+int main(void) {
+  panio_err_t result = PANIO_ERR_BUSY;
+  assert(panio_hal_stepper_configure(0, 2, 3, EN, false, true) == PANIO_OK);
+  assert(driven && latch && !glitched);
+  pwm = true;
+  assert(panio_hal_stepper_move_async(0, 1, 1000, 0, 7, &result) == PANIO_ERR_BUSY);
+  assert(!TIMSK1 && !wakes);
+  pwm = false;
+  panio_hal_arm_alarm_ms(500);
+  assert(panio_hal_stepper_move_async(0, 1, 1000, 0, 7, &result) == PANIO_OK);
+  assert(TIMSK1 & _BV(OCIE1A));
+  now = 1000;
+  TIMER1_COMPA_vect();
+  assert(!TIMSK1 && result == PANIO_OK && panio_hal_stepper_position(0) == 1);
+  assert(woken && wakes == 1 && alarm == 500);
+}
+`;
+
+test("AVR keeps EN high, respects zero-duty PWM and wakes without replacing an alarm", async () => {
+  await runHost("avr", ["avr/interrupt.h", "avr/io.h", "util/delay.h"], AVR_HOST);
+});
 
 const RP2_HOST = `#include <assert.h>
 #include "panio_hal.h"

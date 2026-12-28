@@ -9,40 +9,32 @@
 
 #define PSRAM_CAPS (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 
-#if defined(CONFIG_SPIRAM_BOOT_INIT) && CONFIG_SPIRAM_BOOT_INIT
-
-static void add_psram(void) {}
-
-#else
-
-#include <sys/lock.h>
+#if !CONFIG_SPIRAM_BOOT_INIT
 
 #include "esp_private/esp_psram_extram.h"
+#include "esp_private/startup_internal.h"
 #include "esp_psram.h"
 
-/* The quad SDK leaves the chip off at boot. Without one, allocations keep returning NULL. */
-static void add_psram(void) {
-  static _lock_t lock;
-  static bool tried;
-  _lock_acquire(&lock);
-  if (!tried && esp_psram_init() == ESP_OK) esp_psram_extram_add_to_heap_allocator();
-  tried = true;
-  _lock_release(&lock);
+/* The quad SDK leaves the chip off at boot. It starts here before the second core runs, and joins
+ * the heap that ESP-IDF creates at priority 100. Without a chip, allocations return NULL. */
+ESP_SYSTEM_INIT_FN(panio_psram_hw, CORE, BIT(0), 99) {
+  esp_psram_init();
+  return ESP_OK;
+}
+
+ESP_SYSTEM_INIT_FN(panio_psram_heap, CORE, BIT(0), 103) {
+  return esp_psram_is_initialized() ? esp_psram_extram_add_to_heap_allocator() : ESP_OK;
 }
 
 #endif
 
-void *panio_hal_psram_alloc(size_t bytes) {
-  add_psram();
-  return heap_caps_malloc(bytes, PSRAM_CAPS);
-}
+void panio_esp32_psram_link(void) {}
+
+void *panio_hal_psram_alloc(size_t bytes) { return heap_caps_malloc(bytes, PSRAM_CAPS); }
 
 void panio_hal_psram_free(void *ptr) { heap_caps_free(ptr); }
 
-size_t panio_hal_psram_free_bytes(void) {
-  add_psram();
-  return heap_caps_get_free_size(PSRAM_CAPS);
-}
+size_t panio_hal_psram_free_bytes(void) { return heap_caps_get_free_size(PSRAM_CAPS); }
 
 #else
 

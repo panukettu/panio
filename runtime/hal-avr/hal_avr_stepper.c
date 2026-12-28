@@ -7,6 +7,9 @@
 #include <avr/io.h>
 #include <util/delay.h>
 
+void panio_avr_push(panio_isr_event_t event);
+void panio_avr_output(uint8_t id, bool initial_high);
+
 typedef struct {
   panio_stepper_ramp_t ramp;
   uint32_t due_us;
@@ -48,6 +51,8 @@ static void arm(uint16_t ticks) {
 /* Both classic parts have 16-bit Timer1. Timer0 remains the executor clock. */
 #define STEP_VECTOR TIMER1_COMPA_vect
 #define TICKS_PER_US (F_CPU / 8000000UL)
+
+bool panio_avr_timer1_pwm_claimed(void);
 
 static bool output_pin(uint8_t pin) {
 #if defined(__AVR_ATmega328P__)
@@ -92,7 +97,7 @@ static void rearm(void) {
 static void finish(stepper_t *s) {
   if (s->out_err) *s->out_err = PANIO_OK;
   s->active = false;
-  panio_rt_isr_push((panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = s->task_id});
+  panio_avr_push((panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = s->task_id});
 }
 
 ISR(STEP_VECTOR) {
@@ -117,8 +122,6 @@ ISR(STEP_VECTOR) {
       s->due_us += next_us;
     } else {
       finish(s);
-      /* The AVR sleep loop returns only on a HAL-local event or a due alarm. */
-      panio_hal_arm_alarm_ms(panio_hal_now_ms());
     }
   }
   rearm();
@@ -134,8 +137,8 @@ panio_err_t panio_hal_stepper_configure(uint8_t slot, uint8_t step, uint8_t dir,
   panio_hal_gpio_configure(step, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
   panio_hal_gpio_configure(dir, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
   if (enable != PANIO_PIN_NONE) {
-    panio_hal_gpio_configure(enable, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
-    panio_hal_gpio_write(enable, invert_enable);
+    panio_hal_gpio_configure(enable, PANIO_GPIO_INPUT, PANIO_GPIO_PULL_NONE);
+    panio_avr_output(enable, invert_enable);
   }
   panio_stepper_ramp_init(&s->ramp);
   s->step = step;
@@ -177,8 +180,7 @@ panio_err_t panio_hal_stepper_move_async(uint8_t slot, int32_t delta, uint32_t s
   if (!s->configured || !panio_stepper_ramp_plan(&s->ramp, delta, speed, accel))
     return PANIO_ERR_INVALID;
 #if !defined(__AVR_ATmega4809__)
-  /* Leave Timer1 alone if a PWM output is connected to it. */
-  if (delta && (TCCR1A & 0xFC)) {
+  if (delta && panio_avr_timer1_pwm_claimed()) {
     panio_stepper_ramp_abort(&s->ramp);
     return PANIO_ERR_BUSY;
   }

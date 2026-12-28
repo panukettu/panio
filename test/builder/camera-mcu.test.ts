@@ -65,11 +65,14 @@ int main(void) {
 `;
 
 const STRICT_FLAGS = ["-Wall", "-Wextra", "-Werror"];
-const STRICT_FILES = /^(?:app|hal_esp32_(?:camera|psram))\.c$/u;
+const STRICT_FILES = /^(?:app|hal_esp32(?:_camera|_psram)?)\.c$/u;
 const CACHE_FIX = "-mfix-esp32-psram-cache-issue";
 const DRIVER = "esp_camera_init";
 const XCLK = "camera_enable_out_clock";
 const OCTAL = "esp_psram_impl_octal";
+const PSRAM_INIT = ["esp_psram_init", "esp_psram_extram_add_to_heap_allocator"];
+const EARLY_INIT = ["esp_system_init_fn_panio_psram_hw", "esp_system_init_fn_panio_psram_heap"];
+const QUAD_INIT = [...PSRAM_INIT, ...EARLY_INIT];
 
 const workDir = await mkdtemp(path.join(tmpdir(), "panio-camera-mcu-"));
 const defaults = defaultSearch();
@@ -93,8 +96,8 @@ const CASES: readonly FirmwareCase[] = [
     features: { psram: true, camera: true },
     variant: "dio_opi",
     strict: ["app.c", "hal_esp32_camera.c", "hal_esp32_psram.c"],
-    present: ["esp_psram_init", "esp_psram_extram_add_to_heap_allocator", DRIVER],
-    absent: [XCLK],
+    present: [...PSRAM_INIT, DRIVER],
+    absent: [XCLK, ...EARLY_INIT],
   },
   {
     name: "octal PSRAM alone",
@@ -102,8 +105,8 @@ const CASES: readonly FirmwareCase[] = [
     features: { psram: true },
     variant: "dio_opi",
     strict: ["app.c", "hal_esp32_psram.c"],
-    present: ["esp_psram_init", "esp_psram_extram_add_to_heap_allocator"],
-    absent: ["esp_camera_", "panio_hal_camera_", "SCCB_"],
+    present: PSRAM_INIT,
+    absent: ["esp_camera_", "panio_hal_camera_", "SCCB_", ...EARLY_INIT],
   },
   {
     name: "camera without PSRAM on a board that has it",
@@ -112,7 +115,7 @@ const CASES: readonly FirmwareCase[] = [
     variant: "dio_qspi",
     strict: ["app.c", "hal_esp32_camera.c"],
     present: [DRIVER],
-    absent: [XCLK, "panio_hal_psram_"],
+    absent: [XCLK, "panio_hal_psram_", ...EARLY_INIT],
   },
   {
     name: "camera in internal RAM",
@@ -121,7 +124,7 @@ const CASES: readonly FirmwareCase[] = [
     variant: "dio_qspi",
     strict: ["app.c", "hal_esp32_camera.c"],
     present: [DRIVER],
-    absent: [XCLK, "panio_hal_psram_"],
+    absent: [XCLK, "panio_hal_psram_", ...EARLY_INIT],
   },
   {
     name: "quad PSRAM on the S3",
@@ -129,7 +132,7 @@ const CASES: readonly FirmwareCase[] = [
     features: { psram: true },
     variant: "dio_qspi",
     strict: ["app.c", "hal_esp32_psram.c"],
-    present: ["esp_psram_init", "esp_psram_extram_add_to_heap_allocator"],
+    present: QUAD_INIT,
     absent: ["esp_camera_"],
   },
   {
@@ -139,7 +142,7 @@ const CASES: readonly FirmwareCase[] = [
     variant: "dio_qspi",
     strict: ["app.c", "hal_esp32_camera.c"],
     present: [DRIVER, XCLK, "panio_esp32_ledc_reserve", "panio_esp32_ledc_release"],
-    absent: ["panio_hal_psram_"],
+    absent: ["panio_hal_psram_", ...EARLY_INIT],
   },
   {
     name: "camera and quad PSRAM",
@@ -147,7 +150,7 @@ const CASES: readonly FirmwareCase[] = [
     features: { psram: true, camera: true },
     variant: "dio_qspi",
     strict: ["app.c", "hal_esp32_camera.c", "hal_esp32_psram.c"],
-    present: [DRIVER, XCLK, "esp_psram_init", "esp_psram_extram_add_to_heap_allocator"],
+    present: [DRIVER, XCLK, ...QUAD_INIT],
     absent: [],
   },
   {
@@ -156,7 +159,7 @@ const CASES: readonly FirmwareCase[] = [
     features: { psram: true },
     variant: "dio_qspi",
     strict: ["app.c", "hal_esp32_psram.c"],
-    present: ["esp_psram_init", "esp_psram_extram_add_to_heap_allocator"],
+    present: QUAD_INIT,
     absent: ["esp_camera_"],
   },
 ];
@@ -212,7 +215,7 @@ test.skipIf(ready.length === 0).each(ready)(
     const result = await build(board, features);
     const elf = Buffer.from(await Bun.file(result.elfPath).arrayBuffer());
 
-    expect([...strictFiles].toSorted()).toEqual([...strict]);
+    expect([...strictFiles].toSorted()).toEqual([...strict, "hal_esp32.c"].toSorted());
     expect(usedVariants()).toEqual([variant]);
     expect(present.filter((symbol) => !elf.includes(symbol))).toEqual([]);
     expect(absent.filter((symbol) => elf.includes(symbol))).toEqual([]);
@@ -225,6 +228,22 @@ test.skipIf(ready.length === 0).each(ready)(
     expect(parseElf32(new Uint8Array(elf), arch).entry).toBeGreaterThan(0);
     expect(result.flashBytes).toBeLessThan(flashBytes);
     expect(result.sramBytes).toBeLessThan(sramBytes);
+  },
+  120_000,
+);
+
+test.skipIf(!readyBoards.includes("esp32-s3-supermini"))(
+  "quad PSRAM starts even when the application never calls the allocator",
+  async () => {
+    const board = "esp32-s3-supermini";
+    const outDir = path.join(workDir, board, "init");
+    const appSource = path.join(outDir, "app.c");
+    await Bun.write(appSource, '#include "panio_hal.h"\nint main(void) { panio_hal_init(); }\n');
+    const features = { psram: true };
+    const { elfPath } = await buildFirmware({ board, appSource, outDir, features, search });
+    const elf = Buffer.from(await Bun.file(elfPath).arrayBuffer());
+    expect(elf.includes("panio_hal_psram_alloc")).toBe(false);
+    expect(QUAD_INIT.filter((symbol) => !elf.includes(symbol))).toEqual([]);
   },
   120_000,
 );

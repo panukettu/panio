@@ -301,6 +301,7 @@ static void on_sync(void) {
 static void host_task(void *context) {
   (void)context;
   nimble_port_run();
+  nimble_port_freertos_deinit();
 }
 
 static bool init_host(void) {
@@ -323,6 +324,12 @@ static bool host_ready(void) {
   }
   return ready;
 }
+
+#if defined(PANIO_USE_BLE_CENTRAL) && PANIO_USE_BLE_CENTRAL
+bool panio_esp32_ble_start_host(void) {
+  return config_error == PANIO_BLE_OK && host_ready();
+}
+#endif
 
 /* The start that brings up the host is finished by on_sync, maybe before host_ready returns. */
 panio_err_t panio_hal_ble_start_adv_async(uint8_t task_id, panio_ble_err_t *out_err) {

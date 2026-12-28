@@ -5,14 +5,14 @@ import { createSimBoard } from "@0xp/panio/hal-sim";
 import { Canvas } from "@0xp/panio/std/gfx";
 import { decodeJpegToCanvas } from "@0xp/panio/std/jpeg";
 
-import { VirtualCamera } from "../../packages/hal-sim/src/camera.ts";
+import { VirtualCamera, type VirtualCameraOptions } from "../../packages/hal-sim/src/camera.ts";
 import { Camera, type CameraOptions } from "../../packages/std/src/camera.ts";
 
 const WIDTH = 160;
 const HEIGHT = 120;
 const SIZE = { width: WIDTH, height: HEIGHT };
 
-function setup(options: Partial<CameraOptions> = {}) {
+function setup(options: Partial<CameraOptions> = {}, hardware: VirtualCameraOptions = {}) {
   const { board, sim } = createSimBoard("esp32-s3-n16r8");
   const pin = (name: string) => sim.pin(`CAM_${name}`);
   const camera = new Camera({
@@ -28,7 +28,7 @@ function setup(options: Partial<CameraOptions> = {}) {
     ],
     ...options,
   });
-  const sensor = new VirtualCamera();
+  const sensor = new VirtualCamera(hardware);
   camera.attachHal({ ...board.hal, camera: sensor });
   return { camera, sensor, board };
 }
@@ -71,6 +71,13 @@ test.each([{ width: 321 }, { width: 240 }, { jpegQuality: 64 }])(
     expect(sensor.isOpen).toBe(false);
   },
 );
+
+test("a board without PSRAM only opens a camera that does not ask for it", () => {
+  const hardware = { hasPsram: false };
+  expect(setup({ usePsram: true }, hardware).camera.init()).toEqual(err("invalid"));
+  expect(setup({ usePsram: false }, hardware).camera.init()).toEqual(ok(undefined));
+  expect(setup({ usePsram: true }).camera.init()).toEqual(ok(undefined));
+});
 
 test("controls keep to the ranges of the sensors", () => {
   const { camera, sensor } = setup({ jpegQuality: 20 });

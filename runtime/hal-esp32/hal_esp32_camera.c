@@ -8,6 +8,7 @@
 #include "hal_esp32_internal.h"
 
 #include <string.h>
+#include <sys/lock.h>
 
 #include "driver/gpio.h"
 #include "esp_camera.h"
@@ -18,15 +19,20 @@
 #define CAMERA_PRIORITY 10 /* like the other I/O workers, above the executors */
 #define MAX_QUALITY 63
 
-static struct {
-  bool open;
-  bool single_buffer;
-  volatile bool stopping;
-  volatile TaskHandle_t worker;
-} camera;
+typedef enum { CAMERA_CLOSED, CAMERA_OPEN, CAMERA_CLOSING } camera_state_t;
+
+/* Guards the camera and its request. Copying a frame and waiting for the worker need no lock: a
+ * busy request and a closing camera already keep everyone else out. */
+static _lock_t camera_lock;
 
 static struct {
-  volatile bool busy;
+  camera_state_t state;
+  bool single_buffer;
+  _Atomic(TaskHandle_t) worker;
+} camera;
+
+typedef struct {
+  bool busy;
   uint8_t core;
   uint8_t task_id;
   uint8_t *dst;
@@ -35,26 +41,38 @@ static struct {
   uint16_t *out_w;
   uint16_t *out_h;
   panio_err_t *out_err;
-} request;
+} request_t;
+
+static request_t request;
 
 /* ---- Clock of the sensor ---- */
 
-static uint8_t xclk_channel;
+static ledc_timer_t xclk_timer;
+static ledc_channel_t xclk_channel;
 
 #if CONFIG_IDF_TARGET_ESP32
 
 /* LEDC makes the clock. PWM pins take channels from 0 up and timers from 3 down. */
-static bool claim_xclk(void) {
-  for (uint8_t i = 0; i < SOC_LEDC_CHANNEL_NUM; i++) {
-    if (!panio_esp32_ledc_reserve(LEDC_LOW_SPEED_MODE, LEDC_TIMER_0, (ledc_channel_t)i)) continue;
-    xclk_channel = i;
-    return true;
+static bool reserve_xclk(void) {
+  for (int timer = 0; timer < LEDC_TIMER_MAX; timer++) {
+    for (int channel = 0; channel < LEDC_CHANNEL_MAX; channel++) {
+      xclk_timer = (ledc_timer_t)timer;
+      xclk_channel = (ledc_channel_t)channel;
+      if (panio_esp32_ledc_reserve(LEDC_LOW_SPEED_MODE, xclk_timer, xclk_channel)) return true;
+    }
   }
   return false;
 }
 
+/* A module with its own crystal needs no clock. Releasing LEDC_CHANNEL_MAX has no effect. */
+static bool claim_xclk(uint8_t pin) {
+  if (pin != PANIO_PIN_NONE) return reserve_xclk();
+  xclk_channel = LEDC_CHANNEL_MAX;
+  return true;
+}
+
 static void release_xclk(void) {
-  panio_esp32_ledc_release(LEDC_LOW_SPEED_MODE, LEDC_TIMER_0, (ledc_channel_t)xclk_channel);
+  panio_esp32_ledc_release(LEDC_LOW_SPEED_MODE, xclk_timer, xclk_channel);
 }
 
 /* The driver would install the shared GPIO service as IRAM-only, which the handlers of
@@ -64,7 +82,7 @@ static void prepare_vsync(void) { gpio_install_isr_service(0); }
 #else
 
 /* The LCD_CAM peripheral makes the clock and takes VSYNC itself. */
-static bool claim_xclk(void) { return true; }
+static bool claim_xclk(uint8_t pin) { return (void)pin, true; }
 static void release_xclk(void) {}
 static void prepare_vsync(void) {}
 
@@ -97,13 +115,37 @@ static pixformat_t pixel_format_of(panio_cam_format_t format) {
   return format == PANIO_CAM_FMT_GRAY8 ? PIXFORMAT_GRAYSCALE : PIXFORMAT_JPEG;
 }
 
+static bool pins_ok(const panio_cam_cfg_t *cfg) {
+  const uint8_t inputs[] = {cfg->vsync, cfg->href, cfg->pclk};
+  const uint8_t outputs[] = {cfg->siod, cfg->sioc, cfg->xclk, cfg->pwdn, cfg->reset};
+  if (cfg->siod == PANIO_PIN_NONE || cfg->sioc == PANIO_PIN_NONE) return false;
+  for (size_t i = 0; i < sizeof inputs; i++) {
+    if (inputs[i] >= GPIO_NUM_MAX || !GPIO_IS_VALID_GPIO(inputs[i])) return false;
+  }
+  for (size_t i = 0; i < sizeof cfg->data; i++) {
+    if (cfg->data[i] >= GPIO_NUM_MAX || !GPIO_IS_VALID_GPIO(cfg->data[i])) return false;
+  }
+  for (size_t i = 0; i < sizeof outputs; i++) {
+    if (outputs[i] == PANIO_PIN_NONE) continue;
+    if (outputs[i] >= GPIO_NUM_MAX || !GPIO_IS_VALID_OUTPUT_GPIO(outputs[i])) return false;
+  }
+  return true;
+}
+
+static bool config_ok(const panio_cam_cfg_t *cfg) {
+  if (cfg == NULL || !pins_ok(cfg)) return false;
+  if (frame_size_of(cfg->width, cfg->height) == FRAMESIZE_INVALID) return false;
+  if (cfg->format > PANIO_CAM_FMT_GRAY8 || cfg->jpeg_quality > MAX_QUALITY) return false;
+  return !cfg->use_psram || has_psram();
+}
+
 static int optional_pin(uint8_t pin) { return pin == PANIO_PIN_NONE ? -1 : pin; }
 
-static camera_config_t driver_config(const panio_cam_cfg_t *cfg, framesize_t frame_size) {
+static camera_config_t driver_config(const panio_cam_cfg_t *cfg) {
   return (camera_config_t){
       .pin_pwdn = optional_pin(cfg->pwdn),
       .pin_reset = optional_pin(cfg->reset),
-      .pin_xclk = cfg->xclk,
+      .pin_xclk = optional_pin(cfg->xclk),
       .pin_sccb_sda = cfg->siod,
       .pin_sccb_scl = cfg->sioc,
       .pin_d7 = cfg->data[7],
@@ -118,10 +160,10 @@ static camera_config_t driver_config(const panio_cam_cfg_t *cfg, framesize_t fra
       .pin_href = cfg->href,
       .pin_pclk = cfg->pclk,
       .xclk_freq_hz = (int)cfg->xclk_hz,
-      .ledc_timer = LEDC_TIMER_0,
-      .ledc_channel = (ledc_channel_t)xclk_channel,
+      .ledc_timer = xclk_timer,
+      .ledc_channel = xclk_channel,
       .pixel_format = pixel_format_of(cfg->format),
-      .frame_size = frame_size,
+      .frame_size = frame_size_of(cfg->width, cfg->height),
       .jpeg_quality = cfg->jpeg_quality,
       .fb_count = cfg->use_psram ? 2 : 1,
       .fb_location = cfg->use_psram ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM,
@@ -170,10 +212,12 @@ static panio_err_t copy_frame(void) {
 }
 
 static void finish_request(panio_err_t err) {
+  _lock_acquire(&camera_lock);
   uint8_t core = request.core;
   uint8_t task_id = request.task_id;
-  *request.out_err = err;
+  if (request.out_err != NULL) *request.out_err = err;
   request.busy = false;
+  _lock_release(&camera_lock);
   panio_esp32_push(core, (panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = task_id});
 }
 
@@ -181,17 +225,21 @@ static void finish_request(panio_err_t err) {
  * accepted capture completes first, so that its task wakes. */
 static void camera_worker(void *context) {
   (void)context;
-  do {
+  bool closing = false;
+  while (!closing) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    if (request.busy) finish_request(copy_frame());
-  } while (!camera.stopping);
+    _lock_acquire(&camera_lock);
+    bool requested = request.busy;
+    closing = camera.state == CAMERA_CLOSING;
+    _lock_release(&camera_lock);
+    if (requested) finish_request(copy_frame());
+  }
   camera.worker = NULL;
   vTaskDelete(NULL);
 }
 
 static bool start_worker(void) {
   TaskHandle_t worker;
-  camera.stopping = false;
   if (xTaskCreate(camera_worker, "panio_cam", CAMERA_STACK, NULL, CAMERA_PRIORITY, &worker) !=
       pdPASS)
     return false;
@@ -199,11 +247,17 @@ static bool start_worker(void) {
   return true;
 }
 
-/* Waits for a capture in progress, which the driver ends after 4 s at the latest. */
-static void stop_worker(void) {
-  camera.stopping = true;
-  xTaskNotifyGive(camera.worker);
-  while (camera.worker != NULL) vTaskDelay(1);
+/* The worker may finish a capture first, which the driver ends after 4 s at the latest. */
+static bool stop_worker(void) {
+  _lock_acquire(&camera_lock);
+  bool open = camera.state == CAMERA_OPEN;
+  if (open) {
+    camera.state = CAMERA_CLOSING;
+    xTaskNotifyGive(camera.worker);
+  }
+  _lock_release(&camera_lock);
+  while (open && camera.worker != NULL) vTaskDelay(1);
+  return open;
 }
 
 /* ---- HAL ---- */
@@ -215,46 +269,70 @@ static panio_err_t open_driver(const camera_config_t *config) {
   return PANIO_ERR_BUS;
 }
 
-panio_err_t panio_hal_camera_init(const panio_cam_cfg_t *cfg) {
-  if (camera.open) return PANIO_ERR_BUSY;
-  framesize_t frame_size = frame_size_of(cfg->width, cfg->height);
-  if (frame_size == FRAMESIZE_INVALID || cfg->format > PANIO_CAM_FMT_GRAY8 ||
-      cfg->jpeg_quality > MAX_QUALITY || (cfg->use_psram && !has_psram()))
-    return PANIO_ERR_INVALID;
-  if (!claim_xclk()) return PANIO_ERR_BUSY;
+static panio_err_t open_camera(const panio_cam_cfg_t *cfg) {
+  if (camera.state != CAMERA_CLOSED) return PANIO_ERR_BUSY;
+  if (!config_ok(cfg)) return PANIO_ERR_INVALID;
+  if (!panio_esp32_sccb_claim()) return PANIO_ERR_BUSY;
+  if (!claim_xclk(cfg->xclk)) {
+    panio_esp32_sccb_release();
+    return PANIO_ERR_BUSY;
+  }
   prepare_vsync();
-  camera_config_t config = driver_config(cfg, frame_size);
+  camera_config_t config = driver_config(cfg);
   panio_err_t err = open_driver(&config);
+  if (err != PANIO_OK) {
+    release_xclk();
+    panio_esp32_sccb_release();
+    return err;
+  }
   camera.single_buffer = config.fb_count == 1;
-  camera.open = err == PANIO_OK;
-  if (err != PANIO_OK) release_xclk();
+  camera.state = CAMERA_OPEN;
+  return PANIO_OK;
+}
+
+panio_err_t panio_hal_camera_init(const panio_cam_cfg_t *cfg) {
+  _lock_acquire(&camera_lock);
+  panio_err_t err = open_camera(cfg);
+  _lock_release(&camera_lock);
   return err;
 }
 
 void panio_hal_camera_deinit(void) {
-  if (!camera.open) return;
-  camera.open = false;
-  stop_worker();
+  if (!stop_worker()) return;
+  _lock_acquire(&camera_lock);
   esp_camera_deinit();
   release_xclk();
+  panio_esp32_sccb_release();
+  camera.state = CAMERA_CLOSED;
+  _lock_release(&camera_lock);
+}
+
+static panio_err_t accept(const request_t *capture) {
+  if (camera.state != CAMERA_OPEN) return PANIO_ERR_INVALID;
+  if (request.busy) return PANIO_ERR_BUSY;
+  request = *capture;
+  xTaskNotifyGive(camera.worker);
+  return PANIO_OK;
 }
 
 panio_err_t panio_hal_camera_capture_async(uint8_t *dst, size_t cap, size_t *out_len,
                                            uint16_t *out_w, uint16_t *out_h, uint8_t task_id,
                                            panio_err_t *out_err) {
-  if (!camera.open) return PANIO_ERR_INVALID;
-  if (request.busy) return PANIO_ERR_BUSY;
-  request.core = panio_hal_core_id();
-  request.task_id = task_id;
-  request.dst = dst;
-  request.cap = cap;
-  request.out_len = out_len;
-  request.out_w = out_w;
-  request.out_h = out_h;
-  request.out_err = out_err;
-  request.busy = true;
-  xTaskNotifyGive(camera.worker);
-  return PANIO_OK;
+  const request_t capture = {
+      .busy = true,
+      .core = panio_hal_core_id(),
+      .task_id = task_id,
+      .dst = dst,
+      .cap = cap,
+      .out_len = out_len,
+      .out_w = out_w,
+      .out_h = out_h,
+      .out_err = out_err,
+  };
+  _lock_acquire(&camera_lock);
+  panio_err_t err = accept(&capture);
+  _lock_release(&camera_lock);
+  return err;
 }
 
 typedef int (*control_t)(sensor_t *sensor, int value);
@@ -265,8 +343,8 @@ typedef struct {
   int8_t max;
 } control_range_t;
 
-panio_err_t panio_hal_camera_set_control(uint8_t control_id, int32_t value) {
-  sensor_t *sensor = camera.open ? esp_camera_sensor_get() : NULL;
+static panio_err_t control_sensor(uint8_t control_id, int32_t value) {
+  sensor_t *sensor = camera.state == CAMERA_OPEN ? esp_camera_sensor_get() : NULL;
   if (sensor == NULL) return PANIO_ERR_INVALID;
   const control_range_t controls[] = {
       {sensor->set_hmirror, 0, 1},
@@ -279,7 +357,15 @@ panio_err_t panio_hal_camera_set_control(uint8_t control_id, int32_t value) {
   if (control_id >= sizeof controls / sizeof *controls) return PANIO_ERR_INVALID;
   const control_range_t *control = &controls[control_id];
   if (value < control->min || value > control->max) return PANIO_ERR_INVALID;
+  if (control->set == NULL) return PANIO_ERR_INVALID;
   return control->set(sensor, (int)value) == 0 ? PANIO_OK : PANIO_ERR_BUS;
+}
+
+panio_err_t panio_hal_camera_set_control(uint8_t control_id, int32_t value) {
+  _lock_acquire(&camera_lock);
+  panio_err_t err = control_sensor(control_id, value);
+  _lock_release(&camera_lock);
+  return err;
 }
 
 #else

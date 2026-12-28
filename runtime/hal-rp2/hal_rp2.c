@@ -50,6 +50,7 @@
 #define NEOPIXEL_LATCH_US 300
 #define LOG_FLUSH_US 50000
 #define LOG_LAST_PACKET_US 10000
+#define SHORT_ALARM_MS 2
 
 /* ---- One spinlock across both cores; not recursive, so no C11 atomics while holding it ---- */
 
@@ -1021,8 +1022,9 @@ static void log_flush(void) {
 /* ---- Lifecycle & dual-core ---- */
 
 #define SLEEP_MARKER 0x50414e00u
+#define SLEEP_REQUEST 0xffu /* in place of a wake reason: sleep, then report one */
 
-static _Noreturn void reboot(panio_wake_reason_t reason) {
+static _Noreturn void reboot(uint32_t reason) {
   watchdog_hw->scratch[0] = SLEEP_MARKER | reason;
   watchdog_reboot(0, 0, 0);
   for (;;) __wfi();
@@ -1061,7 +1063,7 @@ panio_wake_reason_t panio_hal_wake_reason(void) {
   return (panio_wake_reason_t)reason;
 }
 
-static void quiesce(void) {
+static void flush_output(void) {
   log_flush();
   for (uint bus = 0; bus < BUSES; bus++) {
     if (!uart_ports[bus].configured) continue;
@@ -1069,11 +1071,34 @@ static void quiesce(void) {
     uart_tx_wait_blocking(uart_get_instance(bus));
     uart_deinit(uart_get_instance(bus));
   }
+}
+
+/* USB starts on core 0, the radio on the first core that uses it, if only for the LED. Each can
+ * only shut down where it started. */
+static bool owns_drivers(void) {
+#ifdef PANIO_BOARD_CYW43
+  if (cyw43_ready && async_context_core_num(cyw43_arch_async_context()) != 0) return false;
+#endif
+  return get_core_num() == 0;
+}
+
+/* The shutdown needs the radio lock and the spin locks, so core 1 must not end holding one. */
+static void stop_core1(void) {
+#ifdef PANIO_BOARD_CYW43
+  if (cyw43_ready) cyw43_thread_enter();
+#endif
+  multicore_reset_core1();
+  spin_locks_reset();
+#ifdef PANIO_BOARD_CYW43
+  if (cyw43_ready) cyw43_thread_exit();
+#endif
+}
+
+static void stop_drivers(void) {
 #ifdef PANIO_BOARD_CYW43
   if (cyw43_ready) cyw43_arch_deinit();
 #endif
   stdio_usb_deinit();
-  if (get_core_num() == 0) multicore_reset_core1();
 }
 
 static void dormant_clocks(void) {
@@ -1104,10 +1129,13 @@ static _Noreturn void timed_sleep(uint32_t ms, uint8_t pin, uint32_t level) {
   reboot(PANIO_WAKE_TIMER);
 }
 #else
+static bool alarm_fired(void) { return powman_hw->timer & POWMAN_TIMER_ALARM_BITS; }
+
 /* Keep POWMAN on LPOSC while the switched core runs from the stoppable ring oscillator. */
 static _Noreturn void timed_sleep(uint32_t ms, uint8_t pin, uint32_t level) {
   powman_timer_set_1khz_tick_source_lposc();
   powman_timer_start();
+  while (!(powman_hw->timer & POWMAN_TIMER_USING_LPOSC_BITS)) tight_loop_contents();
   uint32_t rosc_hz = rosc_measure_freq_khz() * 1000;
   clock_configure_undivided(clk_ref, CLOCKS_CLK_REF_CTRL_SRC_VALUE_LPOSC_CLKSRC, 0, 32000);
   clock_configure_undivided(clk_sys, CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,
@@ -1115,18 +1143,25 @@ static _Noreturn void timed_sleep(uint32_t ms, uint8_t pin, uint32_t level) {
   xosc_disable();
   if (pin != PANIO_PIN_NONE) gpio_set_dormant_irq_enabled(pin, level, true);
   powman_enable_alarm_wakeup_at_ms(powman_timer_get_ms() + ms);
-  rosc_set_dormant();
-  bool timer = powman_hw->timer & POWMAN_TIMER_ALARM_BITS;
+  /* An alarm this close could fire before the oscillator stops, and then not wake it. */
+  if (ms > SHORT_ALARM_MS) {
+    rosc_set_dormant();
+  } else {
+    while (!alarm_fired()) {
+      if (pin != PANIO_PIN_NONE && gpio_get(pin) == (level == GPIO_IRQ_LEVEL_HIGH)) break;
+      tight_loop_contents();
+    }
+  }
+  bool timer = alarm_fired();
   powman_disable_alarm_wakeup();
   xosc_init();
   reboot(timer ? PANIO_WAKE_TIMER : PANIO_WAKE_PIN);
 }
 #endif
 
-_Noreturn void panio_hal_deep_sleep(const panio_sleep_cfg_t *cfg) {
+static _Noreturn void sleep_now(const panio_sleep_cfg_t *cfg) {
   uint8_t pin = cfg->wake_pin;
   uint32_t level = cfg->wake_level == PANIO_WAKE_LEVEL_HIGH ? GPIO_IRQ_LEVEL_HIGH : GPIO_IRQ_LEVEL_LOW;
-  quiesce();
   if (pin != PANIO_PIN_NONE) {
     if (!is_gpio(pin)) reboot(PANIO_WAKE_RESET);
     gpio_init(pin);
@@ -1146,7 +1181,46 @@ _Noreturn void panio_hal_deep_sleep(const panio_sleep_cfg_t *cfg) {
   reboot(PANIO_WAKE_PIN);
 }
 
+static void resume_sleep(void) {
+  uint32_t wake = watchdog_hw->scratch[2];
+  panio_sleep_cfg_t cfg = {
+      .timer_ms = watchdog_hw->scratch[1],
+      .wake_pin = (uint8_t)wake,
+      .wake_level = (panio_wake_level_t)(wake >> 8 & 1),
+  };
+  if (is_gpio(cfg.wake_pin)) gpio_set_pulls(cfg.wake_pin, wake >> 16 & 1, wake >> 17 & 1);
+  sleep_now(&cfg);
+}
+
+/* When this core cannot shut down the drivers, the chip restarts and panio_hal_init sleeps before
+ * it starts them. That releases all outputs. The pulls of the wake pin are carried over. */
+static _Noreturn void sleep_after_reboot(const panio_sleep_cfg_t *cfg) {
+  uint8_t pin = cfg->wake_pin;
+  uint32_t pulls = is_gpio(pin) ? gpio_is_pulled_up(pin) | gpio_is_pulled_down(pin) << 1 : 0;
+  watchdog_hw->scratch[1] = cfg->timer_ms;
+  watchdog_hw->scratch[2] = pin | (uint32_t)cfg->wake_level << 8 | pulls << 16;
+  watchdog_hw->scratch[3] = (uintptr_t)resume_sleep;
+  reboot(SLEEP_REQUEST);
+}
+
+/* The request brings the address of its handler, so that only programs that sleep link one. */
+static void take_sleep_request(void) {
+  if (watchdog_hw->scratch[0] != (SLEEP_MARKER | SLEEP_REQUEST)) return;
+  watchdog_hw->scratch[0] = 0;
+  if (!(watchdog_hw->reason & WATCHDOG_REASON_FORCE_BITS) || !watchdog_caused_reboot()) return;
+  ((void (*)(void))(uintptr_t)watchdog_hw->scratch[3])();
+}
+
+_Noreturn void panio_hal_deep_sleep(const panio_sleep_cfg_t *cfg) {
+  flush_output();
+  if (!owns_drivers()) sleep_after_reboot(cfg);
+  stop_core1();
+  stop_drivers();
+  sleep_now(cfg);
+}
+
 void panio_hal_init(void) {
+  take_sleep_request();
   stdio_usb_init();
   claim_core_alarm();
 #if (defined(PANIO_USE_WIFI) && PANIO_USE_WIFI) || (defined(PANIO_USE_BLE) && PANIO_USE_BLE)

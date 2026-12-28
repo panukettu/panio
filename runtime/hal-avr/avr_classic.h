@@ -67,8 +67,10 @@ static void avr_board_init(void) {
 #endif
 }
 
-/* The watchdog stays on at 15 ms after it reset the chip, so it is stopped before main. */
+/* The watchdog stays on at 15 ms after it reset the chip, so it is stopped before main. That needs
+ * the reset flags cleared; GPIOR0 keeps them for panio_hal_wake_reason. */
 __attribute__((naked, used, section(".init3"))) static void watchdog_stop(void) {
+  GPIOR0 = MCUSR;
   MCUSR = 0;
   wdt_disable();
 }
@@ -152,6 +154,12 @@ static void edge_irq(avr_pin_t pin, bool on) {
   if (on) PCICR |= _BV(pin.port);
 }
 
+static uint8_t arm_wake_pin(avr_pin_t pin, bool level) {
+  (void)level;
+  edge_irq(pin, true);
+  return SLEEP_MODE_PWR_DOWN;
+}
+
 #else
 
 /* Only PORTB, PD0-PD3 and PE6 can interrupt; edges on other pins are sampled on every tick. */
@@ -180,9 +188,37 @@ static void edge_irq(avr_pin_t pin, bool on) {
   }
 }
 
+/* Returns the deepest sleep that the pin can end. Power-down detects changes on PORTB and a low
+ * level on INT0-INT3 and INT6. For the rest, Timer0 wakes the CPU every millisecond to look. */
+static uint8_t arm_wake_pin(avr_pin_t pin, bool level) {
+  if (pin.port == PORT_B) {
+    edge_irq(pin, true);
+    return SLEEP_MODE_PWR_DOWN;
+  }
+  bool has_int = pin.port == PORT_E || (pin.port == PORT_D && pin.mask < _BV(4));
+  if (level || !has_int) {
+    TIMSK0 = _BV(TOIE0);
+    return SLEEP_MODE_IDLE;
+  }
+  EICRA = EICRB = 0;
+  EIMSK = pin.port == PORT_E ? _BV(INT6) : pin.mask;
+  return SLEEP_MODE_PWR_DOWN;
+}
+
 #endif
 
 static void edges_ack(void) {}
+
+static void irqs_stop(void) {
+  UART_CONTROL = ADCSRA = SPCR = TWCR = 0;
+  TIMSK0 = TIMSK1 = 0;
+  PCICR = EIMSK = PCMSK0 = 0;
+#if defined(__AVR_ATmega328P__)
+  PCMSK1 = PCMSK2 = 0;
+#endif
+  PCIFR = 0xFF;
+  EIFR = 0xFF;
+}
 
 /* ---- PWM ---- */
 
@@ -230,6 +266,8 @@ static bool pwm_timer_shared(uint8_t index, uint8_t timer) {
   return false;
 }
 
+bool panio_avr_timer1_pwm_claimed(void) { return pwm_timer_shared(PWM_CHANNELS, 1); }
+
 /* The nearest of several fixed frequencies must be within an octave of the requested one. */
 static bool near_octave(uint32_t actual_hz, uint32_t freq_hz) {
   return freq_hz <= actual_hz * 2 && freq_hz >= actual_hz / 2;
@@ -243,6 +281,7 @@ static panio_err_t pwm_timer0(uint32_t freq_hz) {
  * The counter restarts from 0: one above the new top would run on to 65535 first. */
 static panio_err_t pwm_timer16(volatile uint8_t *control, volatile uint16_t *top,
                                volatile uint16_t *counter, bool shared, uint32_t freq_hz) {
+  if (control == &TCCR1A && (TIMSK1 & _BV(OCIE1A))) return PANIO_ERR_BUSY;
   static const uint8_t shifts[] PROGMEM = {0, 3, 6, 8, 10};
   for (uint8_t i = 0; i < sizeof shifts; i++) {
     uint32_t steps = (F_CPU >> pgm_read_byte(&shifts[i])) / freq_hz;

@@ -204,11 +204,20 @@ interface Shot {
   readonly height: u16;
 }
 
+export interface VirtualCameraOptions {
+  readonly hasPsram?: boolean;
+}
+
 /** A DVP camera that sees a colour gradient, or what `setNextFrame` puts in front of it. */
 export class VirtualCamera implements CameraHal {
+  readonly #hasPsram: boolean;
   #config: CameraConfig | undefined;
   #controls = NEUTRAL;
   #next: Shot | undefined;
+
+  constructor({ hasPsram = true }: VirtualCameraOptions = {}) {
+    this.#hasPsram = hasPsram;
+  }
 
   get isOpen(): boolean {
     return this.#config !== undefined;
@@ -224,9 +233,12 @@ export class VirtualCamera implements CameraHal {
   }
 
   init(config: CameraConfig): Result<void, HalError> {
-    const { width, height, jpegQuality } = config;
+    const { width, height, jpegQuality, usePsram } = config;
     if (this.isOpen) {
       return err("busy");
+    }
+    if (usePsram && !this.#hasPsram) {
+      return err("invalid");
     }
     if (!FRAME_SIZES.has(`${width}x${height}`) || !accepts("quality", jpegQuality)) {
       return err("invalid");

@@ -19,6 +19,20 @@ esp_err_t panio_esp32_spi_host_acquire(spi_host_device_t host, uint8_t mosi, uin
                                        uint8_t sck);
 void panio_esp32_spi_host_release(spi_host_device_t host);
 
+#if defined(PANIO_USE_CAMERA) && PANIO_USE_CAMERA
+bool panio_esp32_sccb_claim(void);
+void panio_esp32_sccb_release(void);
+#endif
+
+#if defined(PANIO_USE_BLE_CENTRAL) && PANIO_USE_BLE_CENTRAL
+bool panio_esp32_ble_start_host(void);
+#endif
+
+#if defined(PANIO_USE_PSRAM) && PANIO_USE_PSRAM
+/* Does nothing. Its caller makes the linker keep the start-up functions of the PSRAM. */
+void panio_esp32_psram_link(void);
+#endif
+
 /* Hands an event to the executor of core and ends its sleep. Callable from tasks and ISRs. */
 void panio_esp32_push(uint8_t core, panio_isr_event_t event);
 

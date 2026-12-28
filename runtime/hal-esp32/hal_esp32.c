@@ -23,8 +23,8 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
-#include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "soc/gpio_pins.h"
 #include "soc/gpio_sig_map.h"
 #include "soc/soc_caps.h"
 #include "soc/spi_periph.h"
@@ -40,9 +40,7 @@
 
 #if defined(PANIO_USE_BLE) && PANIO_USE_BLE
 #include "esp_bt.h"
-#include "host/ble_hs.h"
 #include "nimble/nimble_port.h"
-#include "nimble/nimble_port_freertos.h"
 #endif
 
 #define I2C_BUSES SOC_HP_I2C_NUM
@@ -203,6 +201,7 @@ typedef struct {
   rmt_channel_handle_t channel; /* NULL = closed */
   rmt_encoder_handle_t encoder;
   panio_neopixel_order_t order;
+  uint8_t pin;
 } ws2812_t;
 
 static uint8_t ws2812_stride(panio_neopixel_order_t order) {
@@ -243,8 +242,16 @@ void panio_esp32_rmt_tx_release(rmt_channel_handle_t channel) {
   rmt_del_channel(channel);
 }
 
+/* The driver leaves the pin floating, where noise could pass for data. */
+static void ws2812_hold_low(uint8_t pin) {
+  gpio_set_level((gpio_num_t)pin, 0);
+  gpio_set_direction((gpio_num_t)pin, GPIO_MODE_OUTPUT);
+  esp_rom_gpio_connect_out_signal(pin, SIG_GPIO_OUT_IDX, false, false);
+}
+
 static void ws2812_close(ws2812_t *strip) {
   panio_esp32_rmt_tx_release(strip->channel);
+  ws2812_hold_low(strip->pin);
   rmt_del_encoder(strip->encoder);
   strip->channel = NULL;
 }
@@ -259,14 +266,18 @@ static bool ws2812_open(ws2812_t *strip, uint8_t pin) {
   };
   rmt_simple_encoder_config_t encoder = {
       .callback = ws2812_encode, .arg = strip, .min_chunk_size = 8};
-  if (panio_esp32_rmt_tx_acquire(&channel, &strip->channel) != ESP_OK) return false;
-  if (rmt_new_simple_encoder(&encoder, &strip->encoder) != ESP_OK) {
-    rmt_del_channel(strip->channel);
+  *strip = (ws2812_t){.pin = pin};
+  if (panio_esp32_rmt_tx_acquire(&channel, &strip->channel) != ESP_OK) {
+    strip->channel = NULL;
     return false;
   }
-  if (rmt_enable(strip->channel) == ESP_OK) return true;
+  if (rmt_new_simple_encoder(&encoder, &strip->encoder) == ESP_OK) {
+    if (rmt_enable(strip->channel) == ESP_OK) return true;
+    rmt_del_encoder(strip->encoder);
+  }
   rmt_del_channel(strip->channel);
-  rmt_del_encoder(strip->encoder);
+  ws2812_hold_low(pin);
+  strip->channel = NULL;
   return false;
 }
 
@@ -631,6 +642,26 @@ typedef struct {
 
 static i2c_bus_t i2c_buses[I2C_BUSES];
 
+#if defined(PANIO_USE_CAMERA) && PANIO_USE_CAMERA
+#define SCCB_I2C_PORT 1 /* CONFIG_SCCB_HARDWARE_I2C_PORT1 */
+static _lock_t sccb_lock;
+static bool sccb_reserved;
+
+bool panio_esp32_sccb_claim(void) {
+  _lock_acquire(&sccb_lock);
+  bool available = !sccb_reserved && i2c_buses[SCCB_I2C_PORT].bus == NULL;
+  if (available) sccb_reserved = true;
+  _lock_release(&sccb_lock);
+  return available;
+}
+
+void panio_esp32_sccb_release(void) {
+  _lock_acquire(&sccb_lock);
+  sccb_reserved = false;
+  _lock_release(&sccb_lock);
+}
+#endif
+
 static panio_err_t i2c_error(esp_err_t err) {
   switch (err) {
     case ESP_OK:
@@ -698,9 +729,7 @@ static bool i2c_open(i2c_bus_t *bus, uint8_t port, uint8_t sda, uint8_t scl) {
   return false;
 }
 
-panio_err_t panio_hal_i2c_configure(uint8_t bus, uint8_t sda, uint8_t scl, uint32_t freq_hz) {
-  if (bus >= I2C_BUSES || sda == scl || freq_hz < MIN_BUS_HZ) return PANIO_ERR_INVALID;
-  if (!is_output(sda) || !is_output(scl)) return PANIO_ERR_INVALID;
+static panio_err_t configure_i2c(uint8_t bus, uint8_t sda, uint8_t scl, uint32_t freq_hz) {
   i2c_bus_t *state = &i2c_buses[bus];
   if (state->op.owner != 0) return PANIO_ERR_BUSY;
   /* A missing acknowledge is a result here, not something to print. */
@@ -711,6 +740,20 @@ panio_err_t panio_hal_i2c_configure(uint8_t bus, uint8_t sda, uint8_t scl, uint3
   state->freq_hz = freq_hz < I2C_MAX_HZ ? freq_hz : I2C_MAX_HZ;
   if (!i2c_open(state, bus, sda, scl)) return PANIO_ERR_INVALID;
   return start_worker(&state->worker, i2c_worker, state) ? PANIO_OK : PANIO_ERR_BUS;
+}
+
+panio_err_t panio_hal_i2c_configure(uint8_t bus, uint8_t sda, uint8_t scl, uint32_t freq_hz) {
+  if (bus >= I2C_BUSES || sda == scl || freq_hz < MIN_BUS_HZ) return PANIO_ERR_INVALID;
+  if (!is_output(sda) || !is_output(scl)) return PANIO_ERR_INVALID;
+#if defined(PANIO_USE_CAMERA) && PANIO_USE_CAMERA
+  if (bus == SCCB_I2C_PORT) {
+    _lock_acquire(&sccb_lock);
+    panio_err_t err = sccb_reserved ? PANIO_ERR_BUSY : configure_i2c(bus, sda, scl, freq_hz);
+    _lock_release(&sccb_lock);
+    return err;
+  }
+#endif
+  return configure_i2c(bus, sda, scl, freq_hz);
 }
 
 panio_err_t panio_hal_i2c_write_read_async(uint8_t bus, uint8_t addr, const uint8_t *tx,
@@ -831,6 +874,8 @@ static esp_err_t spi_open_host(spi_host_device_t host, uint8_t mosi, uint8_t mis
       .quadwp_io_num = -1,
       .quadhd_io_num = -1,
       .max_transfer_sz = SPI_CHUNK,
+      /* A MISO that joins later uses the GPIO matrix, whose timing the driver selects per bus. */
+      .flags = miso == PANIO_PIN_NONE ? SPICOMMON_BUSFLAG_GPIO_PINS : 0,
   };
   return spi_bus_initialize(host, &bus_config, SPI_DMA_CH_AUTO);
 }
@@ -865,7 +910,13 @@ void panio_esp32_spi_host_release(spi_host_device_t host) {
   if (host < SPI2_HOST || host >= SOC_SPI_PERIPH_NUM) return;
   _lock_acquire(&spi_lock);
   spi_host_t *state = &spi_hosts[host - SPI2_HOST];
-  if (state->users && --state->users == 0) ESP_ERROR_CHECK(spi_bus_free(host));
+  if (state->users && --state->users == 0) {
+    ESP_ERROR_CHECK(spi_bus_free(host));
+    /* The driver does not know a MISO that joined later. */
+    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, spi_periph_signal[host].spiq_in,
+                                   false);
+    state->miso = PANIO_PIN_NONE;
+  }
   _lock_release(&spi_lock);
 }
 
@@ -1076,16 +1127,24 @@ static void hold_power(void) {
       .mode = GPIO_MODE_INPUT_OUTPUT,
   };
   gpio_config(&config);
+  gpio_hold_dis(PANIO_ESP32_POWER_HOLD_PIN);
 }
+
+/* Deep sleep turns the output driver off, so the pad itself keeps the level until the next boot. */
+static void latch_power(void) { gpio_hold_en(PANIO_ESP32_POWER_HOLD_PIN); }
 
 #else
 
 static void hold_power(void) {}
+static void latch_power(void) {}
 
 #endif
 
 void panio_hal_init(void) {
   hold_power();
+#if defined(PANIO_USE_PSRAM) && PANIO_USE_PSRAM
+  panio_esp32_psram_link();
+#endif
   esp_log_level_set("gpio", ESP_LOG_NONE);
   executors[0] = xTaskGetCurrentTaskHandle();
 }
@@ -1128,21 +1187,10 @@ panio_wake_reason_t panio_hal_wake_reason(void) {
 }
 
 #if defined(PANIO_USE_BLE) && PANIO_USE_BLE
-static void ble_stopped(int status, void *ctx) {
-  (void)status;
-  xSemaphoreGive((SemaphoreHandle_t)ctx);
-}
-
 static void stop_ble(void) {
   if (esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_ENABLED) return;
   panio_hal_ble_stop_adv();
-  struct ble_hs_stop_listener listener;
-  StaticSemaphore_t storage;
-  SemaphoreHandle_t stopped = xSemaphoreCreateBinaryStatic(&storage);
-  int result = ble_hs_stop(&listener, ble_stopped, stopped);
-  if (result == 0 || result == BLE_HS_EBUSY) xSemaphoreTake(stopped, portMAX_DELAY);
-  nimble_port_freertos_deinit();
-  nimble_port_deinit();
+  if (nimble_port_stop() == 0) nimble_port_deinit();
 }
 #endif
 
@@ -1178,6 +1226,7 @@ _Noreturn void panio_hal_deep_sleep(const panio_sleep_cfg_t *cfg) {
     ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup((uint64_t)cfg->timer_ms * 1000ULL));
   if (cfg->wake_pin != PANIO_PIN_NONE)
     ESP_ERROR_CHECK(arm_wake_pin(cfg->wake_pin, cfg->wake_level));
+  latch_power();
   esp_deep_sleep_start();
 }
 

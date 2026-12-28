@@ -17,7 +17,6 @@
 #include "host/ble_hs.h"
 #include "nimble/nimble_port.h"
 
-#define NO_TASK 0xFF /* the peripheral HAL wakes nobody for it */
 #define SYNC_POLL_US 10000
 #define SYNC_POLLS 300
 #define MAX_TARGETS 4
@@ -537,14 +536,10 @@ static bool create_timers(void) {
   return notification_timer != NULL || esp_timer_create(&expiry, &notification_timer) == ESP_OK;
 }
 
-/* Starting the host starts advertising too. That is undone here, but only when the app itself has
- * not started it: then the call returns PANIO_ERR_BUSY. */
 static void wait_for_host(void) {
-  static panio_ble_err_t ignored;
-  if (!ble_hs_is_enabled() && panio_hal_ble_start_adv_async(NO_TASK, &ignored) == PANIO_OK)
-    panio_hal_ble_stop_adv();
   polls_left = SYNC_POLLS;
-  esp_timer_start_periodic(sync_timer, SYNC_POLL_US);
+  if (!panio_esp32_ble_start_host() || esp_timer_start_periodic(sync_timer, SYNC_POLL_US) != ESP_OK)
+    finish(&procedure, PANIO_BLE_INIT_FAILED);
 }
 
 /* ---- Calls of the executor ---- */

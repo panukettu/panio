@@ -94,7 +94,7 @@ const CENTRAL_CONFIG = /#if defined\(PANIO_USE_BLE_CENTRAL\)[^]*?\n#endif\n(?=\n
 const CENTRAL_SYMBOLS = ["panio_hal_ble_scan_async", "panio_hal_ble_gatt_subscribe_async"];
 
 const STRICT_FLAGS = ["-Wall", "-Wextra", "-Werror"];
-const STRICT_FILES = /^(?:app|hal_\w+_ble_central)\.c$/u;
+const STRICT_FILES = /^(?:app|hal_(?:esp32|rp2)(?:_ble(?:_central)?)?)\.c$/u;
 
 const workDir = await mkdtemp(path.join(tmpdir(), "panio-ble-central-"));
 const defaults = defaultSearch();
@@ -169,7 +169,12 @@ test.skipIf(readyBoards.length === 0).each(readyBoards)(
     const { hal, flashBytes, sramBytes } = getBoard(board);
     const features = { ble: true, bleCentral: true };
     const firmware = await build({ board, name: "central", features });
-    expect([...strictFiles].toSorted()).toEqual(["app.c", `hal_${hal}_ble_central.c`]);
+    expect([...strictFiles].toSorted()).toEqual([
+      "app.c",
+      `hal_${hal}.c`,
+      `hal_${hal}_ble.c`,
+      `hal_${hal}_ble_central.c`,
+    ]);
     expect(firmware.symbols).toEqual(CENTRAL_SYMBOLS);
     expect(firmware.flashBytes).toBeLessThan(flashBytes);
     expect(firmware.sramBytes).toBeLessThan(sramBytes);
@@ -180,12 +185,13 @@ test.skipIf(readyBoards.length === 0).each(readyBoards)(
 test.skipIf(peripheralBoards.length === 0).each(peripheralBoards)(
   "%s pays nothing for the central in a peripheral",
   async (board) => {
+    const { hal } = getBoard(board);
     const features = { ble: true };
     const runtimeDir = await runtimeWithoutCentral();
     const peripheral = await build({ board, name: "peripheral", features });
     const reference = await build({ board, name: "reference", features, runtimeDir });
     expect(peripheral).toEqual({ ...reference, symbols: [] });
-    expect([...strictFiles]).toEqual(["app.c"]);
+    expect([...strictFiles].toSorted()).toEqual(["app.c", `hal_${hal}.c`, `hal_${hal}_ble.c`]);
   },
   120_000,
 );
@@ -279,7 +285,6 @@ void ble_npl_eventq_put(struct ble_npl_eventq *queue, struct ble_npl_event *even
 struct ble_npl_eventq *nimble_port_get_dflt_eventq(void);
 int ble_hs_id_infer_auto(int privacy, uint8_t *out_type);
 bool ble_hs_synced(void);
-int ble_hs_is_enabled(void);
 `;
 
 const FAKE_IDF = {
@@ -324,6 +329,8 @@ static struct esp_timer timers[2];
 static uint8_t timer_count;
 static struct ble_npl_event *queued;
 static bool synced = true, connecting_gap, connected_meanwhile;
+static bool host_failed;
+static int host_starts, advertising_changes;
 static int locks, wakes, attempts, cancels, terminations, scans, mtu = 256, terminate_status;
 static uint8_t owner_before;
 static bool began_locked;
@@ -347,10 +354,15 @@ void panio_esp32_push(uint8_t core, panio_isr_event_t event) {
   assert(core == 0 && locks == 0 && event.type == PANIO_EVENT_TASK_WAKE && event.id == TASK);
   wakes++;
 }
+bool panio_esp32_ble_start_host(void) {
+  host_starts++;
+  return !host_failed;
+}
 panio_err_t panio_hal_ble_start_adv_async(uint8_t task_id, panio_ble_err_t *out_err) {
+  advertising_changes++;
   return (void)task_id, (void)out_err, PANIO_OK;
 }
-void panio_hal_ble_stop_adv(void) {}
+void panio_hal_ble_stop_adv(void) { advertising_changes++; }
 
 int esp_timer_create(const esp_timer_create_args_t *args, esp_timer_handle_t *out) {
   *out = &timers[timer_count++];
@@ -377,7 +389,6 @@ void ble_npl_eventq_put(struct ble_npl_eventq *queue, struct ble_npl_event *even
 struct ble_npl_eventq *nimble_port_get_dflt_eventq(void) { return NULL; }
 int ble_hs_id_infer_auto(int privacy, uint8_t *out) { return (void)privacy, *out = 0; }
 bool ble_hs_synced(void) { return synced; }
-int ble_hs_is_enabled(void) { return synced; }
 
 /* Like the library, which documents BLE_HS_EMSGSIZE but cuts the value and returns 0. */
 int ble_hs_mbuf_to_flat(const struct os_mbuf *value, void *flat, uint16_t cap, uint16_t *out_len) {
@@ -502,6 +513,28 @@ static void read_into(uint16_t cap) {
 static void a_procedure_begins_under_the_lock(void) {
   begin_connect();
   assert(began_locked);
+}
+
+static void a_cold_scan_leaves_advertising_alone(void) {
+  uint8_t count;
+  synced = false;
+  assert(panio_hal_ble_scan_async(1000, NULL, 0, &count, TASK, &err) == PANIO_OK);
+  assert(advertising_changes == 0 && host_starts == 1 && timers[0].running);
+  synced = true;
+  timers[0].callback(NULL);
+  run_host();
+  assert(scans == 1 && !timers[0].running && !wakes);
+  struct ble_gap_event complete = {.type = BLE_GAP_EVENT_DISC_COMPLETE};
+  on_scan_event(&complete, NULL);
+  expect_end(PANIO_BLE_OK);
+}
+
+static void a_failed_host_wakes_the_caller(void) {
+  synced = false;
+  host_failed = true;
+  begin_connect();
+  expect_end(PANIO_BLE_INIT_FAILED);
+  assert(!timers[0].running && !attempts && !advertising_changes);
 }
 
 static void a_long_value_overflows(void) {
@@ -652,6 +685,8 @@ static void a_write_without_a_link_is_not_an_overflow(void) {
 }
 
 static const struct { const char *name; void (*run)(void); } scenarios[] = {
+    {"a cold scan leaves advertising alone", a_cold_scan_leaves_advertising_alone},
+    {"a failed host wakes the caller", a_failed_host_wakes_the_caller},
     {"a procedure begins under the lock", a_procedure_begins_under_the_lock},
     {"a long value overflows", a_long_value_overflows},
     {"a connect waits for the closing link", a_connect_waits_for_the_closing_link},
@@ -1009,6 +1044,8 @@ describe("the ESP32 central on a computer", () => {
 
   test.each([
     ...COMMON_SCENARIOS,
+    "a cold scan leaves advertising alone",
+    "a failed host wakes the caller",
     "a procedure begins under the lock",
     "a long value overflows",
     "a disconnect ends a link that just opened",
