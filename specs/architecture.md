@@ -275,7 +275,7 @@ All three HALs implement the common functions in `runtime/include/panio_hal.h`. 
 
 ### Radios
 
-All ESP32 and CYW43 boards support Wi-Fi. The pinned ESP-IDF build lacks NimBLE on `esp32` and `m5stickc-plus2`. The other wireless boards expose both radios. The compiler reports `NO_RADIO` for missing capabilities. Core 0 supports one `Wifi`, one `HttpServer`, one `Ble` and up to four `UdpSocket` devices per program.
+All ESP32 and CYW43 boards support Wi-Fi. The pinned ESP-IDF build lacks NimBLE on `esp32` and `m5stickc-plus2`. The other wireless boards expose both radios. The compiler reports `NO_RADIO` for missing capabilities. Core 0 supports one `Wifi`, one `HttpServer`, one `Ble`, one `BleCentral` and up to four `UdpSocket` devices per program.
 
 - `PANIO_USE_WIFI` enables station and SoftAP modes. `wifi.setPowerSave(enabled)` selects modem sleep on ESP32 or the CYW43 power management policy. `wifi.startAp` accepts a 1..32 byte SSID, an empty password for an open AP or 8..63 UTF-8 bytes for WPA2, and channel 1..13 (default 1). `wifi.isApActive()` and `wifi.apIp()` report state. `wifi.stopAp()` shuts down the AP.
 - One station connection attempt or HTTP client request runs at a time. ESP32 uses `esp_http_client` and the ESP-IDF certificate bundle for HTTPS. RP2 uses HTTP/1.0 over raw lwIP TCP and returns `tls_unsupported` for HTTPS.
@@ -306,7 +306,7 @@ All ESP32 and CYW43 boards support Wi-Fi. The pinned ESP-IDF build lacks NimBLE 
 | `PANIO_USE_SD`      | ESP-IDF mounts FATFS over SPI on all ESP32 boards and over 1-bit SDMMC on classic ESP32 and ESP32-S3. RP2 uses pure C11 `panio_sd_spi` with CMD59 and CRC16 verification, plus ChaN FatFs from the Pico SDK’s TinyUSB tree. |
 | `PANIO_USE_JPEG`    | `decodeJpegToCanvas` calls the pure C11 `panio_jpeg` decoder. It draws to `"rgb565"` or `"mono1"` with threshold or 4×4 Bayer dithering.                                                                                    |
 
-The builder, HAL and simulator support three more Track B features. The compiler cannot yet lower their TypeScript classes to C11.
+`#compiler` also lowers the classes of three more Track B features to C11 for ESP32 and RP2. It reports `UNSUPPORTED` for pulses and audio on AVR, and `NO_RADIO` for `BleCentral` on boards without BLE.
 
 | Feature                 | Runtime                                                                                                                                                                                              |
 | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -324,7 +324,7 @@ Classic ESP32 manifests mark exposed GPIO34–39 `inputOnly` and `noPull`. They 
 
 ### Stdlib Lowering
 
-The compiler registers [62 hardware drivers and four network devices](spec-v0.md#portable-stdlib) in `analysis/devices.ts`. These include the 11 iStash drivers and the 30 Track C drivers from Waves 1 and 2 in `analysis/wave-devices.ts`. The compiler emits only the C11 routines the program uses from `packages/compiler/src/drivers/`.
+The compiler registers [70 hardware drivers and five network devices](spec-v0.md#portable-stdlib) in `analysis/devices.ts`. These include the 11 iStash drivers and the 30 Track C drivers from Waves 1 and 2 in `analysis/wave-devices.ts`. The compiler emits only the C11 routines the program uses from `packages/compiler/src/drivers/`.
 
 - `@0xp/panio/std/core` provides `now()` and `nowUs()` for the HAL’s wrapping `u32` millisecond and microsecond clocks. `clamp` bounds a number. `mapRange` returns an `f32` and uses `outMin` when the input endpoints coincide.
 - `Math.exp`, `Math.log`, `Math.log10`, `Math.asin`, `Math.acos`, `Math.atan` and `Math.hypot` use single-precision math. `Math.sign` handles integers and floats. `Math.random()` uses a separate xorshift generator per core.

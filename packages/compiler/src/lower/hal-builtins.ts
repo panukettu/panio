@@ -10,7 +10,7 @@ import { jpegSize } from "../drivers/hal-structs.ts";
 import type { ArrayView, Expr, FunctionScope, ParamSpec } from "../types.ts";
 import { canvasAt, lowerOption } from "./devices.ts";
 import { lengthOf } from "./elements.ts";
-import { checkOperandOrder } from "./order.ts";
+import { checkOperandOrder, optionValues } from "./order.ts";
 import { isUndefined } from "./presence.ts";
 import { sentArray, dataOf } from "./transfers.ts";
 import { INVALID, fail, symbolName, temporary, use } from "./values.ts";
@@ -40,10 +40,11 @@ function lowerWakePin(scope: FunctionScope, options: Node | undefined): string {
 
 export function lowerDeepSleep(
   scope: FunctionScope,
-  _: CallExpression,
+  call: CallExpression,
   [options]: readonly Node[],
 ): Expr {
   const { codegen } = scope;
+  checkOperandOrder(scope, call, options ? optionValues(options) : []);
   const fallback = symbolName(codegen, "high");
   const args = [
     optionOf(scope, options, { name: "after", type: DURATION, fallback: "0" }),
@@ -106,7 +107,7 @@ export function lowerJpeg(
   if (canvas === undefined) {
     return fail(scope, target, "a picture can only be drawn on the `canvas` of a display");
   }
-  checkOperandOrder(scope, node, [...node.arguments]);
+  checkOperandOrder(scope, node, [jpeg, target, ...(options ? optionValues(options) : [])]);
   const bytes = jpegBytes(scope, jpeg);
   if (bytes === undefined) {
     return INVALID;

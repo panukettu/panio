@@ -34,6 +34,9 @@ const AK8963_ADDRESS = 0x0c;
 /** Wired to the radio chip, which offers no input or edge interrupts. */
 const RADIO_LED = "WL_LED";
 
+/** Devices that only switch their pin now and then, for which the radio chip is fast enough. */
+const SWITCHED_KINDS = new Set<Device["kind"]>(["Led", "DigitalOut"]);
+
 function busName({ bus, id }: BusRef): string {
   return `${bus}${id}`;
 }
@@ -85,9 +88,13 @@ function isDriven(device: Device, { pin, role }: PinClaim): boolean {
 
 /** The pins of a bus are checked by where its signals can go. */
 function checkOutput({ reporter }: Analysis, { device, claim }: OwnedClaim): void {
-  const { pin, bus, node } = claim;
+  const { pin, bus, node, role } = claim;
   if (pin.inputOnly === true && bus === undefined && isDriven(device, claim)) {
     const message = `${pin.name} can only be an input, but \`${device.name}\` has to drive it`;
+    reporter.error(node, "PIN_CAPABILITY", message);
+  }
+  if (pin.name === RADIO_LED && role === "output" && !SWITCHED_KINDS.has(device.kind)) {
+    const message = `${RADIO_LED} is a pin of the radio chip, which is too slow for \`${device.name}\``;
     reporter.error(node, "PIN_CAPABILITY", message);
   }
 }

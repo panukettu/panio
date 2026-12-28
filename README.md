@@ -107,7 +107,7 @@ Import by name from `@0xp/panio/std` or a subpath. The [driver table](specs/spec
 | `/pulse`                           | `PulsePin`, `DShot`, `IrNec`, `DHT11`, `DS18B20`, `Ook433`                                                                   |
 | `/ble-central`, `/audio`           | `BleCentral`, `AudioInput`, `AudioOutput`                                                                                    |
 
-`/pulse`, `/ble-central` and `/audio` have simulator and C11 HAL support. The firmware compiler does not yet lower these TypeScript devices.
+`/pulse` and `/audio` run in the simulator and compile for ESP32 and RP2. `/ble-central` does the same on boards with BLE.
 
 Use plain `T[]` for parameters, return values and reactive state. panio infers capacity for bounded growth. Set `memory.heap` to a byte count in `panio.config.ts` for arrays with no inferred bound, nested arrays or strings you build and keep at runtime.
 

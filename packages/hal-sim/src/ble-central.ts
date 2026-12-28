@@ -69,6 +69,12 @@ interface Listener {
   readonly resolve: (result: Received) => void;
 }
 
+/** A scan, or a connection attempt to a peripheral out of range. */
+interface Attempt {
+  readonly kind: "scan" | "connect";
+  readonly end: () => void;
+}
+
 function normalize(uuid: string): string {
   return uuid.replaceAll("-", "").toLowerCase();
 }
@@ -139,8 +145,7 @@ export class VirtualBleCentral implements BleCentralHal {
   #linked: Peripheral | undefined;
   /** The operation that runs, unless it only waits for a notification. */
   #running: object | undefined;
-  /** Ends a scan, or a connection attempt to a peripheral out of range. */
-  #endAttempt: (() => void) | undefined;
+  #attempt: Attempt | undefined;
   #listener: Listener | undefined;
 
   constructor(host: Pick<DeviceHost, "schedule">) {
@@ -169,7 +174,7 @@ export class VirtualBleCentral implements BleCentralHal {
 
   async scan(durationMs: number, cap: number): Promise<Result<readonly BleScanResult[], BleError>> {
     return this.#exclusively(async () => {
-      await this.#attempt(durationMs);
+      await this.#wait("scan", durationMs);
       const found = [...this.#peripherals.values()].slice(0, asU8(cap));
       return ok(
         found.map(({ advertisement }) => ({
@@ -194,7 +199,7 @@ export class VirtualBleCentral implements BleCentralHal {
       }
       const peripheral = this.#peripherals.get(addressKey(addr, addrType));
       if (peripheral === undefined) {
-        await this.#attempt(timeoutMs);
+        await this.#wait("connect", timeoutMs);
         return err("not_connected");
       }
       this.#linked = peripheral;
@@ -202,11 +207,19 @@ export class VirtualBleCentral implements BleCentralHal {
     });
   }
 
-  /** Also stands for a peripheral that goes away. A scan ends early, with what it has found. */
+  /** Also stands for a peripheral that goes away. Like on a board, a scan goes on. */
   disconnect(): void {
-    this.#endAttempt?.();
+    if (this.#attempt?.kind === "connect") {
+      this.#attempt.end();
+    }
     this.#linked = undefined;
     this.#finish(err("not_connected"));
+  }
+
+  /** What a reset of the board does. A scan ends early, with what it has found. */
+  reset(): void {
+    this.disconnect();
+    this.#attempt?.end();
   }
 
   isConnected(): boolean {
@@ -317,17 +330,17 @@ export class VirtualBleCentral implements BleCentralHal {
   }
 
   /** The next operation can start as soon as the attempt ends. */
-  async #attempt(timeoutMs: number): Promise<void> {
+  async #wait(kind: Attempt["kind"], timeoutMs: number): Promise<void> {
     await new Promise<void>((resolve) => {
       const end = (): void => {
-        if (this.#endAttempt !== end) {
+        if (this.#attempt?.end !== end) {
           return;
         }
-        this.#endAttempt = undefined;
+        this.#attempt = undefined;
         this.#running = undefined;
         resolve();
       };
-      this.#endAttempt = end;
+      this.#attempt = { kind, end };
       this.#host.schedule(timeoutMs * 1000, end);
     });
   }

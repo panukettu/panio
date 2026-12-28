@@ -10,8 +10,8 @@ import { linkBuildPackages } from "../link-panio.ts";
 import { compile } from "./c11.ts";
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
-import { AudioInput, AudioOutput, Ble, BleCentral, Button, Camera, DHT11, DS18B20, DShot, ILI9486, IrNec, Ook433, Program, PulsePin, SSD1306, SSD1680, ST7735S, ST7789, SdCard, Servo, Stepper, UdpSocket, Wifi, decodeJpegToCanvas, deepSleep, hz, log, ms, sec, sleep, us, wakeReason } from "@0xp/panio/std";
-import type { i32, u8 } from "@0xp/panio/hal";
+import { AudioInput, AudioOutput, Ble, BleCentral, Button, Camera, DHT11, DS18B20, DShot, FUSB302, ILI9486, IrNec, Led, Ook433, Program, PulsePin, SSD1306, SSD1680, ST7735S, ST7789, SdCard, Servo, Stepper, UdpSocket, Wifi, decodeJpegToCanvas, deepSleep, hz, log, ms, sec, sleep, us, wakeReason } from "@0xp/panio/std";
+import type { i32, u32, u8 } from "@0xp/panio/hal";
 `;
 
 /** 35 x 21 pixels with 4:2:0 chroma and restart markers, as in test/runtime/jpeg.test.ts. */

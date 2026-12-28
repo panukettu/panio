@@ -34,8 +34,8 @@ import {
 import {
   type NodeHandlers,
   children,
-  filledArray,
   handle,
+  isArrayNode,
   isCreatedArray,
   isFunctionNode,
   unwrap,
@@ -406,12 +406,12 @@ function liveSteps(draft: Draft, write: Node): LengthSteps {
 
 function callSteps(draft: Draft, node: CallExpression | NewExpression): LengthSteps {
   const { analysis } = draft;
+  if (isArrayNode(node)) {
+    return creationSteps(draft, node);
+  }
   const live = liveBody(analysis.project, node);
   if (live !== undefined || isNewExpression(node)) {
     return [...childSteps(draft, node), ...(live?.write ? liveSteps(draft, live.write) : [])];
-  }
-  if (filledArray(node) !== undefined) {
-    return creationSteps(draft, node);
   }
   const method = arrayCallAt(analysis.project, node);
   if (method !== undefined) {

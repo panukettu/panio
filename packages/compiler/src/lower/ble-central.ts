@@ -1,7 +1,7 @@
 import type { CallExpression, Node } from "typescript/ast";
 
 import { scanLimit } from "../analysis/radios.ts";
-import { BOOL, CHAR, DURATION, U8 } from "../ctypes.ts";
+import { BOOL, CHAR, U8 } from "../ctypes.ts";
 import {
   ADDRESS_BYTES,
   bleConnectOp,
@@ -11,15 +11,7 @@ import {
   scanResult,
 } from "../drivers/central-structs.ts";
 import { bytes, struct } from "../drivers/structs.ts";
-import type {
-  ArrayView,
-  BleCentralDevice,
-  CType,
-  Expr,
-  FunctionScope,
-  StructType,
-  TextPart,
-} from "../types.ts";
+import type { ArrayView, BleCentralDevice, Expr, FunctionScope, StructType } from "../types.ts";
 import { childFrame } from "./await.ts";
 import { calledValue } from "./calls.ts";
 import { isMissing } from "./devices.ts";
@@ -42,7 +34,7 @@ import { checkOperandOrder } from "./order.ts";
 import { lowerTimeout } from "./sockets.ts";
 import { lowerParts } from "./text.ts";
 import { dataOf, filledArray, sentArray } from "./transfers.ts";
-import { INVALID, temporary } from "./values.ts";
+import { INVALID } from "./values.ts";
 
 const SCAN_MS = "5000u";
 const CONNECT_MS = "10000u";
@@ -176,17 +168,8 @@ function awaitConnect(scope: FunctionScope, call: CallExpression): Expr {
 
 /** The array and the settings of an operation, and what runs when it is done. */
 interface Payload {
-  readonly fn: string;
-  readonly type: StructType;
   readonly fields: readonly string[];
   readonly finish: (op: string) => void;
-}
-
-/** Keeps a value for as long as the texts are formatted, which use the memory of the frame. */
-function settled(scope: FunctionScope, name: string, type: CType, value: string): string {
-  const kept = temporary(scope, name, type);
-  scope.lines.push(`${kept} = ${value};`);
-  return kept;
 }
 
 function writtenData(scope: FunctionScope, call: CallExpression): Payload | undefined {
@@ -196,13 +179,9 @@ function writtenData(scope: FunctionScope, call: CallExpression): Payload | unde
     return undefined;
   }
   const response = isMissing(scope, withResponse) ? "true" : lowerAs(scope, withResponse, BOOL);
-  const flag = settled(scope, "response", BOOL, response);
-  const { structs } = scope.codegen.analysis.project;
   const bytesSent = [`.data = ${sendingData(scope, call, view)}`, `.len = ${lengthOf(view)}`];
   return {
-    fn: "panio_ble_write",
-    type: blePutOp(structs),
-    fields: [...bytesSent, `.with_response = ${flag}`],
+    fields: [...bytesSent, `.with_response = ${response}`],
     finish: (op) => {
       finishSending(scope, view, `${op}.data`);
     },
@@ -220,39 +199,37 @@ function readData(
   if (view === undefined) {
     return undefined;
   }
-  const ms = isNotified
-    ? settled(scope, "ms", DURATION, lowerTimeout(scope, timeout, NO_TIMEOUT))
-    : "0";
-  const { structs } = scope.codegen.analysis.project;
+  const ms = isNotified ? lowerTimeout(scope, timeout, NO_TIMEOUT) : "0";
   const data = [`.data = ${receivingData(scope, call, view)}`, `.cap = ${lengthOf(view)}`];
   return {
-    fn: isNotified ? "panio_ble_subscribe" : "panio_ble_read",
-    type: bleGetOp(structs),
     fields: [...data, `.timeout_ms = ${ms}`],
     finish: (op) => {
-      finishReceiving(scope, view, { data: `${op}.data`, length: `${op}.len` });
+      finishReceiving(scope, view, { op, length: `${op}.len`, count: `${op}.result.value` });
     },
   };
 }
 
-function payloadOf(scope: FunctionScope, call: CallExpression, name: string): Payload | undefined {
+function payloadOf(
+  scope: FunctionScope,
+  call: CallExpression,
+  name: CharacteristicMethod,
+): Payload | undefined {
   return name === "write" ? writtenData(scope, call) : readData(scope, call, name === "subscribe");
 }
 
 /** A UUID that stands in the frame, unless the source knows it. */
 interface Uuid {
   readonly field: "service_uuid" | "char_uuid";
+  readonly node: Node;
   readonly constant: string | undefined;
-  readonly parts: readonly TextPart[];
 }
 
 const UUID_FIELDS = ["service_uuid", "char_uuid"] as const;
 
-function lowerUuids(scope: FunctionScope, call: CallExpression): readonly Uuid[] {
+function uuidsOf(scope: FunctionScope, call: CallExpression): readonly Uuid[] {
   return UUID_FIELDS.map((field, index) => {
     const node = call.arguments[index] ?? call;
-    const constant = constantText(scope, node);
-    return { field, constant, parts: constant === undefined ? lowerParts(scope, node) : [] };
+    return { field, node, constant: constantText(scope, node) };
   });
 }
 
@@ -264,28 +241,38 @@ function centralFrame(scope: FunctionScope, type: StructType, uuids: readonly Uu
   return childFrame(scope, stem, struct(stem, { op: type, ...Object.fromEntries(buffers) }));
 }
 
-function uuidField(scope: FunctionScope, frame: string, { field, constant, parts }: Uuid): string {
+function uuidField(scope: FunctionScope, frame: string, { field, node, constant }: Uuid): string {
   if (constant !== undefined) {
     return `.${field} = ${constant}`;
   }
   const chars = `${frame}.${field}`;
-  return `.${field} = ${formatText(scope, parts, { chars })} ? "" : ${chars}`;
+  return `.${field} = ${formatText(scope, lowerParts(scope, node), { chars })} ? "" : ${chars}`;
 }
 
-/** The parts come before the array: an `await` in them would lose what is computed for that. */
-function awaitCharacteristic(scope: FunctionScope, call: CallExpression, name: string): Expr {
+type CharacteristicMethod = "read" | "write" | "subscribe";
+
+function operationOf({ codegen }: FunctionScope, name: CharacteristicMethod): StructType {
+  const { structs } = codegen.analysis.project;
+  return name === "write" ? blePutOp(structs) : bleGetOp(structs);
+}
+
+function awaitCharacteristic(
+  scope: FunctionScope,
+  call: CallExpression,
+  name: CharacteristicMethod,
+): Expr {
   checkOperandOrder(scope, call, [...call.arguments]);
-  const uuids = lowerUuids(scope, call);
+  const type = operationOf(scope, name);
+  const uuids = uuidsOf(scope, call);
+  const frame = centralFrame(scope, type, uuids);
+  const texts = uuids.map((uuid) => uuidField(scope, frame, uuid));
   const payload = payloadOf(scope, call, name);
   if (payload === undefined) {
     return INVALID;
   }
-  const { fn, type, fields, finish } = payload;
-  const frame = centralFrame(scope, type, uuids);
-  const texts = uuids.map((uuid) => uuidField(scope, frame, uuid));
-  scope.lines.push(`${frame}.op = (${type.name}){${[...texts, ...fields].join(", ")}};`);
-  awaitDriver(scope, call, fn, [`&${frame}.op`]);
-  finish(`${frame}.op`);
+  scope.lines.push(`${frame}.op = (${type.name}){${[...texts, ...payload.fields].join(", ")}};`);
+  awaitDriver(scope, call, `panio_ble_${name}`, [`&${frame}.op`]);
+  payload.finish(`${frame}.op`);
   return { code: `${frame}.op.result`, type: resultType(type) };
 }
 

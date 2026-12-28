@@ -149,23 +149,29 @@ function regionOf({ bytes }: HeapPlan): StaticObject {
   };
 }
 
-/** The helpers for texts and messages that put something on the heap. */
+/** What puts texts, messages and the bytes for the HAL on the heap. */
 const COPIERS = new Set([
   "panio_text_build",
   "panio_string_copy",
   "panio_slice_copy",
   "panio_http_json_text",
   "panio_http_ws_copy",
+  "panio_bytes_copy",
+  "panio_bytes_take",
+  "panio_heap_alloc",
 ]);
 
 const ALLOCATION = /\bpanio_heap_(?:try_)?alloc\(/u;
 
+/** Whether code with these words needs the heap, even if the program counts no users of an array. */
+export function copiesToHeap(used: ReadonlySet<string>): boolean {
+  return [...COPIERS].some((name) => used.has(name));
+}
+
 export function emitHeap(codegen: Codegen, used: ReadonlySet<string>): HeapParts {
   const { heap: plan } = codegen.analysis;
   const helpers = usedHelpers(codegen, used);
-  const allocates =
-    [...COPIERS].some((name) => used.has(name)) ||
-    helpers.some(({ code }) => ALLOCATION.test(code));
+  const allocates = copiesToHeap(used) || helpers.some(({ code }) => ALLOCATION.test(code));
   return { helpers, regions: plan && allocates ? [regionOf(plan)] : [] };
 }
 

@@ -255,12 +255,21 @@ export function bindingElementRef(analysis: Analysis, node: BindingElement): Ref
   return owner && name !== undefined ? memberOf(analysis, owner, name) : undefined;
 }
 
+export function isUndefinedName(analysis: Analysis, node: Node): boolean {
+  const ref = resolveRef(analysis, node);
+  return ref?.kind === "global" && ref.name === "undefined";
+}
+
+/** The property of an instance that is a number, which a variable copies. */
+const VALUE_PROPERTIES: Readonly<Record<string, string>> = {
+  Channel: "length",
+  NeoPixel: "count",
+  Stepper: "stepsPerRev",
+};
+
 function isValueProperty({ owner, name }: MemberRef): boolean {
   if (owner.kind === "instance") {
-    return (
-      (owner.className === "Channel" && name === "length") ||
-      (owner.className === "NeoPixel" && name === "count")
-    );
+    return VALUE_PROPERTIES[owner.className] === name;
   }
   return (
     owner.kind === "member" && owner.name === "canvas" && (name === "width" || name === "height")

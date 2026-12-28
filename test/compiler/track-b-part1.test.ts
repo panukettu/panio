@@ -25,6 +25,23 @@ async function run(app: App & Pick<HarnessedApp, "defines">): Promise<readonly s
 const SPI = "sck: board.pins.GP18, mosi: board.pins.GP19";
 const I2C = "sda: board.pins.GP4, scl: board.pins.GP5";
 
+/* ---- Arrays ---- */
+
+test.concurrent.each(["Uint8Array", "Uint16Array", "Int16Array"])(
+  "returns a new %s with room for all of its elements",
+  async (type) => {
+    const source = program({
+      before: `function make(): ${type} { return new ${type}(100); }`,
+      task: `for (let i = 0; i < 2; i++) {
+        const made = make();
+        log(\`\${made.length} \${made[99] ?? 9};\`);
+        made[99] = 7;
+      }`,
+    });
+    expect(await run({ board: "pico", source })).toEqual(["100 0;100 0;"]);
+  },
+);
+
 /* ---- JPEG ---- */
 
 const TFT = `tft: new ST7735S(board.spi0, { ${SPI}, dc: board.pins.GP21, width: 40, height: 24 })`;
@@ -189,6 +206,39 @@ test.concurrent("moves two stepper motors at once and stops one", async () => {
     "stepper pins 10 11 255 inverted 0 1 enabled 0 at 400",
     "y -100;moved;invalid;stopped 400;",
   ]);
+});
+
+test.concurrent("only moves to a target that is less than 2^31 steps away", async () => {
+  const output = await run({
+    board: "pico",
+    source: program({
+      devices: `x: ${AXIS}`,
+      before: `const { x } = p.devices;
+        async function go(from: i32, to: i32): Promise<void> {
+          x.setPosition(from);
+          const moved = await x.moveTo(to);
+          log(\`\${moved.ok ? "moved" : moved.error} \${x.position()};\`);
+        }`,
+      task: `await go(-2_000_000_000, 2_000_000_000);
+        await go(1, -2_147_483_647);
+        await go(-1, 2_147_483_647);
+        await go(2_147_483_600, 2_147_483_647);`,
+    }),
+  });
+  expect(output.at(-1)).toBe("invalid -2000000000;invalid 1;invalid -1;moved 2147483647;");
+});
+
+test.concurrent("keeps the steps of a revolution in a variable", async () => {
+  const output = await run({
+    board: "pico",
+    source: program({
+      devices: `x: ${AXIS}`,
+      task: `const rev = p.devices.x.stepsPerRev;
+        const { stepsPerRev } = p.devices.x;
+        log(\`\${rev / 2} \${stepsPerRev}\`);`,
+    }),
+  });
+  expect(output.at(-1)).toBe("200 400");
 });
 
 /* ---- Cameras ---- */
@@ -366,6 +416,8 @@ describe.each(HEAPS)("a card %s", (_, heapBytes) => {
           if (!path.ok) log(\`\${path.error};\`);
           const data = await sd.write("/pad.txt", \`\${pad.join("")}\${wide}\`);
           if (!data.ok) log(\`\${data.error};\`);
+          const both = await sd.write(\`/\${pad.join("")}\`, \`\${pad.join("")}\${wide}\`);
+          if (!both.ok) log(\`\${both.error};\`);
           const relative = await sd.stat("pad.txt");
           if (!relative.ok) log(relative.error);`,
       }),
@@ -377,9 +429,85 @@ describe.each(HEAPS)("a card %s", (_, heapBytes) => {
       `/y.txt ${hex("1!")}`,
       `/z.txt ${hex("2!")}`,
       ...(isLimited ? [] : [`/pad.txt ${hex("1234567".repeat(37))}`]),
-      isLimited ? "invalid;buffer_overflow;invalid" : "invalid;invalid",
+      isLimited ? "invalid;buffer_overflow;invalid;invalid" : "invalid;invalid;invalid",
     ]);
   });
+});
+
+test.concurrent("reads a text up to the default limit if that is `undefined`", async () => {
+  const output = await run({
+    board: "pico",
+    source: program({
+      devices: SD,
+      before: `const { sd } = p.devices; const LINE = "${"x".repeat(250)}";`,
+      task: `await sd.mount();
+        for (let i = 0; i < 2; i++) await sd.append("/a", LINE);
+        await sd.append("/a", "0123456789ab");
+        const text = await sd.readText("/a", undefined);
+        if (text.ok) log(\`\${text.value.length};\`);
+        await sd.append("/a", "!");
+        const long = await sd.readText("/a", undefined);
+        if (!long.ok) log(long.error);`,
+    }),
+  });
+  expect(output.at(-1)).toBe("512;buffer_overflow");
+});
+
+/** Nothing calls `list`, whose result is the only array that has to be on the heap. */
+const COPIED = `const { sd, pd } = p.devices;
+  async function list() { await pd.readCapabilities(); }
+  async function save(bytes: readonly u8[]) { return sd.write("/q", bytes); }
+  async function load(bytes: u8[]) { return sd.read("/q", bytes); }`;
+
+test.concurrent.each([
+  ["no other array", "await save(p.state.xs); await load(p.state.ys);"],
+  [
+    "arrays whose users are only counted",
+    `let picked = p.state.xs;
+      await save(picked);
+      picked = p.state.ys;
+      await load(picked);`,
+  ],
+])("sets up the heap for the copies of a card with %s", async (_, task) => {
+  const app: App = {
+    ...{ board: "pico", heapBytes: 4096 },
+    source: program({
+      devices: `${SD}, pd: new FUSB302(board.i2c0, { ${I2C} })`,
+      state: "xs: [1, 2] as u8[], ys: [3, 4] as u8[]",
+      before: COPIED,
+      task: `await p.devices.sd.mount(); ${task} log(p.state.ys.join(" "));`,
+    }),
+  };
+  const { output } = await compile(app);
+  expect(output?.header).toContain('#include "panio_heap.h"');
+  expect(output?.source).toMatch(
+    /uint8_t g_heap\[[\s\S]*panio_heap_init\(g_heap, sizeof g_heap\);/u,
+  );
+  expect(await run(app)).toEqual([SD_LINE, "/q 0102", "1 2"]);
+});
+
+test.concurrent.each([
+  [2, "into 2;into 2;2: 1 2"],
+  [0, "into 0;0: "],
+])("tells how much fits an array that shrinks to %d while a card is read", async (kept, logged) => {
+  const output = await run({
+    ...{ board: "pico", heapBytes: 4096 },
+    source: program({
+      devices: SD,
+      state: "into: [] as u8[], size: 5, isBusy: false",
+      before: `const { sd } = p.devices;
+        p.watch("isBusy", () => { p.state.into.splice(${kept}); });
+        p.watch("into", (into) => { if (p.state.isBusy) log(\`into \${into.length};\`); });`,
+      task: `while (p.state.into.length < p.state.size) p.state.into.push(0);
+        await sd.mount();
+        await sd.write("/q", [1, 2, 3, 4, 5]);
+        p.state.isBusy = true;
+        const read = await sd.read("/q", p.state.into);
+        await sleep(ms(5));
+        if (read.ok) log(\`\${read.value}: \${p.state.into.join(" ")}\`);`,
+    }),
+  });
+  expect(output.at(-1)).toBe(logged);
 });
 
 test.concurrent("mounts a card on SDMMC", async () => {
@@ -491,7 +619,83 @@ const SUPERMINI_CAMERA = CAMERA_PINS.replace("GPIO15", "GPIO43")
   .replace("GPIO18", "GPIO3");
 const UXGA = `width: 1600, height: 1200, format: "rgb565", usePsram: true`;
 
+/** Each call changes what the next one gets. */
+const NEXT = "function next(): i32 { p.state.count += 1; return p.state.count; }";
+const SLOW_PATH = `async function path(): Promise<string> { await sleep(ms(1)); return "/a"; }`;
+
 const REJECTIONS: Readonly<Record<string, Rejection>> = {
+  "a path that the arguments of a returned operation wait for": {
+    code: "AWAIT_POSITION",
+    devices: SD,
+    state: "bytes: [1, 2] as u8[]",
+    before: `${SLOW_PATH}
+      async function save() { return p.devices.sd.write(await path(), p.state.bytes); }`,
+    task: "await save();",
+  },
+  "data that the arguments of a returned operation wait for": {
+    code: "AWAIT_POSITION",
+    devices: SD,
+    before: `${SLOW_PATH} async function save() { return p.devices.sd.write("/b", await path()); }`,
+    task: "await save();",
+  },
+  "a returned function whose arguments wait": {
+    code: "AWAIT_POSITION",
+    before: `${SLOW_PATH} async function show(text: string) { await sleep(ms(1)); log(text); }
+      async function run() { return show(await path()); }`,
+    task: "await run();",
+  },
+  "a path and data that depend on their order": {
+    code: "EVALUATION_ORDER",
+    devices: SD,
+    state: "count: 0",
+    before: NEXT,
+    task: `await p.devices.sd.write(\`/\${next()}\`, \`\${next()}\`);`,
+  },
+  "options of a deep sleep that depend on their order": {
+    code: "EVALUATION_ORDER",
+    state: "count: 0",
+    before: NEXT,
+    task: `deepSleep({ after: ms(next()), level: p.state.count > 1 ? "low" : "high" });`,
+  },
+  "options of a move that depend on their order": {
+    code: "EVALUATION_ORDER",
+    devices: `x: ${AXIS}`,
+    state: "count: 0",
+    before: `function next(): u32 { p.state.count += 1; return p.state.count; }`,
+    task: "await p.devices.x.move(5, { maxSpeed: next(), acceleration: p.state.count });",
+  },
+  "a target and an option that depend on their order": {
+    code: "EVALUATION_ORDER",
+    devices: `x: ${AXIS}`,
+    state: "count: 0",
+    before: `function next(): u32 { p.state.count += 1; return p.state.count; }`,
+    task: "await p.devices.x.moveTo(p.state.count, { maxSpeed: next() });",
+  },
+  "places for a JPEG that depend on their order": {
+    code: "EVALUATION_ORDER",
+    devices: OLED,
+    state: "count: 0",
+    before: `${PICTURE} function next(): number { p.state.count += 1; return p.state.count; }`,
+    task: "decodeJpegToCanvas(PICTURE, p.devices.oled.canvas, { x: next(), y: p.state.count });",
+  },
+  "the steps of a motor on the LED behind the radio": {
+    code: "PIN_CAPABILITY",
+    board: "picow",
+    devices: "x: new Stepper(board.pins.LED, board.pins.GP3)",
+    task: "",
+  },
+  "the enable of a motor on the LED behind the radio": {
+    code: "PIN_CAPABILITY",
+    board: "picow",
+    devices: "x: new Stepper(board.pins.GP2, board.pins.GP3, { enable: board.pins.LED })",
+    task: "",
+  },
+  "the cs of a card on the LED behind the radio": {
+    code: "PIN_CAPABILITY",
+    board: "picow",
+    devices: SD.replace("board.pins.GP17", "board.pins.LED"),
+    task: "",
+  },
   "a JPEG in the flash of an AVR": {
     code: "UNSUPPORTED",
     board: "arduino-nano",
@@ -655,9 +859,15 @@ test.concurrent("lets a stepper motor and PWM on other timers run on an AVR", as
   const task = "p.devices.led.setBrightness(0.5); await p.devices.x.move(5);";
   const { diagnostics } = await compile({
     board: "arduino-nano",
-    source: program({ devices, task }).replace("Program,", "Led, Program,"),
+    source: program({ devices, task }),
   });
   expect(diagnostics).toEqual([]);
+});
+
+test.concurrent("switches the LED behind the radio", async () => {
+  const devices = "led: new Led(board.pins.LED)";
+  const source = program({ devices, task: "p.devices.led.toggle();" });
+  await compiledC({ board: "picow", source });
 });
 
 /* ---- Firmware ---- */

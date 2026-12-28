@@ -1,7 +1,7 @@
 import type { Node } from "typescript/ast";
 
 import { evaluate } from "../analysis/constants.ts";
-import { BOOL, U8, VOID, isManaged, isSlice, resultOf, spell } from "../ctypes.ts";
+import { BOOL, U16, U8, VOID, isManaged, isSlice, resultOf, spell } from "../ctypes.ts";
 import type {
   ArrayView,
   CType,
@@ -49,10 +49,12 @@ function canMove(view: ArrayView): boolean {
   return view.storage === "param" && view.isHeap;
 }
 
-function byteCount({ element }: ArrayView, length: string): string {
-  return element === U8 || spell(element) === spell(U8)
-    ? length
-    : `${length} * sizeof(${spell(element)})`;
+function isBytes({ element }: ArrayView): boolean {
+  return spell(element) === spell(U8);
+}
+
+function byteCount(view: ArrayView, length: string): string {
+  return isBytes(view) ? length : `${length} * sizeof(${spell(view.element)})`;
 }
 
 export function receivingData({ codegen }: FunctionScope, call: Node, view: ArrayView): string {
@@ -61,30 +63,43 @@ export function receivingData({ codegen }: FunctionScope, call: Node, view: Arra
     : dataOf(view);
 }
 
-/** What the HAL has received: a C pointer, and the number of elements there. */
+/** What the HAL has received. */
 export interface Received {
-  readonly data: string;
+  /** The operation in C, whose `data` points to the elements. */
+  readonly op: string;
+  /** The number of elements there. */
   readonly length: string;
+  /** Where the result tells the program that number, if it does. */
+  readonly count?: string;
 }
 
 /** What is in the array of an operation, unless that has failed. */
-export function receivedBy(op: string): Received {
-  return { data: `${op}.data`, length: `${op}.result.ok ? ${op}.len : 0` };
+export function receivedBy(op: string, count?: string): Received {
+  const length = `${op}.result.ok ? ${op}.len : 0`;
+  return { op, length, ...(count !== undefined && { count: `${op}.result.${count}` }) };
 }
 
-export function finishReceiving(
+/** Puts the elements in the array, and returns how many of them that still has room for. */
+function takeReceived(
   scope: FunctionScope,
   view: ArrayView,
-  { data, length }: Received,
-): void {
+  { op, length, count }: Received,
+): string {
   const { codegen, lines } = scope;
-  if (canMove(view)) {
-    const sizes = [byteCount(view, lengthOf(view)), data, byteCount(view, `(${length})`)];
-    lines.push(`${use(codegen, "panio_bytes_take")}(${[dataOf(view), ...sizes].join(", ")});`);
-  }
+  const sizes = [byteCount(view, lengthOf(view)), `${op}.data`, byteCount(view, `(${length})`)];
+  const take = `${use(codegen, "panio_bytes_take")}(${[dataOf(view), ...sizes].join(", ")})`;
+  const taken = temporary(scope, "taken", U16);
+  const elements = isBytes(view) ? take : `(${take} / sizeof(${spell(view.element)}))`;
+  lines.push(`${taken} = (uint16_t)${elements};`);
+  lines.push(count === undefined ? `(void)${taken};` : `if (${op}.result.ok) ${count} = ${taken};`);
+  return taken;
+}
+
+export function finishReceiving(scope: FunctionScope, view: ArrayView, received: Received): void {
+  const length = canMove(view) ? takeReceived(scope, view, received) : `(${received.length})`;
   const mark = markChange(scope, view);
   if (mark !== "") {
-    lines.push(`if ((${length}) != 0) ${mark};`);
+    scope.lines.push(`if (${length} != 0) ${mark};`);
   }
 }
 

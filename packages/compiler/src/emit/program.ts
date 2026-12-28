@@ -54,7 +54,7 @@ import { emitDevices } from "./devices.ts";
 import { defineFunction } from "./format.ts";
 import { frameBuffers } from "./hal-devices.ts";
 import { emitHandlers } from "./handlers.ts";
-import { emitHeap, emptyArrays } from "./heap.ts";
+import { copiesToHeap, emitHeap, emptyArrays } from "./heap.ts";
 import { emitHttp, paramCount } from "./http.ts";
 import { emitState } from "./state.ts";
 
@@ -273,8 +273,8 @@ function buildsStrings({ analysis }: Codegen): boolean {
   return analysis.project.facts.text.name === "text";
 }
 
-function usesHeap(codegen: Codegen): boolean {
-  return codegen.counted.size > 0 || buildsStrings(codegen);
+function usesHeap(codegen: Codegen, used: ReadonlySet<string>): boolean {
+  return codegen.counted.size > 0 || buildsStrings(codegen) || copiesToHeap(used);
 }
 
 function hasHeaders({ ownership, analysis, counted }: Codegen): boolean {
@@ -402,7 +402,7 @@ function includes(codegen: Codegen, used: ReadonlySet<string>): readonly string[
     ...(codegen.json.size > 0 || JSON_TYPES.some((name) => used.has(name))
       ? ['#include "panio_json.h"']
       : []),
-    ...(usesHeap(codegen) ? ['#include "panio_heap.h"'] : []),
+    ...(usesHeap(codegen, used) ? ['#include "panio_heap.h"'] : []),
     "",
   ];
 }

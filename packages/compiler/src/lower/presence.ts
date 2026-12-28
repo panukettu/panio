@@ -1,6 +1,6 @@
 import type { BinaryExpression, Node } from "typescript/ast";
 
-import { resolveRef } from "../analysis/refs.ts";
+import { isUndefinedName } from "../analysis/refs.ts";
 import { containsCall } from "../ast.ts";
 import { BOOL, headerElement } from "../ctypes.ts";
 import type { Expr, FunctionScope, OptionalExpr } from "../types.ts";
@@ -15,8 +15,7 @@ interface OptionalPair {
 }
 
 export function isUndefined({ codegen }: FunctionScope, node: Node): boolean {
-  const ref = resolveRef(codegen.analysis, node);
-  return ref?.kind === "global" && ref.name === "undefined";
+  return isUndefinedName(codegen.analysis, node);
 }
 
 /** `code` where the value exists, and `missing` where it does not. */

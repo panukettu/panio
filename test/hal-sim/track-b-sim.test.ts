@@ -362,6 +362,19 @@ test("every boot after a deep sleep finds its devices closed and the outside unc
   }
 });
 
+test("a deep sleep ends a scan, so that the next boot can start one", async () => {
+  const { board, sim } = createSimBoard("picow");
+  new Program(board, { devices: { central: new BleCentral(board.ble) } });
+  sim.bleCentral.addPeripheral(heartRateSensor([]));
+  const cut = sim.bleCentral.scan(5000, 4);
+  await sim.advance(1);
+  expect(() => deepSleep({ after: ms(50) })).toThrow(SimDeepSleepError);
+  expect(await cut).toMatchObject({ ok: true });
+  const next = sim.bleCentral.scan(10, 4);
+  await sim.advance(10);
+  expect(await next).toMatchObject(ok([{ addr: SENSOR }]));
+});
+
 test("a deep sleep stops the motor and drops the link of a BLE central", async () => {
   const { board, sim } = createSimBoard("picow");
   const central = new BleCentral(board.ble);

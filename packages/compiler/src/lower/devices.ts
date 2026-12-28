@@ -27,7 +27,7 @@ import type {
 import { lowerWait } from "./durations.ts";
 import { lowerAs } from "./expressions.ts";
 import { cameraCall } from "./hal-devices.ts";
-import { checkOperandOrder } from "./order.ts";
+import { checkOperandOrder, optionValues } from "./order.ts";
 import { isUndefined } from "./presence.ts";
 import { openAudio } from "./signals.ts";
 import { lowerText, lowerTextInto } from "./text.ts";
@@ -111,8 +111,10 @@ export function methodArguments(
 ): readonly string[] {
   /* Buffered texts are copied one after the other, before the call. */
   const unordered = [...call.arguments].filter((_, index) => params[index]?.buffer === undefined);
-  checkOperandOrder(scope, call, unordered);
   const optionsAt = params.findIndex(({ isOption }) => isOption === true);
+  const options = call.arguments[optionsAt];
+  const operands = unordered.flatMap((node) => (node === options ? optionValues(node) : [node]));
+  checkOperandOrder(scope, call, operands);
   return params.map((param, index) =>
     lowerParam(scope, call, device, param, param.isOption === true ? optionsAt : index),
   );

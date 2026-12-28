@@ -33,7 +33,7 @@ import {
   option,
 } from "./options.ts";
 import { registrationMethod } from "./program.ts";
-import { type Entry, entryOf, propertyKey, resolveRef, rootOf } from "./refs.ts";
+import { type Entry, entryOf, isUndefinedName, propertyKey, resolveRef, rootOf } from "./refs.ts";
 
 const RADIO_NAMES: Readonly<Record<RadioKind, string>> = { wifi: "Wi-Fi", ble: "BLE" };
 
@@ -302,7 +302,8 @@ export function buildBleCentral(context: DeviceContext): Device {
 /** The most results that a scan keeps; `undefined` if the source does not tell. */
 export function scanLimit(analysis: Analysis, call: CallExpression): number | undefined {
   const [, node] = call.arguments;
-  const limit = node === undefined ? 16 : evaluate(analysis, node);
+  const isOmitted = node === undefined || isUndefinedName(analysis, node);
+  const limit = isOmitted ? 16 : evaluate(analysis, node);
   const isValid = typeof limit === "number" && Number.isInteger(limit);
   return isValid && limit >= 0 && limit <= 0xff ? limit : undefined;
 }

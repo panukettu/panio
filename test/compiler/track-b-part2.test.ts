@@ -1,13 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { type Hal, type HalError, type PulseHal, type Result, createPin } from "@0xp/panio/hal";
-import {
-  SimDeepSleepError,
-  type VirtualBleCentral,
-  VirtualPulse,
-  createSimBoard,
-} from "@0xp/panio/hal-sim";
-import { BleCentral, Program, deepSleep, ms } from "@0xp/panio/std";
+import { VirtualPulse, createSimBoard } from "@0xp/panio/hal-sim";
 import { Canvas, type PixelFormat } from "@0xp/panio/std/gfx";
 import { decodeJpegToCanvas } from "@0xp/panio/std/jpeg";
 import { DHT11, DS18B20, DShot, IrNec, Ook433 } from "@0xp/panio/std/pulse";
@@ -413,7 +407,7 @@ test.concurrent("refuses a second scan until the first is over", async () => {
     source: program({
       devices: CENTRAL,
       before: `async function scan(): Promise<void> {
-          const found = await p.devices.ble.scan(ms(100));
+          const found = await p.devices.ble.scan(ms(100), undefined);
           if (found.ok) log(\`\${found.value.length};\`);
           else log(\`\${found.error};\`);
         }
@@ -469,24 +463,6 @@ test.concurrent("receives into arrays that a timer replaces and frees all of its
   const [once = [], often = []] = await Promise.all([outputOf(1), outputOf(4)]);
   expect(once.at(-1)).toBe("1 2 3 thérmo cut?");
   expect([often[0], often.at(-1)]).toEqual([once[0], once.at(-1)]);
-});
-
-test.each([
-  ["a disconnect", (central: VirtualBleCentral) => central.disconnect()],
-  ["a deep sleep", () => expect(() => deepSleep({ after: ms(50) })).toThrow(SimDeepSleepError)],
-])("the simulator can scan again after %s has ended a scan", async (_, end) => {
-  const { board, sim } = createSimBoard("picow");
-  new Program(board, { devices: { ble: new BleCentral(board.ble) } });
-  const { bleCentral } = sim;
-  if (bleCentral === undefined) throw new Error("picow has no BLE central");
-  const first = bleCentral.scan(5000, 4);
-  await sim.advance(1);
-  end(bleCentral);
-  const second = bleCentral.scan(10, 4);
-  await sim.advance(10);
-  expect(await second).toEqual({ ok: true, value: [] });
-  expect(await first).toEqual({ ok: true, value: [] });
-  await sim.dispose();
 });
 
 /* ---- Audio ---- */
@@ -548,7 +524,38 @@ function onNano(device: string): Rejection {
   return { code: "UNSUPPORTED", board: "arduino-nano", devices: `dev: ${device}`, task: "" };
 }
 
+/** What the PIO and DMA of the chip cannot drive, because it is a pin of the radio. */
+function onRadio(device: string, task = ""): Rejection {
+  return { code: "PIN_CAPABILITY", board: "picow", devices: `dev: ${device}`, task };
+}
+
 const REJECTIONS: Readonly<Record<string, Rejection>> = {
+  "DShot on the LED behind the radio": onRadio("new DShot(board.pins.LED)"),
+  "infrared for the LED behind the radio": onRadio(
+    "new IrNec(board.pins.LED)",
+    "await p.devices.dev.send(4, 8);",
+  ),
+  "a DHT11 on the LED behind the radio": onRadio("new DHT11(board.pins.LED)"),
+  "a DS18B20 on the LED behind the radio": onRadio("new DS18B20(board.pins.LED)"),
+  "433 MHz codes for the LED behind the radio": onRadio(
+    "new Ook433(board.pins.LED)",
+    "await p.devices.dev.send(5);",
+  ),
+  "the clock of a microphone on the LED behind the radio": onRadio(
+    `new AudioInput(0, { mode: "pdm_rx", sampleRateHz: 16_000, channels: 1,
+      clkPin: board.pins.LED, dataPin: board.pins.GP9 })`,
+  ),
+  "samples for the LED behind the radio": onRadio(
+    `new AudioOutput(1, { sampleRateHz: 48_000, channels: 2, ${I2S_PINS},
+      dataPin: board.pins.LED })`,
+  ),
+  "settings of a capture that depend on their order": {
+    code: "EVALUATION_ORDER",
+    devices: LINE,
+    state: "count: 0, got: new Uint16Array(4)",
+    before: "function next(): number { p.state.count += 1; return p.state.count; }",
+    task: "await p.devices.line.rx({ timeoutMs: next(), idleTicks: p.state.count }, p.state.got);",
+  },
   "raw pulses on an AVR": onNano(`new PulsePin(${NANO_PIN})`),
   "DShot on an AVR": onNano(`new DShot(${NANO_PIN})`),
   "infrared on an AVR": onNano(`new IrNec(${NANO_PIN})`),

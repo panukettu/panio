@@ -90,7 +90,7 @@ export function awaitCapture(scope: FunctionScope, call: CallExpression): Expr {
   const data = `.data = ${receivingData(scope, call, picture)}`;
   lines.push(`${op} = (${type.name}){${data}, .cap = ${lengthOf(picture)}};`);
   awaitDriver(scope, call, "panio_camera_capture", [`&${op}`]);
-  finishReceiving(scope, picture, receivedBy(op));
+  finishReceiving(scope, picture, receivedBy(op, "value.length"));
   return { code: `${op}.result`, type: resultType(type) };
 }
 
@@ -216,7 +216,7 @@ function readFields(card: CardCall, into: Node, offset: Node | undefined): CardF
   const data = `.data = ${receivingData(scope, call, view)}`;
   return {
     fields: [data, `.cap = ${lengthOf(view)}`, `.offset = ${start}`],
-    finish: () => finishReceiving(scope, view, receivedBy(`${frame}.op`)),
+    finish: () => finishReceiving(scope, view, receivedBy(`${frame}.op`, "value")),
   };
 }
 
@@ -258,17 +258,27 @@ function cardFields(card: CardCall, device: SdCardDevice): CardFields | undefine
 
 /* Paths */
 
-/** The path and the error of an operation that is not to start, because a text does not fit. */
-function callState({ scope, call, frame }: CardCall, dataCut: string | undefined): string {
+interface CardPath {
+  readonly chars: string;
+  /** The C condition for a path that does not fit. */
+  readonly cut?: string;
+}
+
+function cardPath({ scope, call, frame }: CardCall): CardPath {
   const [path = call] = call.arguments;
   const constant = constantPath(scope, call.arguments[0]);
-  const overflow = dataCut === undefined ? "" : `${dataCut} ? PANIO_SD_BUFFER_OVERFLOW : `;
   if (constant !== undefined) {
-    return `{.path = ${constant}, .err = ${overflow}PANIO_SD_OK_ERR}`;
+    return { chars: constant };
   }
-  const cut = formatText(scope, lowerParts(scope, path), { chars: `${frame}.path` });
-  const error = `${overflow}${cut} ? PANIO_SD_INVALID : PANIO_SD_OK_ERR`;
-  return `{.path = ${frame}.path, .err = ${error}}`;
+  const chars = `${frame}.path`;
+  return { chars, cut: formatText(scope, lowerParts(scope, path), { chars }) };
+}
+
+/** The path and the error of an operation that is not to start, because a text does not fit. */
+function callState({ chars, cut }: CardPath, dataCut: string | undefined): string {
+  const invalid = cut === undefined ? "" : `${cut} ? PANIO_SD_INVALID : `;
+  const overflow = dataCut === undefined ? "" : `${dataCut} ? PANIO_SD_BUFFER_OVERFLOW : `;
+  return `{.path = ${chars}, .err = ${invalid}${overflow}PANIO_SD_OK_ERR}`;
 }
 
 interface CardPoll {
@@ -276,14 +286,14 @@ interface CardPoll {
   readonly type: StructType;
 }
 
-/** The path comes last: an `await` in the data would use the memory of the frame, too. */
 function runCard(card: CardCall, device: SdCardDevice, { fn, type }: CardPoll): Expr {
   const { scope, call, frame } = card;
+  const path = cardPath(card);
   const state = cardFields(card, device);
   if (state === undefined) {
     return INVALID;
   }
-  const start = [`.call = ${callState(card, state.cut)}`, ...state.fields].join(", ");
+  const start = [`.call = ${callState(path, state.cut)}`, ...state.fields].join(", ");
   scope.lines.push(`${frame}.op = (${type.name}){${start}};`);
   awaitDriver(scope, call, fn, [`&${device.cName}`, `&${frame}.op`]);
   state.finish?.();

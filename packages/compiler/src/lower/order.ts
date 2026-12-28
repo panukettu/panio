@@ -9,6 +9,7 @@ import {
   isConditionalExpression,
   isElementAccessExpression,
   isIdentifier,
+  isObjectLiteralExpression,
   isPropertyAccessExpression,
   isPropertyAssignment,
   isSpreadElement,
@@ -18,7 +19,7 @@ import {
 import { arrayHome, arraySource, changeAt } from "../analysis/arrays.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback } from "../analysis/callbacks.ts";
 import { evaluate } from "../analysis/constants.ts";
-import { isImmutable, resolveRef } from "../analysis/refs.ts";
+import { entryOf, isImmutable, resolveRef } from "../analysis/refs.ts";
 import {
   contains,
   isCreatedArray,
@@ -30,6 +31,7 @@ import {
 } from "../ast.ts";
 import { resolveBinding } from "../scope.ts";
 import type { Analysis, ArraySource, Codegen, FunctionScope, MemberRef } from "../types.ts";
+import { isPromiseCall } from "./promises.ts";
 
 /** What an expression does besides computing its value. */
 interface Effects {
@@ -210,6 +212,14 @@ export function checkOperandOrder(
   }
 }
 
+/** The values of options that are written in the call, each of which is an operand of its own. */
+export function optionValues(options: Node): readonly Node[] {
+  const node = unwrap(options);
+  return isObjectLiteralExpression(node)
+    ? node.properties.flatMap((property) => entryOf(property)?.value ?? [])
+    : [options];
+}
+
 /** What changes if operands are used one by one, before those behind them run. */
 export interface LateEffects {
   readonly isVisible: boolean;
@@ -298,10 +308,12 @@ const AWAIT_PARENTS: Partial<Record<SyntaxKind, AwaitParentRule>> = {
   [SyntaxKind.BinaryExpression]: isAwaitableOperand,
   [SyntaxKind.ConditionalExpression]: (_, parent, child) =>
     isConditionalExpression(parent) && child === parent.condition,
+  /* What an operation gets is in the same memory as the results of those before it. */
   [SyntaxKind.CallExpression]: (analysis, parent, child) =>
     isCallExpression(parent) &&
     !isAwaitExpression(parent.parent) &&
-    (child === parent.expression || isConstantUpTo(analysis, [...parent.arguments], child)),
+    (child === parent.expression || isConstantUpTo(analysis, [...parent.arguments], child)) &&
+    !isPromiseCall(analysis, parent),
   [SyntaxKind.ElementAccessExpression]: (_, parent, child) =>
     isElementAccessExpression(parent) && child === parent.expression,
   [SyntaxKind.ArrayLiteralExpression]: (analysis, parent, child) =>

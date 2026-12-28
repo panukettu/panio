@@ -253,7 +253,7 @@ All three HALs provide the following primitives. Radio availability follows §2.
 
 ### Portable stdlib
 
-Import by name from `@0xp/panio/std` or its exported subpaths. The compiler supports 62 hardware drivers and four network devices (`Wifi`, `HttpServer`, `UdpSocket` and `Ble`). [Runtime modules and build flags](architecture.md#optional-runtime-modules) describe the board-specific implementations.
+Import by name from `@0xp/panio/std` or its exported subpaths. The compiler supports 70 hardware drivers and five network devices (`Wifi`, `HttpServer`, `UdpSocket`, `Ble` and `BleCentral`). [Runtime modules and build flags](architecture.md#optional-runtime-modules) describe the board-specific implementations.
 
 | Subpath       | API                                                                                                                                                                                       |
 | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -327,9 +327,9 @@ These modules live under `@0xp/panio/std/drivers/`. `@0xp/panio/hal-sim` exports
 | `fusb302`  | `FUSB302`                                        | I2C USB-C orientation, source capabilities and PDO requests                                                        |
 | `chargers` | `IP2368`, `IP2366`, `IP2363`, `IP2369`, `SW2303` | I2C charger and power telemetry                                                                                    |
 
-### Additional HAL and simulator APIs
+### Pulses, BLE central and audio
 
-These stdlib classes have virtual devices and C11 HAL implementations. The firmware compiler does not yet accept them in `program.devices`.
+These stdlib classes have virtual devices and C11 HAL implementations, and the firmware compiler lowers them from `program.devices`.
 
 | Subpath        | Classes                                                    | Availability                                                            |
 | -------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------- |

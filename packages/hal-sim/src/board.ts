@@ -72,7 +72,7 @@ export function powerDown(hardware: VirtualHardware, peripherals: BoardPeriphera
   peripherals.stepper = createStepper(hardware);
   camera?.deinit();
   sd?.unmount();
-  bleCentral?.disconnect();
+  bleCentral?.reset();
   for (const slot of AUDIO_SLOTS) {
     audio?.hal.close(slot);
   }

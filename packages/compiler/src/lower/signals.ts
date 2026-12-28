@@ -24,7 +24,7 @@ import {
   resultType,
   sendingData,
 } from "./hal-calls.ts";
-import { checkOperandOrder } from "./order.ts";
+import { checkOperandOrder, optionValues } from "./order.ts";
 import { filledArray, sentArray } from "./transfers.ts";
 import { INVALID, use } from "./values.ts";
 
@@ -63,31 +63,19 @@ interface Capture {
   readonly settings: readonly string[];
 }
 
-/** The settings of a capture, and the level that the line has before it. */
-function captureFields(
+/** The level that the line has before a capture. */
+function levelBefore(
   scope: FunctionScope,
   { idleLevel }: PulsePinDevice,
-  config: Node,
   idle: Node | undefined,
-): readonly string[] {
-  const settings = CAPTURE.map((spec) => `.${spec.name} = ${lowerOption(scope, config, spec)}`);
-  const level = isMissing(scope, idle) ? String(idleLevel) : lowerAs(scope, idle, BOOL);
-  return [...settings, `.idle_level = ${level}`];
+): string {
+  return isMissing(scope, idle) ? String(idleLevel) : lowerAs(scope, idle, BOOL);
 }
 
 interface CaptureArrays {
   readonly filled: ArrayView;
   /** What the line gets before it listens. */
   readonly sent?: ArrayView;
-}
-
-function captureArrays(scope: FunctionScope, into: Node, pulses?: Node): CaptureArrays | undefined {
-  const sent = pulses && sentArray(scope, pulses, U16);
-  const filled = filledArray(scope, into, U16);
-  if (filled === undefined || (pulses !== undefined && sent === undefined)) {
-    return undefined;
-  }
-  return { filled, ...(sent && { sent }) };
 }
 
 function awaitCaptured(
@@ -102,7 +90,7 @@ function awaitCaptured(
   const fields = [...(sent ? sentFields(scope, call, sent) : []), ...data, ...settings];
   scope.lines.push(`${op} = (${type.name}){${fields.join(", ")}};`);
   awaitDriver(scope, call, "panio_pulse_rx", [`&${cName}`, `&${op}`]);
-  finishReceiving(scope, filled, receivedBy(op));
+  finishReceiving(scope, filled, receivedBy(op, "value"));
   if (sent !== undefined) {
     finishSending(scope, sent, `${op}.tx`);
   }
@@ -117,11 +105,15 @@ function awaitPulseRx(
   { args, pulses }: Listening,
 ): Expr {
   const [config = call, into = call, idle] = args;
-  const settings = captureFields(scope, device, config, idle);
-  const arrays = captureArrays(scope, into, pulses);
-  return arrays === undefined
-    ? INVALID
-    : awaitCaptured(scope, call, arrays, { cName: device.cName, settings });
+  const sent = pulses && sentArray(scope, pulses, U16);
+  const options = CAPTURE.map((spec) => `.${spec.name} = ${lowerOption(scope, config, spec)}`);
+  const filled = filledArray(scope, into, U16);
+  const settings = [...options, `.idle_level = ${levelBefore(scope, device, idle)}`];
+  if (filled === undefined || (pulses !== undefined && sent === undefined)) {
+    return INVALID;
+  }
+  const arrays = { filled, ...(sent && { sent }) };
+  return awaitCaptured(scope, call, arrays, { cName: device.cName, settings });
 }
 
 export function awaitPulses(
@@ -130,7 +122,7 @@ export function awaitPulses(
   device: PulsePinDevice,
   name: string,
 ): Expr | undefined {
-  checkOperandOrder(scope, call, [...call.arguments]);
+  checkOperandOrder(scope, call, [...call.arguments].flatMap(optionValues));
   switch (name) {
     case "tx": {
       return awaitPulseTx(scope, call, device);

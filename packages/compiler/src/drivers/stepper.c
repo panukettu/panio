@@ -46,11 +46,17 @@ static panio_poll_t panio_stepper_move(const panio_stepper_t *motor, panio_stepp
 }
 
 /* @snippet panio_stepper_move_to */
-/* op->steps is the target until the move starts. The difference wraps, as `| 0` does. */
+/* op->steps is the target until the move starts. One that is too far away never does. */
 static panio_poll_t panio_stepper_move_to(const panio_stepper_t *motor, panio_stepper_op_t *op,
                                           const panio_ctx_t *ctx) {
   if (!op->started) {
-    op->steps = (int32_t)((uint32_t)op->steps - (uint32_t)panio_stepper_position(motor));
+    int64_t delta = (int64_t)op->steps - (int64_t)panio_stepper_position(motor);
+    if (delta <= INT32_MIN || delta > INT32_MAX) {
+      op->started = true;
+      op->err = PANIO_ERR_INVALID;
+    } else {
+      op->steps = (int32_t)delta;
+    }
   }
   return panio_stepper_move(motor, op, ctx);
 }

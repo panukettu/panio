@@ -11,6 +11,7 @@ typedef struct {
   uint16_t rc;
 } block_t;
 
+static bool is_ready;
 static size_t used;
 static size_t peak;
 
@@ -19,11 +20,13 @@ static block_t *block_of(const void *ptr) { return (block_t *)(uintptr_t)ptr - 1
 void panio_heap_init(void *region, size_t bytes) {
   (void)region;
   (void)bytes;
+  is_ready = true;
 }
 
 void *panio_heap_alloc(size_t bytes, const char *file, uint16_t line) {
   (void)file;
   (void)line;
+  assert(is_ready);
   if (bytes == 0) return NULL;
   block_t *block = malloc(sizeof *block + bytes);
   assert(block != NULL);

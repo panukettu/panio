@@ -1,10 +1,4 @@
-import type { PinDefinition } from "@0xp/panio/hal";
-import {
-  type CallExpression,
-  type Node,
-  isCallExpression,
-  isPropertyAccessExpression,
-} from "typescript/ast";
+import { type CallExpression, isCallExpression, isPropertyAccessExpression } from "typescript/ast";
 
 import { isAudioDevice, isSignalDevice } from "../drivers/signal-methods.ts";
 import type {
@@ -30,7 +24,6 @@ import {
   intOption,
   option,
 } from "./options.ts";
-import { isReadable } from "./pins.ts";
 import { projectNodes } from "./resizes.ts";
 import { calledDevice } from "./transfers.ts";
 import { claim } from "./wiring.ts";
@@ -205,22 +198,10 @@ function checkSlots({ reporter }: Analysis, devices: readonly Device[]): void {
   }
 }
 
-/** Whether only the radio chip can drive a pin, which the hardware for signals cannot. */
-function isRemote(analysis: Analysis, pin: PinDefinition): boolean {
-  return pin.id !== analysis.project.board.powerHoldPin && !isReadable(analysis, pin);
-}
-
-function checkSignal(analysis: Analysis, { kind, name, node, pins }: SignalDevice): void {
-  const { board } = analysis.project;
-  const remote: { readonly pin: PinDefinition; readonly node: Node } | undefined = pins.find(
-    ({ pin, role }) => role === "output" && isRemote(analysis, pin),
-  );
-  if (board.hal === "avr") {
-    const message = `${board.name} has no hardware for \`${kind}\``;
-    analysis.reporter.error(node, "UNSUPPORTED", message);
-  } else if (remote !== undefined) {
-    const message = `${remote.pin.name} is a pin of the radio chip, which is too slow for \`${name}\``;
-    analysis.reporter.error(remote.node, "PIN_CAPABILITY", message);
+function checkSignal({ project, reporter }: Analysis, { kind, node }: SignalDevice): void {
+  const { hal, name } = project.board;
+  if (hal === "avr") {
+    reporter.error(node, "UNSUPPORTED", `${name} has no hardware for \`${kind}\``);
   }
 }
 

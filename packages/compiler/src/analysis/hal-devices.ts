@@ -27,7 +27,7 @@ import {
   option,
 } from "./options.ts";
 import { isReadable } from "./pins.ts";
-import { resolveRef } from "./refs.ts";
+import { isUndefinedName, resolveRef } from "./refs.ts";
 import { claim, pinAt, spiWiring } from "./wiring.ts";
 
 const MAX_STEPS_PER_S = 100_000;
@@ -247,7 +247,8 @@ export const MAX_TEXT_BYTES = 65_533;
 /** The most that a call of `readText` reads; `undefined` if the source does not tell. */
 export function textLimit(analysis: Analysis, call: CallExpression): number | undefined {
   const [, node] = call.arguments;
-  const limit = node === undefined ? 512 : evaluate(analysis, node);
+  const isOmitted = node === undefined || isUndefinedName(analysis, node);
+  const limit = isOmitted ? 512 : evaluate(analysis, node);
   const isValid = typeof limit === "number" && Number.isInteger(limit);
   return isValid && limit >= 0 && limit <= MAX_TEXT_BYTES ? limit : undefined;
 }
