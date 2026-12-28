@@ -43,6 +43,7 @@ import { canvasOf } from "../drivers/methods.ts";
 import { resolveBinding } from "../scope.ts";
 import type {
   CType,
+  Device,
   Captured,
   Expr,
   FunctionScope,
@@ -130,6 +131,13 @@ function stateExpr(scope: FunctionScope, name: string): Expr | undefined {
     : undefined;
 }
 
+function deviceConstant(device: Device | undefined, name: string): number | undefined {
+  if (device?.kind === "NeoPixel") {
+    return name === "count" ? device.count : undefined;
+  }
+  return device?.kind === "Stepper" && name === "stepsPerRev" ? device.stepsPerRev : undefined;
+}
+
 function instanceProperty(
   scope: FunctionScope,
   { className, node }: InstanceRef,
@@ -139,9 +147,8 @@ function instanceProperty(
     const channel = channelOf(scope.codegen, node);
     return channel ? channelLength(channel) : INVALID;
   }
-  const device = scope.codegen.model.devices.get(node);
-  const count = device?.kind === "NeoPixel" && name === "count" ? device.count : undefined;
-  return count === undefined ? undefined : constantExpr(scope, count);
+  const value = deviceConstant(scope.codegen.model.devices.get(node), name);
+  return value === undefined ? undefined : constantExpr(scope, value);
 }
 
 function canvasProperty(

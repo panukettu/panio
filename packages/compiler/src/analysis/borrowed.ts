@@ -34,6 +34,7 @@ import {
   enclosingFunction,
   handle,
   isArrayNode,
+  isByteArray,
   isCreatedArray,
   isFunctionNode,
   unwrap,
@@ -53,10 +54,10 @@ import { arrayHome, arraySource, changeAt } from "./arrays.ts";
 import { type ArrayCall, arrayCallAt } from "./callbacks.ts";
 import { entryOf, propertyKey, resolveRef } from "./refs.ts";
 import { isRouteInput } from "./sockets.ts";
-import { listDevice, packetSocket } from "./transfers.ts";
+import { listDevice, packetSocket, textDevice } from "./transfers.ts";
 import { arraysFor } from "./usage.ts";
 
-/** The last packet of a UDP socket or list of a device, or the last message of a WebSocket. */
+/** The last packet of a UDP socket, list or text of a device, or the last message of a WebSocket. */
 export type Message = NewExpression | "message";
 
 /**
@@ -153,16 +154,20 @@ export function isTextJson({ project: { facts } }: Analysis, node: Node): boolea
   return facts.json.has(node) && fact !== undefined && holdsText(fact);
 }
 
-/** Whether `node` gets a message of a WebSocket or a UDP socket. */
+/** Whether `node` gets a message of a WebSocket or a UDP socket, or the text of a file. */
 export function receivesMessage(analysis: Analysis, node: Node): boolean {
-  return analysis.project.facts.receives.has(node) || packetSocket(analysis, node) !== undefined;
+  return (
+    analysis.project.facts.receives.has(node) ||
+    packetSocket(analysis, node) !== undefined ||
+    textDevice(analysis, node) !== undefined
+  );
 }
 
 /** What `node` gets that is only there until the next one replaces it. */
 export function borrowedMessage(analysis: Analysis, node: Node): Message | undefined {
   return analysis.project.facts.receives.has(node)
     ? "message"
-    : (packetSocket(analysis, node) ?? listDevice(analysis, node));
+    : (packetSocket(analysis, node) ?? listDevice(analysis, node) ?? textDevice(analysis, node));
 }
 
 function borrowedMessages(analysis: Analysis, nodes: readonly Node[]): ReadonlySet<Message> {
@@ -461,7 +466,7 @@ function textFlows(analysis: Analysis, nodes: readonly Node[]): readonly TextFlo
 function isOrigin(place: Place): boolean {
   return typeof place === "string"
     ? place !== "static"
-    : isParameterDeclaration(place) || isNewExpression(place);
+    : isParameterDeclaration(place) || (isNewExpression(place) && !isByteArray(place));
 }
 
 function originsAt(origins: Origins, places: readonly Place[]): readonly Place[] {

@@ -1,4 +1,8 @@
 export { AnalogInput, type AnalogInputOptions } from "./analog.ts";
+export { AudioInput, AudioOutput } from "./audio.ts";
+export type { AudioInputConfig, AudioOutputConfig } from "./audio.ts";
+export { BleCentral } from "./ble-central.ts";
+export type { BleAddress, BleScanResult } from "./ble-central.ts";
 export { Ble } from "./ble.ts";
 export type {
   BleCharConfig,
@@ -12,6 +16,8 @@ export type {
 } from "./ble.ts";
 export { I2cDevice, SpiDevice, type I2cDeviceOptions, type SpiDeviceOptions } from "./bus.ts";
 export { Buzzer, type BuzzerOptions } from "./buzzer.ts";
+export { Camera } from "./camera.ts";
+export type { CameraControl, CameraFormat, CameraFrame, CameraOptions } from "./camera.ts";
 export {
   Channel,
   Program,
@@ -139,6 +145,10 @@ export { Led, NeoPixel } from "./led.ts";
 export type { LedOptions, NeoPixelOptions } from "./led.ts";
 export { Motor, Servo } from "./motor.ts";
 export type { MotorOptions, ServoOptions, TwoPinMotorOptions } from "./motor.ts";
+export { DHT11, DS18B20, DShot, IrNec, Ook433, PulsePin } from "./pulse.ts";
+export type { DShotRate, DhtReading, NecFrame, OokOptions, PulseOptions } from "./pulse.ts";
+export { SdCard } from "./sd.ts";
+export type { SdData, SdError, SdMmcOptions, SdSpiOptions, SdStat } from "./sd.ts";
 export { ShiftIn, ShiftOut } from "./shift.ts";
 export type { BitOrder, ShiftInOptions, ShiftOutOptions } from "./shift.ts";
 export {
@@ -148,6 +158,8 @@ export {
   type WakeLevel,
   type WakeReason,
 } from "./sleep.ts";
+export { Stepper } from "./stepper.ts";
+export type { StepperError, StepperMoveOptions, StepperOptions } from "./stepper.ts";
 export { Uart, type UartOptions, type UartError } from "./uart.ts";
 export { UdpSocket, type UdpError, type UdpPacket, type UdpSocketOptions } from "./udp.ts";
 export { Ultrasonic, type UltrasonicOptions } from "./ultrasonic.ts";

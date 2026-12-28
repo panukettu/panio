@@ -59,7 +59,7 @@ function isValueConstruction(
   name: string | undefined,
 ): boolean {
   if (httpType(analysis.project, node) !== "Response") {
-    return name === "Array" && isArrayNode(node.parent.parent);
+    return name === "Uint8Array" || (name === "Array" && isArrayNode(node.parent.parent));
   }
   return isResponse(resolveRef(analysis, node.expression));
 }

@@ -32,6 +32,7 @@ import {
   filledArray,
   handle,
   isArrayNode,
+  isByteArray,
   isConst,
   isFunctionNode,
   isListed,
@@ -220,12 +221,17 @@ function isLength(value: number): boolean {
   return Number.isInteger(value) && value >= 0 && value <= MAX_ELEMENTS;
 }
 
+/** The length that `Array(length).fill(...)` or `new Uint8Array(length)` gets. */
+function lengthArgument(node: ArrayNode): Node | undefined {
+  return (isByteArray(node) ? node : filledArray(node))?.arguments?.[0];
+}
+
 /** The number of elements that an array is created with, if it is valid. */
 export function arrayLength(analysis: Analysis, node: ArrayNode): number | undefined {
   if (isArrayLiteralExpression(node)) {
     return isListed(node) ? node.elements.length : undefined;
   }
-  const argument = filledArray(node)?.arguments?.[0];
+  const argument = lengthArgument(node);
   const length = argument && evaluate(analysis, argument);
   return typeof length === "number" && isLength(length) ? length : undefined;
 }

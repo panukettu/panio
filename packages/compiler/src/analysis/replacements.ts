@@ -36,6 +36,7 @@ import {
   children,
   descendants,
   handle,
+  isByteArray,
   isFunctionNode,
   isMemberName,
   outermost,
@@ -59,7 +60,7 @@ import { arrayName, recordProperty, replacedArray, resolveRef } from "./refs.ts"
 import { projectNodes } from "./resizes.ts";
 import { routeHandlers } from "./routes.ts";
 import { isInvocation, isLiveCallback, liveBody } from "./streams.ts";
-import { listDevice, transferAt } from "./transfers.ts";
+import { listDevice, textDevice, transferAt } from "./transfers.ts";
 import { arraysFor, callsAt } from "./usage.ts";
 
 /** The array of a state field, or what a task borrows until the next one is there. */
@@ -84,7 +85,7 @@ interface Replacements {
 const NONE: ReadonlySet<Replaced> = new Set();
 
 function isMessage(item: Replaced): item is Message {
-  return item === "message" || isNewExpression(item);
+  return item === "message" || (isNewExpression(item) && !isByteArray(item));
 }
 
 function withoutMessages(items: Iterable<Replaced>): ReadonlySet<ArrayNode> {
@@ -642,14 +643,18 @@ function replacedByTasks(
   ];
 }
 
-/** A task only holds a list that it has read, so it takes a second one to replace that. */
-function sharedLists(
+/** A task only holds a list or text that it has read, so it takes a second one to replace that. */
+function sharedDevices(
   analysis: Analysis,
   tasks: readonly ReadonlySet<Replaced>[],
   nodes: readonly Node[],
 ): readonly NewExpression[] {
-  const lists = new Set(nodes.flatMap((node) => listDevice(analysis, node) ?? []));
-  return [...lists].filter((list) => tasks.filter((replaced) => replaced.has(list)).length > 1);
+  const read = nodes.flatMap(
+    (node) => listDevice(analysis, node) ?? textDevice(analysis, node) ?? [],
+  );
+  return [...new Set(read)].filter(
+    (device) => tasks.filter((replaced) => replaced.has(device)).length > 1,
+  );
 }
 
 function findReplacements(
@@ -665,7 +670,7 @@ function findReplacements(
     analysis,
     byRoot,
     all,
-    byHandlers: new Set([...arrays, ...sharedLists(analysis, tasks, nodes)]),
+    byHandlers: new Set([...arrays, ...sharedDevices(analysis, tasks, nodes)]),
     messagesIn: [...all].some(isMessage) ? messageReads(analysis, nodes) : () => [],
   };
 }

@@ -67,6 +67,11 @@ function checkInput({ reporter }: Analysis, { pin, role, node }: PinClaim): void
   }
 }
 
+/** Whether the board leaves `pin` to the program, and the program can read it. */
+export function isReadable({ project: { board } }: Analysis, pin: PinDefinition): boolean {
+  return pin.name !== RADIO_LED && pin.id !== board.powerHoldPin;
+}
+
 /** Whether the board leaves `pin` to the program, and the program can drive it. */
 export function isDrivable({ project: { board } }: Analysis, pin: PinDefinition): boolean {
   return pin.inputOnly !== true && pin.id !== board.powerHoldPin;

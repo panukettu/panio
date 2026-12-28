@@ -57,6 +57,7 @@ import {
 } from "./elements.ts";
 import { lowerAs, lowerExpression } from "./expressions.ts";
 import { unitOf } from "./functions.ts";
+import { lowerDeepSleep, lowerJpeg, lowerWakeReason } from "./hal-builtins.ts";
 import { connectionArgument, connectionCall, isLookup } from "./http.ts";
 import { ownValue } from "./managed.ts";
 import { lowerMath } from "./math.ts";
@@ -205,6 +206,9 @@ const BUILTINS: Readonly<Record<string, BuiltinCall>> = {
   isOk: lowerResultTest(true),
   isErr: lowerResultTest(false),
   rgb565: lowerRgb565,
+  wakeReason: lowerWakeReason,
+  deepSleep: lowerDeepSleep,
+  decodeJpegToCanvas: lowerJpeg,
   ok: untypedResult,
   err: untypedResult,
   asF32: (scope, node, [argument = node]) => {

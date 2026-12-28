@@ -17,6 +17,7 @@ import {
   plainChip,
   powerMonitor,
 } from "./bus-devices.ts";
+import { buildCamera, buildSdCard, buildStepper, isSdMmc } from "./hal-devices.ts";
 import {
   type DeviceContext,
   argument,
@@ -281,6 +282,9 @@ const BUILDERS: Readonly<Record<string, DeviceBuilder>> = {
   ADS1115: buildAds1115,
   PCA9685: buildPca9685,
   ...WAVE_BUILDERS,
+  Stepper: buildStepper,
+  Camera: buildCamera,
+  SdCard: buildSdCard,
   Wifi: buildWifi,
   HttpServer: buildHttpServer,
   UdpSocket: buildUdpSocket,
@@ -295,10 +299,13 @@ const OPTIONS_INDEX: Readonly<Record<string, number>> = {
   HX711: 2,
   ShiftOut: 2,
   ShiftIn: 3,
+  Stepper: 2,
+  Camera: 0,
 };
 
 function optionsArgument(className: string, node: NewExpression): Node | undefined {
-  const index = isTwoPinMotor(className, node) ? 0 : (OPTIONS_INDEX[className] ?? 1);
+  const isOptionsOnly = isTwoPinMotor(className, node) || (className === "SdCard" && isSdMmc(node));
+  const index = isOptionsOnly ? 0 : (OPTIONS_INDEX[className] ?? 1);
   return node.arguments?.[index];
 }
 

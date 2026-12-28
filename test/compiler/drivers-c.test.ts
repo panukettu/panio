@@ -469,6 +469,7 @@ static void write_pin(uint8_t pin, bool level) {
 #include "i2c.c"
 #include "bme280.c"
 #include "analog.c"
+#include "utf8.c"
 #include "uart.c"
 #include "motor.c"
 #include "buzzer.c"

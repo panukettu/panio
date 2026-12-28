@@ -4,6 +4,7 @@ import {
   type VariableDeclaration,
   isArrayLiteralExpression,
   isIdentifier,
+  isNewExpression,
   isObjectLiteralExpression,
   isOmittedExpression,
   isPropertyAssignment,
@@ -633,7 +634,7 @@ function repeatElement(scope: FunctionScope, node: ArrayNode, array: ArrayView):
   const { analysis } = scope.codegen;
   const [element = node] = arrayElements(node);
   const length = arrayLength(analysis, node) ?? 0;
-  const value = evaluate(analysis, element);
+  const value = isNewExpression(node) ? 0 : evaluate(analysis, element);
   if (value === 0 || value === false) {
     const place = placeAt(array, "0");
     scope.lines.push(`memset(&${place}, 0, ${length} * sizeof ${place});`);

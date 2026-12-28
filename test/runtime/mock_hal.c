@@ -173,6 +173,55 @@ static void raise_tcp(uint8_t slot) {
 }
 #endif
 
+#if defined(PANIO_USE_STEPPER) && PANIO_USE_STEPPER
+typedef struct {
+  uint32_t start_ms, due;
+  uint8_t task_id;
+  panio_err_t *out_err;
+} stepper_op_t;
+
+static stepper_op_t stepper_ops[PANIO_STEPPER_MAX_SLOTS];
+
+static void finish_stepper(uint8_t slot, int32_t steps) {
+  mock_stepper_t *stepper = &mock.steppers[slot];
+  stepper->moving = false;
+  stepper->position += steps;
+  *stepper_ops[slot].out_err = PANIO_OK;
+  require(panio_rt_isr_push((panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE,
+                                                .id = stepper_ops[slot].task_id}),
+          "stepper task wake dropped");
+}
+#endif
+
+#if defined(PANIO_USE_CAMERA) && PANIO_USE_CAMERA
+static struct {
+  bool pending;
+  uint8_t *dst;
+  size_t cap;
+  size_t *out_len;
+  uint16_t *out_w, *out_h;
+  panio_err_t *out_err;
+} camera_op;
+#endif
+
+#if defined(PANIO_USE_SD) && PANIO_USE_SD
+static struct {
+  bool pending;
+  panio_sd_fs_err_t (*run)(void);
+  mock_sd_file_t *file;
+  char path[MOCK_SD_PATH];
+  uint32_t offset;
+  uint8_t *buf;
+  const uint8_t *data;
+  size_t len;
+  size_t *out_len;
+  bool append;
+  uint32_t *out_size;
+  bool *out_is_dir;
+  panio_sd_fs_err_t *out_err;
+} sd_op;
+#endif
+
 static void schedule(mock_irq_t irq) {
   for (uint8_t i = 0; i < MOCK_IRQ_QUEUE; i++) {
     if (irqs[i].pending) continue;
@@ -224,6 +273,12 @@ static void raise_due_irqs(void) {
 #if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
   for (uint8_t i = 0; i < tcp_slots; i++) raise_tcp(i);
 #endif
+#if defined(PANIO_USE_STEPPER) && PANIO_USE_STEPPER
+  for (uint8_t i = 0; i < PANIO_STEPPER_MAX_SLOTS; i++) {
+    bool done = mock.steppers[i].moving && reached(mock.now_ms, stepper_ops[i].due);
+    if (done) finish_stepper(i, mock.steppers[i].delta);
+  }
+#endif
   for (uint8_t i = 0; i < MOCK_IRQ_QUEUE; i++) {
     if (irqs[i].pending && reached(mock.now_ms, irqs[i].at_ms)) raise_irq(&irqs[i]);
   }
@@ -243,6 +298,12 @@ static uint32_t next_irq_ms(void) {
     if (tcp_ops[i].timed && !reached(tcp_ops[i].due, next)) next = tcp_ops[i].due;
   }
 #endif
+#if defined(PANIO_USE_STEPPER) && PANIO_USE_STEPPER
+  for (uint8_t i = 0; i < PANIO_STEPPER_MAX_SLOTS; i++) {
+    uint32_t due = stepper_ops[i].due;
+    if (mock.steppers[i].moving && !reached(due, next)) next = due;
+  }
+#endif
   for (uint8_t i = 0; i < MOCK_IRQ_QUEUE; i++) {
     if (irqs[i].pending && !reached(irqs[i].at_ms, next)) next = irqs[i].at_ms;
   }
@@ -250,6 +311,12 @@ static uint32_t next_irq_ms(void) {
 }
 
 static void reset_interrupts(void) {
+#if defined(PANIO_USE_CAMERA) && PANIO_USE_CAMERA
+  camera_op.pending = false;
+#endif
+#if defined(PANIO_USE_SD) && PANIO_USE_SD
+  sd_op.pending = false;
+#endif
   memset(irqs, 0, sizeof irqs);
   memset(watched, 0, sizeof watched);
   before_sleep.pending = false;
@@ -851,6 +918,260 @@ uint16_t panio_hal_ble_char_read(uint8_t char_id, uint8_t *out, uint16_t cap) {
   if (len > 0) memcpy(out, stored->bytes, len);
   panio_hal_irq_restore(irq);
   return len;
+}
+#endif
+
+/* ---- Stepper motors ---- */
+
+#if defined(PANIO_USE_STEPPER) && PANIO_USE_STEPPER
+panio_err_t panio_hal_stepper_configure(uint8_t slot, uint8_t step_pin, uint8_t dir_pin,
+                                        uint8_t enable_pin, bool invert_dir, bool invert_enable) {
+  if (slot >= PANIO_STEPPER_MAX_SLOTS || step_pin == dir_pin) return PANIO_ERR_INVALID;
+  mock.steppers[slot] = (mock_stepper_t){.step = step_pin,
+                                         .dir = dir_pin,
+                                         .enable = enable_pin,
+                                         .invert_dir = invert_dir,
+                                         .invert_enable = invert_enable,
+                                         .configured = true};
+  return PANIO_OK;
+}
+
+void panio_hal_stepper_set_enabled(uint8_t slot, bool enabled) {
+  mock.steppers[slot].enabled = enabled;
+}
+
+int32_t panio_hal_stepper_position(uint8_t slot) { return mock.steppers[slot].position; }
+
+void panio_hal_stepper_set_position(uint8_t slot, int32_t pos) {
+  if (!mock.steppers[slot].moving) mock.steppers[slot].position = pos;
+}
+
+panio_err_t panio_hal_stepper_move_async(uint8_t slot, int32_t delta_steps, uint32_t max_speed_sps,
+                                         uint32_t accel_sps2, uint8_t task_id,
+                                         panio_err_t *out_err) {
+  mock_stepper_t *stepper = &mock.steppers[slot];
+  if (!stepper->configured || max_speed_sps == 0) return PANIO_ERR_INVALID;
+  if (stepper->moving) return PANIO_ERR_BUSY;
+  stepper->moving = true;
+  stepper->delta = delta_steps;
+  stepper->max_speed = max_speed_sps;
+  stepper->acceleration = accel_sps2;
+  uint64_t steps = (uint64_t)(delta_steps < 0 ? -(int64_t)delta_steps : delta_steps);
+  uint32_t duration = (uint32_t)((steps * 1000u + max_speed_sps - 1u) / max_speed_sps);
+  stepper_ops[slot] = (stepper_op_t){.start_ms = mock.now_ms,
+                                     .due = mock.now_ms + (duration > 0 ? duration : 1),
+                                     .task_id = task_id,
+                                     .out_err = out_err};
+  return PANIO_OK;
+}
+
+void panio_hal_stepper_stop(uint8_t slot, bool smooth) {
+  (void)smooth;
+  mock_stepper_t *stepper = &mock.steppers[slot];
+  if (!stepper->moving) return;
+  uint32_t elapsed = mock.now_ms - stepper_ops[slot].start_ms;
+  int32_t steps = (int32_t)((uint64_t)elapsed * stepper->max_speed / 1000u);
+  finish_stepper(slot, stepper->delta < 0 ? -steps : steps);
+}
+#endif
+
+/* ---- PSRAM ---- */
+
+#if defined(PANIO_USE_PSRAM) && PANIO_USE_PSRAM
+void *panio_hal_psram_alloc(size_t bytes) { return malloc(bytes); }
+void panio_hal_psram_free(void *ptr) { free(ptr); }
+size_t panio_hal_psram_free_bytes(void) { return 8u * 1024 * 1024; }
+#endif
+
+/* ---- Camera ---- */
+
+#if defined(PANIO_USE_CAMERA) && PANIO_USE_CAMERA
+panio_err_t panio_hal_camera_init(const panio_cam_cfg_t *cfg) {
+  if (mock.camera.open) return PANIO_ERR_BUSY;
+  mock.camera.cfg = *cfg;
+  mock.camera.open = mock.camera.init_result == PANIO_OK;
+  return mock.camera.init_result;
+}
+
+void panio_hal_camera_deinit(void) { mock.camera.open = false; }
+
+static void finish_capture(void) {
+  camera_op.pending = false;
+  panio_err_t err = mock.camera.capture_result;
+  if (err == PANIO_OK && mock.camera.frame_len > camera_op.cap) err = PANIO_ERR_OVERRUN;
+  if (err == PANIO_OK) {
+    memcpy(camera_op.dst, mock.camera.frame, mock.camera.frame_len);
+    *camera_op.out_len = mock.camera.frame_len;
+    *camera_op.out_w = mock.camera.cfg.width;
+    *camera_op.out_h = mock.camera.cfg.height;
+  }
+  *camera_op.out_err = err;
+}
+
+panio_err_t panio_hal_camera_capture_async(uint8_t *dst, size_t cap, size_t *out_len,
+                                           uint16_t *out_w, uint16_t *out_h, uint8_t task_id,
+                                           panio_err_t *out_err) {
+  if (!mock.camera.open) return PANIO_ERR_INVALID;
+  if (camera_op.pending) return PANIO_ERR_BUSY;
+  camera_op.pending = true;
+  camera_op.dst = dst;
+  camera_op.cap = cap;
+  camera_op.out_len = out_len;
+  camera_op.out_w = out_w;
+  camera_op.out_h = out_h;
+  camera_op.out_err = out_err;
+  schedule((mock_irq_t){.at_ms = mock.now_ms + 1,
+                        .event = {.type = PANIO_EVENT_TASK_WAKE, .id = task_id},
+                        .finish = finish_capture});
+  return PANIO_OK;
+}
+
+panio_err_t panio_hal_camera_set_control(uint8_t control_id, int32_t value) {
+  if (!mock.camera.open || control_id >= 6) return PANIO_ERR_INVALID;
+  mock.camera.controls[control_id] = value;
+  return PANIO_OK;
+}
+#endif
+
+/* ---- SD cards ---- */
+
+#if defined(PANIO_USE_SD) && PANIO_USE_SD
+mock_sd_file_t *mock_sd_find(const char *path) {
+  for (uint8_t i = 0; i < MOCK_SD_FILES; i++) {
+    if (*path != '\0' && strcmp(mock.sd.files[i].path, path) == 0) return &mock.sd.files[i];
+  }
+  return NULL;
+}
+
+static mock_sd_file_t *create_sd_file(const char *path) {
+  for (uint8_t i = 0; i < MOCK_SD_FILES; i++) {
+    mock_sd_file_t *file = &mock.sd.files[i];
+    if (*file->path != '\0') continue;
+    *file = (mock_sd_file_t){0};
+    strcpy(file->path, path);
+    return file;
+  }
+  return NULL;
+}
+
+/* The buffers are only used here, so that the sanitizer finds one that is gone by then. */
+static void finish_sd(void) {
+  sd_op.pending = false;
+  mock.sd.operations += 1;
+  sd_op.file = mock_sd_find(sd_op.path);
+  *sd_op.out_err = mock.sd.result == PANIO_SD_OK_ERR ? sd_op.run() : mock.sd.result;
+}
+
+static panio_err_t start_sd(const char *path, uint8_t task_id, panio_sd_fs_err_t *out_err,
+                            panio_sd_fs_err_t (*run)(void)) {
+  if (sd_op.pending) return PANIO_ERR_BUSY;
+  if (path != NULL && (*path != '/' || strlen(path) >= sizeof sd_op.path)) return PANIO_ERR_INVALID;
+  sd_op.pending = true;
+  sd_op.run = run;
+  sd_op.out_err = out_err;
+  strcpy(sd_op.path, path != NULL ? path : "");
+  schedule((mock_irq_t){.at_ms = mock.now_ms + 1,
+                        .event = {.type = PANIO_EVENT_TASK_WAKE, .id = task_id},
+                        .finish = finish_sd});
+  return PANIO_OK;
+}
+
+static panio_sd_fs_err_t run_mount(void) {
+  mock.sd.mounted = true;
+  return PANIO_SD_OK_ERR;
+}
+
+panio_err_t panio_hal_sd_mount_async(const panio_sd_cfg_t *cfg, uint8_t task_id,
+                                     panio_sd_fs_err_t *out_err) {
+  mock.sd.cfg = *cfg;
+  return start_sd(NULL, task_id, out_err, run_mount);
+}
+
+void panio_hal_sd_unmount(void) { mock.sd.mounted = false; }
+bool panio_hal_sd_is_mounted(void) { return mock.sd.mounted; }
+
+static panio_sd_fs_err_t run_read(void) {
+  if (!mock.sd.mounted) return PANIO_SD_NOT_MOUNTED;
+  if (sd_op.file == NULL) return PANIO_SD_NOT_FOUND;
+  const mock_capture_t *data = &sd_op.file->data;
+  size_t left = sd_op.offset < data->len ? data->len - sd_op.offset : 0;
+  *sd_op.out_len = left < sd_op.len ? left : sd_op.len;
+  if (*sd_op.out_len > 0) memcpy(sd_op.buf, &data->bytes[sd_op.offset], *sd_op.out_len);
+  return PANIO_SD_OK_ERR;
+}
+
+panio_err_t panio_hal_sd_read_async(const char *path, uint32_t offset, uint8_t *buf, size_t cap,
+                                    size_t *out_len, uint8_t task_id, panio_sd_fs_err_t *out_err) {
+  panio_err_t err = start_sd(path, task_id, out_err, run_read);
+  if (err != PANIO_OK) return err;
+  sd_op.offset = offset;
+  sd_op.buf = buf;
+  sd_op.len = cap;
+  sd_op.out_len = out_len;
+  return PANIO_OK;
+}
+
+static panio_sd_fs_err_t run_write(void) {
+  if (!mock.sd.mounted) return PANIO_SD_NOT_MOUNTED;
+  mock_sd_file_t *file = sd_op.file != NULL ? sd_op.file : create_sd_file(sd_op.path);
+  if (file == NULL) return PANIO_SD_NO_SPACE;
+  if (file->is_dir) return PANIO_SD_INVALID;
+  if (!sd_op.append) file->data.len = 0;
+  if (sd_op.len > 0) capture(&file->data, sd_op.data, sd_op.len);
+  return PANIO_SD_OK_ERR;
+}
+
+panio_err_t panio_hal_sd_write_async(const char *path, const uint8_t *data, size_t len, bool append,
+                                     uint8_t task_id, panio_sd_fs_err_t *out_err) {
+  panio_err_t err = start_sd(path, task_id, out_err, run_write);
+  if (err != PANIO_OK) return err;
+  sd_op.data = data;
+  sd_op.len = len;
+  sd_op.append = append;
+  return PANIO_OK;
+}
+
+static panio_sd_fs_err_t run_remove(void) {
+  if (!mock.sd.mounted) return PANIO_SD_NOT_MOUNTED;
+  if (sd_op.file == NULL) return PANIO_SD_NOT_FOUND;
+  *sd_op.file = (mock_sd_file_t){0};
+  return PANIO_SD_OK_ERR;
+}
+
+panio_err_t panio_hal_sd_remove_async(const char *path, uint8_t task_id,
+                                      panio_sd_fs_err_t *out_err) {
+  return start_sd(path, task_id, out_err, run_remove);
+}
+
+static panio_sd_fs_err_t run_stat(void) {
+  if (!mock.sd.mounted) return PANIO_SD_NOT_MOUNTED;
+  if (sd_op.file == NULL) return PANIO_SD_NOT_FOUND;
+  *sd_op.out_size = sd_op.file->data.len;
+  *sd_op.out_is_dir = sd_op.file->is_dir;
+  return PANIO_SD_OK_ERR;
+}
+
+panio_err_t panio_hal_sd_stat_async(const char *path, uint32_t *out_size, bool *out_is_dir,
+                                    uint8_t task_id, panio_sd_fs_err_t *out_err) {
+  panio_err_t err = start_sd(path, task_id, out_err, run_stat);
+  if (err != PANIO_OK) return err;
+  sd_op.out_size = out_size;
+  sd_op.out_is_dir = out_is_dir;
+  return PANIO_OK;
+}
+
+static panio_sd_fs_err_t run_mkdir(void) {
+  if (!mock.sd.mounted) return PANIO_SD_NOT_MOUNTED;
+  if (sd_op.file != NULL) return PANIO_SD_EXISTS;
+  mock_sd_file_t *folder = create_sd_file(sd_op.path);
+  if (folder == NULL) return PANIO_SD_NO_SPACE;
+  folder->is_dir = true;
+  return PANIO_SD_OK_ERR;
+}
+
+panio_err_t panio_hal_sd_mkdir_async(const char *path, uint8_t task_id,
+                                     panio_sd_fs_err_t *out_err) {
+  return start_sd(path, task_id, out_err, run_mkdir);
 }
 #endif
 

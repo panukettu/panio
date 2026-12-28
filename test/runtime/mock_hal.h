@@ -78,6 +78,50 @@ typedef struct {
 } mock_ble_t;
 #endif
 
+#if defined(PANIO_USE_STEPPER) && PANIO_USE_STEPPER
+typedef struct {
+  /* The wiring and the latest move. A move takes its steps at max_speed, without a ramp. */
+  uint8_t step, dir, enable;
+  bool invert_dir, invert_enable;
+  bool configured, enabled, moving;
+  int32_t position;
+  int32_t delta;
+  uint32_t max_speed, acceleration;
+} mock_stepper_t;
+#endif
+
+#if defined(PANIO_USE_CAMERA) && PANIO_USE_CAMERA
+typedef struct {
+  /* Outcome of upcoming calls. mock_reset sets success. */
+  panio_err_t init_result;
+  panio_err_t capture_result;
+  const uint8_t *frame;
+  size_t frame_len;
+  bool open;
+  panio_cam_cfg_t cfg;
+  int32_t controls[6];
+} mock_camera_t;
+#endif
+
+#if defined(PANIO_USE_SD) && PANIO_USE_SD
+#define MOCK_SD_FILES 8
+#define MOCK_SD_PATH 249
+
+typedef struct {
+  char path[MOCK_SD_PATH]; /* "" for a free entry */
+  bool is_dir;
+  mock_capture_t data;
+} mock_sd_file_t;
+
+typedef struct {
+  panio_sd_fs_err_t result; /* outcome of upcoming calls that reach the card */
+  bool mounted;
+  panio_sd_cfg_t cfg;
+  uint16_t operations;
+  mock_sd_file_t files[MOCK_SD_FILES];
+} mock_sd_t;
+#endif
+
 typedef struct {
   uint32_t now_ms;
   bool levels[MOCK_PINS];
@@ -109,6 +153,15 @@ typedef struct {
 #endif
 #if defined(PANIO_USE_BLE) && PANIO_USE_BLE
   mock_ble_t ble;
+#endif
+#if defined(PANIO_USE_STEPPER) && PANIO_USE_STEPPER
+  mock_stepper_t steppers[PANIO_STEPPER_MAX_SLOTS];
+#endif
+#if defined(PANIO_USE_CAMERA) && PANIO_USE_CAMERA
+  mock_camera_t camera;
+#endif
+#if defined(PANIO_USE_SD) && PANIO_USE_SD
+  mock_sd_t sd;
 #endif
 } mock_hal_t;
 
@@ -146,6 +199,11 @@ void mock_tcp_feed(uint8_t slot, const void *bytes, uint16_t len);
 void mock_ble_link(bool connected);
 /* The connected central writes a characteristic; the write must be one the GATT table allows. */
 void mock_ble_write(uint8_t char_id, const void *data, uint16_t len);
+#endif
+
+#if defined(PANIO_USE_SD) && PANIO_USE_SD
+/* The file or folder at a path, or NULL. */
+mock_sd_file_t *mock_sd_find(const char *path);
 #endif
 
 #if PANIO_CORES > 1

@@ -2,12 +2,14 @@ import { BOOL, DURATION, F32, I32, STRING, U16, U8, VOID, resultOf } from "../ct
 import type {
   CanvasInfo,
   Device,
+  HalDevice,
   MethodSpec,
   ParamSpec,
   ProgramDevice,
   ScalarType,
   StructRegistry,
 } from "../types.ts";
+import { halMethods, isHalDevice } from "./hal-methods.ts";
 import { type Methods, method, operation, params } from "./specs.ts";
 import {
   ANALOG_OP,
@@ -386,7 +388,7 @@ const UDP_METHODS: Methods = {
 };
 
 const DEVICE_METHODS: Readonly<
-  Record<ProgramDevice["kind"], (structs: StructRegistry) => Methods>
+  Record<Exclude<ProgramDevice["kind"], HalDevice["kind"]>, (structs: StructRegistry) => Methods>
 > = {
   DigitalOut: () => DIGITAL_OUT_METHODS,
   DigitalIn: () => DIGITAL_IN_METHODS,
@@ -438,7 +440,10 @@ export function deviceMethod(
     const fn = "panio_led_set_brightness";
     return { fn, params: [...params({ duty: F32 }), frequency], returns: VOID };
   }
-  return own(DEVICE_METHODS[device.kind](structs), name);
+  const methods = isHalDevice(device)
+    ? halMethods(structs, device)
+    : DEVICE_METHODS[device.kind](structs);
+  return own(methods, name);
 }
 
 /** Displays of any kind have one. */

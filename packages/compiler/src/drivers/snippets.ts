@@ -11,6 +11,7 @@ import bme280 from "./bme280.c" with { type: "text" };
 import bus from "./bus.c" with { type: "text" };
 import button from "./button.c" with { type: "text" };
 import buzzer from "./buzzer.c" with { type: "text" };
+import camera from "./camera.c" with { type: "text" };
 import canvas from "./canvas.c" with { type: "text" };
 import chargers from "./chargers.c" with { type: "text" };
 import ds1307 from "./ds1307.c" with { type: "text" };
@@ -21,6 +22,7 @@ import fusb302 from "./fusb302.c" with { type: "text" };
 import gc9a01 from "./gc9a01.c" with { type: "text" };
 import gpio from "./gpio.c" with { type: "text" };
 import gy85 from "./gy85.c" with { type: "text" };
+import hal from "./hal.c" with { type: "text" };
 import heapStrings from "./heap-strings.c" with { type: "text" };
 import http from "./http.c" with { type: "text" };
 import hx711 from "./hx711.c" with { type: "text" };
@@ -30,6 +32,7 @@ import ili9486 from "./ili9486.c" with { type: "text" };
 import ina219 from "./ina219.c" with { type: "text" };
 import ina226 from "./ina226.c" with { type: "text" };
 import ina3221 from "./ina3221.c" with { type: "text" };
+import jpeg from "./jpeg.c" with { type: "text" };
 import ld2410c from "./ld2410c.c" with { type: "text" };
 import led from "./led.c" with { type: "text" };
 import math from "./math.c" with { type: "text" };
@@ -43,17 +46,21 @@ import mt6701 from "./mt6701.c" with { type: "text" };
 import neopixel from "./neopixel.c" with { type: "text" };
 import pca9685 from "./pca9685.c" with { type: "text" };
 import rc522 from "./rc522.c" with { type: "text" };
+import sd from "./sd.c" with { type: "text" };
 import shift from "./shift.c" with { type: "text" };
+import sleep from "./sleep.c" with { type: "text" };
 import slices from "./slices.c" with { type: "text" };
 import ssd1306 from "./ssd1306.c" with { type: "text" };
 import ssd1680 from "./ssd1680.c" with { type: "text" };
 import st7735s from "./st7735s.c" with { type: "text" };
 import st7789 from "./st7789.c" with { type: "text" };
+import stepper from "./stepper.c" with { type: "text" };
 import strings from "./strings.c" with { type: "text" };
 import text from "./text.c" with { type: "text" };
 import uart from "./uart.c" with { type: "text" };
 import udp from "./udp.c" with { type: "text" };
 import ultrasonic from "./ultrasonic.c" with { type: "text" };
+import utf8 from "./utf8.c" with { type: "text" };
 import wifi from "./wifi.c" with { type: "text" };
 import ws from "./ws.c" with { type: "text" };
 import xpt2046 from "./xpt2046.c" with { type: "text" };
@@ -75,11 +82,14 @@ const SNIPPETS: readonly CSnippet[] = [
   slices,
   array,
   canvas,
+  jpeg,
+  sleep,
   gpio,
   led,
   button,
   neopixel,
   analog,
+  utf8,
   uart,
   motor,
   buzzer,
@@ -121,6 +131,10 @@ const SNIPPETS: readonly CSnippet[] = [
   ap33772s,
   fusb302,
   chargers,
+  hal,
+  stepper,
+  camera,
+  sd,
   wifi,
   udp,
   http,

@@ -121,16 +121,43 @@ function timersOf(users: readonly PwmUser[]): number {
   return new Set(fixed).size + frequencies.length - fixed.length;
 }
 
-function checkPool({ project, reporter }: Analysis, users: readonly PwmUser[]): void {
-  const { ledc } = project.board.pwm;
+/** The clock of a camera takes a channel and a timer of the ESP32; the ESP32-S3 has others for it. */
+function ledcPool({ project: { board } }: Analysis, devices: readonly Device[]) {
+  const { ledc } = board.pwm;
+  const isClock = board.mcu === "esp32" && devices.some(({ kind }) => kind === "Camera");
+  return ledc && isClock
+    ? { maxChannels: ledc.maxChannels - 1, maxTimers: ledc.maxTimers - 1 }
+    : ledc;
+}
+
+function checkPool(
+  analysis: Analysis,
+  users: readonly PwmUser[],
+  devices: readonly Device[],
+): void {
+  const pool = ledcPool(analysis, devices);
   const pooled = users.filter(({ output }) => output.group === "LEDC");
   const isOver = (count: number): boolean =>
-    ledc !== undefined &&
-    (count > ledc.maxChannels || timersOf(pooled.slice(0, count)) > ledc.maxTimers);
+    pool !== undefined &&
+    (count > pool.maxChannels || timersOf(pooled.slice(0, count)) > pool.maxTimers);
   const extra = pooled.find((_, index) => isOver(index + 1));
-  if (ledc !== undefined && extra !== undefined) {
-    const message = `\`${extra.device.name}\` needs more than the ${ledc.maxChannels} PWM channels and ${ledc.maxTimers} PWM frequencies of ${project.board.name}`;
-    reporter.error(extra.node, "PWM_CONFLICT", message);
+  if (pool !== undefined && extra !== undefined) {
+    const message = `\`${extra.device.name}\` needs more than the ${pool.maxChannels} PWM channels and ${pool.maxTimers} PWM frequencies of ${analysis.project.board.name}`;
+    analysis.reporter.error(extra.node, "PWM_CONFLICT", message);
+  }
+}
+
+/** The classic AVRs time the steps of a motor with the timer behind some of their PWM pins. */
+function checkStepTimer(
+  { project: { board }, reporter }: Analysis,
+  users: readonly PwmUser[],
+  devices: readonly Device[],
+): void {
+  const stepper = devices.find(({ kind }) => kind === "Stepper");
+  const user = users.find(({ output }) => output.group === "T1");
+  if (board.hal === "avr" && stepper !== undefined && user !== undefined) {
+    const message = `${user.pin.name} needs the timer that \`${stepper.name}\` steps with`;
+    reporter.error(user.node, "PWM_CONFLICT", message);
   }
 }
 
@@ -145,5 +172,6 @@ export function checkPwm(analysis: Analysis, devices: readonly Device[]): void {
     checkPrescaler(analysis, first, second);
     checkPrescaler(analysis, second, first);
   }
-  checkPool(analysis, users);
+  checkPool(analysis, users, devices);
+  checkStepTimer(analysis, users, devices);
 }

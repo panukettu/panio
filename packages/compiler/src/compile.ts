@@ -11,6 +11,7 @@ import {
   receivesMessage,
 } from "./analysis/borrowed.ts";
 import { checkComparators } from "./analysis/comparators.ts";
+import { checkHalDevices } from "./analysis/hal-devices.ts";
 import { checkHeld } from "./analysis/held.ts";
 import { checkJson } from "./analysis/json.ts";
 import { analyzeLengths } from "./analysis/lengths.ts";
@@ -34,7 +35,7 @@ import { passedArrays, projectNodes, resizedArrays } from "./analysis/resizes.ts
 import { checkReturns } from "./analysis/results.ts";
 import { ringArrays } from "./analysis/rings.ts";
 import { checkSubset } from "./analysis/subset.ts";
-import { buildsText, checkTexts, isReadLine } from "./analysis/texts.ts";
+import { buildsText, checkTexts, isFileText, isReadLine } from "./analysis/texts.ts";
 import { listDevice } from "./analysis/transfers.ts";
 import { analyzeUsage, bindArrays } from "./analysis/usage.ts";
 import { SLICE, TEXT, VIEW } from "./ctypes.ts";
@@ -197,6 +198,13 @@ function checkedModel(analysis: Analysis): ProgramModel | undefined {
   return buildModel(analysis);
 }
 
+function checkWiring(analysis: Analysis, model: ProgramModel): void {
+  const devices = [...model.devices.values()];
+  checkPins(analysis, devices);
+  checkPwm(analysis, devices);
+  checkHalDevices(analysis, devices);
+}
+
 /** The result is only valid if `isSettled` still holds at the end. */
 function analyze(
   analysis: Analysis,
@@ -208,9 +216,7 @@ function analyze(
   if (model === undefined) {
     return undefined;
   }
-  const devices = [...model.devices.values()];
-  checkPins(analysis, devices);
-  checkPwm(analysis, devices);
+  checkWiring(analysis, model);
   const ownership = analyzeUsage(analysis, model);
   checkReplacements(analysis, model);
   const sizes = isSettled() ? measureArrays(analysis, log, model) : undefined;
@@ -256,7 +262,10 @@ function keepsTexts(analysis: Analysis, nodes: readonly Node[]): boolean {
   return (
     nodes.some(
       (node) =>
-        buildsText(analysis, node) || isTextJson(analysis, node) || receivesMessage(analysis, node),
+        buildsText(analysis, node) ||
+        isFileText(analysis, node) ||
+        isTextJson(analysis, node) ||
+        receivesMessage(analysis, node),
     ) || escapingTexts(analysis, nodes).length > 0
   );
 }

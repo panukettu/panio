@@ -18,8 +18,9 @@ import { isWrittenAsJson } from "./json.ts";
 import { isResponse, resolveRef, rootOf } from "./refs.ts";
 import { socketMethod } from "./sockets.ts";
 import { isPlainRecord, isWrite } from "./streams.ts";
+import { textDevice, transferAt } from "./transfers.ts";
 
-function isText(fact: TypeFact | undefined): boolean {
+export function isText(fact: TypeFact | undefined): boolean {
   return fact !== undefined && (isString(fact) || isScalar(fact, "symbol"));
 }
 
@@ -110,18 +111,36 @@ export function isReadLine(analysis: Analysis, node: Node): boolean {
   );
 }
 
+/** Whether `node` is a whole text that is only known at runtime, and not a part of another. */
+function isBuilt(analysis: Analysis, node: Node): boolean {
+  return (
+    (isTemplateExpression(node) || isConcatenation(analysis, node) || isJoin(analysis, node)) &&
+    evaluate(analysis, node) === undefined &&
+    enclosingText(analysis, node) === undefined
+  );
+}
+
 /** Whether `node` builds a string that the program keeps, for which it needs memory. */
 export function buildsText(analysis: Analysis, node: Node): boolean {
-  if (isConcatenation(analysis, node, SyntaxKind.PlusEqualsToken)) {
-    return true;
-  }
-  const isBuilt =
-    isTemplateExpression(node) || isConcatenation(analysis, node) || isJoin(analysis, node);
   return (
-    isBuilt &&
-    evaluate(analysis, node) === undefined &&
-    enclosingText(analysis, node) === undefined &&
-    !isConsumed(analysis, node)
+    isConcatenation(analysis, node, SyntaxKind.PlusEqualsToken) ||
+    (isBuilt(analysis, node) && !isConsumed(analysis, node))
+  );
+}
+
+/** Whether `node` builds what a file gets, for which it uses the heap if there is one. */
+export function isFileText(analysis: Analysis, node: Node): boolean {
+  const target = outermost(node);
+  return isBuilt(analysis, node) && transferAt(analysis, target.parent)?.tx === target;
+}
+
+/** Whether `node` gets memory for a string from the heap, if the program has one. */
+export function takesText(analysis: Analysis, node: Node): boolean {
+  return (
+    buildsText(analysis, node) ||
+    isReadLine(analysis, node) ||
+    isFileText(analysis, node) ||
+    textDevice(analysis, node) !== undefined
   );
 }
 

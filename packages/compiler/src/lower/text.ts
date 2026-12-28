@@ -374,8 +374,16 @@ export function lowerBuilt(scope: FunctionScope, node: Node): Expr {
 
 /** Copies a text into static memory, where it survives an `await`. */
 export function lowerTextInto(scope: FunctionScope, node: Node, target: TextTarget): void {
+  formatInto(scope, lowerParts(scope, node), target);
+}
+
+export function formatInto(
+  scope: FunctionScope,
+  parts: readonly TextPart[],
+  target: TextTarget,
+): void {
   const { length, overflow } = target;
-  const lines = format(scope, lowerParts(scope, node), target);
+  const lines = format(scope, parts, target);
   const end = length === undefined ? [] : [`${length} = text.len;`];
   scope.lines.push("{", ...lines, `if (text.cut) ${overflow} = true;`, ...end, "}");
 }

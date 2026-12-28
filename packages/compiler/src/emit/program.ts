@@ -28,6 +28,7 @@ import type {
   GeneratedProgram,
   Handler,
   LoweredFunction,
+  OptionalFeature,
   RouteHandler,
   SpiUser,
   StaticObject,
@@ -50,6 +51,7 @@ import {
 } from "./declarations.ts";
 import { emitDevices } from "./devices.ts";
 import { defineFunction } from "./format.ts";
+import { frameBuffers } from "./hal-devices.ts";
 import { emitHandlers } from "./handlers.ts";
 import { emitHeap, emptyArrays } from "./heap.ts";
 import { emitHttp, paramCount } from "./http.ts";
@@ -182,8 +184,11 @@ function emitEntry(
 
 /* ---- Driver configuration ---- */
 
-/** Drivers that set the bus up again before each transfer if they share it with another device. */
-const SHARED_BUS_SWITCHES: Readonly<Record<SpiUser["kind"], string>> = {
+/**
+ * Drivers that set the bus up again before each transfer if they share it with another device; the
+ * HAL does that for an `SdCard`.
+ */
+const SHARED_BUS_SWITCHES: Readonly<Partial<Record<SpiUser["kind"], string>>> = {
   ST7789: "PANIO_ST7789_SHARED_BUS",
   GC9A01: "PANIO_GC9A01_SHARED_BUS",
   SpiDevice: "PANIO_SPI_DEV_SHARED_BUS",
@@ -199,7 +204,7 @@ const SHARED_BUS_SWITCHES: Readonly<Record<SpiUser["kind"], string>> = {
 function sharedBusSwitches(devices: readonly Device[]): readonly string[] {
   const buses = Map.groupBy(devices.filter(isSpiDevice), ({ bus }) => bus.id);
   const sharing = [...buses.values()].filter((group) => group.length > 1).flat();
-  return [...new Set(sharing.map(({ kind }) => SHARED_BUS_SWITCHES[kind]))];
+  return [...new Set(sharing.flatMap(({ kind }) => SHARED_BUS_SWITCHES[kind] ?? []))];
 }
 
 function driverSwitches(codegen: Codegen): readonly string[] {
@@ -284,30 +289,36 @@ function hasHeaders({ ownership, analysis, counted }: Codegen): boolean {
   );
 }
 
+function optionalFeatures({ model, snippets }: Codegen): Pick<Features, OptionalFeature> {
+  const devices = [...model.devices.values()];
+  const kinds = new Set(devices.map(({ kind }) => kind));
+  const usesPsram = devices.some((device) => device.kind === "Camera" && device.usePsram);
+  return {
+    ...(kinds.has("Stepper") && { stepper: true }),
+    ...(usesPsram && { psram: true }),
+    ...(kinds.has("Camera") && { camera: true }),
+    ...(kinds.has("SdCard") && { sd: true }),
+    ...(snippets.has("panio_canvas_jpeg") && { jpeg: true }),
+  };
+}
+
 /** Texts of a request need the type for them, also if the program has no server. */
-function featuresOf({
-  analysis,
-  model: {
-    devices,
-    http: { server, hasWebSockets },
-  },
-}: Codegen): Features {
-  const kinds = new Set([...devices.values()].map(({ kind }) => kind));
+function featuresOf(codegen: Codegen): Features {
+  const { analysis, model } = codegen;
+  const { server, hasWebSockets } = model.http;
+  const kinds = new Set([...model.devices.values()].map(({ kind }) => kind));
   const http = server !== undefined || isSlice(analysis.project.facts.text);
   const ws = server !== undefined && hasWebSockets;
   const udp = kinds.has("UdpSocket");
-  return { wifi: http || udp || kinds.has("Wifi"), ble: kinds.has("Ble"), http, ws, udp };
+  const radios = { wifi: http || udp || kinds.has("Wifi"), ble: kinds.has("Ble") };
+  return { ...radios, http, ws, udp, ...optionalFeatures(codegen) };
 }
 
 /** Without its flag, `panio_hal.h` leaves the functions of a feature out. */
-function radioChecks({ wifi, ble, http, ws, udp }: Features): readonly string[] {
-  const flags = [
-    ...(wifi ? ["PANIO_USE_WIFI"] : []),
-    ...(ble ? ["PANIO_USE_BLE"] : []),
-    ...(http ? ["PANIO_USE_HTTP"] : []),
-    ...(ws ? ["PANIO_USE_WS"] : []),
-    ...(udp ? ["PANIO_USE_UDP"] : []),
-  ];
+function featureChecks(features: Features): readonly string[] {
+  const flags = Object.entries(features).flatMap(([name, isUsed]) =>
+    isUsed ? [`PANIO_USE_${name.toUpperCase()}`] : [],
+  );
   return flags.flatMap((flag) => [
     `#if !defined(${flag}) || !${flag}`,
     `#error "this program needs the runtime and app.c compiled with -D${flag}=1"`,
@@ -362,7 +373,7 @@ function usesLibm({ snippets }: Codegen, used: ReadonlySet<string>): boolean {
 const JSON_TYPES = ["panio_json_writer_t", "panio_json_scanner_t"];
 
 function includes(codegen: Codegen, used: ReadonlySet<string>): readonly string[] {
-  const { http, ws } = featuresOf(codegen);
+  const { http, ws, jpeg } = featuresOf(codegen);
   return [
     ...(usesLibm(codegen, used) ? ["#include <math.h>"] : []),
     "#include <string.h>",
@@ -374,6 +385,7 @@ function includes(codegen: Codegen, used: ReadonlySet<string>): readonly string[
       ? ['#include "panio_json.h"']
       : []),
     ...(usesHeap(codegen) ? ['#include "panio_heap.h"'] : []),
+    ...(jpeg ? ['#include "panio_jpeg.h"'] : []),
     "",
   ];
 }
@@ -394,7 +406,7 @@ function emitHeader(
     "#ifndef PANIO_GEN_H",
     "#define PANIO_GEN_H",
     "",
-    ...radioChecks(featuresOf(codegen)),
+    ...featureChecks(featuresOf(codegen)),
     ...includes(codegen, used),
     ...FLASH_MACROS,
     ...(hasHeaders(codegen) ? HEADER_MACROS : []),
@@ -483,6 +495,7 @@ export function emitProgram(codegen: Codegen, parts: ProgramParts): GeneratedPro
     outline: outlineProgram(codegen, parts.usage, features),
     statics,
     arrays: usedArrays(codegen, used),
+    frames: frameBuffers(codegen),
   };
 }
 

@@ -2,6 +2,7 @@ import type {
   ApiRoute,
   BleCharSpec,
   BusKind,
+  CameraFormat,
   HttpServerConfig,
   UdpConfig,
   HttpServerMethod,
@@ -182,6 +183,9 @@ export interface MemoryReport {
   readonly sramLimitBytes: number;
   readonly sramPct: number;
   readonly fits: boolean;
+  /** Frame buffers in external RAM, for programs that use it. */
+  readonly psramBytes?: number;
+  readonly psramLimitBytes?: number;
   readonly items: readonly MemoryBreakdownItem[];
   readonly arrays: readonly ArrayReport[];
 }
@@ -234,8 +238,12 @@ export interface CheckResult {
 
 export type RadioKind = "wifi" | "ble";
 
+/** Parts of the HAL that the firmware leaves out unless a program needs them. */
+export type OptionalFeature = "stepper" | "psram" | "camera" | "sd" | "jpeg";
+
 /** What the firmware needs, each with a `PANIO_USE_` flag of its own. */
-export type Features = Readonly<Record<RadioKind | "http" | "ws" | "udp", boolean>>;
+export type Features = Readonly<Record<RadioKind | "http" | "ws" | "udp", boolean>> &
+  Readonly<Partial<Record<OptionalFeature, true>>>;
 
 export interface CompileOutput {
   /** `app.c` */
@@ -281,7 +289,8 @@ export type ScalarName =
   | "wifi_error"
   | "ble_error"
   | "tcp_error"
-  | "udp_error";
+  | "udp_error"
+  | "sd_error";
 
 export interface VoidType {
   readonly kind: "void";
@@ -624,8 +633,11 @@ export interface RecordRef {
   readonly node: ObjectLiteralExpression;
 }
 
-/** `[a, b]`, `new Array<T>(length).fill(value)`, or a call that results in a new array. */
-export type ArrayNode = ArrayLiteralExpression | CallExpression;
+/**
+ * `[a, b]`, `new Array<T>(length).fill(value)`, `new Uint8Array(length)`, or a call that results in
+ * a new array.
+ */
+export type ArrayNode = ArrayLiteralExpression | CallExpression | NewExpression;
 
 export interface ArrayRef {
   readonly kind: "array";
@@ -1189,6 +1201,63 @@ export interface ShiftInDevice extends DeviceBase {
   readonly bitOrder: BitOrder;
 }
 
+/** The speed and the acceleration are what a move without options uses. */
+export interface StepperDevice extends DeviceBase {
+  readonly kind: "Stepper";
+  readonly step: number;
+  readonly dir: number;
+  readonly enable?: number;
+  readonly invertDir: boolean;
+  readonly invertEnable: boolean;
+  readonly stepsPerRev: number;
+  readonly maxSpeed: number;
+  readonly acceleration: number;
+}
+
+export interface CameraPins {
+  readonly xclk: number;
+  readonly siod: number;
+  readonly sioc: number;
+  readonly vsync: number;
+  readonly href: number;
+  readonly pclk: number;
+  readonly pwdn?: number;
+  readonly reset?: number;
+  readonly data: readonly number[];
+}
+
+export interface CameraDevice extends DeviceBase {
+  readonly kind: "Camera";
+  readonly port: CameraPins;
+  readonly width: number;
+  readonly height: number;
+  readonly format: CameraFormat;
+  readonly jpegQuality: number;
+  readonly xclkHz: number;
+  readonly usePsram: boolean;
+}
+
+export interface SdSpiDevice extends DeviceBase {
+  readonly kind: "SdCard";
+  readonly bus: BusRef;
+  readonly wiring: Required<SpiPins>;
+  readonly frequencyHz: number;
+}
+
+/** A card on the SDMMC peripheral, with one data line. */
+export interface SdMmcDevice extends DeviceBase {
+  readonly kind: "SdCard";
+  readonly cmd: number;
+  readonly clk: number;
+  readonly d0: number;
+  readonly frequencyHz: number;
+}
+
+export type SdCardDevice = SdSpiDevice | SdMmcDevice;
+
+/** Devices whose driver is a part of the HAL. */
+export type HalDevice = StepperDevice | CameraDevice | SdCardDevice;
+
 /** Buffer capacities are in UTF-8 bytes. */
 export interface WifiDevice extends DeviceBase {
   readonly kind: "Wifi";
@@ -1261,6 +1330,7 @@ export type Device =
   | Rc522Device
   | ShiftOutDevice
   | ShiftInDevice
+  | HalDevice
   | RadioDevice
   | UdpSocketDevice;
 
@@ -1399,7 +1469,7 @@ export interface FunctionUsage {
   readonly devices: ReadonlyMap<ProgramDevice, Node>;
   readonly channels: readonly ChannelUse[];
   readonly arrays: ReadonlyMap<ArraySource, ArrayUse>;
-  /** Strings that the function builds. */
+  /** Strings that the function gets memory for. */
   readonly texts: readonly Node[];
 }
 
@@ -1864,6 +1934,8 @@ export interface ParamSpec {
   readonly buffer?: string;
   /** Whether the argument is an object with options, one of which has this name. */
   readonly isOption?: true;
+  /** The name of the option if the C code has another one for it. */
+  readonly key?: string;
 }
 
 export interface MethodSpec {
@@ -1926,6 +1998,14 @@ export interface GeneratedProgram extends CompileOutput {
   /** Every static object that ends up in the firmware. */
   readonly statics: readonly StaticObject[];
   readonly arrays: readonly ArrayInstance[];
+  readonly frames: FrameBuffers | undefined;
+}
+
+/** Memory that the driver of a camera takes from the system. */
+export interface FrameBuffers {
+  readonly name: string;
+  readonly bytes: number;
+  readonly isInPsram: boolean;
 }
 
 /** Capacities of the fixed tables in `panio_rt_t`, for one core. */

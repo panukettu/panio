@@ -10,11 +10,12 @@ import { halFiles, runtimeIncludes } from "./runtime.ts";
 import type { BuildPlan, PlanContext } from "./types.ts";
 
 export async function planAvr(context: PlanContext): Promise<BuildPlan> {
+  const { features, runtimeDir } = context;
   const root = await requirePackage("avr-gcc", context.search);
   const { toolPrefix, version } = TOOLCHAINS["avr-gcc"];
-  const { cpu, defines, link } = boardFlags(getBoard(context.board));
-  const flags = [...COMMON_FLAGS, ...cpu, ...defines, ...runtimeIncludes(context.runtimeDir)];
-  const { sources, inputs } = await halFiles(context.runtimeDir, "avr");
+  const { cpu, defines, link } = boardFlags(getBoard(context.board), features);
+  const flags = [...COMMON_FLAGS, ...cpu, ...defines, ...runtimeIncludes(runtimeDir, features)];
+  const { sources, inputs } = await halFiles(runtimeDir, "avr", features);
   return {
     compiler: path.join(root, "bin", `${toolPrefix}gcc`),
     archiver: path.join(root, "bin", `${toolPrefix}gcc-ar`),

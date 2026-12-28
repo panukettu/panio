@@ -2,6 +2,7 @@ import type { NeoPixelOrder } from "@0xp/panio/hal";
 
 import { isSpiDevice } from "../analysis/pins.ts";
 import { CHAR, cIdentifier } from "../ctypes.ts";
+import { isHalDevice } from "../drivers/hal-methods.ts";
 import {
   ADS1115,
   ANALOG,
@@ -84,6 +85,7 @@ import {
   i2cValues,
 } from "./device-objects.ts";
 import { initializer } from "./format.ts";
+import { halObjects } from "./hal-devices.ts";
 import { waveObjects } from "./wave-devices.ts";
 
 type DisplayDevice = Exclude<Extract<Device, { readonly canvas: CanvasInfo }>, WaveDevice>;
@@ -468,12 +470,18 @@ function objectsOf(codegen: Codegen, device: Device): readonly StaticObject[] {
   if (isWaveDevice(device)) {
     return waveObjects(device, codegen);
   }
-  if ("canvas" in device) {
-    return displayObjects(device);
+  if (isHalDevice(device)) {
+    return halObjects(device, codegen);
   }
   if (isNetworkDevice(device)) {
     return networkObjects(device, codegen);
   }
+  return "canvas" in device ? displayObjects(device) : wiredObjects(device, codegen);
+}
+
+type WiredDevice = PlainDevice | NeoPixelDevice | RawI2cDevice | RawSpiDevice | UartDevice;
+
+function wiredObjects(device: WiredDevice, codegen: Codegen): readonly StaticObject[] {
   switch (device.kind) {
     case "NeoPixel": {
       return neoPixelObjects(device);
@@ -521,6 +529,7 @@ const ATTACH: Readonly<Partial<Record<DeviceKind, string>>> = {
   ILI9486: "panio_ili9486_attach",
   SSD1680: "panio_ssd1680_attach",
   RC522: "panio_rc522_attach",
+  Stepper: "panio_stepper_init",
 };
 
 function attachOption(device: Device): readonly string[] {

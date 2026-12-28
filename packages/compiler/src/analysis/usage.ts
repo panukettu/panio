@@ -56,7 +56,7 @@ import { arrayName, bindingElementRef, dynamicField, resolveRef, rootOf } from "
 import { returnedArray } from "./results.ts";
 import { routeHandlers } from "./routes.ts";
 import { isInvocation, liveBody, memberAccess } from "./streams.ts";
-import { buildsText, isReadLine } from "./texts.ts";
+import { takesText } from "./texts.ts";
 
 /** A registration, server connection or the boot statements. */
 interface Root {
@@ -303,7 +303,7 @@ function usageOf(analysis: Analysis, model: ProgramModel, nodes: readonly Node[]
       recordInvocation(analysis, draft, node);
     }
     recordArray(analysis, draft.arrays, node);
-    if (buildsText(analysis, node) || isReadLine(analysis, node)) {
+    if (takesText(analysis, node)) {
       draft.texts.push(node);
     }
   }

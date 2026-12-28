@@ -96,41 +96,9 @@ static panio_poll_t panio_uart_read_byte(panio_uart_t *dev, panio_uart_read_op_t
 }
 
 /* @snippet panio_uart_read_line */
-static uint8_t panio_uart_width(const uint8_t *bytes, uint16_t left) {
-  uint8_t first = bytes[0];
-  if (first < 0x80) return 1;
-  if (first < 0xC2 || first > 0xF4) return 0;
-  uint8_t width = 2 + (first >= 0xE0) + (first >= 0xF0);
-  if (left < width) return 0;
-  for (uint8_t i = 1; i < width; i++) {
-    if ((bytes[i] & 0xC0) != 0x80) return 0;
-  }
-  uint8_t second = bytes[1];
-  if ((first == 0xE0 && second < 0xA0) || (first == 0xED && second >= 0xA0)) return 0;
-  if ((first == 0xF0 && second < 0x90) || (first == 0xF4 && second >= 0x90)) return 0;
-  return width;
-}
-
-/* Preserve valid UTF-8 and replace each malformed byte with U+FFFD. line_buf has room for a NUL
- * after rx_cap bytes. */
 static bool panio_uart_decode(panio_uart_t *dev, uint16_t length) {
-  uint8_t *line = (uint8_t *)dev->line_buf;
-  if (length && line[length - 1] == '\r') length--;
-  for (uint16_t pos = 0; pos < length;) {
-    uint8_t width = panio_uart_width(line + pos, length - pos);
-    if (width) {
-      pos += width;
-      continue;
-    }
-    if (length + 2u > dev->rx_cap) return false;
-    memmove(line + pos + 3, line + pos + 1, length - pos - 1);
-    line[pos++] = 0xEF;
-    line[pos++] = 0xBF;
-    line[pos++] = 0xBD;
-    length += 2;
-  }
-  line[length] = 0;
-  return true;
+  if (length && dev->line_buf[length - 1] == '\r') length--;
+  return panio_utf8_repair(dev->line_buf, length, dev->rx_cap);
 }
 
 static panio_poll_t panio_uart_read_line(panio_uart_t *dev, panio_uart_read_op_t *op,

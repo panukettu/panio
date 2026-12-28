@@ -62,6 +62,7 @@ export function bytes(length: number, element: CType = U8): ArrayType {
 
 export const DATA = pointer("uint8_t *$");
 export const BYTES = pointer("const uint8_t *$");
+export const CHARS = pointer("char *$");
 const RT = pointer("panio_rt_t *$");
 
 export const TRANSFER = { err: ERROR, step: U8, retries: U8 };

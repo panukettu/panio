@@ -25,6 +25,7 @@ import type {
 } from "../types.ts";
 import { lowerWait } from "./durations.ts";
 import { lowerAs } from "./expressions.ts";
+import { cameraCall } from "./hal-devices.ts";
 import { checkOperandOrder } from "./order.ts";
 import { isUndefined } from "./presence.ts";
 import { lowerText, lowerTextInto } from "./text.ts";
@@ -54,22 +55,27 @@ function isMissing(scope: FunctionScope, node: Node | undefined): node is undefi
   return node === undefined || isUndefined(scope, node);
 }
 
+/** Whether `value` runs once, at the time of the call. */
+function isKnownOption({ codegen }: FunctionScope, options: Node, value: Node): boolean {
+  return isWrittenHere(options) || evaluate(codegen.analysis, value) !== undefined;
+}
+
 /** An option whose name the source knows; one without a value has a fallback. */
 export function lowerOption(
   scope: FunctionScope,
   options: Node,
-  { type, name, fallback = "0" }: ParamSpec,
+  { type, name, key = name, fallback = "0" }: ParamSpec,
 ): string {
   const { analysis } = scope.codegen;
   const ref = resolveRef(analysis, options);
   if (ref?.kind !== "record" || hasSpread(ref.node)) {
     return fail(scope, options, "write these options as an object literal").code;
   }
-  const value = namedOption(analysis, options, name);
+  const value = namedOption(analysis, options, key);
   if (isMissing(scope, value)) {
     return fallback;
   }
-  return isWrittenHere(options) || evaluate(analysis, value) !== undefined
+  return isKnownOption(scope, options, value)
     ? lowerAs(scope, value, type)
     : fail(scope, value, "write this option in the call").code;
 }
@@ -104,7 +110,10 @@ export function methodArguments(
   /* Buffered texts are copied one after the other, before the call. */
   const unordered = [...call.arguments].filter((_, index) => params[index]?.buffer === undefined);
   checkOperandOrder(scope, call, unordered);
-  return params.map((param, index) => lowerParam(scope, call, device, param, index));
+  const optionsAt = params.findIndex(({ isOption }) => isOption === true);
+  return params.map((param, index) =>
+    lowerParam(scope, call, device, param, param.isOption === true ? optionsAt : index),
+  );
 }
 
 /** The leading `&device` argument, unless the function has none. */
@@ -137,6 +146,23 @@ export function deviceSpec(
   return device && spec && [device, spec];
 }
 
+/** Methods that take more than a function of the driver with the same arguments. */
+function specialCall(
+  scope: FunctionScope,
+  call: CallExpression,
+  device: Device,
+  name: string,
+): Expr | undefined {
+  if (device.kind === "UdpSocket" && name === "bind") {
+    return lowerBind(scope, device);
+  }
+  if (device.kind === "Camera") {
+    return cameraCall(scope, call, device, name);
+  }
+  const transfer = transferAt(scope.codegen.analysis, call);
+  return transfer?.waits === false ? lowerShift(scope, transfer, device) : undefined;
+}
+
 export function lowerDeviceCall(
   scope: FunctionScope,
   call: CallExpression,
@@ -144,12 +170,9 @@ export function lowerDeviceCall(
   name: string,
 ): Expr {
   const device = deviceAt(scope, owner);
-  if (device?.kind === "UdpSocket" && name === "bind") {
-    return lowerBind(scope, device);
-  }
-  const transfer = transferAt(scope.codegen.analysis, call);
-  if (device !== undefined && transfer?.waits === false) {
-    return lowerShift(scope, transfer, device);
+  const special = device && specialCall(scope, call, device, name);
+  if (special !== undefined) {
+    return special;
   }
   const found = deviceSpec(scope, owner, name);
   if (found === undefined) {
@@ -183,7 +206,7 @@ function lowerCanvasText(
   });
 }
 
-function canvasAt(scope: FunctionScope, node: Node | undefined): string | undefined {
+export function canvasAt(scope: FunctionScope, node: Node | undefined): string | undefined {
   const ref = node && resolveRef(scope.codegen.analysis, node);
   const isCanvas = ref?.kind === "member" && ref.name === "canvas" && ref.owner.kind === "instance";
   const device = isCanvas ? deviceAt(scope, ref.owner) : undefined;

@@ -1,11 +1,19 @@
 import type { PinDefinition } from "@0xp/panio/hal";
 import type { Node } from "typescript/ast";
 
-import type { BusRef, I2cSettings, PanelPins, PinClaim, PinRole, SpiPins } from "../types.ts";
+import type {
+  Analysis,
+  BusRef,
+  I2cSettings,
+  PanelPins,
+  PinClaim,
+  PinRole,
+  SpiPins,
+} from "../types.ts";
 import { type DeviceContext, argument, hzOption, intOption, option } from "./options.ts";
 import { resolveRef } from "./refs.ts";
 
-function pinAt({ analysis }: DeviceContext, node: Node | undefined): PinDefinition | undefined {
+export function pinAt(analysis: Analysis, node: Node | undefined): PinDefinition | undefined {
   const ref = node && resolveRef(analysis, node);
   if (node !== undefined && ref?.kind !== "pin") {
     const message = "pins must be written as `board.pins.<name>` so they can be checked";
@@ -30,7 +38,7 @@ export function claim(
   role: PinRole,
   bus?: BusRef,
 ): PinClaim | undefined {
-  const pin = pinAt(context, node);
+  const pin = pinAt(context.analysis, node);
   return node && pin && { pin, role, node, ...(bus && { bus }) };
 }
 

@@ -127,6 +127,10 @@ function externalRef({ module, name }: PanioExport): Ref {
 }
 
 function instanceRef(analysis: Analysis, node: NewExpression): Ref | undefined {
+  const created = literalRef(node);
+  if (created !== undefined) {
+    return created;
+  }
   const constructed = resolveRef(analysis, node.expression);
   return constructed?.kind === "builtin" || constructed?.kind === "global"
     ? { kind: "instance", className: constructed.name, node }

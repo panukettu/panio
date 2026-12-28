@@ -31,6 +31,7 @@ import { deviceArgument, deviceSpec, lowerDeviceCall, methodArguments } from "./
 import { lowerWait } from "./durations.ts";
 import { lowerAs } from "./expressions.ts";
 import { inputsOf } from "./functions.ts";
+import { awaitCapture, awaitCard } from "./hal-devices.ts";
 import { keepList } from "./lists.ts";
 import { isAwaitFirst } from "./order.ts";
 import { isPromiseCall } from "./promises.ts";
@@ -227,6 +228,12 @@ function awaitCopied(
   }
   if (device.kind === "UdpSocket") {
     return awaitUdp(scope, call, device, name);
+  }
+  if (device.kind === "Camera" && name === "capture") {
+    return awaitCapture(scope, call);
+  }
+  if (device.kind === "SdCard") {
+    return awaitCard(scope, call, device, name);
   }
   const transfer = transferAt(scope.codegen.analysis, call);
   return transfer && awaitTransfer(scope, transfer, device);

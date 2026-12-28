@@ -1,7 +1,7 @@
 import { type Expression, type Node, isCallExpression } from "typescript/ast";
 
 import { isArrayNode } from "../ast.ts";
-import type { Analysis, ArrayNode, OwnershipModel } from "../types.ts";
+import type { Analysis, ArrayNode, OwnershipModel, Ref } from "../types.ts";
 import { arraySource, arrayStorage } from "./arrays.ts";
 import { arrayCallAt } from "./callbacks.ts";
 import { resolveRef, rootOf } from "./refs.ts";
@@ -18,17 +18,26 @@ function arraysAt(analysis: Analysis, node: Expression): readonly ArrayNode[] {
   return source === undefined ? [] : arraysFor(analysis.bindings, source);
 }
 
-/** Which argument of a method has the bytes that a radio copies right away. */
-const SENT_ARGUMENTS: Readonly<Record<string, number>> = { "Ble.set": 0, "UdpSocket.send": 2 };
+/** Which argument of a call has bytes that it uses right away. */
+const SENT_ARGUMENTS: Readonly<Record<string, number>> = {
+  "Ble.set": 0,
+  "UdpSocket.send": 2,
+  decodeJpegToCanvas: 0,
+};
 
-function sentBytes(analysis: Analysis, node: Node): Expression | undefined {
-  const callee = isCallExpression(node) ? resolveRef(analysis, node.expression) : undefined;
-  if (!isCallExpression(node) || callee?.kind !== "member") {
-    return undefined;
+function calledName(callee: Ref | undefined): string {
+  if (callee?.kind !== "member") {
+    return callee?.kind === "builtin" ? callee.name : "";
   }
   const root = rootOf(callee);
-  const method = root.kind === "instance" ? `${root.className}.${callee.name}` : "";
-  const index = SENT_ARGUMENTS[method];
+  return root.kind === "instance" ? `${root.className}.${callee.name}` : "";
+}
+
+function sentBytes(analysis: Analysis, node: Node): Expression | undefined {
+  if (!isCallExpression(node)) {
+    return undefined;
+  }
+  const index = SENT_ARGUMENTS[calledName(resolveRef(analysis, node.expression))];
   return index === undefined ? undefined : node.arguments[index];
 }
 

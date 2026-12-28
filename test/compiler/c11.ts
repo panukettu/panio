@@ -6,7 +6,7 @@ import { type BoardId, getBoard } from "#boards";
 import { type CompileResult, compileProject } from "#compiler";
 
 const ROOT = join(import.meta.dir, "../..");
-const INCLUDES = ["runtime/include", "runtime/rt", "test/runtime", "test/compiler"];
+const INCLUDES = ["runtime/include", "runtime/rt", "runtime/gfx", "test/runtime", "test/compiler"];
 const STRICT = [
   ...["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Os"],
   ...INCLUDES.map((path) => `-I${path}`),
@@ -107,6 +107,7 @@ export async function execute(harnessed: HarnessedApp): Promise<string> {
       ...[...HOST, `-I${dir}`, ...features],
       ...Object.entries(defines).map(([name, value]) => `-D${name}=${value}`),
       ...["runtime/rt/panio_rt.c", "test/compiler/malloc-heap.c", "test/runtime/mock_hal.c"],
+      ...(features.includes("-DPANIO_USE_JPEG=1") ? ["runtime/gfx/panio_jpeg.c"] : []),
       ...[harness, join(dir, "app.c"), "-o", binary, "-lm"],
     ]);
     return await run([binary]);

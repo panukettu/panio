@@ -44,6 +44,7 @@ import {
   DURATION,
   F32,
   SYMBOL,
+  U8,
   VOID,
   cIdentifier,
   fieldFor,
@@ -375,6 +376,11 @@ async function convertData(
   return convertRecord(conversion, type, alias?.name ?? name);
 }
 
+const KNOWN_OBJECTS: ReadonlyMap<string | undefined, TypeFact> = new Map<string, TypeFact>([
+  ["Duration", DURATION],
+  ["Uint8Array", { kind: "sequence", element: U8, isReadonly: false }],
+]);
+
 async function convertObject(conversion: Conversion, type: Type): Promise<TypeFact> {
   if (type.isTupleType() || (await conversion.checker.isArrayType(type))) {
     return convertSequence(conversion, type);
@@ -383,8 +389,9 @@ async function convertObject(conversion: Conversion, type: Type): Promise<TypeFa
   if (symbol?.name === "Channel") {
     return convertChannel(conversion, type);
   }
-  if (symbol?.name === "Duration") {
-    return DURATION;
+  const known = KNOWN_OBJECTS.get(symbol?.name);
+  if (known !== undefined) {
+    return known;
   }
   return symbol === undefined
     ? unsupported(conversion, type)

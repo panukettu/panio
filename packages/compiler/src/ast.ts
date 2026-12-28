@@ -82,8 +82,13 @@ export function isFunctionNode(node: Node): node is FunctionNode {
   return isFunctionDeclaration(node) || isArrowFunction(node) || isFunctionExpression(node);
 }
 
-function isArrayConstructor(node: Node): node is NewExpression {
-  return isNewExpression(node) && isIdentifier(node.expression) && node.expression.text === "Array";
+function constructs(node: Node, name: string): node is NewExpression {
+  return isNewExpression(node) && isIdentifier(node.expression) && node.expression.text === name;
+}
+
+/** `new Uint8Array(length)` */
+export function isByteArray(node: Node): node is NewExpression {
+  return constructs(node, "Uint8Array");
 }
 
 /** `new Array<T>(length)` in `new Array<T>(length).fill(value)`. */
@@ -93,17 +98,17 @@ export function filledArray(node: Node): NewExpression | undefined {
     return undefined;
   }
   const created = unwrap(callee.expression);
-  return isArrayConstructor(created) ? created : undefined;
+  return constructs(created, "Array") ? created : undefined;
 }
 
 /** Whether the source writes the array itself, unlike the result of a call. */
 export function isArrayNode(node: Node): node is ArrayNode {
-  return isArrayLiteralExpression(node) || filledArray(node) !== undefined;
+  return isArrayLiteralExpression(node) || isByteArray(node) || filledArray(node) !== undefined;
 }
 
 /** Whether `source` is an array itself, rather than a name for one. */
 export function isCreatedArray(source: ArraySource): source is ArrayNode {
-  return isArrayLiteralExpression(source) || isCallExpression(source);
+  return isArrayLiteralExpression(source) || isCallExpression(source) || isNewExpression(source);
 }
 
 /** Whether `source` can stand for another array later. */
@@ -121,8 +126,11 @@ export function isListed(node: ArrayNode): boolean {
   return isArrayNode(node) && !arrayElements(node).some(isSpreadElement);
 }
 
-/** What an array starts with: its elements, or the one value that fills it. */
+/** What an array starts with: its elements, or the one value that fills it unless that is zero. */
 export function arrayElements(node: ArrayNode): readonly Expression[] {
+  if (isNewExpression(node)) {
+    return [];
+  }
   return isArrayLiteralExpression(node) ? [...node.elements] : [...node.arguments];
 }
 

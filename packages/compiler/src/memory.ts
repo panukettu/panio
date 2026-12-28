@@ -7,10 +7,12 @@ import type {
   ArrayInstance,
   ArrayReport,
   Features,
+  FrameBuffers,
   GeneratedProgram,
   MemoryBreakdownItem,
   MemoryCategory,
   MemoryReport,
+  StaticObject,
 } from "./types.ts";
 
 /** `sizeof(panio_rt_t)` with the table sizes from `emit/limits.ts`. */
@@ -49,6 +51,24 @@ function halItems(
   ];
 }
 
+/** Frames in SRAM; those in PSRAM are reported on their own. */
+function frameItems(frames: FrameBuffers | undefined): readonly MemoryBreakdownItem[] {
+  return frames === undefined || frames.isInPsram
+    ? []
+    : [{ name: frames.name, category: "hal", bytes: frames.bytes }];
+}
+
+function psramOf(
+  { psramBytes = 0 }: BoardManifest,
+  frames: FrameBuffers | undefined,
+): Pick<MemoryReport, "psramBytes" | "psramLimitBytes"> {
+  return frames?.isInPsram === true
+    ? { psramBytes: frames.bytes, psramLimitBytes: psramBytes }
+    : {};
+}
+
+type MeasuredProgram = Pick<GeneratedProgram, "statics" | "arrays" | "features" | "frames">;
+
 function stackItems({ hal }: BoardManifest): readonly MemoryBreakdownItem[] {
   return hal === "avr" ? [{ name: "stack margin", category: "stack", bytes: AVR_STACK_BYTES }] : [];
 }
@@ -73,23 +93,28 @@ function reportArray(array: ArrayInstance, abi: Abi): ArrayReport {
   };
 }
 
+function staticItems(statics: readonly StaticObject[], abi: Abi): readonly MemoryBreakdownItem[] {
+  return statics
+    .filter(({ isInFlash }) => isInFlash !== true)
+    .map(({ label, category, type }) => ({
+      name: label,
+      category,
+      bytes: layoutOf(type, abi).size,
+    }));
+}
+
 /** Static SRAM of the firmware, and what is kept free for the stack. */
 export function reportMemory(
   board: BoardManifest,
-  { statics, arrays, features }: Pick<GeneratedProgram, "statics" | "arrays" | "features">,
+  { statics, arrays, features, frames }: MeasuredProgram,
 ): MemoryReport {
   const abi = abiOf(board.hal);
   const items: readonly MemoryBreakdownItem[] = [
     ...halItems(board, features),
+    ...frameItems(frames),
     ...rtItems(board),
     ...stackItems(board),
-    ...statics
-      .filter(({ isInFlash }) => isInFlash !== true)
-      .map(({ label, category, type }) => ({
-        name: label,
-        category,
-        bytes: layoutOf(type, abi).size,
-      })),
+    ...staticItems(statics, abi),
   ];
   const totalSramBytes = sumOf(items);
   return {
@@ -106,6 +131,7 @@ export function reportMemory(
     sramLimitBytes: board.sramBytes,
     sramPct: (totalSramBytes / board.sramBytes) * 100,
     fits: totalSramBytes <= board.sramBytes,
+    ...psramOf(board, frames),
     items,
     arrays: arrays.map((array) => reportArray(array, abi)),
   };

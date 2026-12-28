@@ -10,7 +10,7 @@ import {
 import type { Analysis, InstanceRef } from "../types.ts";
 import { resolveRef } from "./refs.ts";
 
-/** The arrays that a method sends or fills, and where their bytes are in the memory of a chip. */
+/** The bytes that a method sends or fills, and where they are in a chip or on a card. */
 type TransferShape = readonly ("at" | "tx" | "rx")[];
 
 const TRANSFERS: Readonly<Record<string, Readonly<Record<string, TransferShape>>>> = {
@@ -21,6 +21,8 @@ const TRANSFERS: Readonly<Record<string, Readonly<Record<string, TransferShape>>
   DS1307: { writeRam: ["at", "tx"], readRam: ["at", "rx"] },
   ShiftOut: { write: ["tx"] },
   ShiftIn: { read: ["rx"] },
+  Camera: { capture: ["rx"] },
+  SdCard: { read: ["at", "rx"], write: ["at", "tx"], append: ["at", "tx"] },
 };
 
 /** Devices without a bus, whose transfers are over before anything else can run. */
@@ -28,7 +30,7 @@ const IMMEDIATE = new Set(["ShiftOut", "ShiftIn"]);
 
 const METHODS = new Set(Object.values(TRANSFERS).flatMap((methods) => Object.keys(methods)));
 
-/** A call that sends the bytes of one array, fills another one, or both. */
+/** A call that sends the bytes of one array or a text, fills another array, or both. */
 export interface BusTransfer {
   readonly call: CallExpression;
   /** Where the program creates the device. */
@@ -74,12 +76,31 @@ export function transferAt(analysis: Analysis, node: Node): BusTransfer | undefi
   );
 }
 
-/** The device that `node` reads a list of, which it keeps until any task reads the next one. */
-export function listDevice(analysis: Analysis, node: Node): NewExpression | undefined {
+/** A method whose result stays in the device until any task calls it again. */
+interface KeepingMethod {
+  readonly className: string;
+  readonly method: string;
+}
+
+function keepingDevice(
+  analysis: Analysis,
+  node: Node,
+  { className, method }: KeepingMethod,
+): NewExpression | undefined {
   const isRead =
     isCallExpression(node) &&
     isPropertyAccessExpression(node.expression) &&
-    node.expression.name.text === "readCapabilities";
+    node.expression.name.text === method;
   const device = isRead ? calledDevice(analysis, node) : undefined;
-  return device?.className === "FUSB302" ? device.node : undefined;
+  return device?.className === className ? device.node : undefined;
+}
+
+/** The device that `node` reads a list of. */
+export function listDevice(analysis: Analysis, node: Node): NewExpression | undefined {
+  return keepingDevice(analysis, node, { className: "FUSB302", method: "readCapabilities" });
+}
+
+/** The card that `node` reads a text of. */
+export function textDevice(analysis: Analysis, node: Node): NewExpression | undefined {
+  return keepingDevice(analysis, node, { className: "SdCard", method: "readText" });
 }

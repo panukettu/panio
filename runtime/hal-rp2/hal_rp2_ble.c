@@ -360,11 +360,14 @@ static void on_event(uint8_t type, uint16_t channel, uint8_t *event, uint16_t si
     case BTSTACK_EVENT_STATE:
       if (btstack_event_state_get_state(event) == HCI_STATE_WORKING) finish_start(PANIO_BLE_OK);
       break;
-    case ATT_EVENT_CONNECTED:
-      set_link(att_event_connected_get_handle(event));
+    /* Links that the central role opened belong to hal_rp2_ble_central.c. */
+    case ATT_EVENT_CONNECTED: {
+      hci_con_handle_t handle = att_event_connected_get_handle(event);
+      if (gap_get_role(handle) != HCI_ROLE_MASTER) set_link(handle);
       break;
+    }
     case ATT_EVENT_DISCONNECTED:
-      set_link(HCI_CON_HANDLE_INVALID);
+      if (att_event_disconnected_get_handle(event) == link_handle) set_link(HCI_CON_HANDLE_INVALID);
       break;
     case ATT_EVENT_CAN_SEND_NOW:
       send_notification();
