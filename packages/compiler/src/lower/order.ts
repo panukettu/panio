@@ -20,6 +20,7 @@ import { arrayHome, arraySource, changeAt } from "../analysis/arrays.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback } from "../analysis/callbacks.ts";
 import { evaluate } from "../analysis/constants.ts";
 import { entryOf, isImmutable, resolveRef } from "../analysis/refs.ts";
+import { isWrite } from "../analysis/streams.ts";
 import {
   contains,
   isCreatedArray,
@@ -308,12 +309,13 @@ const AWAIT_PARENTS: Partial<Record<SyntaxKind, AwaitParentRule>> = {
   [SyntaxKind.BinaryExpression]: isAwaitableOperand,
   [SyntaxKind.ConditionalExpression]: (_, parent, child) =>
     isConditionalExpression(parent) && child === parent.condition,
-  /* What an operation gets is in the same memory as the results of those before it. */
+  /* What an operation gets is in the same memory as the results of those before it. A write copies
+   * its text out of there first. */
   [SyntaxKind.CallExpression]: (analysis, parent, child) =>
     isCallExpression(parent) &&
     !isAwaitExpression(parent.parent) &&
     (child === parent.expression || isConstantUpTo(analysis, [...parent.arguments], child)) &&
-    !isPromiseCall(analysis, parent),
+    (!isPromiseCall(analysis, parent) || isWrite(analysis.project, parent)),
   [SyntaxKind.ElementAccessExpression]: (_, parent, child) =>
     isElementAccessExpression(parent) && child === parent.expression,
   [SyntaxKind.ArrayLiteralExpression]: (analysis, parent, child) =>

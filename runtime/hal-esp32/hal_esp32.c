@@ -18,7 +18,6 @@
 #include "esp_log.h"
 #include "esp_rom_gpio.h"
 #include "esp_rom_uart.h"
-#include "esp_sleep.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -32,15 +31,6 @@
 #if (defined(PANIO_USE_WIFI) && PANIO_USE_WIFI) || (defined(PANIO_USE_BLE) && PANIO_USE_BLE)
 #include "esp_event.h"
 #include "nvs_flash.h"
-#endif
-
-#if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
-#include "esp_wifi.h"
-#endif
-
-#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
-#include "esp_bt.h"
-#include "nimble/nimble_port.h"
 #endif
 
 #define I2C_BUSES SOC_HP_I2C_NUM
@@ -184,7 +174,7 @@ static bool available_pin(uint8_t pin) {
   return pin < GPIO_NUM_MAX;
 }
 
-static bool is_gpio(uint8_t pin) { return available_pin(pin) && GPIO_IS_VALID_GPIO(pin); }
+bool panio_esp32_is_gpio(uint8_t pin) { return available_pin(pin) && GPIO_IS_VALID_GPIO(pin); }
 static bool is_output(uint8_t pin) { return available_pin(pin) && GPIO_IS_VALID_OUTPUT_GPIO(pin); }
 
 /* ---- WS2812 over RMT ---- */
@@ -499,7 +489,7 @@ static gpio_pull_mode_t gpio_pull_of(panio_gpio_pull_t pull) {
 /* Takes the pin back from PWM, RMT and other peripherals. Outputs start low, open-drain pins start
  * released. Pads without an output driver have no pull resistors either. */
 void panio_hal_gpio_configure(uint8_t pin, panio_gpio_mode_t mode, panio_gpio_pull_t pull) {
-  if (mode == PANIO_GPIO_INPUT ? !is_gpio(pin) : !is_output(pin)) return;
+  if (mode == PANIO_GPIO_INPUT ? !panio_esp32_is_gpio(pin) : !is_output(pin)) return;
   if (mode == PANIO_GPIO_OUTPUT && rgb_led_claim(pin)) return;
   rgb_led_release(pin);
   pwm_release(pin);
@@ -555,7 +545,7 @@ static gpio_int_type_t gpio_edge_of(panio_gpio_edge_t edge) {
 
 void panio_hal_gpio_watch_edge(uint8_t pin, panio_gpio_edge_t edge) {
   static bool service_installed;
-  if (!is_gpio(pin)) return;
+  if (!panio_esp32_is_gpio(pin)) return;
   if (!service_installed) service_installed = gpio_install_isr_service(0) == ESP_OK;
   gpio_num_t gpio = (gpio_num_t)pin;
   gpio_isr_handler_remove(gpio);
@@ -608,7 +598,7 @@ panio_err_t panio_hal_adc_read_async(uint8_t pin, uint8_t task_id, uint16_t *out
   static adc_oneshot_unit_handle_t units[SOC_ADC_PERIPH_NUM];
   adc_unit_t unit;
   adc_channel_t channel;
-  if (!is_gpio(pin) || adc_oneshot_io_to_channel(pin, &unit, &channel) != ESP_OK)
+  if (!panio_esp32_is_gpio(pin) || adc_oneshot_io_to_channel(pin, &unit, &channel) != ESP_OK)
     return PANIO_ERR_INVALID;
   if (units[unit] == NULL) {
     adc_oneshot_unit_init_cfg_t config = {.unit_id = unit};
@@ -850,7 +840,7 @@ static int optional_pin(uint8_t pin) { return pin == PANIO_PIN_NONE ? -1 : pin; 
 
 static bool spi_pins_ok(uint8_t mosi, uint8_t miso, uint8_t sck, uint8_t cs) {
   if (!is_output(mosi) || !is_output(sck)) return false;
-  if (miso != PANIO_PIN_NONE && !is_gpio(miso)) return false;
+  if (miso != PANIO_PIN_NONE && !panio_esp32_is_gpio(miso)) return false;
   return cs == PANIO_PIN_NONE || is_output(cs);
 }
 
@@ -1052,7 +1042,7 @@ static bool uart_open(uart_bus_t *bus, uint8_t tx, uint8_t rx, uint32_t baud) {
 
 panio_err_t panio_hal_uart_configure(uint8_t bus, uint8_t tx, uint8_t rx, uint32_t baud) {
   if (bus >= UART_BUSES || tx == rx || baud == 0) return PANIO_ERR_INVALID;
-  if (!is_output(tx) || !is_gpio(rx)) return PANIO_ERR_INVALID;
+  if (!is_output(tx) || !panio_esp32_is_gpio(rx)) return PANIO_ERR_INVALID;
   uart_bus_t *state = &uart_buses[bus];
   if (state->tx_op.owner != 0 || state->rx_op.owner != 0) return PANIO_ERR_BUSY;
   panio_hal_gpio_configure(tx, PANIO_GPIO_INPUT, PANIO_GPIO_PULL_UP);
@@ -1088,6 +1078,14 @@ panio_err_t panio_hal_uart_read_async(uint8_t bus, uint8_t *rx, uint16_t cap, ui
   begin(&state->rx_op, task_id, out_err);
   xTaskNotifyGive(state->rx_worker);
   return PANIO_OK;
+}
+
+void panio_esp32_uart_drain(void) {
+  for (uint8_t bus = 0; bus < UART_BUSES; bus++) {
+    if (!uart_buses[bus].events) continue;
+    while (uart_buses[bus].tx_op.owner) vTaskDelay(1);
+    uart_wait_tx_done(uart_buses[bus].port, portMAX_DELAY);
+  }
 }
 
 /* One line per message, on UART0 and, on boards that have it, USB-Serial-JTAG. */
@@ -1130,13 +1128,9 @@ static void hold_power(void) {
   gpio_hold_dis(PANIO_ESP32_POWER_HOLD_PIN);
 }
 
-/* Deep sleep turns the output driver off, so the pad itself keeps the level until the next boot. */
-static void latch_power(void) { gpio_hold_en(PANIO_ESP32_POWER_HOLD_PIN); }
-
 #else
 
 static void hold_power(void) {}
-static void latch_power(void) {}
 
 #endif
 
@@ -1150,84 +1144,15 @@ void panio_hal_init(void) {
 }
 
 /* fsync waits for UART0 and USB-Serial-JTAG alike and needs no installed driver. */
-static void flush_console(void) {
+void panio_esp32_flush_console(void) {
   fflush(stdout);
   fsync(fileno(stdout));
   esp_rom_output_tx_wait_idle(0);
 }
 
 _Noreturn void panio_hal_reset(void) {
-  flush_console();
+  panio_esp32_flush_console();
   esp_restart();
-}
-
-panio_wake_reason_t panio_hal_wake_reason(void) {
-  switch (esp_sleep_get_wakeup_cause()) {
-    case ESP_SLEEP_WAKEUP_TIMER:
-      return PANIO_WAKE_TIMER;
-    case ESP_SLEEP_WAKEUP_EXT0:
-    case ESP_SLEEP_WAKEUP_EXT1:
-    case ESP_SLEEP_WAKEUP_GPIO:
-      return PANIO_WAKE_PIN;
-    default:
-      break;
-  }
-  switch (esp_reset_reason()) {
-    case ESP_RST_POWERON:
-      return PANIO_WAKE_POWER_ON;
-    case ESP_RST_WDT:
-    case ESP_RST_TASK_WDT:
-    case ESP_RST_INT_WDT:
-      return PANIO_WAKE_WATCHDOG;
-    case ESP_RST_BROWNOUT:
-      return PANIO_WAKE_BROWNOUT;
-    default:
-      return PANIO_WAKE_RESET;
-  }
-}
-
-#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
-static void stop_ble(void) {
-  if (esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_ENABLED) return;
-  panio_hal_ble_stop_adv();
-  if (nimble_port_stop() == 0) nimble_port_deinit();
-}
-#endif
-
-static esp_err_t arm_wake_pin(uint8_t pin, panio_wake_level_t level) {
-  gpio_num_t gpio = (gpio_num_t)pin;
-  if (!is_gpio(pin) || !esp_sleep_is_valid_wakeup_gpio(gpio)) return ESP_ERR_INVALID_ARG;
-  bool high = level == PANIO_WAKE_LEVEL_HIGH;
-#if SOC_PM_SUPPORT_EXT0_WAKEUP
-  return esp_sleep_enable_ext0_wakeup(gpio, high);
-#elif SOC_PM_SUPPORT_EXT1_WAKEUP
-  return esp_sleep_enable_ext1_wakeup_io(UINT64_C(1) << pin,
-                                          high ? ESP_EXT1_WAKEUP_ANY_HIGH : ESP_EXT1_WAKEUP_ANY_LOW);
-#else
-  return esp_deep_sleep_enable_gpio_wakeup(UINT64_C(1) << pin,
-                                            high ? ESP_GPIO_WAKEUP_GPIO_HIGH : ESP_GPIO_WAKEUP_GPIO_LOW);
-#endif
-}
-
-_Noreturn void panio_hal_deep_sleep(const panio_sleep_cfg_t *cfg) {
-  for (uint8_t bus = 0; bus < UART_BUSES; bus++) {
-    if (!uart_buses[bus].events) continue;
-    while (uart_buses[bus].tx_op.owner) vTaskDelay(1);
-    uart_wait_tx_done(uart_buses[bus].port, portMAX_DELAY);
-  }
-#if defined(PANIO_USE_BLE) && PANIO_USE_BLE
-  stop_ble();
-#endif
-#if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
-  esp_wifi_stop();
-#endif
-  flush_console();
-  if (cfg->timer_ms)
-    ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup((uint64_t)cfg->timer_ms * 1000ULL));
-  if (cfg->wake_pin != PANIO_PIN_NONE)
-    ESP_ERROR_CHECK(arm_wake_pin(cfg->wake_pin, cfg->wake_level));
-  latch_power();
-  esp_deep_sleep_start();
 }
 
 /* Weak, so that an application may define app_main itself. */

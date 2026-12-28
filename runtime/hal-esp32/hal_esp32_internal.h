@@ -6,6 +6,13 @@
 #include "driver/rmt_tx.h"
 #include "driver/spi_master.h"
 
+/* False for the pin that holds the power on. */
+bool panio_esp32_is_gpio(uint8_t pin);
+
+/* Both block until the bytes have left the chip. */
+void panio_esp32_flush_console(void);
+void panio_esp32_uart_drain(void);
+
 bool panio_esp32_ledc_reserve(ledc_mode_t mode, ledc_timer_t timer, ledc_channel_t ch);
 void panio_esp32_ledc_release(ledc_mode_t mode, ledc_timer_t timer, ledc_channel_t ch);
 
