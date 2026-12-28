@@ -51,12 +51,21 @@ static void panio_ili9341_load(panio_ili9341_op_t *op, uint8_t phase, const uint
   op->settle_ms = settle_ms;
 }
 
+static bool panio_ili9341_fits(const panio_canvas_t *c) {
+  return c->width > 0 && c->width <= 240 && c->height > 0 && c->height <= 320;
+}
+
 typedef bool (*panio_ili9341_script_t)(panio_ili9341_t *dev, panio_ili9341_op_t *op);
 
 /* script loads the transfer for op->step and returns false after the last one. */
 static panio_poll_t panio_ili9341_run(panio_ili9341_t *dev, panio_ili9341_op_t *op,
                                       const panio_ctx_t *ctx, panio_ili9341_script_t script) {
   if (op->step == 0) {
+    if (!panio_ili9341_fits(&dev->canvas)) {
+      op->result.ok = false;
+      op->result.error = PANIO_SYM_invalid_region;
+      return PANIO_POLL_READY;
+    }
     if (dev->busy) {
       panio_rt_sleep_ms(ctx->rt, ctx->task_id, 1);
       return PANIO_POLL_PENDING;

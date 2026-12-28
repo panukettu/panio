@@ -4,6 +4,7 @@ import {
   type I2cConfig,
   type I2cError,
   type Result,
+  type bool,
   type f32,
   type u8,
   err,
@@ -15,28 +16,54 @@ import {
 import { DeviceQueue, type DeviceSession } from "../bus.ts";
 import type { HalDevice, I2cDeviceOptions } from "../types.ts";
 
-interface RegisterValue {
+interface RegisterRef {
   /** For another chip than the sensor itself. */
   readonly address?: u8;
   readonly register: u8;
-  readonly value: u8;
 }
 
 /** `expect` compares a register that identifies the chip. */
-export type RegisterStep =
-  | ({ readonly kind: "expect" | "write" } & RegisterValue)
-  | { readonly kind: "wait"; readonly ms: number };
+interface ExpectStep extends RegisterRef {
+  readonly kind: "expect";
+  readonly values: readonly u8[];
+}
 
-export interface RegisterRead {
-  readonly address?: u8;
-  /** What to do before the read. */
-  readonly steps?: readonly RegisterStep[];
-  readonly register: u8;
+interface WriteStep extends RegisterRef {
+  readonly kind: "write";
+  readonly value: u8;
+}
+
+interface ReadStep extends RegisterRef {
+  readonly kind: "read";
   readonly length: number;
 }
 
-export type SensorInitError = I2cError | "wrong_chip_id";
+/** Reads a register once per millisecond until it has the bit. */
+interface UntilStep extends RegisterRef {
+  readonly kind: "until";
+  readonly bit: u8;
+}
+
+interface WaitStep {
+  readonly kind: "wait";
+  readonly ms: number;
+}
+
+/** The steps of an operation run in a row. Its result are the bytes of all `read` steps. */
+export type RegisterStep = ExpectStep | WriteStep | ReadStep | UntilStep | WaitStep;
+
+/** The chip answers `sensor_error` when its calibration or a measurement is invalid. */
+export type SensorInitError = I2cError | "wrong_chip_id" | "sensor_error";
 export type SensorReadError = SensorInitError | "not_initialized";
+
+const NO_BYTES = new Uint8Array();
+const MAX_POLLS = 20;
+
+function requireAddress(address: number): void {
+  if (!Number.isInteger(address) || address < 0 || address > 0x7f) {
+    throw new RangeError(`an I2C address must be an integer from 0 to 127, not ${address}`);
+  }
+}
 
 /** What the chips with byte registers share. Not part of the app API. */
 export abstract class RegisterSensor implements HalDevice {
@@ -48,6 +75,7 @@ export abstract class RegisterSensor implements HalDevice {
 
   constructor(bus: I2cBusRef, options: I2cDeviceOptions, defaultAddress: u8) {
     const { sda, scl, address = defaultAddress, frequency = hz(400_000) } = options;
+    requireAddress(address);
     this.#bus = bus;
     this.#address = address;
     this.#config = { sda, scl, frequency };
@@ -64,100 +92,119 @@ export abstract class RegisterSensor implements HalDevice {
     this.#queue.detach();
   }
 
-  /** The sensor can be read once all steps have succeeded. */
-  protected async setUp(steps: readonly RegisterStep[]): Promise<Result<void, SensorInitError>> {
-    const begun = await this.begin(steps);
-    return begun.ok ? ok(undefined) : begun;
-  }
-
-  /** Like `setUp`, for a sensor that also has data to load. */
-  protected async begin(
+  /**
+   * The sensor can be read once all steps have succeeded and `load` has accepted their bytes. An
+   * attachment that has ended in the meantime changes nothing.
+   */
+  protected async setUp(
     steps: readonly RegisterStep[],
-    ...reads: RegisterRead[]
-  ): Promise<Result<Uint8Array, SensorInitError>> {
-    this.#ready = false;
+    load: (bytes: Uint8Array) => bool = () => true,
+  ): Promise<Result<void, SensorInitError>> {
     return this.#queue.run(async (session) => {
-      const prepared = await this.#runSteps(session, steps);
-      const loaded = prepared.ok ? await this.#collect(session, reads) : prepared;
-      this.#ready = loaded.ok && session.attached;
-      return loaded;
+      this.#ready = false;
+      const loaded = await this.#runSteps(session, steps);
+      if (!loaded.ok || !session.attached) {
+        return loaded.ok ? err("bus_error") : loaded;
+      }
+      this.#ready = load(loaded.value);
+      return this.#ready ? ok(undefined) : err("sensor_error");
     });
   }
 
-  /** The bytes of all reads in a row. Other operations of the sensor wait until the last one. */
-  protected async sample(...reads: RegisterRead[]): Promise<Result<Uint8Array, SensorReadError>> {
-    if (!this.#ready) {
-      return err("not_initialized");
-    }
-    return this.#queue.run(async (session) => this.#collect(session, reads));
-  }
-
-  async #collect(
-    session: DeviceSession,
-    reads: readonly RegisterRead[],
-  ): Promise<Result<Uint8Array, SensorInitError>> {
-    const bytes: number[] = [];
-    for (const read of reads) {
-      if (!session.attached) {
-        return err("bus_error");
+  /** Waits for an `init` or `read` that is under way. */
+  protected async sample<T>(
+    steps: readonly RegisterStep[],
+    decode: (bytes: Uint8Array) => Result<T, SensorReadError>,
+  ): Promise<Result<T, SensorReadError>> {
+    return this.#queue.run(async (session) => {
+      if (!this.#ready) {
+        return err("not_initialized");
       }
-      const part = await this.#read(session, read);
-      if (!part.ok) {
-        return part;
-      }
-      bytes.push(...part.value);
-    }
-    return ok(Uint8Array.from(bytes));
-  }
-
-  async #read(
-    session: DeviceSession,
-    { address = this.#address, steps = [], register, length }: RegisterRead,
-  ): Promise<Result<Uint8Array, SensorInitError>> {
-    const prepared = await this.#runSteps(session, steps);
-    if (!prepared.ok) {
-      return prepared;
-    }
-    const into = new Uint8Array(length);
-    const { i2c } = session.hal;
-    const result = await i2c.writeRead(this.#bus, address, Uint8Array.of(register), into);
-    return result.ok ? ok(into) : result;
+      const sampled = await this.#runSteps(session, steps);
+      return sampled.ok ? decode(sampled.value) : sampled;
+    });
   }
 
   async #runSteps(
     session: DeviceSession,
     steps: readonly RegisterStep[],
-  ): Promise<Result<void, SensorInitError>> {
+  ): Promise<Result<Uint8Array, SensorInitError>> {
+    const bytes: number[] = [];
     for (const step of steps) {
+      if (!session.attached) {
+        return err("bus_error");
+      }
       const done = await this.#runStep(session, step);
       if (!done.ok) {
         return done;
       }
-      if (!session.attached) {
-        return err("bus_error");
-      }
+      bytes.push(...done.value);
     }
-    return ok(undefined);
+    return ok(Uint8Array.from(bytes));
   }
 
   async #runStep(
     session: DeviceSession,
     step: RegisterStep,
-  ): Promise<Result<void, SensorInitError>> {
-    const { i2c, clock } = session.hal;
-    if (step.kind === "wait") {
-      await clock.sleep(ms(step.ms));
-      return ok(undefined);
+  ): Promise<Result<Uint8Array, SensorInitError>> {
+    switch (step.kind) {
+      case "wait": {
+        await session.hal.clock.sleep(ms(step.ms));
+        return ok(NO_BYTES);
+      }
+      case "read": {
+        return this.#read(session, step, step.length);
+      }
+      case "write": {
+        return this.#write(session, step);
+      }
+      case "until": {
+        return this.#poll(session, step);
+      }
+      default: {
+        return this.#identify(session, step);
+      }
     }
-    const { address = this.#address, register, value } = step;
-    if (step.kind === "write") {
-      return i2c.write(this.#bus, address, Uint8Array.of(register, value));
-    }
-    const id = await this.#read(session, { address, register, length: 1 });
+  }
+
+  async #identify(
+    session: DeviceSession,
+    step: ExpectStep,
+  ): Promise<Result<Uint8Array, SensorInitError>> {
+    const id = await this.#read(session, step, 1);
     if (!id.ok) {
       return id;
     }
-    return id.value[0] === value ? ok(undefined) : err("wrong_chip_id");
+    return step.values.includes(id.value[0] ?? 0) ? ok(NO_BYTES) : err("wrong_chip_id");
+  }
+
+  async #read(
+    { hal }: DeviceSession,
+    { address = this.#address, register }: RegisterRef,
+    length: number,
+  ): Promise<Result<Uint8Array, I2cError>> {
+    const into = new Uint8Array(length);
+    const result = await hal.i2c.writeRead(this.#bus, address, Uint8Array.of(register), into);
+    return result.ok ? ok(into) : result;
+  }
+
+  async #write(
+    { hal }: DeviceSession,
+    { address = this.#address, register, value }: WriteStep,
+  ): Promise<Result<Uint8Array, I2cError>> {
+    const written = await hal.i2c.write(this.#bus, address, Uint8Array.of(register, value));
+    return written.ok ? ok(NO_BYTES) : written;
+  }
+
+  async #poll(session: DeviceSession, step: UntilStep): Promise<Result<Uint8Array, I2cError>> {
+    for (let poll = 0; poll < MAX_POLLS && session.attached; poll += 1) {
+      const status = await this.#read(session, step, 1);
+      if (!status.ok || ((status.value[0] ?? 0) & step.bit) !== 0) {
+        return status.ok ? ok(NO_BYTES) : status;
+      }
+      await session.hal.clock.sleep(ms(1));
+    }
+    return err("timeout");
   }
 }
 
@@ -194,16 +241,24 @@ interface MotionChip {
 
 const ACCEL_LSB_PER_G = 16_384;
 const GYRO_LSB_PER_DPS = 131;
-const MOTION: RegisterRead = { register: 0x3b, length: 14 };
+const MOTION: RegisterStep = { kind: "read", register: 0x3b, length: 14 };
 
 const AK8963_ADDRESS = 0x0c;
 const MICROTESLA_PER_LSB = 0.15;
-/** Up to ST2: the magnetometer holds its data until that is read. */
-const FIELD: RegisterRead = { address: AK8963_ADDRESS, register: 0x03, length: 7 };
+/** The data and ST2, which releases the magnetometer for its next sample. */
+const FIELD_BYTES = 7;
+const ST2 = 6;
+const HOFL = 0x08;
+/** A sample is read once: ST1 has DRDY as soon as there is another one, at most 10 ms later. */
+const NINE_AXES: readonly RegisterStep[] = [
+  { kind: "until", address: AK8963_ADDRESS, register: 0x02, bit: 0x01 },
+  { kind: "read", address: AK8963_ADDRESS, register: 0x03, length: FIELD_BYTES },
+  MOTION,
+];
 
 function wakeSteps(whoAmI: u8): readonly RegisterStep[] {
   return [
-    { kind: "expect", register: 0x75, value: whoAmI },
+    { kind: "expect", register: 0x75, values: [whoAmI] },
     { kind: "write", register: 0x6b, value: 0x01 }, // clock from the gyro's PLL
     { kind: "wait", ms: 50 },
     { kind: "write", register: 0x1b, value: 0x00 }, // 250 degrees per second
@@ -211,11 +266,21 @@ function wakeSteps(whoAmI: u8): readonly RegisterStep[] {
   ];
 }
 
+function ak8963Mode(value: u8): RegisterStep {
+  return { kind: "write", address: AK8963_ADDRESS, register: 0x0a, value };
+}
+
+/** Modes change in power-down only, 100 us after it has been entered. */
+const POWER_DOWN_AK8963: readonly RegisterStep[] = [ak8963Mode(0x00), { kind: "wait", ms: 2 }];
+
 const WAKE_AK8963: readonly RegisterStep[] = [
   { kind: "write", register: 0x37, value: 0x02 }, // BYPASS_EN puts it on the bus
-  { kind: "expect", address: AK8963_ADDRESS, register: 0x00, value: 0x48 },
-  { kind: "write", address: AK8963_ADDRESS, register: 0x0a, value: 0x16 }, // 16 bits, 100 Hz
-  { kind: "wait", ms: 10 },
+  { kind: "expect", address: AK8963_ADDRESS, register: 0x00, values: [0x48] },
+  ...POWER_DOWN_AK8963,
+  ak8963Mode(0x0f), // fuse ROM
+  { kind: "read", address: AK8963_ADDRESS, register: 0x10, length: 3 }, // ASAX to ASAZ
+  ...POWER_DOWN_AK8963,
+  ak8963Mode(0x16), // 16 bits, 100 Hz
 ];
 
 function decodeMotion(
@@ -245,34 +310,41 @@ abstract class Mpu6Axis extends RegisterSensor {
   }
 
   async read(): Promise<Result<Mpu6AxisReading, SensorReadError>> {
-    const bytes = await this.sample(MOTION);
-    return bytes.ok ? ok(decodeMotion(bytes.value, this.chip)) : bytes;
+    return this.sample([MOTION], (bytes) => ok(decodeMotion(bytes, this.chip)));
   }
 }
 
 abstract class Mpu9Axis extends RegisterSensor {
   protected abstract readonly chip: MotionChip;
+  /** ASAX to ASAZ: the factory's adjustment of the sensitivity. */
+  #adjustment: Uint8Array = new Uint8Array(3);
 
   constructor(bus: I2cBusRef, options: MPU9xxxOptions) {
     super(bus, options, 0x68);
   }
 
   async init(): Promise<Result<void, SensorInitError>> {
-    return this.setUp([...wakeSteps(this.chip.whoAmI), ...WAKE_AK8963]);
+    return this.setUp([...wakeSteps(this.chip.whoAmI), ...WAKE_AK8963], (bytes) => {
+      this.#adjustment = bytes;
+      return true;
+    });
   }
 
+  /** Fails with `sensor_error` in a field that is too strong for the magnetometer. */
   async read(): Promise<Result<Mpu9AxisReading, SensorReadError>> {
-    const sampled = await this.sample(MOTION, FIELD);
-    if (!sampled.ok) {
-      return sampled;
-    }
-    const field = sampled.value.subarray(MOTION.length);
-    return ok({
-      ...decodeMotion(sampled.value, this.chip),
-      mx: int16(field, 0, true) * MICROTESLA_PER_LSB,
-      my: int16(field, 2, true) * MICROTESLA_PER_LSB,
-      mz: int16(field, 4, true) * MICROTESLA_PER_LSB,
+    return this.sample(NINE_AXES, (bytes) => {
+      if (((bytes[ST2] ?? 0) & HOFL) !== 0) {
+        return err("sensor_error");
+      }
+      const motion = decodeMotion(bytes.subarray(FIELD_BYTES), this.chip);
+      const [mx, my, mz] = [this.#field(bytes, 0), this.#field(bytes, 1), this.#field(bytes, 2)];
+      return ok({ ...motion, mx, my, mz });
     });
+  }
+
+  #field(bytes: Uint8Array, axis: number): f32 {
+    const adjustment = 1 + ((this.#adjustment[axis] ?? 0) - 128) / 256;
+    return int16(bytes, 2 * axis, true) * MICROTESLA_PER_LSB * adjustment;
   }
 }
 

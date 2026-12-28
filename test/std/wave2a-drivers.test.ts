@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 
-import { type Hal, err, hz, ok } from "@0xp/panio/hal";
+import { type Hal, err, hz, ms, ok } from "@0xp/panio/hal";
 import { type VirtualI2cDevice, createSimBoard } from "@0xp/panio/hal-sim";
 
 import { VirtualFT6336U } from "../../packages/hal-sim/src/devices/ft6336u.ts";
@@ -45,6 +45,23 @@ function setup() {
   return { board, sim, hal, i2c, spi, panel, after };
 }
 
+/** Logs which pins an app reads and writes. */
+function spyOnPins(hal: Hal) {
+  const calls: string[] = [];
+  const gpio: Hal["gpio"] = {
+    ...hal.gpio,
+    read: (pin) => {
+      calls.push(`read ${pin.name}`);
+      return hal.gpio.read(pin);
+    },
+    write: (pin, high) => {
+      calls.push(`write ${pin.name} ${high}`);
+      hal.gpio.write(pin, high);
+    },
+  };
+  return { calls, hal: { ...hal, gpio } };
+}
+
 /* ---- Displays ---- */
 
 interface WireCommand {
@@ -52,9 +69,12 @@ interface WireCommand {
   readonly data: number[];
 }
 
-function commandsOf(mock: MockHal, dcPinId: number): readonly WireCommand[] {
+/** Behind 16-bit shift registers, bytes come as the lower half of a word. */
+function commandsOf(mock: MockHal, dcPinId: number, isWide: boolean): readonly WireCommand[] {
   const commands: WireCommand[] = [];
-  for (const { data, levels } of mock.spiWrites) {
+  for (const { data: sent, levels } of mock.spiWrites) {
+    const data = isWide ? sent.filter((_, index) => index % 2 === 1) : sent;
+    expect(sent.length).toBe(isWide ? 2 * data.length : data.length);
     if (levels.get(dcPinId) === true) {
       commands.at(-1)?.data.push(...data);
     } else {
@@ -84,10 +104,13 @@ async function tableOf(chip: string): Promise<readonly WireCommand[]> {
   return commands;
 }
 
-test.each([
-  ["ILI9341", ILI9341, 40_000_000, 270],
-  ["ILI9486", ILI9486, 20_000_000, 390],
-] as const)("%s sends the init sequence of the C driver", async (name, Panel, frequency, last) => {
+const PANELS = [
+  { name: "ILI9341", Panel: ILI9341, frequency: 10_000_000, last: 270, isWide: false },
+  { name: "ILI9486", Panel: ILI9486, frequency: 15_000_000, last: 390, isWide: true },
+] as const;
+
+test.each(PANELS)("$name sends the init sequence of the C driver", async (panelSpec) => {
+  const { name, Panel, frequency, last, isWide } = panelSpec;
   const mock = new MockHal();
   const { spi0, pins } = createBoard(mock.hal, 2);
   const wiring = { sck: pins.GP2, mosi: pins.GP3, dc: pins.GP6, rst: pins.GP7 };
@@ -106,9 +129,46 @@ test.each([
   expect(await init).toEqual(DONE);
   const table = await tableOf(name);
   expect(table.length).toBeGreaterThan(13);
-  expect(commandsOf(mock, pins.GP6.id)).toEqual(table);
+  expect(commandsOf(mock, pins.GP6.id, isWide)).toEqual(table);
   mock.spiFault = "overrun";
   expect(await panel.flush()).toEqual(err("overrun"));
+});
+
+test("ILI9486 selects 18-bit color on native SPI and is otherwise set up alike", async () => {
+  const mock = new MockHal();
+  const { spi0, pins } = createBoard(mock.hal, 2);
+  const wiring = { sck: pins.GP2, mosi: pins.GP3, dc: pins.GP6, width: 8, height: 20 };
+  const panel = new ILI9486(spi0, { ...wiring, busMode: "spi8" });
+  panel.attachHal(mock.hal);
+  const init = panel.init();
+  await mock.advance(260);
+  expect(await init).toEqual(DONE);
+  const table = await tableOf("ILI9486");
+  const expected = table.map(({ code, data }) => ({ code, data: code === 0x3a ? [0x66] : data }));
+  expect(commandsOf(mock, pins.GP6.id, false)).toEqual(expected);
+});
+
+test.each(["shift16", "spi8"] as const)("ILI9486 shows its canvas over %s", async (busMode) => {
+  for (const wired of ["shift16", "spi8"] as const) {
+    const { board, sim, hal, panel, after } = setup();
+    sim.attachSpi(0, new VirtualILI9486({ dcPinId: panel.dc.id, busMode: wired }), panel.cs.id);
+    const lcd = new ILI9486(board.spi0, { ...panel, height: 10, busMode });
+    lcd.attachHal(hal);
+    await after(400, lcd.init());
+    for (const [index, color] of [0xf8_00, 0x07_e0, 0x00_1f, 0x12_34, 0xff_ff].entries()) {
+      lcd.canvas.fillRect(index * 64, 0, 64, 10, color);
+    }
+    expect(await lcd.flush()).toEqual(DONE);
+    const [display] = sim.snapshot().displays;
+    const shown = display?.pixels.slice(0, 320 * 10 * 2);
+    if (wired === busMode) {
+      expect(display?.displayOn).toBe(true);
+      expect(shown).toEqual([...lcd.canvas.raw()]);
+    } else {
+      expect(shown?.every((byte) => byte === 0)).toBe(true);
+    }
+    await sim.dispose();
+  }
 });
 
 test("ILI9341 shows its canvas from the top left corner of the panel", async () => {
@@ -127,7 +187,7 @@ test("ILI9341 shows its canvas from the top left corner of the panel", async () 
   await sim.dispose();
 });
 
-test("ILI9486 fills the panel with bands and loses what lies beyond it", async () => {
+test("ILI9486 fills the panel with bands and rejects regions beyond it", async () => {
   const { board, sim, hal, panel, after } = setup();
   sim.attachSpi(0, new VirtualILI9486({ dcPinId: panel.dc.id }), panel.cs.id);
   const lcd = new ILI9486(board.spi0, { ...panel, height: 60 });
@@ -148,14 +208,21 @@ test("ILI9486 fills the panel with bands and loses what lies beyond it", async (
   ]);
   expect(pixel(319, 479)).toEqual([8, 8]);
   lcd.canvas.clear(0xff_ff);
-  expect(await lcd.flushRegion(300, 470)).toEqual(DONE);
-  expect([pixel(300, 470), pixel(319, 479)]).toEqual([
-    [0xff, 0xff],
-    [0xff, 0xff],
-  ]);
-  expect([pixel(299, 479), pixel(300, 469), pixel(0, 471)]).toEqual([
-    [8, 8],
-    [8, 8],
+  const outside = [
+    [0, 421],
+    [1, 0],
+    [-1, 0],
+    [0, -1],
+    [0, 65_536],
+    [0, 0.5],
+    [Number.NaN, 0],
+    [0, Number.POSITIVE_INFINITY],
+  ] as const;
+  for (const [x, y] of outside) {
+    expect(await lcd.flushRegion(x, y)).toEqual(err("invalid_region"));
+  }
+  expect([pixel(0, 0), pixel(319, 479)]).toEqual([
+    [1, 1],
     [8, 8],
   ]);
   await sim.dispose();
@@ -179,11 +246,40 @@ test("ILI9486 flushes 8 rows and ILI9341 16 rows at a time", async () => {
   ]);
 });
 
-test.each([0, -1, 1.5])("A canvas side of %p is rejected", (width) => {
+test("Panels and their virtual chips reject sides that they do not have", () => {
   const { board, panel, spi } = setup();
-  const busy = panel.rst;
-  expect(() => new ILI9341(board.spi0, { ...panel, width })).toThrow(RangeError);
-  expect(() => new SSD1680(board.spi0, { ...spi, dc: panel.dc, busy, width })).toThrow(RangeError);
+  const paper = { ...spi, dc: panel.dc, busy: panel.rst };
+  const dcPinId = panel.dc.id;
+  for (const side of [0, -1, 1.5, Number.NaN]) {
+    expect(() => new ILI9341(board.spi0, { ...panel, width: side })).toThrow(RangeError);
+    expect(() => new SSD1680(board.spi0, { ...paper, height: side })).toThrow(RangeError);
+    expect(() => new VirtualSSD1680({ dcPinId, width: side })).toThrow(RangeError);
+    expect(() => new VirtualSSD1680({ dcPinId, height: side })).toThrow(RangeError);
+  }
+  expect(() => new ILI9341(board.spi0, { ...panel, width: 241 })).toThrow(RangeError);
+  expect(() => new ILI9341(board.spi0, { ...panel, height: 321 })).toThrow(RangeError);
+  expect(() => new ILI9486(board.spi0, { ...panel, width: 321 })).toThrow(RangeError);
+  expect(() => new ILI9486(board.spi0, { ...panel, height: 481 })).toThrow(RangeError);
+  expect(() => new SSD1680(board.spi0, { ...paper, width: 129 })).toThrow(RangeError);
+  expect(() => new SSD1680(board.spi0, { ...paper, height: 297 })).toThrow(RangeError);
+  expect(() => new VirtualSSD1680({ dcPinId, width: 129 })).toThrow(RangeError);
+  expect(() => new VirtualSSD1680({ dcPinId, height: 297 })).toThrow(RangeError);
+});
+
+test("SPI frequencies are positive integers and I2C addresses have 7 bits", () => {
+  const { board, sim, panel, spi, i2c } = setup();
+  const card = { ...spi, miso: sim.pin("GP16"), cs: panel.cs };
+  for (const value of [0, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const frequency = hz(value);
+    expect(() => new ILI9486(board.spi0, { ...panel, frequency })).toThrow(RangeError);
+    expect(() => new RC522(board.spi0, { ...card, frequency })).toThrow(RangeError);
+  }
+  for (const address of [-1, 0x80, 0.5, Number.NaN]) {
+    expect(() => new MPU6500(board.i2c0, { ...i2c, address })).toThrow(RangeError);
+    expect(() => new VirtualMPU6500({ address })).toThrow(RangeError);
+    expect(() => new VirtualADXL345({ address })).toThrow(RangeError);
+  }
+  expect(() => new MPU6500(board.i2c0, { ...i2c, address: 0x7f })).not.toThrow();
 });
 
 /** RST and BUSY are wired to the panel. */
@@ -248,6 +344,51 @@ test("SSD1680 sleeps until init resets it and keeps its image", async () => {
   await sim.dispose();
 });
 
+test("SSD1680 sends nothing until the panel has finished a refresh", async () => {
+  const { board, sim, hal, spi, panel, busy, paper, after } = setupPaper();
+  const screen = new SSD1680(board.spi0, { ...spi, cs: panel.cs, dc: panel.dc, busy });
+  screen.attachHal(hal);
+  await after(30, screen.init());
+  screen.canvas.fillRect(0, 0, 8, 8);
+  const lost = screen.flush();
+  await sim.advance(100);
+  screen.detachHal();
+  screen.attachHal(hal);
+  screen.canvas.fillRect(64, 64, 8, 8);
+  const flush = screen.flush();
+  const sleep = screen.sleep();
+  await sim.advance(1890);
+  expect(await lost).toEqual(err("timeout"));
+  expect(paper.frame().displayOn).toBe(false);
+  await sim.advance(2030);
+  expect([await flush, await sleep]).toEqual([DONE, DONE]);
+  expect(paper.frame().pixels).toEqual(screen.canvas.raw());
+  expect(paper.snapshot().asleep).toBe(true);
+  await sim.dispose();
+});
+
+test("SSD1680 leaves its pins alone once it is detached", async () => {
+  const { sim, hal, screen, after } = setupPaper();
+  const spy = spyOnPins(hal);
+  screen.attachHal(spy.hal);
+  const reset = screen.init();
+  await sim.advance(5);
+  screen.detachHal();
+  await sim.advance(100);
+  expect(await reset).toEqual(err("timeout"));
+  expect(spy.calls).toEqual(["write GP21 false"]);
+  screen.attachHal(spy.hal);
+  await after(30, screen.init());
+  const flush = screen.flush();
+  await sim.advance(12);
+  screen.detachHal();
+  spy.calls.length = 0;
+  await sim.advance(3000);
+  expect(await flush).toEqual(err("timeout"));
+  expect(spy.calls).toBeEmpty();
+  await sim.dispose();
+});
+
 /* ---- Touch and motion ---- */
 
 test("FT6336U reports up to two touches", async () => {
@@ -280,7 +421,12 @@ test("FT6336U rejects a chip with another ID", async () => {
   expect(await touch.init()).toEqual(err("wrong_chip_id"));
   expect(await touch.read()).toEqual(err("not_initialized"));
   mock.i2cRegisters[0xa3] = 0x64;
-  expect(await touch.init()).toEqual(DONE);
+  mock.i2cRegisters[0xa8] = 0x21;
+  expect(await touch.init()).toEqual(err("wrong_chip_id"));
+  for (const vendor of [0x11, 0x01]) {
+    mock.i2cRegisters[0xa8] = vendor;
+    expect(await touch.init()).toEqual(DONE);
+  }
   mock.i2cRegisters[0x02] = 0xff;
   expect(await touch.read()).toMatchObject(ok({ touches: 0, x: 0 }));
   mock.i2cFault = "nack";
@@ -313,7 +459,7 @@ test.each([...SIX_AXIS, ...NINE_AXIS])(
     chip.setGyro(-250, 12.5, 100);
     for (const temperatureC of [-10, 25, 60]) {
       chip.setTemperature(temperatureC);
-      const reading = await imu.read();
+      const reading = await after(20, imu.read());
       const { ax, ay, az, gx, gy, gz, tempC } = reading.ok ? reading.value : expect.unreachable();
       expect([ax, ay, az]).toEqual([0.5, -1.25, 1.75]);
       expect(gx).toBeCloseTo(-250, 1);
@@ -325,25 +471,59 @@ test.each([...SIX_AXIS, ...NINE_AXIS])(
   },
 );
 
-test.each(NINE_AXIS)("%s reads fresh magnetometer data every time", async (_, Driver, Chip) => {
-  const { board, sim, hal, i2c, after } = setup();
+async function setupNineAxis(
+  Driver: typeof MPU9250 | typeof MPU9255,
+  Chip: typeof VirtualMPU9250 | typeof VirtualMPU9255,
+) {
+  const context = setup();
+  const { board, sim, hal, i2c, after } = context;
   const chip = new Chip();
   sim.attachI2c(0, chip);
   const imu = new Driver(board.i2c0, i2c);
   imu.attachHal(hal);
   expect(await after(70, imu.init())).toEqual(err("nack"));
   sim.attachI2c(0, chip.magnetometer);
+  return { ...context, imu, compass: chip.magnetometer };
+}
+
+test.each(NINE_AXIS)(
+  "%s adjusts its magnetometer to the factory's values",
+  async (_, Driver, Chip) => {
+    const { sim, imu, compass, after } = await setupNineAxis(Driver, Chip);
+    compass.setAdjustment(176, 177, 80);
+    expect(await after(70, imu.init())).toEqual(DONE);
+    for (const [x, y, z] of [
+      [15, -30, 45],
+      [-2400, 0.15, 2400],
+    ] as const) {
+      compass.setField(x, y, z);
+      const reading = await after(20, imu.read());
+      expect(reading.ok && reading.value.mx).toBeCloseTo(x, 0);
+      expect(reading.ok && reading.value.my).toBeCloseTo(y, 0);
+      expect(reading.ok && reading.value.mz).toBeCloseTo(z, 0);
+    }
+    await sim.dispose();
+  },
+);
+
+test("MPU9250 waits for a new sample and rejects one that has overflowed", async () => {
+  const { sim, imu, compass, after } = await setupNineAxis(MPU9250, VirtualMPU9250);
   expect(await after(70, imu.init())).toEqual(DONE);
+  expect((await imu.read()).ok).toBe(true);
+  const next = imu.read();
+  await sim.advance(1);
+  expect(await Promise.race([next, Promise.resolve("waiting")])).toBe("waiting");
+  await sim.advance(10);
+  expect((await next).ok).toBe(true);
   for (const [x, y, z] of [
-    [15, -30, 45],
-    [-4800, 0.15, 4800],
+    [4913, 0, 0],
+    [-2000, 2000, 1000],
   ] as const) {
-    chip.magnetometer.setField(x, y, z);
-    const reading = await imu.read();
-    expect(reading.ok && reading.value.mx).toBeCloseTo(x, 6);
-    expect(reading.ok && reading.value.my).toBeCloseTo(y, 6);
-    expect(reading.ok && reading.value.mz).toBeCloseTo(z, 6);
+    compass.setField(x, y, z);
+    expect(await after(20, imu.read())).toEqual(err("sensor_error"));
   }
+  compass.setField(4900, 0, 0);
+  expect((await after(20, imu.read())).ok).toBe(true);
   await sim.dispose();
 });
 
@@ -397,11 +577,48 @@ test.each([
   const sensor = new Driver(board.i2c0, i2c);
   sensor.attachHal(hal);
   const init = sensor.init();
+  const read = sensor.read();
   await sim.advance(settleMs - 1);
-  expect(await sensor.read()).toEqual(err("not_initialized"));
+  expect(await Promise.race([init, read, Promise.resolve("waiting")])).toBe("waiting");
   await sim.advance(1);
   expect(await init).toEqual(DONE);
-  expect((await sensor.read()).ok).toBe(true);
+  expect((await read).ok).toBe(true);
+  await sim.dispose();
+});
+
+test("Overlapping inits of a sensor run one after the other", async () => {
+  const mock = new MockHal();
+  const { i2c0, pins } = createBoard(mock.hal, 2);
+  const imu = new MPU6500(i2c0, { sda: pins.GP4, scl: pins.GP5 });
+  mock.i2cRegisters[0x75] = 0x70;
+  imu.attachHal(mock.hal);
+  const inits = Promise.all([imu.init(), imu.init()]);
+  await mock.advance(100);
+  expect(await inits).toEqual([DONE, DONE]);
+  const registers = mock.i2cWrites.map(({ data }) => data[0]);
+  expect(registers).toEqual([0x6b, 0x1b, 0x1c, 0x6b, 0x1b, 0x1c]);
+});
+
+test.each([
+  ["MPU6500", MPU6500, VirtualMPU6500],
+  ["BMP085", BMP085, VirtualBMP085],
+] as const)("An init that outlives its attachment leaves the %s ready", async (_, Driver, Chip) => {
+  const { board, sim, hal, i2c, after } = setup();
+  sim.attachI2c(0, new Chip());
+  const writeRead: Hal["i2c"]["writeRead"] = async (...transfer) => {
+    await hal.clock.sleep(ms(200));
+    return hal.i2c.writeRead(...transfer);
+  };
+  const sensor = new Driver(board.i2c0, i2c);
+  sensor.attachHal({ ...hal, i2c: { ...hal.i2c, writeRead } });
+  const stale = sensor.init();
+  await sim.advance(10);
+  sensor.attachHal(hal);
+  expect(await after(60, sensor.init())).toEqual(DONE);
+  expect(await after(200, stale)).toEqual(err("bus_error"));
+  const read = sensor.read();
+  await sim.advance(20);
+  expect((await read).ok).toBe(true);
   await sim.dispose();
 });
 
@@ -462,9 +679,13 @@ test("The chips of a GY-85 share a bus and read what their virtual chips measure
   expect(field.ok && field.value.zUt).toBeCloseTo(700, 6);
   const rates = await gyro.read();
   expect(rates).toEqual(ok({ gx: -2000, gy: 8, gz: 0, tempC: -5 }));
-  const climate = await after(10, baro.read());
+  const climate = await after(12, baro.read());
   expect(climate.ok && climate.value.temperatureC).toBe(15);
   expect(climate.ok && Math.abs(climate.value.pressurePa - 69_964)).toBeLessThan(5);
+  chips.compass.setField(1093, 0, 0);
+  expect(await compass.read()).toEqual(err("sensor_error"));
+  chips.compass.setField(1092, 0, -1092);
+  expect((await compass.read()).ok).toBe(true);
   await sim.dispose();
 });
 
@@ -509,16 +730,16 @@ class ExampleBarometer implements VirtualI2cDevice {
   }
 }
 
+const EXAMPLE = [408, -72, -14_383, 32_741, 32_757, 23_153, 6190, 4, -32_768, -8711, 2868];
+
 test("BMP085 computes the example of the datasheet, one read at a time", async () => {
   const { board, sim, hal, i2c, after } = setup();
-  const chip = new ExampleBarometer([
-    408, -72, -14_383, 32_741, 32_757, 23_153, 6190, 4, -32_768, -8711, 2868,
-  ]);
+  const chip = new ExampleBarometer(EXAMPLE);
   sim.attachI2c(0, chip);
   const baro = new BMP085(board.i2c0, i2c);
   baro.attachHal(hal);
   expect(await baro.init()).toEqual(DONE);
-  const reads = await after(20, Promise.all([baro.read(), baro.read()]));
+  const reads = await after(24, Promise.all([baro.read(), baro.read()]));
   const example = ok({ temperatureC: 15, pressurePa: 69_964 });
   expect(reads).toEqual([example, example]);
   expect(chip.conversions).toEqual([0x2e, 0x34, 0x2e, 0x34]);
@@ -535,7 +756,7 @@ test("BMP085 follows its virtual chip over the whole range", async () => {
   for (const temperatureC of [-40, 0, 21.3, 85]) {
     for (const pressurePa of [30_000, 101_325, 110_000]) {
       chip.setReading({ temperatureC, pressurePa });
-      const reading = await after(10, baro.read());
+      const reading = await after(12, baro.read());
       expect(reading.ok && reading.value.temperatureC).toBeCloseTo(temperatureC, 0);
       expect(reading.ok && Math.abs(reading.value.pressurePa - pressurePa)).toBeLessThan(12);
     }
@@ -543,14 +764,18 @@ test("BMP085 follows its virtual chip over the whole range", async () => {
   await sim.dispose();
 });
 
-test("A BMP085 without calibration reads without dividing by zero", async () => {
-  const { board, sim, hal, i2c, after } = setup();
-  sim.attachI2c(0, new ExampleBarometer([]));
-  const baro = new BMP085(board.i2c0, i2c);
-  baro.attachHal(hal);
-  expect(await baro.init()).toEqual(DONE);
-  expect(await after(10, baro.read())).toEqual(ok({ temperatureC: 0, pressurePa: 0 }));
-  await sim.dispose();
+test("BMP085 rejects a calibration with a word of 0 or 0xFFFF", async () => {
+  for (const [index] of EXAMPLE.entries()) {
+    for (const word of [0, -1]) {
+      const { board, sim, hal, i2c } = setup();
+      sim.attachI2c(0, new ExampleBarometer(EXAMPLE.with(index, word)));
+      const baro = new BMP085(board.i2c0, i2c);
+      baro.attachHal(hal);
+      expect(await baro.init()).toEqual(err("sensor_error"));
+      expect(await baro.read()).toEqual(err("not_initialized"));
+      await sim.dispose();
+    }
+  }
 });
 
 /* ---- RC522 ---- */
@@ -596,29 +821,59 @@ test.each([
   await sim.dispose();
 });
 
+/** The first byte of a transfer, the byte of the answer and the bits of it to flip. */
+type Garbling = readonly [address: number, index: number, bits: number];
+
+function garble(hal: Hal, [address, index, bits]: Garbling): Hal {
+  const transfer: Hal["spi"]["transfer"] = async (bus, data, into) => {
+    const result = await hal.spi.transfer(bus, data, into);
+    if (data[0] === address) {
+      into[index] = (into[index] ?? 0) ^ bits;
+    }
+    return result;
+  };
+  return { ...hal, spi: { ...hal.spi, transfer } };
+}
+
 test.each([
-  ["a wrong check byte", 0x92, 3],
-  ["a collision", 0x8c, 1],
-])("RC522 takes an answer with %s for no card", async (_, address, garbled) => {
+  ["a wrong check byte", [0x92, 3, 0x08], undefined],
+  ["a buffer overflow", [0x8c, 1, 0x10], undefined],
+  ["a collision", [0x8c, 1, 0x08], undefined],
+  ["a parity error", [0x8c, 1, 0x02], undefined],
+  ["a protocol error", [0x8c, 1, 0x01], undefined],
+  ["a missing byte", [0x8c, 2, 0x03], undefined],
+  ["an incomplete last byte", [0x8c, 3, 0x04], undefined],
+  ["an overheated reader", [0x8c, 1, 0x40], "sensor_error"],
+  ["a failed write to the FIFO", [0x8c, 1, 0x80], "sensor_error"],
+] as const)("RC522 finds no card in an answer with %s", async (_, garbling, fault) => {
   const { sim, hal, chip, reader, csPinId, after } = setupReader();
   sim.attachSpi(0, chip, csPinId);
-  const garbling: Hal = {
-    ...hal,
-    spi: {
-      ...hal.spi,
-      transfer: async (bus, data, into) => {
-        const result = await hal.spi.transfer(bus, data, into);
-        if (data[0] === address) {
-          into[garbled] = (into[garbled] ?? 0) ^ 0x08;
-        }
-        return result;
-      },
-    },
-  };
-  reader.attachHal(garbling);
-  await after(120, reader.init());
+  reader.attachHal(garble(hal, garbling));
+  expect(await after(120, reader.init())).toEqual(DONE);
   chip.presentCard([0xde, 0xad, 0xbe, 0xef]);
-  expect(await after(50, reader.readUid())).toEqual(ok(NO_CARD));
+  const card = await after(50, reader.readUid());
+  expect(card).toEqual(fault === undefined ? ok(NO_CARD) : err(fault));
+  await sim.dispose();
+});
+
+test("RC522 fails to start while MISO is stuck low", async () => {
+  const { sim, reader, csPinId, after } = setupReader();
+  const stuck = { kind: "stuck", transfer: (_: Uint8Array, into: Uint8Array) => into.fill(0) };
+  sim.attachSpi(0, stuck, csPinId);
+  expect(await after(120, reader.init())).toEqual(err("timeout"));
+  await sim.dispose();
+});
+
+test("RC522 leaves its reset pin alone once it is detached", async () => {
+  const { sim, hal, reader } = setupReader();
+  const spy = spyOnPins(hal);
+  reader.attachHal(spy.hal);
+  const init = reader.init();
+  await sim.advance(5);
+  reader.detachHal();
+  await sim.advance(100);
+  expect(await init).toEqual(err("timeout"));
+  expect(spy.calls).toEqual(["write GP12 false"]);
   await sim.dispose();
 });
 

@@ -16,6 +16,7 @@ import {
 
 import { DeviceQueue, type DeviceSession } from "../bus.ts";
 import type { HalDevice } from "../types.ts";
+import { requireFrequency } from "./ili9341.ts";
 
 export interface RC522Options {
   readonly sck: Pin<number, "spi_sck">;
@@ -38,6 +39,9 @@ export interface Rc522Card {
   readonly uid3: u8;
 }
 
+/** The chip answers `sensor_error` when it is overheated, which switches its antenna off. */
+export type Rc522Error = SpiError | "sensor_error";
+
 const NO_CARD: Rc522Card = { present: false, uidLen: 0, uid0: 0, uid1: 0, uid2: 0, uid3: 0 };
 
 const COMMAND = 0x01;
@@ -45,18 +49,23 @@ const IRQS = 0x04;
 const ERRORS = 0x06;
 const FIFO = 0x09;
 const FIFO_LEVEL = 0x0a;
+const CONTROL = 0x0c;
 const BIT_FRAMING = 0x0d;
 const ANTENNA = 0x14;
+const VERSION = 0x37;
 
 const POWER_DOWN = 0x10;
 const RECEIVED_OR_IDLE = 0x30;
 const TIMER = 0x01;
+/** A FIFO write at the wrong time or overheated. */
+const CHIP_ERRORS = 0xc0;
 /** Overflow, collision, parity or protocol. */
-const ANY_ERROR = 0x1b;
+const ANSWER_ERRORS = 0x1b;
+/** How many bits of the last byte are valid; 0 stands for all. */
+const LAST_BITS = 0x07;
 /** One per ms. The chip's own timer ends an exchange after 15 ms. */
 const MAX_POLLS = 30;
 const CASCADE_TAG = 0x88;
-const UID_BYTES = 5;
 
 interface RegisterWrite {
   readonly register: u8;
@@ -72,6 +81,12 @@ const SETUP: readonly RegisterWrite[] = [
   { register: 0x11, value: 0x3d }, // CRC preset 0x6363
 ];
 
+interface Exchange {
+  readonly writes: readonly RegisterWrite[];
+  /** Bytes of a complete answer. */
+  readonly answer: number;
+}
+
 /** `bits` of the last byte are sent; 0 stands for all. */
 function transceive(bits: u8, ...data: readonly u8[]): readonly RegisterWrite[] {
   return [
@@ -85,8 +100,10 @@ function transceive(bits: u8, ...data: readonly u8[]): readonly RegisterWrite[] 
   ];
 }
 
-const REQUEST = transceive(7, 0x26);
-const ANTICOLLISION = transceive(0, 0x93, 0x20);
+const REQUEST: Exchange = { writes: transceive(7, 0x26), answer: 2 };
+const ANTICOLLISION: Exchange = { writes: transceive(0, 0x93, 0x20), answer: 5 };
+const STATUS: readonly u8[] = [ERRORS, FIFO_LEVEL, CONTROL];
+const UID: readonly u8[] = [FIFO, FIFO, FIFO, FIFO, FIFO];
 
 /** A cascade tag stands before the first three bytes of a longer UID. */
 function parseCard([a = 0, b = 0, c = 0, d = 0, check = 0]: Uint8Array): Rc522Card {
@@ -98,6 +115,18 @@ function parseCard([a = 0, b = 0, c = 0, d = 0, check = 0]: Uint8Array): Rc522Ca
     : { present: true, uidLen: 4, uid0: a, uid1: b, uid2: c, uid3: d };
 }
 
+/** Whether `STATUS` tells of `length` complete bytes. */
+function judge(
+  [errors = 0, level = 0, control = 0]: Uint8Array,
+  length: number,
+): Result<bool, "sensor_error"> {
+  if ((errors & CHIP_ERRORS) !== 0) {
+    return err("sensor_error");
+  }
+  const isWhole = level === length && (control & LAST_BITS) === 0;
+  return ok(isWhole && (errors & ANSWER_ERRORS) === 0);
+}
+
 /** 13.56 MHz reader for ISO 14443 A cards. */
 export class RC522 implements HalDevice {
   readonly #bus: SpiBusRef;
@@ -107,6 +136,7 @@ export class RC522 implements HalDevice {
 
   constructor(bus: SpiBusRef, options: RC522Options) {
     const { sck, mosi, miso, cs, rst, frequency = hz(4_000_000) } = options;
+    requireFrequency(frequency);
     this.#bus = bus;
     this.#config = { sck, mosi, miso, cs, frequency, mode: 0 };
     this.#rst = rst;
@@ -142,7 +172,7 @@ export class RC522 implements HalDevice {
   }
 
   /** With several cards at the reader, it finds none. */
-  async readUid(): Promise<Result<Rc522Card, SpiError>> {
+  async readUid(): Promise<Result<Rc522Card, Rc522Error>> {
     return this.#queue.run(async (session) => {
       const found = await this.#request(session);
       if (!found.ok || !found.value) {
@@ -152,44 +182,55 @@ export class RC522 implements HalDevice {
       if (!answered.ok || !answered.value) {
         return answered.ok ? ok(NO_CARD) : answered;
       }
-      return this.#receiveUid(session);
+      const uid = await this.#readAll(session, UID);
+      return uid.ok ? ok(parseCard(uid.value)) : uid;
     });
   }
 
-  async #hardwareReset({ hal }: DeviceSession): Promise<void> {
-    if (this.#rst !== undefined) {
-      hal.gpio.write(this.#rst, false);
-      await hal.clock.sleep(ms(10));
-      hal.gpio.write(this.#rst, true);
-      await hal.clock.sleep(ms(50));
+  async #hardwareReset(session: DeviceSession): Promise<void> {
+    if (this.#rst === undefined) {
+      return;
     }
+    const { gpio, clock } = session.hal;
+    gpio.write(this.#rst, false);
+    await clock.sleep(ms(10));
+    if (!session.attached) {
+      return;
+    }
+    gpio.write(this.#rst, true);
+    await clock.sleep(ms(50));
   }
 
-  /** PowerDown is set until the oscillator runs, and stays set without a chip. */
+  /**
+   * PowerDown is set until the oscillator runs, and stays set while MISO is stuck high. No version
+   * is 0: MISO is stuck low.
+   */
   async #softReset(session: DeviceSession): Promise<Result<void, SpiError>> {
     const reset = await this.#write(session, COMMAND, 0x0f);
     if (!reset.ok) {
       return reset;
     }
     await session.hal.clock.sleep(ms(50));
-    const status = await this.#read(session, COMMAND);
-    if (!status.ok) {
-      return status;
+    const read = await this.#readAll(session, [COMMAND, VERSION]);
+    if (!read.ok) {
+      return read;
     }
-    return (status.value & POWER_DOWN) === 0 ? ok(undefined) : err("timeout");
+    const [status = 0, version = 0] = read.value;
+    const isAwake = (status & POWER_DOWN) === 0 && version !== 0 && version !== 0xff;
+    return isAwake ? ok(undefined) : err("timeout");
   }
 
   /** A card that an earlier read left waiting ignores the first request and answers the second. */
-  async #request(session: DeviceSession): Promise<Result<bool, SpiError>> {
+  async #request(session: DeviceSession): Promise<Result<bool, Rc522Error>> {
     const first = await this.#exchange(session, REQUEST);
     return first.ok && !first.value ? this.#exchange(session, REQUEST) : first;
   }
 
-  /** Whether a card has answered without errors. */
+  /** Whether a card has answered completely and without errors. */
   async #exchange(
     session: DeviceSession,
-    writes: readonly RegisterWrite[],
-  ): Promise<Result<bool, SpiError>> {
+    { writes, answer }: Exchange,
+  ): Promise<Result<bool, Rc522Error>> {
     const sent = await this.#writeAll(session, writes);
     if (!sent.ok) {
       return sent;
@@ -198,8 +239,8 @@ export class RC522 implements HalDevice {
     if (!irqs.ok || (irqs.value & RECEIVED_OR_IDLE) === 0) {
       return irqs.ok ? ok(false) : irqs;
     }
-    const errors = await this.#read(session, ERRORS);
-    return errors.ok ? ok((errors.value & ANY_ERROR) === 0) : errors;
+    const status = await this.#readAll(session, STATUS);
+    return status.ok ? judge(status.value, answer) : status;
   }
 
   async #awaitIrqs(session: DeviceSession): Promise<Result<u8, SpiError>> {
@@ -211,15 +252,6 @@ export class RC522 implements HalDevice {
       }
     }
     return err("timeout");
-  }
-
-  async #receiveUid(session: DeviceSession): Promise<Result<Rc522Card, SpiError>> {
-    const level = await this.#read(session, FIFO_LEVEL);
-    if (!level.ok || level.value !== UID_BYTES) {
-      return level.ok ? ok(NO_CARD) : level;
-    }
-    const uid = await this.#readBytes(session, FIFO, UID_BYTES);
-    return uid.ok ? ok(parseCard(uid.value)) : uid;
   }
 
   async #writeAll(
@@ -242,17 +274,17 @@ export class RC522 implements HalDevice {
   }
 
   async #read(session: DeviceSession, register: u8): Promise<Result<u8, SpiError>> {
-    const read = await this.#readBytes(session, register, 1);
+    const read = await this.#readAll(session, [register]);
     return read.ok ? ok(read.value[0] ?? 0) : read;
   }
 
   /** Each byte answers the address sent before it. */
-  async #readBytes(
+  async #readAll(
     session: DeviceSession,
-    register: u8,
-    count: number,
+    registers: readonly u8[],
   ): Promise<Result<Uint8Array, SpiError>> {
-    const sent = new Uint8Array(count + 1).fill(((register << 1) & 0x7e) | 0x80, 0, count);
+    const addresses = registers.map((register) => ((register << 1) & 0x7e) | 0x80);
+    const sent = Uint8Array.of(...addresses, 0);
     const read = await this.#transfer(session, sent);
     return read.ok ? ok(read.value.subarray(1)) : read;
   }

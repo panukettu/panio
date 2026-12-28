@@ -86,12 +86,28 @@ static void panio_ssd1680_send(panio_ssd1680_t *dev, panio_ssd1680_op_t *op, uin
   panio_ssd1680_load(op, PANIO_SSD1680_COMMAND, dev->args, len);
 }
 
+/* The panel ignores what it gets while it is busy: each script starts here. */
+static bool panio_ssd1680_await_idle(panio_ssd1680_op_t *op) {
+  panio_ssd1680_load(op, PANIO_SSD1680_BUSY, NULL, 0);
+  op->polls = PANIO_SSD1680_POLLS;
+  return true;
+}
+
+static bool panio_ssd1680_fits(const panio_canvas_t *c) {
+  return c->width > 0 && c->width <= 128 && c->height > 0 && c->height <= 296;
+}
+
 typedef bool (*panio_ssd1680_script_t)(panio_ssd1680_t *dev, panio_ssd1680_op_t *op);
 
 /* script loads the transfer for op->step and returns false after the last one. */
 static panio_poll_t panio_ssd1680_run(panio_ssd1680_t *dev, panio_ssd1680_op_t *op,
                                       const panio_ctx_t *ctx, panio_ssd1680_script_t script) {
   if (op->step == 0) {
+    if (!panio_ssd1680_fits(&dev->canvas)) {
+      op->result.ok = false;
+      op->result.error = PANIO_SYM_invalid_region;
+      return PANIO_POLL_READY;
+    }
     if (dev->busy) {
       panio_rt_sleep_ms(ctx->rt, ctx->task_id, 1);
       return PANIO_POLL_PENDING;
@@ -159,11 +175,12 @@ static bool panio_ssd1680_init_script(panio_ssd1680_t *dev, panio_ssd1680_op_t *
     op->settle_ms = 10;
     return true;
   }
-  if (op->step == 2) {
+  if (op->step == 2) return panio_ssd1680_await_idle(op);
+  if (op->step == 3) {
     panio_ssd1680_send_and_wait(dev, op, 0x12); /* software reset */
     return true;
   }
-  uint8_t index = (uint8_t)(op->step - 3);
+  uint8_t index = (uint8_t)(op->step - 4);
   if (index == sizeof PANIO_SSD1680_INIT / sizeof PANIO_SSD1680_INIT[0]) return false;
   panio_ssd1680_configure_panel(dev, op, index);
   return true;
@@ -186,7 +203,7 @@ static uint8_t panio_ssd1680_cell(const panio_canvas_t *c, const uint8_t *page, 
 }
 
 /* Turns a page of the canvas into up to eight rows in dev->tx and returns their length. */
-static uint16_t panio_ssd1680_page(const panio_ssd1680_t *dev, uint8_t index) {
+static uint16_t panio_ssd1680_page(const panio_ssd1680_t *dev, uint16_t index) {
   const panio_canvas_t *c = &dev->canvas;
   const uint8_t *page = &c->data[(size_t)index * (size_t)c->width];
   int16_t rows = (int16_t)(c->height - index * 8);
@@ -200,15 +217,16 @@ static uint16_t panio_ssd1680_page(const panio_ssd1680_t *dev, uint8_t index) {
 }
 
 static bool panio_ssd1680_flush_script(panio_ssd1680_t *dev, panio_ssd1680_op_t *op) {
-  uint8_t pages = (uint8_t)((dev->canvas.height + 7) >> 3);
-  uint8_t page = (uint8_t)(op->step - 3);
+  if (op->step == 0) return panio_ssd1680_await_idle(op);
+  uint16_t pages = (uint16_t)((dev->canvas.height + 7) >> 3);
+  uint16_t page = (uint16_t)(op->step - 4);
   dev->args[0] = 0;
   dev->args[1] = 0;
-  if (op->step == 0) {
+  if (op->step == 1) {
     panio_ssd1680_send(dev, op, 0x4E, 1); /* RAM x counter */
-  } else if (op->step == 1) {
-    panio_ssd1680_send(dev, op, 0x4F, 2); /* RAM y counter */
   } else if (op->step == 2) {
+    panio_ssd1680_send(dev, op, 0x4F, 2); /* RAM y counter */
+  } else if (op->step == 3) {
     panio_ssd1680_send(dev, op, 0x24, 0);
   } else if (page < pages) {
     panio_ssd1680_load(op, PANIO_SSD1680_DATA, dev->tx, panio_ssd1680_page(dev, page));
@@ -230,7 +248,8 @@ static panio_poll_t panio_ssd1680_flush(panio_ssd1680_t *dev, panio_ssd1680_op_t
 
 /* @snippet panio_ssd1680_sleep */
 static bool panio_ssd1680_sleep_script(panio_ssd1680_t *dev, panio_ssd1680_op_t *op) {
-  if (op->step > 0) return false;
+  if (op->step == 0) return panio_ssd1680_await_idle(op);
+  if (op->step > 1) return false;
   dev->args[0] = 0x01;
   panio_ssd1680_send(dev, op, 0x10, 1);
   return true;

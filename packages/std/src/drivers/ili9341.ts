@@ -28,19 +28,42 @@ export interface SpiPanelOptions {
   readonly frequency?: Frequency;
 }
 
-interface SpiPanelLimits {
+/** What the panel gets on the wire. */
+export interface PanelWire {
+  /** For a command or its arguments. */
+  readonly control: (bytes: Uint8Array) => Uint8Array;
+  /** For RGB565 pixels of the canvas. */
+  readonly pixels: (bytes: Uint8Array) => Uint8Array;
+}
+
+interface SpiPanelSpec {
   readonly frequency: Frequency;
   /** Most bytes per transfer: other devices on the bus get their turn between two of them. */
   readonly chunk: number;
+  readonly wire: PanelWire;
 }
+
+function unchanged(bytes: Uint8Array): Uint8Array {
+  return bytes;
+}
+
+export const PLAIN_WIRE: PanelWire = { control: unchanged, pixels: unchanged };
+
+const WRITE_PIXELS = 0x2c;
 
 export function command(code: u8, ...data: readonly u8[]): PanelCommand {
   return { code, data: Uint8Array.from(data), settleMs: 0 };
 }
 
-export function requireSide(pixels: number): void {
-  if (!Number.isInteger(pixels) || pixels <= 0) {
-    throw new RangeError(`canvas sides must be positive integers, not ${pixels}`);
+export function requireSide(pixels: number, limit: number): void {
+  if (!Number.isInteger(pixels) || pixels <= 0 || pixels > limit) {
+    throw new RangeError(`a canvas side must be an integer from 1 to ${limit}, not ${pixels}`);
+  }
+}
+
+export function requireFrequency(frequency: Frequency): void {
+  if (!Number.isInteger(frequency.hz) || frequency.hz <= 0) {
+    throw new RangeError(`an SPI frequency must be a positive integer, not ${frequency.hz} Hz`);
   }
 }
 
@@ -51,15 +74,18 @@ export abstract class SpiPanel implements HalDevice {
   readonly #dc: Pin<number, "gpio">;
   readonly #rst: Pin<number, "gpio"> | undefined;
   readonly #chunk: number;
+  readonly #wire: PanelWire;
   readonly #queue = new DeviceQueue<SpiError>("timeout");
 
-  constructor(bus: SpiBusRef, options: SpiPanelOptions, limits: SpiPanelLimits) {
-    const { sck, mosi, dc, cs, rst, frequency = limits.frequency } = options;
+  constructor(bus: SpiBusRef, options: SpiPanelOptions, spec: SpiPanelSpec) {
+    const { sck, mosi, dc, cs, rst, frequency = spec.frequency } = options;
+    requireFrequency(frequency);
     this.#bus = bus;
     this.#config = { sck, mosi, frequency, mode: 0, ...(cs !== undefined ? { cs } : {}) };
     this.#dc = dc;
     this.#rst = rst;
-    this.#chunk = limits.chunk;
+    this.#chunk = spec.chunk;
+    this.#wire = spec.wire;
   }
 
   attachHal(hal: Hal): void {
@@ -113,9 +139,11 @@ export abstract class SpiPanel implements HalDevice {
   }
 
   async #send(session: DeviceSession, code: u8, data: Uint8Array): Promise<Result<void, SpiError>> {
-    let sent = await this.#write(session, false, Uint8Array.of(code));
+    const { control, pixels } = this.#wire;
+    const encode = code === WRITE_PIXELS ? pixels : control;
+    let sent = await this.#write(session, false, control(Uint8Array.of(code)));
     for (let start = 0; sent.ok && start < data.length; start += this.#chunk) {
-      sent = await this.#write(session, true, data.subarray(start, start + this.#chunk));
+      sent = await this.#write(session, true, encode(data.subarray(start, start + this.#chunk)));
     }
     return sent;
   }
@@ -143,8 +171,11 @@ function addressRange(code: u8, first: u16, size: u16): PanelCommand {
 export interface ColorPanelSpec<W extends number, H extends number> {
   readonly width: W;
   readonly height: H;
+  readonly maxWidth: number;
+  readonly maxHeight: number;
   readonly frequency: Frequency;
   readonly rowsPerTransfer: number;
+  readonly wire: PanelWire;
   readonly init: readonly PanelCommand[];
 }
 
@@ -154,10 +185,10 @@ export abstract class ColorPanel<W extends number, H extends number> extends Spi
   readonly #init: readonly PanelCommand[];
 
   constructor(bus: SpiBusRef, options: SpiPanelOptions, spec: ColorPanelSpec<W, H>) {
-    const { width, height, frequency, rowsPerTransfer, init } = spec;
-    requireSide(width);
-    requireSide(height);
-    super(bus, options, { frequency, chunk: rowsPerTransfer * width * 2 });
+    const { width, height, frequency, rowsPerTransfer, wire, init } = spec;
+    requireSide(width, spec.maxWidth);
+    requireSide(height, spec.maxHeight);
+    super(bus, options, { frequency, chunk: rowsPerTransfer * width * 2, wire });
     this.canvas = new Canvas<W, H, "rgb565">(width, height, "rgb565");
     this.#init = init;
   }
@@ -179,7 +210,7 @@ export abstract class ColorPanel<W extends number, H extends number> extends Spi
     const frame = [
       addressRange(0x2a, x, width),
       addressRange(0x2b, y, height),
-      { code: 0x2c, data: this.canvas.raw(), settleMs: 0 },
+      { code: WRITE_PIXELS, data: this.canvas.raw(), settleMs: 0 },
     ];
     return this.exclusive(async (session) => this.sendAll(session, frame));
   }
@@ -223,7 +254,7 @@ export interface ILI9341Options<W extends number, H extends number> extends SpiP
   readonly height?: H;
 }
 
-/** Runs at 40 MHz by default. */
+/** Runs at 10 MHz by default, the most that the datasheet allows. */
 export class ILI9341<W extends number = 240, H extends number = 320> extends ColorPanel<
   W | 240,
   H | 320
@@ -232,8 +263,11 @@ export class ILI9341<W extends number = 240, H extends number = 320> extends Col
     super(bus, options, {
       width: options.width ?? 240,
       height: options.height ?? 320,
-      frequency: hz(40_000_000),
+      maxWidth: 240,
+      maxHeight: 320,
+      frequency: hz(10_000_000),
       rowsPerTransfer: 16,
+      wire: PLAIN_WIRE,
       init: INIT_COMMANDS,
     });
   }

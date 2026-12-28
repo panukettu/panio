@@ -14,7 +14,7 @@ import {
 import type { DeviceSession } from "../bus.ts";
 import { Canvas } from "../gfx.ts";
 import type { PanelCommand } from "../types.ts";
-import { SpiPanel, type SpiPanelOptions, command, requireSide } from "./ili9341.ts";
+import { PLAIN_WIRE, SpiPanel, type SpiPanelOptions, command, requireSide } from "./ili9341.ts";
 
 const POLL_MS = 5;
 /** The panel gets 5 s to finish what keeps it busy. */
@@ -49,9 +49,10 @@ export class SSD1680<W extends number = 128, H extends number = 296> extends Spi
 
   constructor(bus: SpiBusRef, options: SSD1680Options<W, H>) {
     const { width = 128, height = 296, busy } = options;
-    requireSide(width);
-    requireSide(height);
-    super(bus, options, { frequency: hz(4_000_000), chunk: 8 * ((width + 7) >> 3) });
+    requireSide(width, 128);
+    requireSide(height, 296);
+    const chunk = 8 * ((width + 7) >> 3);
+    super(bus, options, { frequency: hz(4_000_000), chunk, wire: PLAIN_WIRE });
     this.canvas = new Canvas(width, height, "mono1");
     this.#busy = busy;
   }
@@ -66,44 +67,49 @@ export class SSD1680<W extends number = 128, H extends number = 296> extends Spi
     const { width, height } = this.canvas;
     return this.exclusive(async (session) => {
       await this.hardwareReset(session, 10);
-      const reset = await this.#sendAndWait(session, [command(0x12)]);
-      return reset.ok ? this.sendAll(session, setupCommands(width, height)) : reset;
+      const reset = await this.#transmit(session, [{ ...command(0x12), settleMs: POLL_MS }]);
+      return reset.ok ? this.#transmit(session, setupCommands(width, height)) : reset;
     });
   }
 
   /** Refreshes the whole panel, which takes seconds. */
   async flush(): Promise<Result<void, SpiError>> {
-    return this.exclusive(async (session) =>
-      this.#sendAndWait(session, [
+    return this.exclusive(async (session) => {
+      const sent = await this.#transmit(session, [
         command(0x4e, 0x00), // RAM x counter
         command(0x4f, 0x00, 0x00), // RAM y counter
         { code: 0x24, data: this.#rows(), settleMs: 0 },
         command(0x22, 0xf7), // full refresh, then power off
-        command(0x20),
-      ]),
-    );
+        { ...command(0x20), settleMs: POLL_MS },
+      ]);
+      return sent.ok ? this.#awaitIdle(session) : sent;
+    });
   }
 
   /** The panel keeps its image and ignores everything until the next `init`. */
   async sleep(): Promise<Result<void, SpiError>> {
-    return this.exclusive(async (session) => this.sendAll(session, [command(0x10, 0x01)]));
+    return this.exclusive(async (session) => this.#transmit(session, [command(0x10, 0x01)]));
   }
 
-  /** BUSY rises some time after the last command: the first look at it comes after a pause. */
-  async #sendAndWait(
+  /**
+   * The panel ignores what it gets while it is busy. BUSY rises some time after a command that
+   * keeps it busy, which therefore needs a pause before the next look at it.
+   */
+  async #transmit(
     session: DeviceSession,
     commands: readonly PanelCommand[],
   ): Promise<Result<void, SpiError>> {
-    const sent = await this.sendAll(session, commands);
-    if (!sent.ok) {
-      return sent;
-    }
+    const idle = await this.#awaitIdle(session);
+    return idle.ok ? this.sendAll(session, commands) : idle;
+  }
+
+  async #awaitIdle(session: DeviceSession): Promise<Result<void, SpiError>> {
     const { clock, gpio } = session.hal;
     for (let poll = 0; poll < MAX_POLLS && session.attached; poll += 1) {
-      await clock.sleep(ms(POLL_MS));
       if (!gpio.read(this.#busy)) {
         return ok(undefined);
       }
+      await clock.sleep(ms(POLL_MS));
     }
     return err("timeout");
   }

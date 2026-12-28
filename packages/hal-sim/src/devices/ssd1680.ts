@@ -21,9 +21,9 @@ const REFRESH_US = 2_000_000;
 
 export interface VirtualSSD1680Options {
   readonly dcPinId: number;
-  /** 128 by default. */
+  /** 128 by default and at most. */
   readonly width?: number;
-  /** 296 by default. */
+  /** 296 by default and at most. */
   readonly height?: number;
   /** Drives the BUSY line. */
   readonly setBusy?: (high: boolean) => void;
@@ -32,6 +32,12 @@ export interface VirtualSSD1680Options {
 interface Window {
   readonly first: number;
   readonly last: number;
+}
+
+function requireSide(pixels: number, limit: number): void {
+  if (!Number.isInteger(pixels) || pixels <= 0 || pixels > limit) {
+    throw new RangeError(`a panel side must be an integer from 1 to ${limit}, not ${pixels}`);
+  }
 }
 
 function word(parameters: readonly number[], index: number): number {
@@ -66,6 +72,8 @@ export class VirtualSSD1680 implements VirtualSpiDevice {
 
   constructor(options: VirtualSSD1680Options) {
     const { dcPinId, width = 128, height = 296, setBusy = () => undefined } = options;
+    requireSide(width, 128);
+    requireSide(height, RAM_ROWS);
     this.#dcPinId = dcPinId;
     this.#width = width;
     this.#height = height;

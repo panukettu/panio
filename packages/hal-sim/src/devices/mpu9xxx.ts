@@ -1,7 +1,14 @@
 import { asI16 } from "@0xp/panio/hal";
 
-import type { MotionReading, VirtualI2cDevice, VirtualI2cOptions } from "../types.ts";
+import type { DeviceHost, MotionReading, VirtualI2cDevice, VirtualI2cOptions } from "../types.ts";
 import { requireFinite } from "./registers.ts";
+
+function requireInteger(name: string, value: number, limit: number): number {
+  if (!Number.isInteger(value) || value < 0 || value > limit) {
+    throw new RangeError(`${name} must be an integer from 0 to ${limit}, not ${value}`);
+  }
+  return value;
+}
 
 /** Byte registers behind a pointer that moves on with every byte. */
 export abstract class RegisterChip implements VirtualI2cDevice {
@@ -12,7 +19,7 @@ export abstract class RegisterChip implements VirtualI2cDevice {
   protected pointer = 0;
 
   constructor(address: number) {
-    this.address = address;
+    this.address = requireInteger("address", address, 0x7f);
   }
 
   write(data: Uint8Array): void {
@@ -149,21 +156,36 @@ export class VirtualMPU6886 extends VirtualMotionChip {
   }
 }
 
-const MODE_REGISTER = 0x0a;
-const CONTINUOUS_MODES: readonly number[] = [0x02, 0x06];
-const IS_16_BIT = 0x10;
+const ST1 = 0x02;
+const DRDY = 0x01;
 const FIELD = 0x03;
 const ST2 = 0x09;
+const HOFL = 0x08;
+const MODE_REGISTER = 0x0a;
+const POWER_DOWN = 0x00;
+const FUSE_ROM = 0x0f;
+const IS_16_BIT = 0x10;
+const ADJUSTMENT = 0x10;
+/** Milliseconds per sample of the continuous modes. */
+const PERIODS: Readonly<Partial<Record<number, number>>> = { 0x02: 125, 0x06: 10 };
+/** The sum of all axes has to stay below. */
+const LIMIT_UT = 4912;
 
 /**
  * The magnetometer in an MPU9250 or MPU9255. Its data stays as it is from the first byte that is
- * read of it to the read of ST2.
+ * read of it to the read of ST2, and each sample is ready once. It changes modes in power-down only.
  */
 export class VirtualAK8963 extends RegisterChip {
   readonly kind = "ak8963";
   readonly #isOnBus: () => boolean;
+  #host: DeviceHost | undefined;
   #field: Axes = { x: 0, y: 0, z: 0 };
+  /** ASAX to ASAZ. 128 stands for no adjustment. */
+  #adjustment: readonly number[] = [128, 128, 128];
   #isHeld = false;
+  #modeSinceMs = 0;
+  /** In the current mode, up to the one in the registers. */
+  #samples = 0;
 
   constructor(isOnBus: () => boolean = () => true) {
     super(0x0c);
@@ -171,9 +193,18 @@ export class VirtualAK8963 extends RegisterChip {
     this.registers[0x00] = 0x48;
   }
 
+  connect(host: DeviceHost): void {
+    this.#host = host;
+  }
+
   /** In µT. */
   setField(x: number, y: number, z: number): void {
     this.#field = finiteAxes(x, y, z);
+  }
+
+  /** The bytes in the fuse ROM. The chip measures fields off by what they make up for. */
+  setAdjustment(x: number, y: number, z: number): void {
+    this.#adjustment = [x, y, z].map((value) => requireInteger("an adjustment", value, 0xff));
   }
 
   snapshot() {
@@ -181,8 +212,13 @@ export class VirtualAK8963 extends RegisterChip {
   }
 
   override write(data: Uint8Array): void {
-    if (this.#isOnBus()) {
-      super.write(data);
+    if (!this.#isOnBus()) {
+      return;
+    }
+    const previous = this.view.getUint8(MODE_REGISTER);
+    super.write(data);
+    if (data.length > 1 && data[0] === MODE_REGISTER) {
+      this.#changeMode(previous);
     }
   }
 
@@ -196,18 +232,47 @@ export class VirtualAK8963 extends RegisterChip {
     const end = first + into.length;
     if (first <= ST2 && end > FIELD) {
       this.#isHeld = end <= ST2;
+      this.registers[ST1] = 0;
     }
   }
 
   protected measure(): void {
-    const mode = this.view.getUint8(MODE_REGISTER);
-    if (this.#isHeld || !CONTINUOUS_MODES.includes(mode & 0x0f)) {
+    const control = this.view.getUint8(MODE_REGISTER);
+    const mode = control & 0x0f;
+    this.registers.set(mode === FUSE_ROM ? this.#adjustment : [0, 0, 0], ADJUSTMENT);
+    const period = PERIODS[mode];
+    if (this.#isHeld || period === undefined) {
       return;
     }
+    const samples = Math.floor(((this.#host?.nowMs() ?? 0) - this.#modeSinceMs) / period);
+    if (samples > this.#samples) {
+      this.#samples = samples;
+      this.#store(control & IS_16_BIT);
+    }
+  }
+
+  #changeMode(previous: number): void {
+    const next = this.view.getUint8(MODE_REGISTER) & 0x0f;
+    const isRunning = (previous & 0x0f) !== POWER_DOWN;
+    if (isRunning && next !== POWER_DOWN && next !== (previous & 0x0f)) {
+      this.registers[MODE_REGISTER] = previous;
+      return;
+    }
+    this.#modeSinceMs = this.#host?.nowMs() ?? 0;
+    this.#samples = 0;
+  }
+
+  #store(resolution: number): void {
     const { x, y, z } = this.#field;
-    const lsb = (mode & IS_16_BIT) === 0 ? 0.6 : 0.15;
-    this.storeWords(FIELD, [x / lsb, y / lsb, z / lsb], true);
-    this.registers[ST2] = mode & IS_16_BIT;
+    const lsb = resolution === 0 ? 0.6 : 0.15;
+    const counts = [x, y, z].map((field, axis) => {
+      const adjustment = 1 + ((this.#adjustment[axis] ?? 0) - 128) / 256;
+      return field / lsb / adjustment;
+    });
+    const overflows = Math.abs(x) + Math.abs(y) + Math.abs(z) >= LIMIT_UT;
+    this.storeWords(FIELD, counts, true);
+    this.registers[ST1] = DRDY;
+    this.registers[ST2] = resolution | (overflows ? HOFL : 0);
   }
 }
 

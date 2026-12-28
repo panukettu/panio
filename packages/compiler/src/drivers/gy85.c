@@ -10,12 +10,14 @@ static panio_poll_t panio_adxl345_init(panio_regs_t *dev, panio_regs_init_op_t *
 }
 
 /* @snippet panio_adxl345_read */
-static panio_poll_t panio_adxl345_read(const panio_regs_t *dev, panio_adxl345_op_t *op,
+static panio_poll_t panio_adxl345_read(panio_regs_t *dev, panio_adxl345_op_t *op,
                                        const panio_ctx_t *ctx) {
   static const panio_regs_row_t script[] PANIO_PROGMEM = {{PANIO_REGS_READ, 0x32, 6},
                                                           {PANIO_REGS_END}};
-  if (dev->ready && panio_regs_run(dev, &op->io, script, op->rx, ctx)) return PANIO_POLL_PENDING;
-  op->reading.ok = panio_regs_finish(dev->ready, &op->io, &op->reading.error);
+  if (panio_regs_read(dev, &op->io, script, op->rx, ctx) == PANIO_POLL_PENDING) {
+    return PANIO_POLL_PENDING;
+  }
+  op->reading.ok = panio_regs_finish(&op->io, &op->reading.error);
   if (!op->reading.ok) return PANIO_POLL_READY;
   op->reading.value.x = panio_regs_i16_le(&op->rx[0]) * 0.0039f;
   op->reading.value.y = panio_regs_i16_le(&op->rx[2]) * 0.0039f;
@@ -35,13 +37,23 @@ static panio_poll_t panio_qmc5883l_init(panio_regs_t *dev, panio_regs_init_op_t 
 }
 
 /* @snippet panio_qmc5883l_read */
-static panio_poll_t panio_qmc5883l_read(const panio_regs_t *dev, panio_qmc5883l_op_t *op,
+/* The status follows the data. OVL is set when an axis has left the range. */
+enum { PANIO_QMC5883L_STATUS = 6, PANIO_QMC5883L_OVL = 0x02 };
+
+static panio_poll_t panio_qmc5883l_read(panio_regs_t *dev, panio_qmc5883l_op_t *op,
                                         const panio_ctx_t *ctx) {
-  static const panio_regs_row_t script[] PANIO_PROGMEM = {{PANIO_REGS_READ, 0x00, 6},
+  static const panio_regs_row_t script[] PANIO_PROGMEM = {{PANIO_REGS_READ, 0x00, 7},
                                                           {PANIO_REGS_END}};
-  if (dev->ready && panio_regs_run(dev, &op->io, script, op->rx, ctx)) return PANIO_POLL_PENDING;
-  op->reading.ok = panio_regs_finish(dev->ready, &op->io, &op->reading.error);
+  if (panio_regs_read(dev, &op->io, script, op->rx, ctx) == PANIO_POLL_PENDING) {
+    return PANIO_POLL_PENDING;
+  }
+  op->reading.ok = panio_regs_finish(&op->io, &op->reading.error);
   if (!op->reading.ok) return PANIO_POLL_READY;
+  if (op->rx[PANIO_QMC5883L_STATUS] & PANIO_QMC5883L_OVL) {
+    op->reading.ok = false;
+    op->reading.error = PANIO_SYM_sensor_error;
+    return PANIO_POLL_READY;
+  }
   op->reading.value.xUt = panio_regs_i16_le(&op->rx[0]) / 30.0f;
   op->reading.value.yUt = panio_regs_i16_le(&op->rx[2]) / 30.0f;
   op->reading.value.zUt = panio_regs_i16_le(&op->rx[4]) / 30.0f;
@@ -60,12 +72,14 @@ static panio_poll_t panio_itg3205_init(panio_regs_t *dev, panio_regs_init_op_t *
 }
 
 /* @snippet panio_itg3205_read */
-static panio_poll_t panio_itg3205_read(const panio_regs_t *dev, panio_itg3205_op_t *op,
+static panio_poll_t panio_itg3205_read(panio_regs_t *dev, panio_itg3205_op_t *op,
                                        const panio_ctx_t *ctx) {
   static const panio_regs_row_t script[] PANIO_PROGMEM = {{PANIO_REGS_READ, 0x1B, 8},
                                                           {PANIO_REGS_END}};
-  if (dev->ready && panio_regs_run(dev, &op->io, script, op->rx, ctx)) return PANIO_POLL_PENDING;
-  op->reading.ok = panio_regs_finish(dev->ready, &op->io, &op->reading.error);
+  if (panio_regs_read(dev, &op->io, script, op->rx, ctx) == PANIO_POLL_PENDING) {
+    return PANIO_POLL_PENDING;
+  }
+  op->reading.ok = panio_regs_finish(&op->io, &op->reading.error);
   if (!op->reading.ok) return PANIO_POLL_READY;
   float temperature = (int16_t)panio_i2c_word(&op->rx[0]);
   op->reading.value.tempC = 35.0f + (temperature + 13200.0f) / 280.0f;
@@ -76,11 +90,30 @@ static panio_poll_t panio_itg3205_read(const panio_regs_t *dev, panio_itg3205_op
 }
 
 /* @snippet panio_bmp085_init */
+enum { PANIO_BMP085_WORDS = 11 };
+
+/* The datasheet's check of the transfer: no word is 0 or 0xFFFF. */
+static bool panio_bmp085_is_calibrated(const panio_bmp085_t *dev) {
+  for (uint8_t i = 0; i < PANIO_BMP085_WORDS; i++) {
+    uint16_t word = panio_i2c_word(&dev->calibration[2 * i]);
+    if (word == 0 || word == 0xFFFF) return false;
+  }
+  return true;
+}
+
 static panio_poll_t panio_bmp085_init(panio_bmp085_t *dev, panio_regs_init_op_t *op,
                                       const panio_ctx_t *ctx) {
   static const panio_regs_row_t script[] PANIO_PROGMEM = {
       {PANIO_REGS_EXPECT, 0xD0, 0x55}, {PANIO_REGS_READ, 0xAA, 22}, {PANIO_REGS_END}};
-  return panio_regs_init(&dev->regs, op, script, dev->calibration, ctx);
+  if (panio_regs_init(&dev->regs, op, script, dev->calibration, ctx) == PANIO_POLL_PENDING) {
+    return PANIO_POLL_PENDING;
+  }
+  if (op->result.ok && !panio_bmp085_is_calibrated(dev)) {
+    op->result.ok = false;
+    op->result.error = PANIO_SYM_sensor_error;
+    dev->regs.state = PANIO_REGS_UNINIT;
+  }
+  return PANIO_POLL_READY;
 }
 
 /* @snippet panio_bmp085_read */
@@ -130,25 +163,17 @@ static uint32_t panio_bmp085_pressure(const panio_bmp085_t *dev, uint32_t raw, i
   return p + (uint32_t)((x1 + x2 + 3791) >> 4);
 }
 
-/* Both conversions report through the same registers: one read at a time. */
+/* A conversion takes up to 4.5 ms, and a wait may end 1 ms early. */
 static panio_poll_t panio_bmp085_read(panio_bmp085_t *dev, panio_bmp085_op_t *op,
                                       const panio_ctx_t *ctx) {
   static const panio_regs_row_t script[] PANIO_PROGMEM = {
-      {PANIO_REGS_WRITE, 0xF4, 0x2E}, {PANIO_REGS_WAIT, 5, 0}, {PANIO_REGS_READ, 0xF6, 2},
-      {PANIO_REGS_WRITE, 0xF4, 0x34}, {PANIO_REGS_WAIT, 5, 0}, {PANIO_REGS_READ, 0xF6, 3},
+      {PANIO_REGS_WRITE, 0xF4, 0x2E}, {PANIO_REGS_WAIT, 6, 0}, {PANIO_REGS_READ, 0xF6, 2},
+      {PANIO_REGS_WRITE, 0xF4, 0x34}, {PANIO_REGS_WAIT, 6, 0}, {PANIO_REGS_READ, 0xF6, 3},
       {PANIO_REGS_END}};
-  if (dev->regs.ready && !op->is_turn) {
-    if (dev->busy) {
-      panio_rt_sleep_ms(ctx->rt, ctx->task_id, 1);
-      return PANIO_POLL_PENDING;
-    }
-    dev->busy = op->is_turn = true;
-  }
-  if (dev->regs.ready && panio_regs_run(&dev->regs, &op->io, script, op->rx, ctx)) {
+  if (panio_regs_read(&dev->regs, &op->io, script, op->rx, ctx) == PANIO_POLL_PENDING) {
     return PANIO_POLL_PENDING;
   }
-  if (op->is_turn) dev->busy = false;
-  op->reading.ok = panio_regs_finish(dev->regs.ready, &op->io, &op->reading.error);
+  op->reading.ok = panio_regs_finish(&op->io, &op->reading.error);
   if (!op->reading.ok) return PANIO_POLL_READY;
   int32_t heat = panio_bmp085_heat(dev, panio_i2c_word(&op->rx[0]));
   op->reading.value.temperatureC = (float)((heat + 8) >> 4) / 10.0f;

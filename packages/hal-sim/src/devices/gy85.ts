@@ -44,7 +44,11 @@ export class VirtualADXL345 extends RegisterChip {
 const QMC5883L_CONTROL = 0x09;
 const QMC5883L_CONTINUOUS = 0x01;
 const QMC5883L_8_GAUSS = 0x10;
+const QMC5883L_STATUS = 0x06;
+const QMC5883L_DRDY = 0x01;
+const QMC5883L_OVL = 0x02;
 
+/** Words beyond the range are cut to it, with OVL in the status. */
 export class VirtualQMC5883L extends RegisterChip {
   readonly kind = "qmc5883l";
   #field: Axes = { x: 0, y: 0, z: 0 };
@@ -70,7 +74,10 @@ export class VirtualQMC5883L extends RegisterChip {
     }
     const scale = (control & 0x30) === QMC5883L_8_GAUSS ? 30 : 120;
     const { x, y, z } = this.#field;
-    this.storeWords(0x00, [x * scale, y * scale, z * scale], true);
+    const counts = [x * scale, y * scale, z * scale];
+    const overflows = counts.some((count) => count < -0x80_00 || count > 0x7f_ff);
+    this.storeWords(0x00, counts, true);
+    this.registers[QMC5883L_STATUS] = QMC5883L_DRDY | (overflows ? QMC5883L_OVL : 0);
   }
 }
 

@@ -17,7 +17,9 @@ enum {
   PANIO_RC522_ERRORS = 0x06,
   PANIO_RC522_FIFO = 0x09,
   PANIO_RC522_FIFO_LEVEL = 0x0A,
-  PANIO_RC522_ANTENNA = 0x14
+  PANIO_RC522_CONTROL = 0x0C,
+  PANIO_RC522_ANTENNA = 0x14,
+  PANIO_RC522_VERSION = 0x37
 };
 enum { PANIO_RC522_PAUSE = 0, PANIO_RC522_TRANSFER, PANIO_RC522_NEXT };
 
@@ -87,6 +89,7 @@ static panio_poll_t panio_rc522_run(panio_rc522_t *dev, panio_rc522_op_t *op,
 }
 
 static uint8_t panio_rc522_error(panio_err_t err) {
+  if (err == PANIO_ERR_INVALID) return PANIO_SYM_sensor_error;
   return err == PANIO_ERR_OVERRUN ? PANIO_SYM_overrun : PANIO_SYM_timeout;
 }
 
@@ -112,17 +115,27 @@ static bool panio_rc522_reset(panio_rc522_t *dev, panio_rc522_op_t *op) {
   return true;
 }
 
+/* PowerDown stays set while MISO is stuck high. No version is 0: MISO is stuck low. */
+static bool panio_rc522_is_awake(const panio_rc522_t *dev) {
+  uint8_t version = dev->rx[2];
+  return !(dev->rx[1] & 0x10) && version != 0x00 && version != 0xFF;
+}
+
 static bool panio_rc522_init_script(panio_rc522_t *dev, panio_rc522_op_t *op) {
   enum { ROWS = sizeof PANIO_RC522_INIT / sizeof PANIO_RC522_INIT[0] };
   if (op->step < 3) return panio_rc522_reset(dev, op);
-  uint8_t index = (uint8_t)(op->step - 4);
   if (op->step == 3) {
     op->pause_ms = 50;
-    panio_rc522_read(dev, op, PANIO_RC522_COMMAND, 1);
-  } else if (index == 0 && (dev->rx[1] & 0x10)) {
-    op->err = PANIO_ERR_TIMEOUT; /* PowerDown stays set without a running chip */
+    panio_rc522_read(dev, op, PANIO_RC522_COMMAND, 2);
+    dev->tx[1] = PANIO_RC522_VERSION << 1 | 0x80;
+    return true;
+  }
+  uint8_t index = (uint8_t)(op->step - 4);
+  if (index == 0 && !panio_rc522_is_awake(dev)) {
+    op->err = PANIO_ERR_TIMEOUT;
     return false;
-  } else if (index < ROWS) {
+  }
+  if (index < ROWS) {
     const uint8_t *row = PANIO_RC522_INIT[index];
     panio_rc522_write(dev, op, PANIO_READ_U8(&row[0]), PANIO_READ_U8(&row[1]));
   } else if (index == ROWS) {
@@ -152,8 +165,7 @@ enum { PANIO_RC522_REQUEST = 0, PANIO_RC522_REQUEST_AGAIN, PANIO_RC522_ANTICOLLI
 enum {
   PANIO_RC522_SENDING = 0,
   PANIO_RC522_GOT_IRQS,
-  PANIO_RC522_GOT_ERRORS,
-  PANIO_RC522_GOT_LEVEL,
+  PANIO_RC522_GOT_STATUS,
   PANIO_RC522_GOT_UID
 };
 /* One per ms. The chip's own timer ends an exchange after 15 ms. */
@@ -174,6 +186,14 @@ static bool panio_rc522_ask(panio_rc522_t *dev, panio_rc522_op_t *op, uint8_t re
                             uint8_t stage) {
   panio_rc522_read(dev, op, reg, count);
   op->stage = stage;
+  return true;
+}
+
+/* One transfer reads several registers. */
+static bool panio_rc522_ask_status(panio_rc522_t *dev, panio_rc522_op_t *op) {
+  panio_rc522_ask(dev, op, PANIO_RC522_ERRORS, 3, PANIO_RC522_GOT_STATUS);
+  dev->tx[1] = PANIO_RC522_FIFO_LEVEL << 1 | 0x80;
+  dev->tx[2] = PANIO_RC522_CONTROL << 1 | 0x80;
   return true;
 }
 
@@ -210,6 +230,21 @@ static bool panio_rc522_no_answer(panio_rc522_t *dev, panio_rc522_op_t *op) {
   return again && panio_rc522_exchange(dev, op, PANIO_RC522_REQUEST_AGAIN);
 }
 
+/* The answer in rx[1] to rx[3]: ErrorReg, the bytes in the FIFO and the valid bits of the last one,
+ * where 0 stands for all. */
+static bool panio_rc522_answered(panio_rc522_t *dev, panio_rc522_op_t *op) {
+  bool requested = op->exchange != PANIO_RC522_ANTICOLLISION;
+  if (dev->rx[1] & 0xC0) { /* a FIFO write at the wrong time, or overheated with the antenna off */
+    op->err = PANIO_ERR_INVALID;
+    return false;
+  }
+  bool is_garbled = dev->rx[1] & 0x1B; /* overflow, collision, parity or protocol */
+  bool is_whole = dev->rx[2] == (requested ? 2 : 5) && (dev->rx[3] & 0x07) == 0;
+  if (is_garbled || !is_whole) return panio_rc522_no_answer(dev, op);
+  if (requested) return panio_rc522_exchange(dev, op, PANIO_RC522_ANTICOLLISION);
+  return panio_rc522_ask(dev, op, PANIO_RC522_FIFO, 5, PANIO_RC522_GOT_UID);
+}
+
 /* A cascade tag stands before the first three bytes of a longer UID. */
 static void panio_rc522_store(panio_rc522_op_t *op, const uint8_t *uid) {
   if ((uid[0] ^ uid[1] ^ uid[2] ^ uid[3]) != uid[4]) return;
@@ -228,18 +263,10 @@ static bool panio_rc522_uid_script(panio_rc522_t *dev, panio_rc522_op_t *op) {
     case PANIO_RC522_SENDING:
       return panio_rc522_send(dev, op);
     case PANIO_RC522_GOT_IRQS:
-      if (value & 0x30) { /* received or idle */
-        return panio_rc522_ask(dev, op, PANIO_RC522_ERRORS, 1, PANIO_RC522_GOT_ERRORS);
-      }
+      if (value & 0x30) return panio_rc522_ask_status(dev, op); /* received or idle */
       return value & 0x01 ? panio_rc522_no_answer(dev, op) : panio_rc522_poll(dev, op);
-    case PANIO_RC522_GOT_ERRORS:
-      if (value & 0x1B) return panio_rc522_no_answer(dev, op); /* not one readable card */
-      if (op->exchange != PANIO_RC522_ANTICOLLISION) {
-        return panio_rc522_exchange(dev, op, PANIO_RC522_ANTICOLLISION);
-      }
-      return panio_rc522_ask(dev, op, PANIO_RC522_FIFO_LEVEL, 1, PANIO_RC522_GOT_LEVEL);
-    case PANIO_RC522_GOT_LEVEL:
-      return value == 5 && panio_rc522_ask(dev, op, PANIO_RC522_FIFO, 5, PANIO_RC522_GOT_UID);
+    case PANIO_RC522_GOT_STATUS:
+      return panio_rc522_answered(dev, op);
     default:
       panio_rc522_store(op, &dev->rx[1]);
       return false;

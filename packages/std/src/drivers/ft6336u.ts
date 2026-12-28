@@ -21,11 +21,11 @@ export interface Ft6336uReading {
 }
 
 const IDENTIFY: readonly RegisterStep[] = [
-  { kind: "expect", register: 0xa8, value: 0x11 }, // vendor
-  { kind: "expect", register: 0xa3, value: 0x64 }, // chip
+  { kind: "expect", register: 0xa8, values: [0x11, 0x01] }, // vendor
+  { kind: "expect", register: 0xa3, values: [0x64] }, // chip
 ];
 /** The status register and both touches. */
-const TOUCHES = { register: 0x02, length: 11 };
+const TOUCHES: readonly RegisterStep[] = [{ kind: "read", register: 0x02, length: 11 }];
 const MAX_TOUCHES = 2;
 
 /** The upper bits of a coordinate's first byte hold the event or the id of the touch. */
@@ -58,7 +58,6 @@ export class FT6336U extends RegisterSensor {
   }
 
   async read(): Promise<Result<Ft6336uReading, SensorReadError>> {
-    const bytes = await this.sample(TOUCHES);
-    return bytes.ok ? ok(decode(bytes.value)) : bytes;
+    return this.sample(TOUCHES, (bytes) => ok(decode(bytes)));
   }
 }

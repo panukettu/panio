@@ -11,9 +11,11 @@ enum {
   PANIO_REGS_READ,   /* value: number of bytes, appended to rx */
   PANIO_REGS_WRITE,
   PANIO_REGS_WAIT,   /* register: milliseconds */
-  PANIO_REGS_SELECT  /* register: address of the chip that the next rows are for */
+  PANIO_REGS_SELECT, /* register: address of the chip that the next rows are for, 0 for the own */
+  PANIO_REGS_UNTIL   /* value: status bit that the row before has to read, once per ms */
 };
 typedef uint8_t panio_regs_row_t[3];
+enum { PANIO_REGS_POLLS = 20 };
 
 static panio_err_t panio_regs_transfer(const panio_regs_t *dev, panio_regs_op_t *op, uint8_t kind,
                                        uint8_t *rx, const panio_ctx_t *ctx) {
@@ -27,6 +29,30 @@ static panio_err_t panio_regs_transfer(const panio_regs_t *dev, panio_regs_op_t 
                                         expects ? 1 : op->tx[1], ctx->task_id, &op->err);
 }
 
+/* Rows without a transfer. Returns true while the task has to wait. */
+static bool panio_regs_pass(panio_regs_op_t *op, uint8_t kind, const uint8_t *rx,
+                            const panio_ctx_t *ctx) {
+  op->step += 1;
+  if (kind == PANIO_REGS_SELECT) {
+    op->address = op->tx[0];
+    return false;
+  }
+  if (kind == PANIO_REGS_WAIT) {
+    panio_rt_sleep_ms(ctx->rt, ctx->task_id, op->tx[0]);
+    return true;
+  }
+  if (rx[op->filled - 1] & op->tx[1]) return false;
+  op->polls += 1;
+  if (op->polls == PANIO_REGS_POLLS) {
+    op->err = PANIO_ERR_TIMEOUT;
+    return false;
+  }
+  op->filled -= 1;
+  op->step -= 2;
+  panio_rt_sleep_ms(ctx->rt, ctx->task_id, 1);
+  return true;
+}
+
 /* Returns true while the task has to wait. */
 static bool panio_regs_run(const panio_regs_t *dev, panio_regs_op_t *op,
                            const panio_regs_row_t *script, uint8_t *rx, const panio_ctx_t *ctx) {
@@ -36,15 +62,9 @@ static bool panio_regs_run(const panio_regs_t *dev, panio_regs_op_t *op,
     op->tx[0] = PANIO_READ_U8(&row[1]);
     op->tx[1] = PANIO_READ_U8(&row[2]);
     if (kind == PANIO_REGS_END) return false;
-    if (kind == PANIO_REGS_SELECT) {
-      op->address = op->tx[0];
-      op->step += 1;
+    if (kind >= PANIO_REGS_WAIT) {
+      if (panio_regs_pass(op, kind, rx, ctx)) return true;
       continue;
-    }
-    if (kind == PANIO_REGS_WAIT) {
-      op->step += 1;
-      panio_rt_sleep_ms(ctx->rt, ctx->task_id, op->tx[0]);
-      return true;
     }
     uint8_t step = op->step;
     panio_err_t status = panio_regs_transfer(dev, op, kind, rx, ctx);
@@ -60,8 +80,8 @@ static bool panio_regs_run(const panio_regs_t *dev, panio_regs_op_t *op,
 
 /* @snippet panio_regs_finish */
 /* Whether the script ran to its end; if not, error says why. */
-static bool panio_regs_finish(bool ready, const panio_regs_op_t *op, uint8_t *error) {
-  if (!ready) {
+static bool panio_regs_finish(const panio_regs_op_t *op, uint8_t *error) {
+  if (!op->is_turn) {
     *error = PANIO_SYM_not_initialized;
   } else if (op->err != PANIO_OK) {
     *error = panio_i2c_error(op->err);
@@ -73,14 +93,43 @@ static bool panio_regs_finish(bool ready, const panio_regs_op_t *op, uint8_t *er
   return false;
 }
 
+/* @snippet panio_regs_turn */
+enum { PANIO_REGS_UNINIT = 0, PANIO_REGS_INITING, PANIO_REGS_READY, PANIO_REGS_READING };
+
+/* The operations of a chip take turns, and it cannot be read before an init has succeeded: such a
+ * read ends without a turn. Returns true while the task has to wait for its turn. */
+static bool panio_regs_turn(panio_regs_t *dev, panio_regs_op_t *op, uint8_t state,
+                            const panio_ctx_t *ctx) {
+  if (op->is_turn) return false;
+  if (dev->state == PANIO_REGS_INITING || dev->state == PANIO_REGS_READING) {
+    panio_rt_sleep_ms(ctx->rt, ctx->task_id, 1);
+    return true;
+  }
+  if (dev->state == PANIO_REGS_UNINIT && state == PANIO_REGS_READING) return false;
+  dev->state = state;
+  op->is_turn = true;
+  return false;
+}
+
 /* @snippet panio_regs_init */
 static panio_poll_t panio_regs_init(panio_regs_t *dev, panio_regs_init_op_t *op,
                                     const panio_regs_row_t *script, uint8_t *rx,
                                     const panio_ctx_t *ctx) {
-  if (op->io.step == 0) dev->ready = false;
+  if (panio_regs_turn(dev, &op->io, PANIO_REGS_INITING, ctx)) return PANIO_POLL_PENDING;
   if (panio_regs_run(dev, &op->io, script, rx, ctx)) return PANIO_POLL_PENDING;
-  op->result.ok = panio_regs_finish(true, &op->io, &op->result.error);
-  dev->ready = op->result.ok;
+  op->result.ok = panio_regs_finish(&op->io, &op->result.error);
+  dev->state = op->result.ok ? PANIO_REGS_READY : PANIO_REGS_UNINIT;
+  return PANIO_POLL_READY;
+}
+
+/* @snippet panio_regs_read */
+static panio_poll_t panio_regs_read(panio_regs_t *dev, panio_regs_op_t *op,
+                                    const panio_regs_row_t *script, uint8_t *rx,
+                                    const panio_ctx_t *ctx) {
+  if (panio_regs_turn(dev, op, PANIO_REGS_READING, ctx)) return PANIO_POLL_PENDING;
+  if (!op->is_turn) return PANIO_POLL_READY;
+  if (panio_regs_run(dev, op, script, rx, ctx)) return PANIO_POLL_PENDING;
+  dev->state = PANIO_REGS_READY;
   return PANIO_POLL_READY;
 }
 
@@ -92,11 +141,14 @@ static panio_poll_t panio_regs_init(panio_regs_t *dev, panio_regs_init_op_t *op,
       {PANIO_REGS_WRITE, 0x1C, 0x00}
 
 /* @snippet PANIO_AK8963_WAKE */
-/* BYPASS_EN puts the magnetometer on the bus. It measures 16 bits at 100 Hz. */
+/* BYPASS_EN puts the magnetometer on the bus. It changes modes in power-down only, 100 us after
+ * entering it: first to its fuse ROM, which adjusts the sensitivity, then to 16 bits at 100 Hz. */
 #define PANIO_AK8963_WAKE                                                   \
   {PANIO_REGS_WRITE, 0x37, 0x02}, {PANIO_REGS_SELECT, 0x0C, 0},             \
-      {PANIO_REGS_EXPECT, 0x00, 0x48}, {PANIO_REGS_WRITE, 0x0A, 0x16},      \
-      {PANIO_REGS_WAIT, 10, 0}
+      {PANIO_REGS_EXPECT, 0x00, 0x48}, {PANIO_REGS_WRITE, 0x0A, 0x00},      \
+      {PANIO_REGS_WAIT, 2, 0}, {PANIO_REGS_WRITE, 0x0A, 0x0F},              \
+      {PANIO_REGS_READ, 0x10, 3}, {PANIO_REGS_WRITE, 0x0A, 0x00},           \
+      {PANIO_REGS_WAIT, 2, 0}, {PANIO_REGS_WRITE, 0x0A, 0x16}
 
 /* @snippet panio_mpu6500_init */
 static const panio_regs_row_t PANIO_MPU6500_INIT[] PANIO_PROGMEM = {
@@ -120,18 +172,18 @@ static panio_poll_t panio_mpu6886_init(panio_regs_t *dev, panio_regs_init_op_t *
 static const panio_regs_row_t PANIO_MPU9250_INIT[] PANIO_PROGMEM = {
     PANIO_MPU9XXX_WAKE(0x71), PANIO_AK8963_WAKE, {PANIO_REGS_END}};
 
-static panio_poll_t panio_mpu9250_init(panio_regs_t *dev, panio_regs_init_op_t *op,
+static panio_poll_t panio_mpu9250_init(panio_mpu9axis_t *dev, panio_regs_init_op_t *op,
                                        const panio_ctx_t *ctx) {
-  return panio_regs_init(dev, op, PANIO_MPU9250_INIT, NULL, ctx);
+  return panio_regs_init(&dev->regs, op, PANIO_MPU9250_INIT, dev->adjustment, ctx);
 }
 
 /* @snippet panio_mpu9255_init */
 static const panio_regs_row_t PANIO_MPU9255_INIT[] PANIO_PROGMEM = {
     PANIO_MPU9XXX_WAKE(0x73), PANIO_AK8963_WAKE, {PANIO_REGS_END}};
 
-static panio_poll_t panio_mpu9255_init(panio_regs_t *dev, panio_regs_init_op_t *op,
+static panio_poll_t panio_mpu9255_init(panio_mpu9axis_t *dev, panio_regs_init_op_t *op,
                                        const panio_ctx_t *ctx) {
-  return panio_regs_init(dev, op, PANIO_MPU9255_INIT, NULL, ctx);
+  return panio_regs_init(&dev->regs, op, PANIO_MPU9255_INIT, dev->adjustment, ctx);
 }
 
 /* @snippet panio_mpu9xxx_word */
@@ -153,42 +205,61 @@ static float panio_mpu9xxx_word(const uint8_t *rx, uint8_t index) {
   } while (0)
 
 /* @snippet panio_mpu6axis_read */
-static panio_poll_t panio_mpu6axis_read(const panio_regs_t *dev, panio_mpu6axis_op_t *op,
-                                        float divisor, float offset, const panio_ctx_t *ctx) {
+static panio_poll_t panio_mpu6axis_read(panio_regs_t *dev, panio_mpu6axis_op_t *op, float divisor,
+                                        float offset, const panio_ctx_t *ctx) {
   static const panio_regs_row_t script[] PANIO_PROGMEM = {{PANIO_REGS_READ, 0x3B, 14},
                                                           {PANIO_REGS_END}};
-  if (dev->ready && panio_regs_run(dev, &op->io, script, op->rx, ctx)) return PANIO_POLL_PENDING;
-  op->reading.ok = panio_regs_finish(dev->ready, &op->io, &op->reading.error);
+  if (panio_regs_read(dev, &op->io, script, op->rx, ctx) == PANIO_POLL_PENDING) {
+    return PANIO_POLL_PENDING;
+  }
+  op->reading.ok = panio_regs_finish(&op->io, &op->reading.error);
   if (op->reading.ok) PANIO_MPU9XXX_MOTION(op->reading.value, op->rx, divisor, offset);
   return PANIO_POLL_READY;
 }
 
 /* @snippet panio_mpu6500_read */
-static panio_poll_t panio_mpu6500_read(const panio_regs_t *dev, panio_mpu6axis_op_t *op,
+static panio_poll_t panio_mpu6500_read(panio_regs_t *dev, panio_mpu6axis_op_t *op,
                                        const panio_ctx_t *ctx) {
   return panio_mpu6axis_read(dev, op, 333.87f, 21.0f, ctx);
 }
 
 /* @snippet panio_mpu6886_read */
-static panio_poll_t panio_mpu6886_read(const panio_regs_t *dev, panio_mpu6axis_op_t *op,
+static panio_poll_t panio_mpu6886_read(panio_regs_t *dev, panio_mpu6axis_op_t *op,
                                        const panio_ctx_t *ctx) {
   return panio_mpu6axis_read(dev, op, 326.8f, 25.0f, ctx);
 }
 
 /* @snippet panio_mpu9250_read */
-/* Also reads the MPU9255. The magnetometer holds its data until ST2, the last byte, is read. */
-static panio_poll_t panio_mpu9250_read(const panio_regs_t *dev, panio_mpu9axis_op_t *op,
+enum { PANIO_AK8963_ST2 = 7, PANIO_AK8963_HOFL = 0x08, PANIO_AK8963_BYTES = 8 };
+
+/* In uT. The datasheet's adjustment 1 + (ASA - 128) / 256 is (ASA + 128) / 256. */
+static float panio_ak8963_field(const panio_mpu9axis_t *dev, const uint8_t *rx, uint8_t axis) {
+  float adjustment = (float)(dev->adjustment[axis] + 128) / 256.0f;
+  return panio_regs_i16_le(&rx[1 + 2 * axis]) * 0.15f * adjustment;
+}
+
+/* Also reads the MPU9255. rx starts with ST1, the magnetometer's data and ST2, which releases it
+ * for the next sample. */
+static panio_poll_t panio_mpu9250_read(panio_mpu9axis_t *dev, panio_mpu9axis_op_t *op,
                                        const panio_ctx_t *ctx) {
-  static const panio_regs_row_t script[] PANIO_PROGMEM = {{PANIO_REGS_READ, 0x3B, 14},
-                                                          {PANIO_REGS_SELECT, 0x0C, 0},
-                                                          {PANIO_REGS_READ, 0x03, 7},
-                                                          {PANIO_REGS_END}};
-  if (dev->ready && panio_regs_run(dev, &op->io, script, op->rx, ctx)) return PANIO_POLL_PENDING;
-  op->reading.ok = panio_regs_finish(dev->ready, &op->io, &op->reading.error);
+  static const panio_regs_row_t script[] PANIO_PROGMEM = {
+      {PANIO_REGS_SELECT, 0x0C, 0}, {PANIO_REGS_READ, 0x02, 1}, {PANIO_REGS_UNTIL, 0, 0x01},
+      {PANIO_REGS_READ, 0x03, 7},   {PANIO_REGS_SELECT, 0, 0},  {PANIO_REGS_READ, 0x3B, 14},
+      {PANIO_REGS_END}};
+  if (panio_regs_read(&dev->regs, &op->io, script, op->rx, ctx) == PANIO_POLL_PENDING) {
+    return PANIO_POLL_PENDING;
+  }
+  op->reading.ok = panio_regs_finish(&op->io, &op->reading.error);
   if (!op->reading.ok) return PANIO_POLL_READY;
-  PANIO_MPU9XXX_MOTION(op->reading.value, op->rx, 333.87f, 21.0f);
-  op->reading.value.mx = panio_regs_i16_le(&op->rx[14]) * 0.15f;
-  op->reading.value.my = panio_regs_i16_le(&op->rx[16]) * 0.15f;
-  op->reading.value.mz = panio_regs_i16_le(&op->rx[18]) * 0.15f;
+  if (op->rx[PANIO_AK8963_ST2] & PANIO_AK8963_HOFL) {
+    op->reading.ok = false;
+    op->reading.error = PANIO_SYM_sensor_error;
+    return PANIO_POLL_READY;
+  }
+  const uint8_t *motion = &op->rx[PANIO_AK8963_BYTES];
+  PANIO_MPU9XXX_MOTION(op->reading.value, motion, 333.87f, 21.0f);
+  op->reading.value.mx = panio_ak8963_field(dev, op->rx, 0);
+  op->reading.value.my = panio_ak8963_field(dev, op->rx, 1);
+  op->reading.value.mz = panio_ak8963_field(dev, op->rx, 2);
   return PANIO_POLL_READY;
 }

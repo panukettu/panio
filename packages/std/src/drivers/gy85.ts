@@ -1,8 +1,16 @@
-import { type I2cBusRef, type Result, type f32, type u16, type u32, err, ok } from "@0xp/panio/hal";
+import {
+  type I2cBusRef,
+  type Result,
+  type bool,
+  type f32,
+  type u16,
+  type u32,
+  err,
+  ok,
+} from "@0xp/panio/hal";
 
 import type { I2cDeviceOptions } from "../types.ts";
 import {
-  type RegisterRead,
   RegisterSensor,
   type RegisterStep,
   type SensorInitError,
@@ -44,11 +52,13 @@ export interface Bmp085Reading {
 
 const G_PER_LSB = 0.0039;
 const ADXL345_SETUP: readonly RegisterStep[] = [
-  { kind: "expect", register: 0x00, value: 0xe5 },
+  { kind: "expect", register: 0x00, values: [0xe5] },
   { kind: "write", register: 0x31, value: 0x08 }, // full resolution
   { kind: "write", register: 0x2d, value: 0x08 }, // measure at 100 Hz
   { kind: "wait", ms: 12 }, // the first sample takes 11.1 ms
 ];
+
+const ACCELERATION: readonly RegisterStep[] = [{ kind: "read", register: 0x32, length: 6 }];
 
 /** Accelerometer of the GY-85. */
 export class ADXL345 extends RegisterSensor {
@@ -61,15 +71,13 @@ export class ADXL345 extends RegisterSensor {
   }
 
   async read(): Promise<Result<Adxl345Reading, SensorReadError>> {
-    const sampled = await this.sample({ register: 0x32, length: 6 });
-    if (!sampled.ok) {
-      return sampled;
-    }
-    return ok({
-      x: int16(sampled.value, 0, true) * G_PER_LSB,
-      y: int16(sampled.value, 2, true) * G_PER_LSB,
-      z: int16(sampled.value, 4, true) * G_PER_LSB,
-    });
+    return this.sample(ACCELERATION, (bytes) =>
+      ok({
+        x: int16(bytes, 0, true) * G_PER_LSB,
+        y: int16(bytes, 2, true) * G_PER_LSB,
+        z: int16(bytes, 4, true) * G_PER_LSB,
+      }),
+    );
   }
 }
 
@@ -79,6 +87,22 @@ const QMC5883L_SETUP: readonly RegisterStep[] = [
   { kind: "write", register: 0x09, value: 0x1d }, // continuous, 200 Hz, 8 G, oversampling 512
   { kind: "wait", ms: 10 },
 ];
+
+/** The data and the status, with OVL when an axis has left the range. */
+const FIELD: readonly RegisterStep[] = [{ kind: "read", register: 0x00, length: 7 }];
+const STATUS = 6;
+const OVL = 0x02;
+
+function decodeField(bytes: Uint8Array): Result<Qmc5883lReading, "sensor_error"> {
+  if (((bytes[STATUS] ?? 0) & OVL) !== 0) {
+    return err("sensor_error");
+  }
+  return ok({
+    xUt: int16(bytes, 0, true) / LSB_PER_MICROTESLA,
+    yUt: int16(bytes, 2, true) / LSB_PER_MICROTESLA,
+    zUt: int16(bytes, 4, true) / LSB_PER_MICROTESLA,
+  });
+}
 
 /** Magnetometer of the GY-85. */
 export class QMC5883L extends RegisterSensor {
@@ -90,16 +114,9 @@ export class QMC5883L extends RegisterSensor {
     return this.setUp(QMC5883L_SETUP);
   }
 
+  /** Fails with `sensor_error` in a field beyond the range. */
   async read(): Promise<Result<Qmc5883lReading, SensorReadError>> {
-    const sampled = await this.sample({ register: 0x00, length: 6 });
-    if (!sampled.ok) {
-      return sampled;
-    }
-    return ok({
-      xUt: int16(sampled.value, 0, true) / LSB_PER_MICROTESLA,
-      yUt: int16(sampled.value, 2, true) / LSB_PER_MICROTESLA,
-      zUt: int16(sampled.value, 4, true) / LSB_PER_MICROTESLA,
-    });
+    return this.sample(FIELD, decodeField);
   }
 }
 
@@ -109,6 +126,8 @@ const ITG3205_SETUP: readonly RegisterStep[] = [
   { kind: "write", register: 0x16, value: 0x18 }, // 2000 degrees per second, 256 Hz low-pass
   { kind: "wait", ms: 50 },
 ];
+
+const ROTATION: readonly RegisterStep[] = [{ kind: "read", register: 0x1b, length: 8 }];
 
 /** Gyroscope of the GY-85. */
 export class ITG3205 extends RegisterSensor {
@@ -121,16 +140,14 @@ export class ITG3205 extends RegisterSensor {
   }
 
   async read(): Promise<Result<Itg3205Reading, SensorReadError>> {
-    const sampled = await this.sample({ register: 0x1b, length: 8 });
-    if (!sampled.ok) {
-      return sampled;
-    }
-    return ok({
-      gx: int16(sampled.value, 2) / LSB_PER_DPS,
-      gy: int16(sampled.value, 4) / LSB_PER_DPS,
-      gz: int16(sampled.value, 6) / LSB_PER_DPS,
-      tempC: 35 + (int16(sampled.value, 0) + 13_200) / 280,
-    });
+    return this.sample(ROTATION, (bytes) =>
+      ok({
+        gx: int16(bytes, 2) / LSB_PER_DPS,
+        gy: int16(bytes, 4) / LSB_PER_DPS,
+        gz: int16(bytes, 6) / LSB_PER_DPS,
+        tempC: 35 + (int16(bytes, 0) + 13_200) / 280,
+      }),
+    );
   }
 }
 
@@ -194,56 +211,53 @@ function pressureOf(cal: Bmp085Calibration, raw: number, heat: number): u32 {
   return correct(b7 < 0x80_00_00_00 ? Math.floor((b7 * 2) / b4) : Math.floor(b7 / b4) * 2);
 }
 
-const BMP085_ID: RegisterStep = { kind: "expect", register: 0xd0, value: 0x55 };
-const CALIBRATION: RegisterRead = { register: 0xaa, length: 22 };
-const TEMPERATURE: RegisterRead = {
-  steps: [
-    { kind: "write", register: 0xf4, value: 0x2e },
-    { kind: "wait", ms: 5 },
-  ],
-  register: 0xf6,
-  length: 2,
-};
-const PRESSURE: RegisterRead = {
-  steps: [
-    { kind: "write", register: 0xf4, value: 0x34 },
-    { kind: "wait", ms: 5 },
-  ],
-  register: 0xf6,
-  length: 3,
-};
+const CALIBRATION_BYTES = 22;
+const BMP085_SETUP: readonly RegisterStep[] = [
+  { kind: "expect", register: 0xd0, values: [0x55] },
+  { kind: "read", register: 0xaa, length: CALIBRATION_BYTES },
+];
+
+/** The datasheet's check of the transfer: no word is 0 or 0xFFFF. */
+function isCalibration(bytes: Uint8Array): bool {
+  const words = Array.from({ length: CALIBRATION_BYTES / 2 }, (_, index) =>
+    uint16(bytes, 2 * index),
+  );
+  return words.every((word) => word !== 0 && word !== 0xff_ff);
+}
+
+/** A conversion takes up to 4.5 ms, and a wait may end 1 ms early. */
+const TEMPERATURE_AND_PRESSURE: readonly RegisterStep[] = [
+  { kind: "write", register: 0xf4, value: 0x2e },
+  { kind: "wait", ms: 6 },
+  { kind: "read", register: 0xf6, length: 2 },
+  { kind: "write", register: 0xf4, value: 0x34 },
+  { kind: "wait", ms: 6 },
+  { kind: "read", register: 0xf6, length: 3 },
+];
 
 /** Barometer of the GY-85. Also drives the BMP180. */
 export class BMP085 extends RegisterSensor {
-  #calibration: Bmp085Calibration | undefined;
+  #calibration = parseCalibration(new Uint8Array(CALIBRATION_BYTES));
 
   constructor(bus: I2cBusRef, options: BMP085Options) {
     super(bus, options, 0x77);
   }
 
+  /** Fails with `sensor_error` when the chip holds no valid calibration. */
   async init(): Promise<Result<void, SensorInitError>> {
-    this.#calibration = undefined;
-    const loaded = await this.begin([BMP085_ID], CALIBRATION);
-    if (!loaded.ok) {
-      return loaded;
-    }
-    this.#calibration = parseCalibration(loaded.value);
-    return ok(undefined);
+    return this.setUp(BMP085_SETUP, (bytes) => {
+      this.#calibration = parseCalibration(bytes);
+      return isCalibration(bytes);
+    });
   }
 
   async read(): Promise<Result<Bmp085Reading, SensorReadError>> {
-    const calibration = this.#calibration;
-    if (calibration === undefined) {
-      return err("not_initialized");
-    }
-    const sampled = await this.sample(TEMPERATURE, PRESSURE);
-    if (!sampled.ok) {
-      return sampled;
-    }
-    const heat = heatOf(calibration, uint16(sampled.value, 0));
-    return ok({
-      temperatureC: ((heat + 8) >> 4) / 10,
-      pressurePa: pressureOf(calibration, uint16(sampled.value, 2), heat),
+    return this.sample(TEMPERATURE_AND_PRESSURE, (bytes) => {
+      const heat = heatOf(this.#calibration, uint16(bytes, 0));
+      return ok({
+        temperatureC: ((heat + 8) >> 4) / 10,
+        pressurePa: pressureOf(this.#calibration, uint16(bytes, 2), heat),
+      });
     });
   }
 }
