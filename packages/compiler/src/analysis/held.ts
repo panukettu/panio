@@ -103,13 +103,18 @@ function valuesOf(node: ObjectLiteralExpression): readonly Node[] {
   return node.properties.flatMap((property) => entryOf(property)?.value ?? []);
 }
 
-/** The arrays of an object that the source names, where the program needs it as a value. */
-function namedValues(analysis: Analysis, node: Node): readonly Node[] {
+/** Whether `node` is a name for something that the program needs as a value there. */
+function isNamedValue(node: Node): boolean {
   const { parent } = outermost(node);
   const isMember = isPropertyAccessExpression(parent) || isVariableDeclaration(parent);
   const isName = isExpression(node) && !isObjectLiteralExpression(node) && unwrap(node) === node;
-  const ref = isName && !isMember ? resolveRef(analysis, node) : undefined;
-  return ref?.kind === "record" ? valuesOf(ref.node) : [];
+  return isName && !isMember;
+}
+
+/** The arrays of an object that the source names; those of an initial state are state fields. */
+function namedValues(analysis: Analysis, node: Node): readonly Node[] {
+  const ref = isNamedValue(node) ? resolveRef(analysis, node) : undefined;
+  return ref?.kind === "record" && !analysis.initialStates.has(ref.node) ? valuesOf(ref.node) : [];
 }
 
 const STORED_FROM: Readonly<Record<string, number>> = { push: 0, unshift: 0, fill: 0, splice: 2 };

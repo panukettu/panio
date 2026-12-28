@@ -175,7 +175,8 @@ function reportMessage({ reporter }: Analysis, node: Node): void {
 }
 
 /** With a heap, the field gets a pointer, so that the old array can live on without it. */
-function reportArray({ analysis }: Replacements, node: Node, arrays: ReadonlySet<ArrayNode>): void {
+function reportArray(replacements: Replacements, node: Node, arrays: ReadonlySet<ArrayNode>): void {
+  const { analysis } = replacements;
   if (analysis.heap !== undefined) {
     addAll(
       analysis.heap.fields,
@@ -184,7 +185,7 @@ function reportArray({ analysis }: Replacements, node: Node, arrays: ReadonlySet
     return;
   }
   const [array] = arrays;
-  const name = array === undefined ? "xs" : arrayName(analysis, array);
+  const name = array ? arrayName(analysis, array) : "xs";
   const message = `\`program.state.${name}\` can be replaced while this still uses the old array; read \`program.state.${name}\` again afterwards, or set \`memory.heap\` in panio.config.ts`;
   analysis.reporter.error(node, "ARRAY_REPLACED", message);
 }
@@ -583,14 +584,16 @@ function walkParts(walk: Walk, node: Node): Stale {
   return stale && outdate(walk, stale, replacedAt(walk.replacements, node));
 }
 
-/** The head of a response goes out before the function runs that writes the rest. */
+/** The head of a response goes out before the function runs that writes the rest, and `until` checks
+ * its condition after a pause. */
 function walkCallback(walk: Walk, node: FunctionNode): Stale {
   const { analysis, byHandlers } = walk.replacements;
   if (!isInlineCallback(analysis.project, node)) {
     return walk.stale;
   }
-  const isLive = isLiveCallback(analysis.project, node);
-  const stale = isLive ? outdate(walk, walk.stale, byHandlers) : walk.stale;
+  const isLater =
+    isLiveCallback(analysis.project, node) || analysis.project.facts.conditions.has(node);
+  const stale = isLater ? outdate(walk, walk.stale, byHandlers) : walk.stale;
   return repeat({ ...walk, stale }, "callback", [node.body]);
 }
 

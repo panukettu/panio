@@ -358,13 +358,16 @@ function coerceText(
   }
 }
 
-/** Whether two values of one type are the same, in C. */
+/** Whether two values of one type are the same, in C, like `Object.is` tells for numbers. */
 export function isSameValue(codegen: Codegen, type: CType, a: string, b: string): string {
   if (isFlagged(type)) {
     return `${use(codegen, "panio_string_equal")}(${a}, ${b})`;
   }
   if (isSlice(type)) {
     return `${use(codegen, "panio_slice_equal")}(${a}, ${b})`;
+  }
+  if (isScalar(type, "f32")) {
+    return `${use(codegen, "panio_f32_same")}(${a}, ${b})`;
   }
   return isScalar(type, "string")
     ? `${use(codegen, "panio_text_equal")}(${a}, ${b})`

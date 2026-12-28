@@ -113,7 +113,7 @@ panio compiles a strict, statically analyzable TypeScript subset so standard TS 
 - **Strings**: literals, which stay in flash, and strings that the program builds with templates, `+`, `+=` and `xs.join(separator)` (see Strings below).
 - **Optional values** include `T | undefined` and optional struct fields (`field?: T`). They support `??`, `?.`, `!` and comparisons to `undefined`.
 - **Channels** use a static single-producer, single-consumer ring buffer. `Channel.length`, `isFull()` and `isEmpty()` read the queued count through `panio_channel_len`. `Channel<T, N>` copies elements between cores, so `T` cannot contain array references or managed strings, even inside structs or unions.
-- **Concurrency**: `async function`, `await`, `program.spawn(...)`, `program.spawn1(...)` (dual-core boards only), `program.on(event, handler)`, `program.watch(stateKey, handler)`, `program.when(condition, handler)`, `program.every(duration, handler)`, `program.until(condition)`, `sleep(duration)`.
+- **Concurrency**: `async function`, `await`, `program.spawn(...)`, `program.spawn1(...)` (dual-core boards only), `program.on(event, handler)`, `program.watch(stateKey, handler)`, `program.watch(read, handler)`, `program.when(condition, handler)`, `program.every(duration, handler)`, `program.until(condition)`, `sleep(duration)`.
 - **Modules** use static ES imports and exports. Project modules are bundled. Use named imports for compiler intrinsics from `@0xp/panio/board`, `@0xp/panio/hal`, `@0xp/panio/std` and its exported subpaths.
 
 `#compiler` **does not yet lower** array methods beyond those listed below, `Bytes<N>`, `FixedString<N>`, `timeout`, direct `board.hal.*` calls, a standalone `Canvas` or `break` before the end of a `case`.
@@ -146,6 +146,7 @@ Create a `T[]` with a literal (including spread) or `new Array<T>(length).fill(v
 - **Callbacks** are inline functions or names of functions, with `(element, index)`, or `(result, element, index)` for `reduce`, which needs an initial value. Inline ones run in place, as part of a loop, and can change the variables around them. `async` callbacks, `thisArg` and the parameter for the array itself are errors. `includes` and `indexOf` do not take objects.
 - **Order**: C does not define the order of operands, so an expression where it matters is an error. Passing an array along is not a read of its elements.
 - **Bounds**: every index is checked. `xs[i]` is `T | undefined`; using it unchecked, also in a template, is a compile error. `xs[i]!` out of range gives the zero value. A constant index outside the capacity is a compile error; any other write out of range is dropped, also between the length and the capacity, where Bun would make the array longer.
+- **Nested state**: `state: { led: { isOn: true } }` compiles to flat fields such as `led_isOn`, to any depth. Read, assign and destructure the fields one by one. An object of fields has no value of its own, so replacing or passing it is `UNSUPPORTED`. A variable that holds the initial state only goes to `new Program`; any other use is `STATE_TYPE`.
 - **State**: `program.state` can hold arrays, written where the state is declared. `program.watch("xs", (xs) => ...)` fires after any write to an element and any change of the length, also through an alias or a helper and also of an equal value, at most once per cycle. It gets no previous value. A write that is dropped does not fire, nor does `pop` on an empty array. `fill`, `reverse` and `sort` fire if they had anything to change.
 - **Static state replacement** builds a fresh array next to the old one, copies it over and fires the watcher. `ARRAY_REPLACED` reports aliases that could still use the old contents, including across `await`. Read the field again after replacement or enable the heap.
 - **Static local arrays** live in task frames for functions that can suspend. Otherwise the compiler pools eligible buffers in per-core C `union`s. Functions can share a pool only if neither can call the other. The compiler excludes functions used on both cores and arrays with managed elements. If either array has a header, the element types must match.
@@ -183,7 +184,7 @@ Create a `T[]` with a literal (including spread) or `new Array<T>(length).fill(v
 - Without `memory.heap`, arrays with no proven bound, nested arrays, array fields in structs or unions and runtime-built strings that the program keeps.
 - Exceptions (`try`/`catch`/`throw`) — use explicit `Result<T, E>`.
 - Recursion in `async` functions (prohibits static frame sizing).
-- Conditions of `when` and `until` that do more than read state and devices (`CONDITION`), or that read what changes without waking the executor: the clock, `Math.random()`, a channel, a `Stepper` position, the link of a `BleCentral`, or whether a WebSocket or a stream is open.
+- Conditions of `when` and `until` and functions of `watch` that do more than read state and devices (`CONDITION`), or that read what changes without waking the executor: the clock, `Math.random()`, a channel, a `Stepper` position, the link of a `BleCentral`, or whether a WebSocket or a stream is open.
 - Registrations (`spawn`, `spawn1`, `on`, `every`, `watch`, `when`) and device construction outside module level.
 - Promises that are neither awaited nor spawned.
 - Expressions whose result depends on operand order, which C11 leaves unspecified, or that `await` after another operand was read.
@@ -246,7 +247,7 @@ boot -> panio_hal_init() -> init devices and tasks -> repeat:
   1. Drain the ISR ring and dispatch dirty state watchers
   2. Fire due timers and wake sleeping tasks
   3. Poll runnable tasks
-  4. Once no watcher is pending, check the conditions of `when` and `until`
+  4. Once no watcher and no task has anything left to do, check watched functions and the conditions of `when` and `until`
   5. Repeat while work remains
   6. Arm the next deadline, mask IRQs and recheck pending work
   7. Wait for an interrupt or task notification
@@ -256,8 +257,9 @@ boot -> panio_hal_init() -> init devices and tasks -> repeat:
 
 - `program.when(condition, handler)` runs the handler each time that the condition becomes true, also if it holds at the start. A condition that is true for less than one cycle goes unseen.
 - `await program.until(condition)` pauses a task until the condition holds. With `{ timeout }` it gives a `Result<void, "timeout">`. It always ends the current cycle first, so a loop of met conditions leaves others their turn. When time is up, the condition is checked once more.
-- Conditions only see settled state: a cycle checks them after its tasks and watchers, and ends with the first handler or task that one of them starts.
-- A `DigitalIn` in a condition gets an edge interrupt. Writes to state that both cores use wake the executors of both. In Bun, `@0xp/panio/std` checks conditions once everything has settled after a state change, and every millisecond.
+- `program.watch(read, handler)` runs the handler with the new and the previous value when `read` gives another boolean, number or string than before, compared like `Object.is`. It does not run at the start. A value that changes and returns within a cycle goes unseen. Arrays need `watch("xs", ...)`. Without a heap, it cannot give the text of a BLE characteristic (`BORROWED_TEXT`).
+- Conditions and watched functions only see settled state: a cycle checks them after its tasks and watchers, and ends with the first handler or task that one of them starts. The next check goes on from there, so one that keeps changing its own condition leaves the others their turn.
+- A `DigitalIn` in one of them gets an edge interrupt. Writes to state that both cores use wake the executors of both. In Bun, `@0xp/panio/std` checks conditions once everything has settled after a state change, and every millisecond.
 
 ### Deep sleep and wake
 

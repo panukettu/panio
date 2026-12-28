@@ -8,14 +8,17 @@ import {
   type Statement,
   SyntaxKind,
   type VariableDeclaration,
+  isBlock,
   isCallExpression,
   isExpressionStatement,
   isNewExpression,
+  isObjectLiteralExpression,
+  isReturnStatement,
   isVariableStatement,
 } from "typescript/ast";
 
 import { descendants, isArrayNode, unwrap } from "../ast.ts";
-import { F32, I32, STRING, cIdentifier, isIntName, isSlice } from "../ctypes.ts";
+import { F32, I32, STRING, cIdentifier, claimName, isIntName, isSlice } from "../ctypes.ts";
 import type {
   Analysis,
   ButtonEvent,
@@ -31,29 +34,35 @@ import type {
   Project,
   Ref,
   Registration,
+  RegistrationBase,
   ScalarType,
   StateField,
   StateFieldBase,
   TypeFact,
 } from "../types.ts";
-import { isConstantArray } from "./arrays.ts";
+import { arraySource, isConstantArray } from "./arrays.ts";
 import { evaluate, isStaticVariable } from "./constants.ts";
 import { buildDevice } from "./devices.ts";
 import { boundChar, checkSingleRadios, checkSockets } from "./radios.ts";
 import {
   type Entry,
+  configValue,
   entryOf,
   programConfig,
   propertyKey,
   resolveInstance,
   resolveRef,
+  statePath,
 } from "./refs.ts";
 import { buildRoutes } from "./routes.ts";
+import { fieldSource } from "./usage.ts";
 
 type Draft = Omit<ProgramModel, "registrations" | "boot">;
+/** What a registration can refer to, and the module-level statements before it. */
+type Registering = Omit<ProgramModel, "registrations">;
 type Registrar = (
   analysis: Analysis,
-  model: Draft,
+  model: Registering,
   call: CallExpression,
   handler: FunctionNode,
 ) => Registration | undefined;
@@ -112,24 +121,41 @@ function stateType(fact: TypeFact | undefined, initial: Constant): ScalarType | 
   return fact?.kind === "scalar" ? storedScalar(fact) : undefined;
 }
 
-function buildStateField(analysis: Analysis, property: Node): StateField | undefined {
-  const entry = entryOf(property);
-  const name = entry && propertyKey(entry.name);
-  if (entry === undefined || name === undefined) {
-    analysis.reporter.error(property, "STATE_TYPE", "state fields must be listed individually");
-    return undefined;
-  }
-  const base = { name, cName: cIdentifier(name), node: entry.node };
+function buildStateField(analysis: Analysis, name: string, entry: Entry): StateField | undefined {
+  const base = { name, cName: cIdentifier(name.replaceAll(".", "_")), node: entry.node };
   const created = unwrap(entry.value);
   return isArrayNode(created)
     ? { ...base, kind: "array", array: created }
     : buildStateScalar(analysis, base, entry);
 }
 
+/** The field that `property` is, or all fields of a group. */
+function buildStateFields(
+  analysis: Analysis,
+  property: Node,
+  group?: string,
+): readonly StateField[] {
+  const entry = entryOf(property);
+  const key = entry && propertyKey(entry.name);
+  if (entry === undefined || key === undefined) {
+    analysis.reporter.error(property, "STATE_TYPE", "state fields must be listed individually");
+    return [];
+  }
+  const name = statePath(group, key);
+  const created = unwrap(entry.value);
+  if (isObjectLiteralExpression(created)) {
+    return created.properties.flatMap((member) => buildStateFields(analysis, member, name));
+  }
+  const field = buildStateField(analysis, name, entry);
+  return field ? [field] : [];
+}
+
 function reportInitial(analysis: Analysis, value: Node): void {
   const { reporter } = analysis;
-  if (resolveRef(analysis, value)?.kind === "array") {
-    const message = "write the array here; a variable would be a second name for the same array";
+  const kind = resolveRef(analysis, value)?.kind;
+  if (kind === "array" || kind === "record") {
+    const created = kind === "array" ? "array" : "object";
+    const message = `write the ${created} here; a variable would be a second name for the same ${created}`;
     reporter.error(value, "STATE_TYPE", message);
   } else {
     reporter.error(value, "NOT_CONSTANT", "initial state must be a compile-time constant");
@@ -155,12 +181,35 @@ function buildStateScalar(
   return type && { ...base, kind: "scalar", type, initial };
 }
 
+/** The object with the initial state. Without the error, a program would silently have no state. */
+function stateLiteral(
+  analysis: Analysis,
+  program: NewExpression,
+): ObjectLiteralExpression | undefined {
+  const value = configValue(analysis, program, "state");
+  const literal = programConfig(analysis, program, "state");
+  if (value !== undefined && literal === undefined) {
+    const message = "the initial state must be an object literal, or a `const` that holds one";
+    analysis.reporter.error(value, "STATE_TYPE", message);
+  }
+  return literal;
+}
+
 function buildState(
   analysis: Analysis,
   literal: ObjectLiteralExpression | undefined,
 ): ReadonlyMap<string, StateField> {
-  const fields = (literal?.properties ?? []).map((property) => buildStateField(analysis, property));
-  return new Map(fields.filter((field) => field !== undefined).map((field) => [field.name, field]));
+  const properties = literal?.properties ?? [];
+  const fields = new Map<string, StateField>();
+  const cNames = new Set<string>();
+  for (const field of properties.flatMap((property) => buildStateFields(analysis, property))) {
+    if (fields.has(field.name)) {
+      const message = `another state field is called \`${field.name}\` too`;
+      analysis.reporter.error(field.node, "STATE_TYPE", message);
+    }
+    fields.set(field.name, { ...field, cName: claimName(cNames, field.cName) });
+  }
+  return fields;
 }
 
 /* ---- Devices ---- */
@@ -270,18 +319,89 @@ function registerEvery(
   return periodMs === undefined ? undefined : { kind: "every", periodMs, handler, node: call };
 }
 
+function needsNoArguments(
+  { reporter }: Analysis,
+  argument: Node,
+  { parameters }: FunctionNode,
+  subject: string,
+): boolean {
+  if (parameters.length > 0) {
+    const message = `nothing passes arguments to ${subject}; call the function in one without parameters: \`() => isReady(3)\``;
+    reporter.error(argument, "CONDITION", message);
+  }
+  return parameters.length === 0;
+}
+
+/** The state field that is all that a function gives. */
+function returnedField(
+  analysis: Analysis,
+  { state }: Registering,
+  { body }: FunctionNode,
+): StateField | undefined {
+  const only = body && isBlock(body) ? body.statements[0] : body;
+  const value = only && isReturnStatement(only) ? only.expression : only;
+  const ref = value && resolveRef(analysis, value);
+  if (ref?.kind === "stateField") {
+    return state.get(ref.name);
+  }
+  const array = arraySource(ref);
+  return [...state.values()].find(
+    (field) => field.kind === "array" && fieldSource(analysis, field.array) === array,
+  );
+}
+
+function givesValue({ project }: Analysis, read: FunctionNode): boolean {
+  const returns = project.facts.ofFunction.get(read)?.returns;
+  return (
+    returns?.kind === "number" ||
+    (returns?.kind === "scalar" && storedScalar(returns) !== undefined)
+  );
+}
+
+function valueAdvice(field: StateField | undefined): string {
+  if (field === undefined) {
+    return "a watched function gives a boolean, a number or a string";
+  }
+  const advice = field.name.includes(".")
+    ? "move it out of its object to watch it by its name, or watch a value of it, such as its length"
+    : `watch it by its name: \`program.watch("${field.name}", ...)\``;
+  return `an array is the same before and after a change; ${advice}`;
+}
+
+function watchFunction(
+  analysis: Analysis,
+  model: Registering,
+  base: RegistrationBase,
+  read: FunctionNode,
+): Registration | undefined {
+  const field = returnedField(analysis, model, read);
+  if (!givesValue(analysis, read)) {
+    analysis.reporter.error(base.node, "PROGRAM_SHAPE", valueAdvice(field));
+    return undefined;
+  }
+  const registration = { ...base, kind: "value", read, bootedAt: model.boot.length } as const;
+  return field?.kind === "scalar" ? { ...registration, field } : registration;
+}
+
 function registerWatch(
   analysis: Analysis,
-  model: Draft,
+  model: Registering,
   call: CallExpression,
   handler: FunctionNode,
 ): Registration | undefined {
-  const [key = call] = call.arguments;
-  const name = evaluate(analysis, key);
+  const [watched = call] = call.arguments;
+  const ref = resolveRef(analysis, watched);
+  if (ref?.kind === "function") {
+    return needsNoArguments(analysis, watched, ref.node, "a watched function")
+      ? watchFunction(analysis, model, { handler, node: call }, ref.node)
+      : undefined;
+  }
+  const name = evaluate(analysis, watched);
   const field = typeof name === "string" ? model.state.get(name) : undefined;
   if (field === undefined) {
-    const message = "the watched key must be the name of a state field, written as a literal";
-    analysis.reporter.error(key, "PROGRAM_SHAPE", message);
+    const owner = typeof name === "string" ? name : "<field>";
+    const message = `the watched key must be the name of a state field with a value or an array, written as a literal; watch what is in an object with a function: \`program.watch(() => program.state.${owner}.<name>, ...)\``;
+    analysis.reporter.error(watched, "PROGRAM_SHAPE", message);
     return undefined;
   }
   return { kind: "watch", field, handler, node: call };
@@ -300,13 +420,9 @@ function registerWhen(
     analysis.reporter.error(argument, "PROGRAM_SHAPE", message);
     return undefined;
   }
-  if (condition.node.parameters.length > 0) {
-    const message =
-      "nothing passes arguments to a condition; call the function in one without parameters: `() => isReady(3)`";
-    analysis.reporter.error(argument, "CONDITION", message);
-    return undefined;
-  }
-  return { kind: "when", condition: condition.node, handler, node: call };
+  return needsNoArguments(analysis, argument, condition.node, "a condition")
+    ? { kind: "when", condition: condition.node, handler, node: call }
+    : undefined;
 }
 
 function registerSpawn1(
@@ -344,7 +460,7 @@ export function registrationMethod(analysis: Analysis, node: CallExpression): st
 
 function buildRegistration(
   analysis: Analysis,
-  model: Draft,
+  model: Registering,
   method: string,
   call: CallExpression,
 ): Registration | undefined {
@@ -411,7 +527,7 @@ function buildStatements(
     const call = registrationCall(statement);
     const method = call && registrationMethod(analysis, call);
     if (call !== undefined && method !== undefined) {
-      const registration = buildRegistration(analysis, model, method, call);
+      const registration = buildRegistration(analysis, { ...model, boot }, method, call);
       registrations.push(...(registration ? [registration] : []));
     } else if (needsBootCode(analysis, statement)) {
       boot.push(statement);
@@ -422,7 +538,7 @@ function buildStatements(
 
 /* ---- Program ---- */
 
-function findPrograms(analysis: Analysis): readonly NewExpression[] {
+export function findPrograms(analysis: Analysis): readonly NewExpression[] {
   return [...analysis.project.modules.values()]
     .flatMap(({ file }) => descendants(file))
     .filter(isNewExpression)
@@ -454,7 +570,7 @@ export function buildModel(analysis: Analysis): ProgramModel | undefined {
   checkBoardArgument(analysis, node);
   const model: Draft = {
     node,
-    state: buildState(analysis, programConfig(analysis, node, "state")),
+    state: buildState(analysis, stateLiteral(analysis, node)),
     ...buildDevices(analysis, node),
   };
   return { ...model, ...buildStatements(analysis, model) };

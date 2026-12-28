@@ -22,6 +22,7 @@ import {
   bindingElementRef,
   declarationRef,
   entryOf,
+  groupsState,
   isAlias,
   isOptionalArray,
   propertyKey,
@@ -32,7 +33,7 @@ import { contains, isArrayNode, isFunctionNode, unwrap } from "../ast.ts";
 import { U16, countsUsers, declare, isNumeric } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, Expr, FunctionScope, Project, TypeFact } from "../types.ts";
-import { declareArray } from "./arrays.ts";
+import { createElements } from "./arrays.ts";
 import { lowerEffect } from "./assignments.ts";
 import { arrayView, lowerLength, viewOf } from "./elements.ts";
 import { lowerAs, lowerExpression, memberValue } from "./expressions.ts";
@@ -278,6 +279,30 @@ function lowerElement(scope: FunctionScope, element: BindingElement, source: () 
   }
 }
 
+function lowerArrayElement(
+  scope: FunctionScope,
+  element: BindingElement,
+  source: () => Expr,
+): void {
+  const ref = bindingElementRef(scope.codegen.analysis, element);
+  const held = ref ? undefined : fieldValue(scope, element, source());
+  if (held === undefined) {
+    definePointer(scope, element, viewOf(scope, element, ref));
+  } else {
+    defineHeldName(scope, element, held);
+  }
+}
+
+/** The `{ isOn }` in `const { led: { isOn } } = program.state` */
+function groupPattern(
+  { codegen }: FunctionScope,
+  element: BindingElement,
+): ObjectBindingPattern | undefined {
+  const { name } = element;
+  const isNested = name !== undefined && isObjectBindingPattern(name);
+  return isNested && groupsState(bindingElementRef(codegen.analysis, element)) ? name : undefined;
+}
+
 export function lowerPattern(
   scope: FunctionScope,
   pattern: ObjectBindingPattern,
@@ -285,13 +310,11 @@ export function lowerPattern(
 ): void {
   const { analysis } = scope.codegen;
   for (const element of pattern.elements) {
-    const ref = bindingElementRef(analysis, element);
-    const isArray = declarationRef(analysis, element)?.kind === "arrayPointer";
-    const held = isArray && !ref ? fieldValue(scope, element, source()) : undefined;
-    if (held !== undefined) {
-      defineHeldName(scope, element, held);
-    } else if (isArray) {
-      definePointer(scope, element, viewOf(scope, element, ref));
+    const nested = groupPattern(scope, element);
+    if (nested !== undefined) {
+      lowerPattern(scope, nested, source);
+    } else if (declarationRef(analysis, element)?.kind === "arrayPointer") {
+      lowerArrayElement(scope, element, source);
     } else {
       lowerElement(scope, element, source);
     }
@@ -356,12 +379,7 @@ function runAlias(scope: FunctionScope, node: Node): void {
 }
 
 /** A name for a new array, or for the number of its elements if that is all that is read. */
-function lowerNewArray(
-  scope: FunctionScope,
-  node: VariableDeclaration,
-  name: Identifier,
-  value: Node,
-): boolean {
+function lowerNewArray(scope: FunctionScope, name: Identifier, value: Node): boolean {
   const { analysis } = scope.codegen;
   if (isFusedFilter(analysis, value)) {
     defineLocal(scope, name, U16, lowerLength(scope, value).code);
@@ -370,7 +388,7 @@ function lowerNewArray(
   if (!isArrayNode(value) || isOptionalArray(analysis, name)) {
     return false;
   }
-  declareArray(scope, node, value);
+  createElements(scope, value);
   return true;
 }
 
@@ -378,7 +396,7 @@ function lowerNewArray(
 function lowerIdentifier(scope: FunctionScope, node: VariableDeclaration, name: Identifier): void {
   const { analysis } = scope.codegen;
   const { initializer } = node;
-  if (initializer !== undefined && lowerNewArray(scope, node, name, unwrap(initializer))) {
+  if (initializer !== undefined && lowerNewArray(scope, name, unwrap(initializer))) {
     return;
   }
   if (isStaticVariable(analysis, node)) {

@@ -2592,7 +2592,13 @@ describe("generated C11", () => {
     expect(stdout).toBe("0 0 1 3 128x64");
   });
 
-  test("conditions on both cores see what the other one changes", async () => {
+  test.each([
+    `program.when(() => {
+        const { done } = program.state;
+        return done;
+      }, () => log("done "));`,
+    `program.watch(() => !program.state.done, (idle, was) => log(was && !idle ? "done " : "?"));`,
+  ])("conditions on both cores see what the other one changes: %s", async (registration) => {
     const app = `${PRELUDE}
       const program = new Program(board, { state: { go: false, done: false } });
       program.spawn1(async () => {
@@ -2603,10 +2609,7 @@ describe("generated C11", () => {
         await sleep(ms(5));
         program.state.go = true;
       });
-      program.when(() => {
-        const { done } = program.state;
-        return done;
-      }, () => log("done "));
+      ${registration}
     `;
     await execute("conditions-dual", "pico", { "main.ts": app }, ["-DPANIO_CORES=2"]);
   });

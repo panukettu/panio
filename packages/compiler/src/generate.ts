@@ -5,7 +5,7 @@ import { checkLimits } from "./emit/limits.ts";
 import { emitProgram } from "./emit/program.ts";
 import { arrayOf, createElements } from "./lower/arrays.ts";
 import { createScope } from "./lower/functions.ts";
-import { lowerHandlers } from "./lower/handlers.ts";
+import { lowerHandlers, valueName } from "./lower/handlers.ts";
 import { lowerRoutes } from "./lower/http.ts";
 import { poolArrays } from "./lower/pools.ts";
 import { inRegion } from "./lower/regions.ts";
@@ -78,6 +78,7 @@ function createCodegen(input: Input): Codegen {
     headerReads: new Map(),
     symbols: new Map(),
     json: new Map(),
+    watchedValues: new Map(),
     snippets: new Set(),
     cNames: new Set(),
   };
@@ -97,13 +98,25 @@ function lowerState(scope: FunctionScope): void {
   }
 }
 
+/** What the functions that are watched from here on give before the code behind this point runs. */
+function lowerFirstValues({ codegen, lines }: FunctionScope, bootedAt: number): void {
+  for (const registration of codegen.model.registrations) {
+    if (registration.kind === "value" && registration.bootedAt === bootedAt) {
+      lines.push(`first_${valueName(codegen, registration)}();`);
+    }
+  }
+}
+
 function lowerBoot(codegen: Codegen): readonly string[] {
   const scope = createScope(codegen);
   inRegion(scope, "block", codegen.model.node, () => {
     lowerState(scope);
-    for (const statement of codegen.model.boot) {
+    const { boot } = codegen.model;
+    for (const [index, statement] of boot.entries()) {
+      lowerFirstValues(scope, index);
       lowerStatement(scope, statement);
     }
+    lowerFirstValues(scope, boot.length);
   });
   return [...scope.temporaries, ...scope.lines];
 }

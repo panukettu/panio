@@ -642,6 +642,13 @@ export interface StateFieldRef {
   readonly name: string;
 }
 
+/** An object in `program.state`, which only gives the fields in it a longer name. */
+export interface StateGroupRef {
+  readonly kind: "stateGroup";
+  readonly name: string;
+  readonly node: ObjectLiteralExpression;
+}
+
 export interface MemberRef {
   readonly kind: "member";
   readonly owner: InstanceRef | GlobalRef | BuiltinRef | MemberRef;
@@ -704,6 +711,7 @@ export type Ref =
   | InstanceRef
   | ProgramPartRef
   | StateFieldRef
+  | StateGroupRef
   | MemberRef
   | RecordRef
   | ArrayRef
@@ -786,6 +794,8 @@ export interface Analysis {
   readonly bindings: ArrayBindings;
   /** Names for arrays that the program reads from `program.state`: only those can fire `watch`. */
   readonly observed: ReadonlySet<ArraySource>;
+  /** What a program starts with as its state; arrays in it are in state fields, not in a value. */
+  readonly initialStates: ReadonlySet<ObjectLiteralExpression>;
   /** Whether handlers get the bytes that a central writes, which are on the heap if there is one. */
   readonly getsPayloads: boolean;
   /** Whether a device results in a list, which is on the heap if there is one. */
@@ -797,6 +807,7 @@ export interface Analysis {
 /* ---- Program model ---- */
 
 export interface StateFieldBase {
+  /** The path from `program.state`, e.g. `led.isOn`. */
   readonly name: string;
   readonly cName: string;
   readonly node: Node;
@@ -1479,6 +1490,16 @@ export interface WatchRegistration extends RegistrationBase {
   readonly field: StateField;
 }
 
+/** A `watch` with a function. */
+export interface ValueRegistration extends RegistrationBase {
+  readonly kind: "value";
+  readonly read: FunctionNode;
+  /** Set if the function only gives this field. */
+  readonly field?: StateScalar;
+  /** How many module-level statements come before it, which its first value depends on. */
+  readonly bootedAt: number;
+}
+
 export interface WhenRegistration extends RegistrationBase {
   readonly kind: "when";
   readonly condition: FunctionNode;
@@ -1492,6 +1513,7 @@ export type Registration =
   | OnRegistration
   | EveryRegistration
   | WatchRegistration
+  | ValueRegistration
   | WhenRegistration
   | SpawnRegistration;
 
@@ -1869,6 +1891,8 @@ export interface Codegen {
   readonly symbols: Map<string, string>;
   /** Functions that write or read JSON, by what they are for; each one comes after those it calls. */
   readonly json: Map<string, JsonFunction>;
+  /** C names of watched functions, whose first values module-level code needs before their handlers. */
+  readonly watchedValues: Map<ValueRegistration, string>;
   /** Driver functions referenced by generated code. */
   readonly snippets: Set<string>;
   readonly cNames: Set<string>;
@@ -2063,7 +2087,7 @@ export interface Handler {
   /** Stem of the C names that belong to this registration. */
   readonly name: string;
   readonly unit: FunctionUnit;
-  /** Decides when the handler of a `when` runs. */
+  /** Decides when the handler of a `when` or of a watched function runs. */
   readonly condition?: FunctionUnit;
   /** Gets the array that the function returns, which nothing looks at. */
   readonly out?: ArrayView;

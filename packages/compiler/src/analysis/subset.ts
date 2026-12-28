@@ -1,4 +1,5 @@
 import {
+  type BindingElement,
   type CallExpression,
   type Identifier,
   type ImportClause,
@@ -6,6 +7,7 @@ import {
   type Node,
   NodeFlags,
   SyntaxKind,
+  type VariableDeclaration,
   isBindingElement,
   isCallExpression,
   isIdentifier,
@@ -23,12 +25,14 @@ import {
   handle,
   isArrayNode,
   isConst,
+  isMemberName,
 } from "../ast.ts";
 import { httpType } from "../facts.ts";
 import { resolveBinding } from "../scope.ts";
 import type { Analysis, DiagnosticCode, ValueDeclaration } from "../types.ts";
+import { arraySource } from "./arrays.ts";
 import { ownerFunction } from "./callbacks.ts";
-import { isResponse, resolveRef } from "./refs.ts";
+import { bindingElementRef, isResponse, resolveRef } from "./refs.ts";
 
 const DYNAMIC_CLASSES = new Set(["Array", "Map", "Set", "WeakMap", "WeakSet"]);
 
@@ -90,7 +94,7 @@ function isMutable(declaration: ValueDeclaration): boolean {
 
 /** Tasks and handlers outlive the scope they were created in, so they cannot share its `let`s. */
 function checkCapture(analysis: Analysis, node: Identifier): void {
-  const user = ownerFunction(analysis.project, node);
+  const user = isMemberName(node) ? undefined : ownerFunction(analysis.project, node);
   const binding = user && resolveBinding(analysis.project, node);
   if (binding?.kind !== "declaration" || !isMutable(binding.node)) {
     return;
@@ -98,6 +102,34 @@ function checkCapture(analysis: Analysis, node: Identifier): void {
   if (ownerFunction(analysis.project, binding.node) !== user) {
     const message = `\`${node.text}\` is a mutable variable captured from an outer scope; keep it in \`program.state\``;
     analysis.reporter.error(node, "MUTABLE_CAPTURE", message);
+  }
+}
+
+/** Without a heap, a name for an array always stands for the same one. */
+function checkArrayName(
+  { heap, project, reporter }: Analysis,
+  node: BindingElement | VariableDeclaration,
+): void {
+  const { name } = node;
+  const fact = name && isIdentifier(name) ? project.facts.ofNode.get(name) : undefined;
+  if (heap === undefined && fact?.kind === "sequence" && isMutable(node)) {
+    const message =
+      "declare arrays with `const`; their elements can still change. A `let` needs `memory.heap` in panio.config.ts";
+    reporter.error(node, "UNSUPPORTED", message);
+  }
+}
+
+/** A pattern can go through groups of state fields and devices, but not into a value. */
+function checkElement(analysis: Analysis, node: BindingElement): void {
+  checkArrayName(analysis, node);
+  const { name, propertyName } = node;
+  if (name === undefined || propertyName === undefined || isIdentifier(name)) {
+    return;
+  }
+  const ref = bindingElementRef(analysis, node);
+  if (ref?.kind === "stateField" || arraySource(ref) !== undefined) {
+    const message = `\`${node.getText()}\` takes a value apart; destructure only \`${propertyName.getText()}\` here, and read from that`;
+    analysis.reporter.error(node, "UNSUPPORTED", message);
   }
 }
 
@@ -121,6 +153,8 @@ const RULES: NodeHandlers<Analysis, void> = {
   [SyntaxKind.CallExpression]: handle(isCallExpression, checkDynamicCode),
   [SyntaxKind.NewExpression]: handle(isNewExpression, checkNew),
   [SyntaxKind.Identifier]: handle(isIdentifier, checkCapture),
+  [SyntaxKind.VariableDeclaration]: handle(isVariableDeclaration, checkArrayName),
+  [SyntaxKind.BindingElement]: handle(isBindingElement, checkElement),
   [SyntaxKind.VariableDeclarationList]: checkVar,
   [SyntaxKind.ClassDeclaration]: unsupported("`class`"),
   [SyntaxKind.ClassExpression]: unsupported("`class`"),

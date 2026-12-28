@@ -43,10 +43,44 @@ export interface UntilOptions {
   readonly timeout: Duration;
 }
 
+export type TypedArray =
+  | Int8Array
+  | Uint8Array
+  | Uint8ClampedArray
+  | Int16Array
+  | Uint16Array
+  | Int32Array
+  | Uint32Array
+  | Float32Array
+  | Float64Array;
+export type WatchedSequence = readonly unknown[] | TypedArray;
+
+export interface TypedProxy {
+  readonly target: TypedArray;
+  readonly receiver: object;
+  readonly onChange: () => void;
+}
+
 /** An array stays the same object when it changes, so there is no previous one. */
-export type WatchHandler<T> = [T] extends [readonly unknown[]]
+export type WatchHandler<T> = [T] extends [WatchedSequence]
   ? (value: T) => void | Promise<void>
   : (value: T, prev: T) => void | Promise<void>;
+
+/** What a watched function can give: a value that differs from the one before when it changes. */
+export type WatchedValue = boolean | number | string;
+
+/** Not `T extends WatchedValue`, which would make the type of a template a pattern of its parts. */
+export type WatchedRead<T> = (() => T) & (() => WatchedValue);
+
+export type ValueHandler<T> = (value: T, prev: T) => void | Promise<void>;
+
+/** Fields with a value or an array; an object of other fields stays the same when those change. */
+export type WatchKey<S> = {
+  [K in keyof S]: S[K] extends WatchedValue | WatchedSequence ? K : never;
+}[keyof S];
+
+export type FieldWatch<S, K extends keyof S> = readonly [key: K, handler: WatchHandler<S[K]>];
+export type ValueWatch<T> = readonly [read: WatchedRead<T>, handler: ValueHandler<T>];
 
 export interface WatchCall<T> {
   readonly handler: WatchHandler<T>;
@@ -57,15 +91,23 @@ export interface ArrayWatchCall<T> extends WatchCall<T> {
   readonly handler: WatchHandler<T> & ((value: T) => void | Promise<void>);
 }
 
-/** Gets the name of the state field that changed. */
-export type ChangeListener = (key: PropertyKey) => void;
+/** Gets the name of the state field that changed, or none for a nested array change. */
+export type ChangeListener = (key?: PropertyKey) => void;
 /** Gets the names of all fields that changed in a cycle. */
 export type DirtyListener = (keys: ReadonlySet<PropertyKey>) => void;
 
-/** An array in `program.state`, and the Proxy that programs see instead of it. */
-export interface WrappedArray {
-  readonly array: readonly unknown[];
-  readonly wrapped: readonly unknown[];
+/** An array or a group of fields in `program.state`, and the Proxy that programs see instead of it. */
+export interface WrappedPart {
+  readonly part: object;
+  readonly proxy: object;
+}
+
+/** What the Proxies of one `program.state` share. */
+export interface StateTree {
+  readonly root: object;
+  readonly onChange: ChangeListener;
+  /** By the part itself and by its Proxy. */
+  readonly parts: WeakMap<object, WrappedPart>;
 }
 
 export interface ProgramSession {

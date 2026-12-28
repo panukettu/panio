@@ -47,7 +47,11 @@ export type {
   TaskFn,
   TickHandler,
   UntilOptions,
+  ValueHandler,
   WatchHandler,
+  WatchKey,
+  WatchedRead,
+  WatchedValue,
 } from "./core.ts";
 export { ADS1115, type ADS1115Options } from "./drivers/ads1115.ts";
 export { AP33772S } from "./drivers/ap33772s.ts";

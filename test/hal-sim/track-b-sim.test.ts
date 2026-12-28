@@ -398,6 +398,48 @@ test("a deep sleep stops the motor and drops the link of a BLE central", async (
   expect(await next.connect(SENSOR, 1)).toEqual(DONE);
 });
 
+test("deep sleep and reset prevent conditions of the previous boot from settling", async () => {
+  const { board, sim } = createSimBoard("esp32-s3");
+  const seen: string[] = [];
+  const first = new Program(board, { state: { go: false } });
+  first.when(
+    () => first.state.go,
+    () => {
+      seen.push("boot1");
+    },
+  );
+  first.state.go = true;
+  expect(() => deepSleep({ after: ms(50) })).toThrow(SimDeepSleepError);
+  await sim.advance(60);
+  expect(seen).toEqual([]);
+
+  const second = new Program(board, { state: { go: false } });
+  second.when(
+    () => second.state.go,
+    () => {
+      seen.push("boot2");
+    },
+  );
+  second.state.go = true;
+  await sim.advance(0);
+  expect(seen).toEqual(["boot2"]);
+
+  const third = new Program(board, { state: { go: false } });
+  third.when(
+    () => third.state.go,
+    () => {
+      seen.push("boot3");
+    },
+  );
+  third.state.go = true;
+  expect(() => deepSleep()).toThrow(SimDeepSleepError);
+  sim.wake("reset");
+  await sim.advance(10);
+  expect(seen).toEqual(["boot2"]);
+  second.stop();
+  await sim.dispose();
+});
+
 test.each([
   ["esp32", true],
   ["esp32-s3", true],

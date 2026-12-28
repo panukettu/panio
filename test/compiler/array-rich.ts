@@ -202,6 +202,17 @@ program.watch("last", (last, prev) => log(`{${prev}>${last}}`));
 
 program.watch("grid", (grid) => log(`{grid ${grid.length}}`));
 
+function lastRound(): string {
+  return program.state.round < 5 ? `<${program.state.last}>` : "over";
+}
+
+program.watch(lastRound, (last, prev) => log(`{${prev} ${last}}`));
+
+program.watch(lastRound, async (last, prev) => {
+  await sleep(ms(310));
+  log(`{late ${prev} ${last}}`);
+});
+
 program.spawn(async () => {
   nested();
   sensors();

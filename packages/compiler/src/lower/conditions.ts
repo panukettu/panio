@@ -25,21 +25,34 @@ function timeoutOf({ codegen }: FunctionScope, options: Node | undefined): Node 
   return record?.kind === "record" ? recordProperty(record.node, "timeout") : undefined;
 }
 
-function waitAt(scope: FunctionScope, call: CallExpression): Wait | undefined {
-  const [condition, options] = call.arguments;
-  const test = condition && unwrap(condition);
+/** The condition, which is checked where it is written. */
+function conditionAt(scope: FunctionScope, call: CallExpression): Node | undefined {
+  const [first] = call.arguments;
+  const test = first && unwrap(first);
   if (test === undefined || !isArrowFunction(test) || isBlock(test.body)) {
     const message =
       "write the condition in place, as one expression: `program.until(() => state.go)`";
     return reject(scope, call, message);
   }
-  if (!scope.codegen.analysis.project.facts.conditions.has(test)) {
-    return reject(scope, call, "call it as `program.until(...)`, not by another name");
+  if (test.parameters.length > 0) {
+    const message = "nothing passes arguments to a condition; leave its parameters out";
+    return reject(scope, call, message);
+  }
+  return scope.codegen.analysis.project.facts.conditions.has(test)
+    ? test.body
+    : reject(scope, call, "call it as `program.until(...)`, not by another name");
+}
+
+function waitAt(scope: FunctionScope, call: CallExpression): Wait | undefined {
+  const [, options] = call.arguments;
+  const condition = conditionAt(scope, call);
+  if (condition === undefined) {
+    return undefined;
   }
   const timeout = timeoutOf(scope, options);
   return options !== undefined && timeout === undefined
     ? reject(scope, call, "write the options in place: `{ timeout: ms(500) }`")
-    : { condition: test.body, timeout };
+    : { condition, timeout };
 }
 
 /** Waits until the condition holds. Without a time limit there is no result. */
@@ -56,7 +69,7 @@ export function awaitUntil(scope: FunctionScope, call: CallExpression): Expr {
   scope.lines.push("panio_rt_wait(ctx);");
   const resume = suspensionPoint(scope, call);
   scope.lines.push("return PANIO_POLL_PENDING;", resume);
-  const isMet = testInRegion(scope, call, () => lowerCondition(scope, condition));
+  const isMet = testInRegion(scope, condition, () => lowerCondition(scope, condition));
   return timeout === undefined ? waitForever(scope, isMet) : waitInTime(scope, isMet);
 }
 

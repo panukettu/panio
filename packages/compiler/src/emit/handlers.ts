@@ -6,6 +6,7 @@ import {
   cIdentifier,
   declare,
   TEXT,
+  VOID,
   headerElement,
   isManaged,
   isScalar,
@@ -42,6 +43,7 @@ import type {
   EventOrigin,
   EveryRegistration,
   Expr,
+  FunctionUnit,
   Handler,
   LinkEvent,
   RadioDevice,
@@ -137,7 +139,8 @@ function storeArguments(
     const value = args[index] ?? "0";
     const given = values[index];
     if (given !== undefined && isScalar(type, "text")) {
-      return `${moveValue(codegen, place, type, keptString(codegen, handler, given))};`;
+      const text = isScalar(given.type, "symbol") ? { type, code: value } : given;
+      return `${moveValue(codegen, place, type, keptString(codegen, handler, text))};`;
     }
     return param?.code === `f->${name}`
       ? `${putCall(codegen, handler.registration.node, { ...param, code: place }, value)};`
@@ -241,6 +244,11 @@ function latestPayload(codegen: Codegen, handler: Handler, origin: EventOrigin):
   }
 }
 
+/** What a watched function gives. */
+function watchedType({ condition }: Handler): CType {
+  return condition?.returns ?? VOID;
+}
+
 function latestValues(codegen: Codegen, handler: Handler): readonly Expr[] {
   const { registration, name } = handler;
   if (registration.kind === "watch") {
@@ -249,23 +257,37 @@ function latestValues(codegen: Codegen, handler: Handler): readonly Expr[] {
       ? arrayValue(codegen, field)
       : [stateValue(field), { code: `seen_${name}`, type: field.type }];
   }
+  if (registration.kind === "value") {
+    return ["value", "seen"].map((role) => ({
+      code: `${role}_${name}`,
+      type: watchedType(handler),
+    }));
+  }
   return registration.kind === "on" ? latestPayload(codegen, handler, registration.origin) : [];
 }
 
-/** The value a run saw last, which is `prev` for the next one. */
-function seenValue(
+function seenField(
   codegen: Codegen,
-  { registration, unit, name }: Handler,
-): readonly StaticObject[] {
-  const field = registration.kind === "watch" ? registration.field : undefined;
-  if (field?.kind !== "scalar" || unit.params.length < 2) {
+  { name: handler }: Handler,
+  { type, initial, node, name }: StateScalar,
+): StaticObject {
+  const value = staticConstant(createScope(codegen), node, initial, type);
+  const label = `previous ${name} of ${handler}`;
+  return { name: `seen_${handler}`, category: "tasks", type, initializer: value, label };
+}
+
+/** The value a run saw last, which is `prev` for the next one. */
+function seenValue(codegen: Codegen, handler: Handler): readonly StaticObject[] {
+  const { registration, unit, name } = handler;
+  if (unit.params.length < 2) {
     return [];
   }
-  const { type, initial, node, name: key } = field;
-  const scope = createScope(codegen);
-  const value = staticConstant(scope, node, initial, type);
-  const label = `previous ${key} of ${name}`;
-  return [{ name: `seen_${name}`, category: "tasks", type, initializer: value, label }];
+  if (registration.kind === "value") {
+    const label = `previous value of ${name}`;
+    return [{ name: `seen_${name}`, category: "tasks", type: watchedType(handler), label }];
+  }
+  const field = registration.kind === "watch" ? registration.field : undefined;
+  return field?.kind === "scalar" ? [seenField(codegen, handler, field)] : [];
 }
 
 function loadFrame(
@@ -274,16 +296,13 @@ function loadFrame(
   seen: readonly StaticObject[],
 ): readonly string[] {
   const { name, registration } = handler;
-  const stores = storeArguments(codegen, handler, latestValues(codegen, handler));
-  const field = registration.kind === "watch" ? registration.field : undefined;
-  const update =
-    field?.kind === "scalar"
-      ? seen.map((object) => {
-          const storing = { node: field.node, type: field.type, value: stateValue(field).code };
-          return `${putValue(codegen, object.name, storing)};`;
-        })
-      : [];
-  return [...stores, ...update, `frame_${name}.state = 0;`];
+  const values = latestValues(codegen, handler);
+  const [latest] = values;
+  const update = seen.map((object) => {
+    const storing = { node: registration.node, type: object.type, value: latest?.code ?? "0" };
+    return `${putValue(codegen, object.name, storing)};`;
+  });
+  return [...storeArguments(codegen, handler, values), ...update, `frame_${name}.state = 0;`];
 }
 
 /**
@@ -600,42 +619,100 @@ function eventUnits(
   }
 }
 
+/* ---- Watched functions ---- */
+
+function firstValue(codegen: Codegen, handler: Handler, read: FunctionUnit): readonly string[] {
+  const { name, registration } = handler;
+  const storing = { node: registration.node, type: read.returns, value: `value_${name}` };
+  const seen = handler.unit.suspends ? seenValue(codegen, handler) : [];
+  return defineFunction(`static void first_${name}(void)`, [
+    `value_${name} = ${read.cName}();`,
+    ...seen.map((object) => `${object.name} = ${sharedValue(codegen, storing)};`),
+  ]);
+}
+
+/** Tells whether the handler ran, which it does when the function gives another value. */
+function checkValue(codegen: Codegen, handler: Handler, read: FunctionUnit): readonly string[] {
+  const type = read.returns;
+  const release = (value: string): readonly string[] =>
+    isManaged(type) ? [`${releaseValue(codegen, type, value)};`] : [];
+  const values = ["value", "prev"].map((code) => ({ code, type }));
+  return defineFunction(`static bool check_${handler.name}(void)`, [
+    `${declare(type, "value")} = ${read.cName}();`,
+    `${declare(type, "prev")} = value_${handler.name};`,
+    `if (${isSameValue(codegen, type, "value", "prev")}) {`,
+    ...release("value"),
+    "return false;",
+    "}",
+    `value_${handler.name} = value;`,
+    call(codegen, handler, values),
+    ...release("prev"),
+    "return true;",
+  ]);
+}
+
+function watchedFunction(codegen: Codegen, handler: Handler, read: FunctionUnit): CodeUnit {
+  const { name } = handler;
+  const value: StaticObject = {
+    name: `value_${name}`,
+    category: "tasks",
+    type: read.returns,
+    label: `last value of ${name}`,
+  };
+  const functions = [...firstValue(codegen, handler, read), ...checkValue(codegen, handler, read)];
+  return { statics: [value], prototypes: [], functions, init: NO_INIT };
+}
+
 /* ---- Conditions ---- */
 
-function whenSteps(codegen: Codegen, handler: Handler): readonly string[] {
-  const { name, condition } = handler;
-  return condition === undefined
-    ? []
-    : [
-        `is_new = ${condition.cName}();`,
-        `if (is_new != was_${name}) {`,
-        `was_${name} = is_new;`,
-        "if (is_new) {",
-        call(codegen, handler, []),
-        "return true;",
-        "}",
-        "}",
-      ];
+function checkSteps(codegen: Codegen, handler: Handler, index: number): readonly string[] {
+  const { name, condition, registration } = handler;
+  if (condition === undefined) {
+    return [];
+  }
+  const guard = index === 0 ? "if (next_condition == 0) {" : `if (next_condition <= ${index}) {`;
+  const advance = `next_condition = ${index + 1};`;
+  const body =
+    registration.kind === "value"
+      ? [`if (check_${name}()) {`, advance, "return true;", "}"]
+      : [
+          `is_new = ${condition.cName}();`,
+          `if (is_new != was_${name}) {`,
+          `was_${name} = is_new;`,
+          "if (is_new) {",
+          call(codegen, handler, []),
+          advance,
+          "return true;",
+          "}",
+          "}",
+        ];
+  return [guard, ...body, "}"];
 }
 
 /**
- * One check for all conditions of `when`, which start out as not met. It ends with the first handler
- * that runs, whose changes the watchers see before other conditions do.
+ * One check for all watched functions and for the conditions of `when`, which start out as not met.
+ * It ends with the first handler that runs, resuming at the next one so a cycle cannot starve others.
  */
 function conditionUnits(codegen: Codegen, handlers: readonly Handler[]): readonly CodeUnit[] {
   const own = handlers.filter(({ condition }) => condition !== undefined);
   if (own.length === 0) {
     return [];
   }
-  const statics = own.map(({ name }): StaticObject => ({
-    name: `was_${name}`,
-    category: "tasks",
-    type: BOOL,
-    label: `last check of ${name}`,
-  }));
+  const whens = own.filter(({ registration }) => registration.kind === "when");
+  const nextType: CType = own.length < 255 ? U8 : { kind: "scalar", name: "u16" };
+  const statics: readonly StaticObject[] = [
+    ...whens.map(({ name }): StaticObject => ({
+      name: `was_${name}`,
+      category: "tasks",
+      type: BOOL,
+      label: `last check of ${name}`,
+    })),
+    { name: "next_condition", category: "tasks", type: nextType, label: "next condition" },
+  ];
   const functions = defineFunction("static bool check_conditions(void)", [
-    "bool is_new;",
-    ...own.flatMap((handler) => whenSteps(codegen, handler)),
+    ...(whens.length === 0 ? [] : ["bool is_new;"]),
+    ...own.flatMap((handler, index) => checkSteps(codegen, handler, index)),
+    "next_condition = 0;",
     "return false;",
   ]);
   const init = { ...NO_INIT, 0: ["panio_rt_on_settled(&g_rt0, check_conditions);"] };
@@ -649,7 +726,7 @@ function watchedField({ registration }: Handler): StateField | undefined {
 }
 
 function handlerUnits(codegen: Codegen, handler: Handler): readonly CodeUnit[] {
-  const { registration, unit } = handler;
+  const { registration, unit, condition } = handler;
   if (registration.kind === "spawn" || registration.kind === "spawn1") {
     return [task(codegen, handler)];
   }
@@ -657,6 +734,9 @@ function handlerUnits(codegen: Codegen, handler: Handler): readonly CodeUnit[] {
   return [
     ...(frame ? [asyncHandler(codegen, handler, frame)] : []),
     ...(registration.kind === "every" ? [timer(codegen, handler, registration)] : []),
+    ...(registration.kind === "value" && condition
+      ? [watchedFunction(codegen, handler, condition)]
+      : []),
   ];
 }
 

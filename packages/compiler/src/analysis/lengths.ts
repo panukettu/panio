@@ -496,7 +496,8 @@ export function stepsOf(draft: Draft, node: Node | undefined): LengthSteps {
     return [];
   }
   if (isFunctionNode(node)) {
-    return draft.analysis.project.facts.conditions.has(node) ? childSteps(draft, node) : [];
+    const isCondition = draft.analysis.project.facts.conditions.has(node);
+    return isCondition ? [{ kind: "pause" }, ...childSteps(draft, node)] : [];
   }
   return HANDLERS[node.kind]?.(draft, node) ?? childSteps(draft, node);
 }

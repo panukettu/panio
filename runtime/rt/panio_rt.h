@@ -51,7 +51,8 @@ typedef struct {
 typedef panio_poll_t (*panio_poll_fn_t)(void *frame, const panio_ctx_t *ctx);
 typedef void (*panio_cb_t)(void *user_ctx);
 typedef void (*panio_event_cb_t)(const panio_isr_event_t *event, void *user_ctx);
-/* Runs at most one handler, and returns whether it did. */
+/* Checks conditions from where the last call left off, runs at most one handler, and returns false
+ * once it reaches the end so waiting tasks get their turn. */
 typedef bool (*panio_check_fn_t)(void);
 
 typedef struct {
@@ -97,8 +98,10 @@ struct panio_rt {
   uint8_t watcher_count;
   uint8_t listener_count;
   uint8_t timer_count;
-  bool has_met;
-  uint8_t next_waiter; /* tasks take turns, so that none keeps the others waiting */
+  uint8_t has_met : 1;
+  uint8_t check_phase : 2; /* 0 = from start, 1 = mid-handlers, 2 = mid-waiters */
+  uint8_t next_waiter : 5; /* tasks take turns, so that none keeps the others waiting */
+  uint8_t unsettled;       /* cycles since the last check of conditions */
 #if PANIO_CORES > 1
   uint8_t core;
 #endif

@@ -182,6 +182,8 @@ export interface ClockHal {
   readonly nowMs: () => u32;
   readonly nowUs: () => u32;
   readonly sleep: (duration: Duration) => Promise<void>;
+  /** Resolves once everything that can run at this moment has done so, without waiting for more. */
+  readonly settled: () => Promise<void>;
 }
 
 export type GpioMode = "input" | "output";

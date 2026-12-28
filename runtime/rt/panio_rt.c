@@ -57,7 +57,10 @@ void panio_rt_init(panio_rt_t *rt) {
   rt->sleeping_mask = 0;
   rt->waiting_mask = 0;
   rt->check = NULL;
+  rt->has_met = 0;
+  rt->check_phase = 0;
   rt->next_waiter = 0;
+  rt->unsettled = 0;
   rt->isr_head = 0;
   rt->isr_tail = 0;
   rt->watcher_count = 0;
@@ -252,20 +255,47 @@ static bool poll_runnable(panio_rt_t *rt) {
   return worked;
 }
 
-/* Returns whether a handler ran or a task went on. That ends the checks, because it can change what
- * the others read. A task whose condition is still false did no work. */
-static bool check_conditions(panio_rt_t *rt) {
-  if (rt->check != NULL && rt->check()) return true;
+static bool check_waiters(panio_rt_t *rt, uint8_t from, uint8_t to) {
   rt->has_met = false;
-  for (uint8_t i = 0; i < PANIO_MAX_TASKS && rt->waiting_mask != 0; i++) {
-    uint8_t id = (uint8_t)((rt->next_waiter + i) % PANIO_MAX_TASKS);
+  for (uint8_t id = from; id < to && rt->waiting_mask != 0; id++) {
     if ((rt->waiting_mask & mask_of(id)) == 0) continue;
     poll_task(rt, id);
     if (!rt->has_met) continue;
-    rt->next_waiter = (uint8_t)(id + 1);
+    bool has_more = id + 1 < PANIO_MAX_TASKS;
+    rt->next_waiter = has_more ? (uint8_t)(id + 1) : 0;
+    rt->check_phase = has_more ? 2 : 0;
     return true;
   }
   return false;
+}
+
+static bool check_handlers(panio_rt_t *rt) {
+  if (rt->check == NULL || !rt->check()) return false;
+  rt->check_phase = 1;
+  return true;
+}
+
+/* Returns whether a handler ran or a task went on. That ends the checks, because it can change what
+ * the others read. Handlers and waiters take turns so a cycle in either does not starve the other. */
+static bool check_conditions(panio_rt_t *rt) {
+  uint8_t phase = rt->check_phase;
+  uint8_t skipped = rt->next_waiter;
+  rt->check_phase = 0;
+  rt->next_waiter = 0;
+  if (phase == 2) {
+    return check_waiters(rt, skipped, PANIO_MAX_TASKS) || check_handlers(rt) ||
+           check_waiters(rt, 0, skipped);
+  }
+  if (check_handlers(rt) || check_waiters(rt, 0, PANIO_MAX_TASKS)) return true;
+  return phase == 1 && check_handlers(rt);
+}
+
+/* Whether no task or watcher has anything left to do. Tasks that never pause for long do not keep
+ * conditions from being checked forever. */
+static bool is_settled(panio_rt_t *rt) {
+  bool is_busy = rt->dirty_mask != 0 || rt->runnable_mask != 0;
+  rt->unsettled = is_busy && rt->unsettled < UINT8_MAX ? rt->unsettled + 1 : 0;
+  return rt->unsettled == 0;
 }
 
 bool panio_rt_step(panio_rt_t *rt) {
@@ -275,7 +305,7 @@ bool panio_rt_step(panio_rt_t *rt) {
   worked |= fire_timers(rt, now_ms);
   wake_sleepers(rt, now_ms);
   worked |= poll_runnable(rt);
-  if (rt->dirty_mask == 0) worked |= check_conditions(rt);
+  if (is_settled(rt)) worked |= check_conditions(rt);
   return worked;
 }
 

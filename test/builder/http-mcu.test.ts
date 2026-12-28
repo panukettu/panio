@@ -133,14 +133,14 @@ type Bytes = readonly [flash: number, sram: number];
  * for `when` and `until`.
  */
 const BASELINE: Partial<Record<BoardId, Readonly<Record<"wired" | "wifi", Bytes>>>> = {
-  "esp32-c3": { wired: [185_712, 56_902], wifi: [832_018, 90_308] },
-  "esp32-c6": { wired: [161_276, 56_832], wifi: [850_080, 116_802] },
-  "esp32-s3": { wired: [201_311, 74_931], wifi: [761_383, 110_995] },
-  "esp32-c5": { wired: [192_204, 60_316], wifi: [884_184, 121_958] },
-  esp32: { wired: [188_487, 71_595], wifi: [786_835, 117_023] },
-  "m5stickc-plus2": { wired: [194_599, 71_643], wifi: [792_939, 117_055] },
-  picow: { wired: [20_204, 7684], wifi: [300_672, 42_044] },
-  pico2w: { wired: [19_968, 7240], wifi: [297_856, 41_216] },
+  "esp32-c3": { wired: [185_952, 56_902], wifi: [832_258, 90_308] },
+  "esp32-c6": { wired: [161_512, 56_832], wifi: [850_316, 116_802] },
+  "esp32-s3": { wired: [201_515, 74_931], wifi: [761_587, 110_995] },
+  "esp32-c5": { wired: [192_442, 60_316], wifi: [884_422, 121_958] },
+  esp32: { wired: [188_691, 71_595], wifi: [787_039, 117_023] },
+  "m5stickc-plus2": { wired: [194_803, 71_643], wifi: [793_143, 117_055] },
+  picow: { wired: [20_412, 7684], wifi: [300_880, 42_044] },
+  pico2w: { wired: [20_168, 7240], wifi: [298_056, 41_216] },
 };
 
 /** What the fixes in the HALs may add to `BASELINE`. */

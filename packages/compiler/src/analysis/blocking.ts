@@ -369,7 +369,7 @@ function adviceFor(
   pause = "await",
 ): string {
   if (isInCondition) {
-    return "a condition has to end at once, so return what this loop waits for";
+    return "a condition or watched function has to end at once, so return what this loop waits for";
   }
   const home = ownerFunction(analysis.project, loop);
   const inside = `\`${pause}\` inside it`;

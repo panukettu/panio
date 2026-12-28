@@ -9,6 +9,7 @@ import {
   isTextJson,
   readsRequest,
   receivesMessage,
+  watchedCharTexts,
 } from "./analysis/borrowed.ts";
 import { checkComparators } from "./analysis/comparators.ts";
 import { checkConditions } from "./analysis/conditions.ts";
@@ -16,6 +17,7 @@ import { checkConstants } from "./analysis/constant-misuse.ts";
 import { checkDeviceUse } from "./analysis/device-use.ts";
 import { checkHalDevices } from "./analysis/hal-devices.ts";
 import { checkHeld } from "./analysis/held.ts";
+import { checkInitialState, initialStates } from "./analysis/initial-state.ts";
 import { checkJson } from "./analysis/json.ts";
 import { analyzeLengths } from "./analysis/lengths.ts";
 import { checkPins } from "./analysis/pins.ts";
@@ -39,6 +41,7 @@ import { checkReturns } from "./analysis/results.ts";
 import { ringArrays } from "./analysis/rings.ts";
 import { checkScheduling } from "./analysis/scheduling.ts";
 import { checkSignalDevices } from "./analysis/signal-devices.ts";
+import { checkStateGroups } from "./analysis/state-groups.ts";
 import { checkSubset } from "./analysis/subset.ts";
 import { constantTables } from "./analysis/tables.ts";
 import { buildsText, checkTexts, isFileText, isReadLine } from "./analysis/texts.ts";
@@ -146,6 +149,7 @@ function emptyAnalysis(project: Project, reporter: DiagnosticLog, heap?: HeapPla
     flows: [],
     bindings: new Map(),
     observed: new Set(),
+    initialStates: new Set(),
     getsPayloads: false,
     readsLists: false,
     tables: new Set(),
@@ -158,7 +162,8 @@ function baseAnalysis(project: Project, reporter: DiagnosticLog, heap?: HeapPlan
   const nodes = projectNodes(empty);
   const readsLists = nodes.some((node) => listDevice(empty, node) !== undefined);
   const tables = constantTables(empty, nodes);
-  return { ...emptyAnalysis(project, reporter, heap), readsLists, tables };
+  const found = { readsLists, tables, initialStates: initialStates(empty) };
+  return { ...emptyAnalysis(project, reporter, heap), ...found };
 }
 
 function createAnalysis(project: Project, reporter: DiagnosticLog, heap?: HeapPlan): Analysis {
@@ -201,6 +206,15 @@ function hasRoom(analysis: Analysis): boolean {
     .every(Boolean);
 }
 
+/** State that is used in a wrong way is one mistake, for which the other checks would report more. */
+function usesState(analysis: Analysis): boolean {
+  return [checkInitialState, checkStateGroups].map((check) => check(analysis)).every(Boolean);
+}
+
+function canStore(analysis: Analysis, { diagnostics }: DiagnosticLog): boolean {
+  return (hasErrors(diagnostics) || usesState(analysis)) && hasRoom(analysis);
+}
+
 function checkedModel(analysis: Analysis): ProgramModel | undefined {
   checkReturns(analysis);
   checkComparators(analysis);
@@ -224,7 +238,7 @@ function analyze(
   isSettled: () => boolean,
 ): Analyzed | undefined {
   checkSubset(analysis);
-  const model = hasRoom(analysis) ? checkedModel(analysis) : undefined;
+  const model = canStore(analysis, log) ? checkedModel(analysis) : undefined;
   if (model === undefined) {
     return undefined;
   }
@@ -281,7 +295,9 @@ function keepsTexts(analysis: Analysis, nodes: readonly Node[]): boolean {
         isFileText(analysis, node) ||
         isTextJson(analysis, node) ||
         receivesMessage(analysis, node),
-    ) || escapingTexts(analysis, nodes).length > 0
+    ) ||
+    escapingTexts(analysis, nodes).length > 0 ||
+    watchedCharTexts(analysis, nodes).length > 0
   );
 }
 

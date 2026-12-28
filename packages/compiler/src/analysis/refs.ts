@@ -64,6 +64,7 @@ import type {
   InstanceRef,
   MemberRef,
   PanioExport,
+  ProgramPartRef,
   Project,
   RadioKind,
   Ref,
@@ -158,15 +159,24 @@ function pinMember({ project }: Analysis, name: string): Ref | undefined {
   return pin && { kind: "pin", pin };
 }
 
+/** What the source has for `key` in `new Program(board, { [key]: ... })`. */
+export function configValue(
+  analysis: Analysis,
+  program: NewExpression,
+  key: ProgramPartRef["kind"],
+): Node | undefined {
+  const argument = program.arguments?.[1];
+  const config = argument && resolveRef(analysis, argument);
+  return config?.kind === "record" ? recordProperty(config.node, key) : undefined;
+}
+
 /** The object literal passed as `new Program(board, { [key]: ... })`. */
 export function programConfig(
   analysis: Analysis,
   program: NewExpression,
-  key: "state" | "devices",
+  key: ProgramPartRef["kind"],
 ): ObjectLiteralExpression | undefined {
-  const argument = program.arguments?.[1];
-  const config = argument && resolveRef(analysis, argument);
-  const value = config?.kind === "record" ? recordProperty(config.node, key) : undefined;
+  const value = configValue(analysis, program, key);
   const section = value && resolveRef(analysis, value);
   return section?.kind === "record" ? section.node : undefined;
 }
@@ -199,11 +209,32 @@ export function dynamicField(analysis: Analysis, array: ArrayNode): PropertyAssi
     : undefined;
 }
 
-/** A state field with an array stands for that array, any other for the value it holds. */
-function stateMember(analysis: Analysis, program: NewExpression, name: string): Ref {
-  const section = programConfig(analysis, program, "state");
-  const value = section && recordProperty(section, name);
+/** Whether the members of `ref` are state fields, or groups of them. */
+export function groupsState(ref: Ref | undefined): boolean {
+  return ref?.kind === "state" || ref?.kind === "stateGroup";
+}
+
+/** The name of the state field that is `key` in `group`. */
+export function statePath(group: string | undefined, key: string): string {
+  return group === undefined ? key : `${group}.${key}`;
+}
+
+/**
+ * A state field with an array stands for that array and one with an object for the fields in it, any
+ * other for the value it holds.
+ */
+function stateMember(
+  analysis: Analysis,
+  fields: ObjectLiteralExpression | undefined,
+  key: string,
+  group?: string,
+): Ref {
+  const name = statePath(group, key);
+  const value = fields && recordProperty(fields, key);
   const created = value && unwrap(value);
+  if (created !== undefined && isObjectLiteralExpression(created)) {
+    return { kind: "stateGroup", name, node: created };
+  }
   if (created === undefined || !isArrayNode(created)) {
     return { kind: "stateField", name };
   }
@@ -233,7 +264,10 @@ export function memberOf(analysis: Analysis, owner: Ref, name: string): Ref | un
       return pinMember(analysis, name);
     }
     case "state": {
-      return stateMember(analysis, owner.program, name);
+      return stateMember(analysis, programConfig(analysis, owner.program, "state"), name);
+    }
+    case "stateGroup": {
+      return stateMember(analysis, owner.node, name, owner.name);
     }
     case "devices": {
       return namedValue(analysis, programConfig(analysis, owner.program, "devices"), name);
@@ -247,9 +281,17 @@ export function memberOf(analysis: Analysis, owner: Ref, name: string): Ref | un
   }
 }
 
+/** What the pattern around `node` takes apart, which a `let` only names for as long as that takes. */
+export function bindingSource(analysis: Analysis, node: BindingElement): Ref | undefined {
+  const declaration = node.parent.parent;
+  const isLet = isVariableDeclaration(declaration) && !isConst(declaration);
+  const value = isLet ? declaration.initializer : undefined;
+  const ref = value && resolveRef(analysis, value);
+  return groupsState(ref) ? ref : declarationRef(analysis, declaration);
+}
+
 export function bindingElementRef(analysis: Analysis, node: BindingElement): Ref | undefined {
-  const pattern = node.parent;
-  const owner = declarationRef(analysis, pattern.parent);
+  const owner = bindingSource(analysis, node);
   const key = node.propertyName ?? node.name;
   const name = key && propertyKey(key);
   return owner && name !== undefined ? memberOf(analysis, owner, name) : undefined;
@@ -544,7 +586,7 @@ export function replacedArray(analysis: Analysis, node: Node): ArrayNode | undef
   const isField =
     target !== undefined &&
     isPropertyAccessExpression(target) &&
-    resolveRef(analysis, target.expression)?.kind === "state";
+    groupsState(resolveRef(analysis, target.expression));
   const ref = isField ? resolveRef(analysis, target) : undefined;
   return ref?.kind === "array" ? ref.node : undefined;
 }
@@ -694,9 +736,22 @@ export function isImmutable(analysis: Analysis, node: ArrayNode): boolean {
     : target.isNamed && sequenceOf(analysis, node)?.isReadonly === true;
 }
 
+/** The path of a state field, such as `log.xs`, or of an entry in another object. */
+function entryPath(analysis: Analysis, { name, parent }: PropertyAssignment): string {
+  const key = propertyKey(name) ?? name.getText();
+  const group = outermost(parent).parent;
+  const isState = isObjectLiteralExpression(parent) && analysis.initialStates.has(parent);
+  const isNested = !isState && isPropertyAssignment(group);
+  return isNested ? statePath(entryPath(analysis, group), key) : key;
+}
+
 /** What messages and reports call an array; its method or function if it has no name. */
 export function arrayName(analysis: Analysis, node: ArrayNode): string {
-  return ownerOf(carrierOf(analysis, node))?.name.getText() ?? describeArray(node);
+  const owner = ownerOf(carrierOf(analysis, node));
+  if (owner === undefined) {
+    return describeArray(node);
+  }
+  return isPropertyAssignment(owner) ? entryPath(analysis, owner) : owner.name.getText();
 }
 
 /** `history.filter()` for `program.state.history.filter((x) => x > 1)` */

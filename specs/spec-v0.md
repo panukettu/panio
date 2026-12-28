@@ -224,6 +224,7 @@ On RP2 and dual-core Xtensa boards, `.panio/board.d.ts` also exposes `program.sp
 - `Math` support includes `exp`, `log`, `log10`, `asin`, `acos`, `atan`, `hypot`, `sign` and `random`.
 - Arrays support `T[]`, constant-length `new Uint8Array(length)` buffers, `for...of` and spread. Constant `readonly` literals stay in flash. Optional values support `??` and `?.`, including on array reads.
 - `push`, `pop`, `shift`, `unshift`, `splice` and `xs.length = 0` change length. The compiler infers capacity from loops, length checks and calls. Without a heap, unbounded growth gives `ARRAY_UNBOUNDED`. Exceeding static capacity at runtime logs the source location and calls `panio_hal_reset()`.
+- `program.state` holds booleans, numbers, strings, arrays and nested objects of these.
 - Arrays work as parameters and in `program.state` with `program.watch(...)`. Read methods include `at`, `forEach`, `find`, `findIndex`, `some`, `every`, `includes`, `indexOf` and `reduce`. Callbacks can be inline or named.
 - `map`, `filter`, `slice`, `concat` and functions can return new arrays in caller-provided storage. `fill`, `reverse` and `sort` with a comparator mutate the array. Static state replacement reports `ARRAY_REPLACED` if an alias can still use the old value.
 - `memory.heap` enables growth without a compile-time bound, `let` and conditional arrays, functions that choose between arrays, and state replacements that keep the old array alive. Arrays have at most 32,767 elements, including on the heap.
@@ -232,7 +233,7 @@ On RP2 and dual-core Xtensa boards, `.panio/board.d.ts` also exposes `program.sp
 - `Bytes<N>` and `FixedString<N>` typecheck but have no firmware lowering.
 - Static module bundling across `src/` with compiler intrinsics for `@0xp/panio/hal`, `@0xp/panio/std` and its supported subpaths.
 - `async function` / `await` lowering to flat C11 `switch (state)` frames.
-- `program.spawn(...)`, `program.spawn1(...)` (dual-core boards with automatic `_Atomic` state promotion), `program.on(event, ...)`, `program.watch(key, ...)`, `program.when(condition, ...)`, `program.every(duration, ...)`, `program.until(condition, { timeout })`, `sleep(duration)`.
+- `program.spawn(...)`, `program.spawn1(...)` (dual-core boards with automatic `_Atomic` state promotion), `program.on(event, ...)`, `program.watch(key, ...)`, `program.watch(() => value, ...)`, `program.when(condition, ...)`, `program.every(duration, ...)`, `program.until(condition, { timeout })`, `sleep(duration)`.
 - The SRAM check includes the heap region when used, server buffers, enabled stack estimates, camera frames in internal RAM and a 256 B stack margin on AVR. Camera frames in PSRAM have separate `psramBytes` and `psramLimitBytes` figures.
 
 **Deferred Past v0**

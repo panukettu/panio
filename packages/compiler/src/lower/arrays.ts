@@ -1,7 +1,6 @@
 import {
   type Node,
   SyntaxKind,
-  type VariableDeclaration,
   isArrayLiteralExpression,
   isIdentifier,
   isNewExpression,
@@ -37,7 +36,7 @@ import {
 } from "../analysis/refs.ts";
 import { isElided } from "../analysis/results.ts";
 import { nextMethod, reusedArray } from "../analysis/reuse.ts";
-import { arrayElements, isArrayNode, isConst, isListed, outermost, unwrap } from "../ast.ts";
+import { arrayElements, isArrayNode, isListed, outermost, unwrap } from "../ast.ts";
 import {
   cIdentifier,
   declare,
@@ -321,7 +320,7 @@ function arrayPlace(scope: FunctionScope, node: ArrayNode, draft: ArrayDraft): s
   const field = stateSlot(scope.codegen, node);
   if (field !== undefined) {
     return draft.isGrowable
-      ? uniqueName(scope.codegen, "arr_state", field.name)
+      ? uniqueName(scope.codegen, "arr_state", field.cName)
       : `g_state.${field.cName}`;
   }
   const stem = stemOf(nameOf(scope, node));
@@ -729,18 +728,4 @@ export function headerInitializer(array: ArrayInstance): string {
   const isInFlash = storage === "flash";
   const data = isInFlash ? `(${spell(pointerTo(element))})${code}` : code;
   return `{${data}, ${length}, ${capacity}, ${isInFlash ? "PANIO_ARR_FLASH" : "0"}, ${watchBit}}`;
-}
-
-export function declareArray(
-  scope: FunctionScope,
-  declaration: VariableDeclaration,
-  node: ArrayNode,
-): void {
-  if (isConst(declaration)) {
-    createElements(scope, node);
-  } else {
-    const message =
-      "declare arrays with `const`; their elements can still change. A `let` needs `memory.heap` in panio.config.ts";
-    fail(scope, declaration, message);
-  }
 }

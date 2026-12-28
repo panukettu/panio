@@ -8,9 +8,9 @@ import {
   asU32,
   err,
   type f32,
-  ms,
   ok,
   type u32,
+  us,
 } from "@0xp/panio/hal";
 
 import type {
@@ -19,18 +19,27 @@ import type {
   Condition,
   ConditionCheck,
   DirtyListener,
+  FieldWatch,
   HalDevice,
   HandlerQueue,
   ProgramConfig,
   ProgramSession,
   ProgramTimer,
+  StateTree,
   TaskFn,
   TickHandler,
   TimerHandle,
+  TypedArray,
+  TypedProxy,
   UntilOptions,
+  ValueHandler,
+  ValueWatch,
   WatchCall,
   WatchHandler,
-  WrappedArray,
+  WatchKey,
+  WatchedRead,
+  WatchedSequence,
+  WrappedPart,
 } from "./types.ts";
 
 export { Channel, err, hz, isErr, isOk, ms, ok, sec, us } from "@0xp/panio/hal";
@@ -42,7 +51,11 @@ export type {
   TaskFn,
   TickHandler,
   UntilOptions,
+  ValueHandler,
   WatchHandler,
+  WatchKey,
+  WatchedRead,
+  WatchedValue,
 } from "./types.ts";
 
 /** The device counts events without a value; for a value, it runs once more with the latest. */
@@ -51,10 +64,8 @@ const MAX_QUEUED_VALUES = 2;
 
 const JOBS_PER_CYCLE = 32;
 
-/** Devices do not report every change, so conditions are checked again this often. */
-const CONDITION_INTERVAL = ms(1);
-
-/** Virtual time only moves on while all programs wait, so conditions that keep coming true have to. */
+/** Devices do not report every change, so conditions are checked again every millisecond. Those that
+ * keep coming true wait for the next one too, so that virtual time moves on. */
 const CHECKS_PER_INTERVAL = 32;
 
 let activeSession: ProgramSession | undefined;
@@ -63,12 +74,33 @@ function isHalDevice(value: unknown): value is HalDevice {
   return typeof value === "object" && value !== null && "attachHal" in value;
 }
 
+const TYPED_ARRAY: unknown = Object.getPrototypeOf(Uint8Array);
+
 function isArray(value: unknown): value is unknown[] {
   return Array.isArray(value);
 }
 
+function isTypedArray(value: unknown): value is TypedArray {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof TYPED_ARRAY === "function" &&
+    value instanceof TYPED_ARRAY
+  );
+}
+
+function isSequence(value: unknown): value is WatchedSequence {
+  return isArray(value) || isTypedArray(value);
+}
+
 function isArrayWatch<T>(watch: WatchCall<T>): watch is ArrayWatchCall<T> {
-  return isArray(watch.value);
+  return isSequence(watch.value);
+}
+
+function isValueWatch<S, K extends keyof S, T>(
+  watch: FieldWatch<S, K> | ValueWatch<T>,
+): watch is ValueWatch<T> {
+  return typeof watch[0] === "function";
 }
 
 const MAX_ARRAY_LENGTH = 2 ** 32 - 1;
@@ -78,12 +110,114 @@ function isElementKey(key: PropertyKey): boolean {
   return index < MAX_ARRAY_LENGTH && String(index) === key;
 }
 
-/** Reports every write to an element. Methods that change nothing only set `length` to itself. */
-function reactiveArray(array: unknown[], onChange: () => void): unknown[] {
+function fillCount(length: number, start = 0, end = length): number {
+  const from = start < 0 ? Math.max(length + start, 0) : Math.min(start, length);
+  const to = end < 0 ? Math.max(length + end, 0) : Math.min(end, length);
+  return Math.max(0, to - from);
+}
+
+function typedSetter({ target, onChange }: TypedProxy) {
+  return (source: ArrayLike<number>, offset?: number): void => {
+    target.set(source, offset);
+    if (source.length > 0) {
+      onChange();
+    }
+  };
+}
+
+function typedFiller({ target, receiver, onChange }: TypedProxy) {
+  return (value: number, start?: number, end?: number): object => {
+    target.fill(value, start, end);
+    if (fillCount(target.length, start, end) > 0) {
+      onChange();
+    }
+    return receiver;
+  };
+}
+
+function typedCopier({ target, receiver, onChange }: TypedProxy) {
+  return (dest: number, start: number, end?: number): object => {
+    target.copyWithin(dest, start, end);
+    if (fillCount(target.length, start, end) > 0 && dest < target.length) {
+      onChange();
+    }
+    return receiver;
+  };
+}
+
+function typedReverse({ target, receiver, onChange }: TypedProxy) {
+  return (): object => {
+    target.reverse();
+    if (target.length > 1) {
+      onChange();
+    }
+    return receiver;
+  };
+}
+
+function typedSort({ target, receiver, onChange }: TypedProxy) {
+  return (compare?: (a: number, b: number) => number): object => {
+    target.sort(compare);
+    if (target.length > 1) {
+      onChange();
+    }
+    return receiver;
+  };
+}
+
+function mutateTyped(proxy: TypedProxy, key: PropertyKey): unknown {
+  switch (key) {
+    case "set": {
+      return typedSetter(proxy);
+    }
+    case "fill": {
+      return typedFiller(proxy);
+    }
+    case "reverse": {
+      return typedReverse(proxy);
+    }
+    case "sort": {
+      return typedSort(proxy);
+    }
+    case "copyWithin": {
+      return typedCopier(proxy);
+    }
+    default: {
+      return undefined;
+    }
+  }
+}
+
+function reactiveTypedArray(array: TypedArray, onChange: () => void): TypedArray {
   return new Proxy(array, {
-    set: (target, key, value) => {
-      const { length } = target;
+    get: (target, key, receiver: object) => {
+      const mutator = mutateTyped({ target, receiver, onChange }, key);
+      if (mutator !== undefined) {
+        return mutator;
+      }
+      const value: unknown = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+    set: (target, key, value: unknown) => {
       const written = Reflect.set(target, key, value);
+      if (isElementKey(key) && Number(key) < target.length) {
+        onChange();
+      }
+      return written;
+    },
+  });
+}
+
+/** Reports every write to an element. Methods that change nothing only set `length` to itself. */
+function reactiveArray(tree: StateTree, array: unknown[], onChange: () => void): unknown[] {
+  return new Proxy(array, {
+    get: (target, key) => {
+      const value: unknown = Reflect.get(target, key);
+      return isElementKey(key) ? proxyOf(tree, value) : value;
+    },
+    set: (target, key, value: unknown) => {
+      const { length } = target;
+      const written = Reflect.set(target, key, rawOf(tree, value));
       if (isElementKey(key) || (key === "length" && value !== length)) {
         onChange();
       }
@@ -92,29 +226,75 @@ function reactiveArray(array: unknown[], onChange: () => void): unknown[] {
   });
 }
 
-/** Reports changes of fields, and of the arrays in them, by the name of the field. */
-function reactive<S extends object>(initialState: S, onChange: ChangeListener): S {
-  /** By the array itself and by its proxy. */
-  const arrays = new WeakMap<object, WrappedArray>();
-  const wrap = (target: S, array: unknown[]): WrappedArray => {
-    const wrapped = reactiveArray(array, () => {
-      for (const key of Reflect.ownKeys(target)) {
-        if (Reflect.get(target, key) === array) {
-          onChange(key);
-        }
-      }
-    });
-    const entry: WrappedArray = { array, wrapped };
-    arrays.set(array, entry).set(wrapped, entry);
-    return entry;
-  };
-  return new Proxy(initialState, {
-    get: (target, key) => {
-      const value: unknown = Reflect.get(target, key);
-      return isArray(value) ? (arrays.get(value) ?? wrap(target, value)).wrapped : value;
-    },
+/** Whether `value` is an object that only groups state fields, unlike one with a class of its own. */
+function isGroup(value: unknown): value is object {
+  return (
+    typeof value === "object" && value !== null && Object.getPrototypeOf(value) === Object.prototype
+  );
+}
+
+function isPart(value: unknown): value is object {
+  return isSequence(value) || isGroup(value);
+}
+
+function rawOf(tree: StateTree, value: unknown): unknown {
+  return isPart(value) ? (tree.parts.get(value)?.part ?? value) : value;
+}
+
+function proxyOf(tree: StateTree, value: unknown): unknown {
+  return isPart(value) ? (tree.parts.get(value) ?? wrapPart(tree, value)).proxy : value;
+}
+
+function holds(value: unknown, part: object): boolean {
+  return (
+    value === part || (isGroup(value) && Object.values(value).some((field) => holds(field, part)))
+  );
+}
+
+function isInside(value: unknown, part: object): boolean {
+  if (value === part) {
+    return true;
+  }
+  if (isArray(value)) {
+    return value.some((item) => isInside(item, part));
+  }
+  return isGroup(value) && Object.values(value).some((field) => isInside(field, part));
+}
+
+/** Reports every field of `program.state` that has `part` directly, or wakes conditions if nested. */
+function reportPart({ root, onChange }: StateTree, part: object): void {
+  let reported = false;
+  for (const key of Reflect.ownKeys(root)) {
+    if (holds(Reflect.get(root, key), part)) {
+      onChange(key);
+      reported = true;
+    }
+  }
+  if (!reported && isInside(root, part)) {
+    onChange();
+  }
+}
+
+function wrapPart(tree: StateTree, part: object): WrappedPart {
+  const onChange = (): void => reportPart(tree, part);
+  let proxy: object;
+  if (isArray(part)) {
+    proxy = reactiveArray(tree, part, onChange);
+  } else if (isTypedArray(part)) {
+    proxy = reactiveTypedArray(part, onChange);
+  } else {
+    proxy = reactiveGroup(tree, part, onChange);
+  }
+  const wrapped: WrappedPart = { part, proxy };
+  tree.parts.set(part, wrapped).set(proxy, wrapped);
+  return wrapped;
+}
+
+function reactiveGroup<G extends object>(tree: StateTree, group: G, onChange: ChangeListener): G {
+  return new Proxy(group, {
+    get: (target, key) => proxyOf(tree, Reflect.get(target, key)),
     set: (target, key, value: unknown) => {
-      const stored = isArray(value) ? (arrays.get(value)?.array ?? value) : value;
+      const stored = rawOf(tree, value);
       const changed = !Object.is(Reflect.get(target, key), stored);
       const written = Reflect.set(target, key, stored);
       if (changed) {
@@ -129,6 +309,11 @@ async function runJobs(): Promise<void> {
   for (let job = 0; job < JOBS_PER_CYCLE; job += 1) {
     await Promise.resolve();
   }
+}
+
+/** Reports changes by the name of the field in `state`, also for those of arrays and nested fields. */
+function reactive<S extends object>(state: S, onChange: ChangeListener): S {
+  return reactiveGroup({ root: state, onChange, parts: new WeakMap() }, state, onChange);
 }
 
 async function never(): Promise<void> {
@@ -209,10 +394,17 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
   readonly #dirtyKeys = new Set<PropertyKey>();
   readonly #subscriptions = new Set<() => void>();
   readonly #conditionChecks = new Set<ConditionCheck>();
+  #nextCondition: ConditionCheck | undefined;
   #isChecking = false;
   /** Whether state changed, or a check was added, since the last time that everything settled. */
   #hasChanged = false;
   #recheck: (() => void) | undefined;
+  #nextTick: Promise<void> | undefined;
+  #endWork: (() => void) | undefined;
+  /** Tasks that wait when the program stops never go on. */
+  readonly #stopped = new Promise<void>((resolve) => {
+    this.#endWork = resolve;
+  });
 
   constructor(board: B, config?: ProgramConfig<S, D>) {
     this.board = board;
@@ -250,28 +442,15 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
     };
   }
 
+  /**
+   * Runs `handler` each time that `read` gives another value than before, starting from the one it
+   * gives right now. `read` only reads state and devices.
+   */
+  watch<T>(read: WatchedRead<T>, handler: ValueHandler<T>): () => void;
   /** Writes made in the same cycle are coalesced into one call. */
-  watch<K extends keyof S>(key: K, handler: WatchHandler<S[K]>): () => void {
-    let notified = this.state[key];
-    let seen = notified;
-    const run = (): void | Promise<void> => {
-      const prev = seen;
-      seen = this.state[key];
-      const call: WatchCall<S[K]> = { handler, value: seen };
-      return isArrayWatch(call) ? call.handler(seen) : handler(seen, prev);
-    };
-    const queue: HandlerQueue = { run, limit: MAX_QUEUED_VALUES, outstanding: 0 };
-    const notify = (dirtyKeys: ReadonlySet<PropertyKey>): void => {
-      const value = this.state[key];
-      if (dirtyKeys.has(key) && (isArray(value) || !Object.is(value, notified))) {
-        notified = value;
-        void this.#run(async () => this.#trigger(queue));
-      }
-    };
-    this.#watchers.add(notify);
-    return () => {
-      this.#watchers.delete(notify);
-    };
+  watch<K extends WatchKey<S>>(key: K, handler: WatchHandler<S[K]>): () => void;
+  watch<K extends WatchKey<S>, T>(...watch: FieldWatch<S, K> | ValueWatch<T>): () => void {
+    return isValueWatch(watch) ? this.#watchValue(...watch) : this.#watchField(...watch);
   }
 
   /** Runs `handler` each time that `condition` becomes true, also if it holds from the start. */
@@ -299,7 +478,7 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
     const { clock } = this.board.hal;
     const start = clock.nowMs();
     const limit = options ? Math.ceil(options.timeout.us / 1000) : Number.POSITIVE_INFINITY;
-    return new Promise((resolve) => {
+    const result = await new Promise<void | Result<void, "timeout">>((resolve) => {
       const stop = this.#observe(() => {
         const isMet = condition();
         const isOver = isMet || (clock.nowMs() - start) >>> 0 >= limit;
@@ -310,6 +489,10 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
         return isOver;
       });
     });
+    if (!this.#session.running) {
+      await never();
+    }
+    return result;
   }
 
   spawn(task: TaskFn): void {
@@ -327,8 +510,9 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
     }
     this.#subscriptions.clear();
     this.#watchers.clear();
-    this.#conditionChecks.clear();
+    this.#clearConditions();
     this.#work.clear();
+    this.#endWork?.();
     for (const device of this.#halDevices()) {
       device.detachHal?.();
     }
@@ -339,8 +523,8 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
 
   /** Resolves once all tasks and handlers have settled; `every` timers do not count as work. */
   async waitIdle(): Promise<void> {
-    while (this.#work.size > 0) {
-      await Promise.all(this.#work);
+    while (this.#session.running && this.#work.size > 0) {
+      await Promise.race([Promise.all(this.#work), this.#stopped]);
     }
   }
 
@@ -348,11 +532,59 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
     return Object.values(this.devices).filter(isHalDevice);
   }
 
-  #markDirty(key: PropertyKey): void {
-    if (this.#dirtyKeys.size === 0) {
-      void this.#runNextCycle(async () => this.#dispatchWatchers());
+  #watchField<K extends keyof S>(key: K, handler: WatchHandler<S[K]>): () => void {
+    let notified = this.state[key];
+    let seen = notified;
+    const run = (): void | Promise<void> => {
+      const prev = seen;
+      seen = this.state[key];
+      const call: WatchCall<S[K]> = { handler, value: seen };
+      return isArrayWatch(call) ? call.handler(seen) : handler(seen, prev);
+    };
+    const queue: HandlerQueue = { run, limit: MAX_QUEUED_VALUES, outstanding: 0 };
+    const notify = (dirtyKeys: ReadonlySet<PropertyKey>): void => {
+      const value = this.state[key];
+      if (dirtyKeys.has(key) && (isSequence(value) || !Object.is(value, notified))) {
+        notified = value;
+        void this.#run(async () => this.#trigger(queue));
+      }
+    };
+    this.#watchers.add(notify);
+    return () => {
+      this.#watchers.delete(notify);
+    };
+  }
+
+  #watchValue<T>(read: () => T, handler: ValueHandler<T>): () => void {
+    let latest = read();
+    let seen = latest;
+    const run = (): void | Promise<void> => {
+      const prev = seen;
+      seen = latest;
+      return handler(latest, prev);
+    };
+    const queue: HandlerQueue = { run, limit: MAX_QUEUED_VALUES, outstanding: 0 };
+    return this.#observe(() => {
+      const value = read();
+      const isNew = !Object.is(value, latest);
+      latest = value;
+      if (isNew) {
+        void this.#run(async () => this.#trigger(queue));
+      }
+      return isNew;
+    });
+  }
+
+  #markDirty(key?: PropertyKey): void {
+    if (!this.#session.running) {
+      return;
     }
-    this.#dirtyKeys.add(key);
+    if (key !== undefined) {
+      if (this.#dirtyKeys.size === 0) {
+        void this.#runNextCycle(async () => this.#dispatchWatchers());
+      }
+      this.#dirtyKeys.add(key);
+    }
     this.#hasChanged = true;
     this.#recheck?.();
   }
@@ -366,51 +598,103 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
   }
 
   #observe(check: ConditionCheck): () => void {
+    if (!this.#session.running) {
+      return () => undefined;
+    }
     this.#conditionChecks.add(check);
     this.#hasChanged = true;
     this.#recheck?.();
     if (!this.#isChecking) {
       void this.#checkConditions();
     }
-    return () => {
-      this.#conditionChecks.delete(check);
-    };
+    return () => this.#removeCondition(check);
+  }
+
+  #clearConditions(): void {
+    this.#conditionChecks.clear();
+    this.#nextCondition = undefined;
+    this.#recheck = undefined;
+    this.#nextTick = undefined;
+  }
+
+  #removeCondition(check: ConditionCheck): void {
+    if (this.#nextCondition === check) {
+      const checks = [...this.#conditionChecks];
+      this.#nextCondition = checks[checks.indexOf(check) + 1];
+    }
+    this.#conditionChecks.delete(check);
+  }
+
+  /** Gives each condition a turn in order, restarting from the first once a full pass finds none. */
+  #runCondition(): boolean {
+    const checks = [...this.#conditionChecks];
+    const found = this.#nextCondition === undefined ? 0 : checks.indexOf(this.#nextCondition);
+    const start = found === -1 ? 0 : found;
+    for (let offset = 0; offset < checks.length; offset += 1) {
+      const index = (start + offset) % checks.length;
+      const check = checks[index];
+      this.#nextCondition = checks[index + 1];
+      if (check !== undefined && check()) {
+        return true;
+      }
+    }
+    this.#nextCondition = undefined;
+    return false;
+  }
+
+  async #checkOnce(): Promise<boolean> {
+    let hasRun = false;
+    await this.#run(async () => {
+      await this.board.hal.clock.settled();
+      if (!this.#session.running) {
+        return;
+      }
+      this.#hasChanged = false;
+      hasRun = this.#runCondition();
+    });
+    return hasRun || this.#hasChanged;
   }
 
   /** Like the device, checks conditions once nothing else runs, and again after each one that holds. */
   async #checkConditions(): Promise<void> {
     this.#isChecking = true;
-    for (let round = 1; this.#conditionChecks.size > 0; round += 1) {
-      let hasRun = false;
-      await this.#run(async () => {
-        await this.#settle();
-        hasRun = [...this.#conditionChecks].some((check) => check());
-      });
-      if (round % CHECKS_PER_INTERVAL === 0) {
-        await this.board.hal.clock.sleep(CONDITION_INTERVAL);
-      } else if (!hasRun && !this.#hasChanged) {
-        await this.#nextCheck();
+    let rounds = 0;
+    while (this.#session.running && this.#conditionChecks.size > 0) {
+      const hasMore = await this.#checkOnce();
+      if (!this.#session.running || this.#conditionChecks.size === 0) {
+        break;
+      }
+      rounds += 1;
+      const isBusy = hasMore && rounds === CHECKS_PER_INTERVAL;
+      if (isBusy || !hasMore) {
+        rounds = 0;
+        await this.#nextCheck(isBusy);
       }
     }
     this.#isChecking = false;
   }
 
-  /** Waits until no watcher has to run, and tasks that can go on have done so. */
-  async #settle(): Promise<void> {
-    for (let quiet = 0; quiet < 2; quiet += 1) {
-      this.#hasChanged = false;
-      await runJobs();
-      if (this.#hasChanged || this.#dirtyKeys.size > 0) {
-        quiet = -1;
-      }
-    }
-  }
-
-  async #nextCheck(): Promise<void> {
+  /** Waits for the next millisecond, and unless the conditions keep the program busy, for a change. */
+  async #nextCheck(isBusy: boolean): Promise<void> {
+    const tick = this.#tick();
     const changed = new Promise<void>((resolve) => {
       this.#recheck = resolve;
     });
-    await Promise.race([changed, this.board.hal.clock.sleep(CONDITION_INTERVAL)]);
+    await Promise.race(isBusy ? [tick, this.#stopped] : [changed, tick, this.#stopped]);
+    this.#recheck = undefined;
+  }
+
+  async #tick(): Promise<void> {
+    if (this.#nextTick === undefined) {
+      const { clock } = this.board.hal;
+      this.#nextTick = this.#sleepTick(us(1000 - (clock.nowUs() % 1000)));
+    }
+    await this.#nextTick;
+  }
+
+  async #sleepTick(delay: Duration): Promise<void> {
+    await this.board.hal.clock.sleep(delay);
+    this.#nextTick = undefined;
   }
 
   async #run(work: TaskFn): Promise<void> {
@@ -418,6 +702,9 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
       return;
     }
     const running = work();
+    if (!this.#session.running) {
+      return;
+    }
     this.#work.add(running);
     await running;
     this.#work.delete(running);

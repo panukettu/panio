@@ -22,6 +22,8 @@ const HOST = [
 export interface App {
   readonly board: BoardId;
   readonly source: string;
+  /** Other modules, by their names. */
+  readonly files?: Readonly<Record<string, string>>;
   readonly heapBytes?: number;
 }
 
@@ -45,12 +47,12 @@ export function spy(name: string): string {
   return `__typeof__(panio_hal_${name}) spy_${name};\n#define panio_hal_${name} spy_${name}`;
 }
 
-export function compile({ board, source, heapBytes }: App): Promise<CompileResult> {
+export function compile({ board, source, files, heapBytes }: App): Promise<CompileResult> {
   return compileProject({
     board: getBoard(board),
     entry: "main.ts",
     projectRoot: join(ROOT, "test/compiler/virtual"),
-    virtualFiles: { "main.ts": source },
+    virtualFiles: { ...files, "main.ts": source },
     ...(heapBytes !== undefined && { heapBytes }),
   });
 }

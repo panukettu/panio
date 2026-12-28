@@ -268,6 +268,8 @@ export class MockHal {
   readonly #edges: EdgeListener[] = [];
   #alarms: Alarm[] = [];
   #nowUs: number;
+  #isAdvancing = false;
+  readonly #settling: (() => void)[] = [];
 
   constructor(bootMs = 0) {
     this.#nowUs = bootMs * 1000;
@@ -276,6 +278,7 @@ export class MockHal {
         nowMs: () => Math.floor(this.#nowUs / 1000) % U32_RANGE,
         nowUs: () => this.#nowUs % U32_RANGE,
         sleep: async (duration) => this.#sleep(duration),
+        settled: async () => this.#settled(),
       },
       gpio: {
         configure: (pin, mode, pull) => this.#configureGpio(pin, mode, pull),
@@ -354,13 +357,39 @@ export class MockHal {
   /** Moves virtual time forward, letting all work due at each instant run before the next one. */
   async advance(durationMs: number): Promise<void> {
     const targetUs = this.#nowUs + durationMs * 1000;
+    this.#isAdvancing = true;
+    try {
+      await this.#settleAll();
+      for (let alarm = this.#takeDue(targetUs); alarm; alarm = this.#takeDue(targetUs)) {
+        this.#nowUs = Math.max(this.#nowUs, alarm.atUs);
+        alarm.resolve();
+        await this.#settleAll();
+      }
+      this.#nowUs = targetUs;
+    } finally {
+      this.#isAdvancing = false;
+    }
+  }
+
+  async #settled(): Promise<void> {
+    if (!this.#isAdvancing) {
+      await settle();
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.#settling.push(resolve);
+    });
+  }
+
+  /** All alarms of one instant come before those who wait for it to settle. */
+  async #settleAll(): Promise<void> {
     await settle();
-    for (let alarm = this.#takeDue(targetUs); alarm; alarm = this.#takeDue(targetUs)) {
-      this.#nowUs = Math.max(this.#nowUs, alarm.atUs);
-      alarm.resolve();
+    while (this.#settling.length > 0 && !this.#alarms.some(({ atUs }) => atUs <= this.#nowUs)) {
+      for (const resolve of this.#settling.splice(0)) {
+        resolve();
+      }
       await settle();
     }
-    this.#nowUs = targetUs;
   }
 
   #takeDue(targetUs: number): Alarm | undefined {

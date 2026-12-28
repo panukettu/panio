@@ -3,9 +3,11 @@ import {
   type CallExpression,
   type NewExpression,
   type Node,
+  isCallExpression,
   isComputedPropertyName,
 } from "typescript/ast";
 
+import { isString } from "../ctypes.ts";
 import { RX_FRAMING_BYTES, TX_FRAMING_BYTES } from "../drivers/structs.ts";
 import { unalias } from "../scope.ts";
 import type {
@@ -18,6 +20,7 @@ import type {
   ProgramDevice,
   RadioKind,
   Ref,
+  TypeFact,
 } from "../types.ts";
 import { evaluate } from "./constants.ts";
 import {
@@ -334,18 +337,32 @@ function charsOwner(devices: ReadonlyMap<NewExpression, Device>, ref: Ref): BleD
   return device?.kind === "Ble" ? device : undefined;
 }
 
-/** Whether `callee` is the `get` of a characteristic with bytes, which copies them for each call. */
-export function readsBytes(
+/** What the `get` of a characteristic gives, if `callee` is one. */
+function readValue(
   { project }: Analysis,
   call: CallExpression,
   callee: Ref | undefined,
-): boolean {
+): TypeFact | undefined {
   const root = callee?.kind === "member" && callee.name === "get" ? rootOf(callee) : undefined;
-  return (
-    root?.kind === "instance" &&
-    root.className === "Ble" &&
-    project.facts.ofNode.get(call)?.kind === "sequence"
-  );
+  const isRead = root?.kind === "instance" && root.className === "Ble";
+  return isRead ? project.facts.ofNode.get(call) : undefined;
+}
+
+/** Whether `callee` is the `get` of a characteristic with bytes, which copies them for each call. */
+export function readsBytes(
+  analysis: Analysis,
+  call: CallExpression,
+  callee: Ref | undefined,
+): boolean {
+  return readValue(analysis, call, callee)?.kind === "sequence";
+}
+
+/** Whether `node` reads the text of a characteristic, which the next call replaces. */
+export function readsCharText(analysis: Analysis, node: Node): boolean {
+  const value = isCallExpression(node)
+    ? readValue(analysis, node, resolveRef(analysis, node.expression))
+    : undefined;
+  return value !== undefined && isString(value);
 }
 
 /** Whether `node` registers a handler that takes the bytes of a write. */

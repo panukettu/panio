@@ -1007,6 +1007,49 @@ describe("clock", () => {
     sim.dispose();
   });
 
+  test("settled runs after all alarms of the same microsecond, at exact boundaries and when paused", async () => {
+    const { board, sim } = createSimBoard("pico");
+    const { clock } = board.hal;
+    const order: string[] = [];
+    const sleeper = async (label: string, waitSettled = false) => {
+      await clock.sleep(ms(10));
+      if (waitSettled) {
+        await clock.settled();
+      }
+      order.push(`${label}@${clock.nowMs()}`);
+    };
+    void sleeper("settled", true);
+    void sleeper("first");
+    void sleeper("second");
+    await sim.advance(10);
+    expect(order).toEqual(["first@10", "second@10", "settled@10"]);
+
+    const program = new Program(board, { state: { a: false, b: false } });
+    const seen: string[] = [];
+    program.when(
+      () => program.state.a,
+      () => {
+        seen.push(`a@${clock.nowMs()}`);
+        program.state.b = true;
+      },
+    );
+    program.when(
+      () => program.state.b,
+      () => {
+        seen.push(`b@${clock.nowMs()}`);
+      },
+    );
+    program.spawn(async () => {
+      await sleep(ms(10));
+      program.state.a = true;
+    });
+    sim.pause();
+    await sim.advance(10);
+    expect(seen).toEqual(["a@20", "b@20"]);
+    program.stop();
+    await sim.dispose();
+  });
+
   test("dispose leaves pending work unsettled instead of rejecting it", async () => {
     const rejections: unknown[] = [];
     const onRejection = (reason: unknown) => rejections.push(reason);
@@ -1014,21 +1057,36 @@ describe("clock", () => {
     const { board, sim } = createSimBoard("pico", { clock: "realtime" });
     const settled: string[] = [];
     const program = new Program(board, {
+      state: { go: false },
       devices: { btn: new Button(sim.pin("GP15"), { pull: "up" }) },
     });
     program.every(ms(1), () => {
       log("tick");
     });
+    program.when(
+      () => program.state.go,
+      () => {
+        settled.push("when");
+      },
+    );
     program.spawn(async () => {
       await sleep(ms(1));
       settled.push("sleep");
     });
+    const waitSettled = async () => {
+      await board.hal.clock.settled();
+      settled.push("settled");
+    };
+    void waitSettled();
     void board.hal.uart.read(board.uart0, new Uint8Array(1)).finally(() => settled.push("read"));
     sim.dispose();
     const stoppedAt = board.hal.clock.nowUs();
+    program.state.go = true;
+    void waitSettled();
     await hostDelay(20);
     expect(board.hal.clock.nowUs()).toBe(stoppedAt);
     await sim.advance(10);
+    expect(board.hal.clock.nowUs()).toBe(stoppedAt);
     process.off("unhandledRejection", onRejection);
     expect(rejections).toEqual([]);
     expect(settled).toEqual([]);

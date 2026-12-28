@@ -4,8 +4,12 @@ import type { Alarm, ClockOptions, ClockState } from "./types.ts";
 
 const TICK_MS = 4;
 
-/** Lets everything that the last alarm woke run until it waits again. */
-async function settle(): Promise<void> {
+async function never(): Promise<void> {
+  return new Promise(() => undefined);
+}
+
+/** Lets everything that can go on run until it waits again. */
+async function runReady(): Promise<void> {
   await new Promise<void>((resolve) => {
     setImmediate(resolve);
   });
@@ -30,6 +34,8 @@ export class VirtualClock {
   /** Sorted by time; alarms of the same time keep their order. */
   #alarms: Alarm[] = [];
   #pumping: Promise<void> | undefined;
+  /** Those who wait until nothing else can run at this moment. */
+  readonly #settling: (() => void)[] = [];
   #interval: Timer | undefined;
   #lastTickMs = 0;
 
@@ -40,6 +46,7 @@ export class VirtualClock {
       nowMs: () => Math.floor(this.#nowUs / 1000) >>> 0,
       nowUs: () => this.#nowUs >>> 0,
       sleep: async (duration) => this.#sleep(duration.us),
+      settled: async () => this.#settled(),
     };
     this.#startTicking();
   }
@@ -62,6 +69,10 @@ export class VirtualClock {
   async advanceUs(durationUs: number): Promise<void> {
     if (!Number.isFinite(durationUs) || durationUs < 0) {
       throw new RangeError(`cannot advance the clock by ${durationUs} µs`);
+    }
+    if (this.#disposed) {
+      await this.#pumping;
+      return;
     }
     this.#targetUs += durationUs;
     this.#pumping ??= this.#pump();
@@ -89,11 +100,12 @@ export class VirtualClock {
     this.#speed = speed;
   }
 
-  /** Pending sleeps never settle: `@0xp/panio/std` timers do not handle rejections. */
+  /** Pending sleeps and `settled` waits never settle: `@0xp/panio/std` does not handle rejections. */
   dispose(): void {
     this.#disposed = true;
     this.#stopTicking();
     this.#alarms = [];
+    this.#settling.length = 0;
   }
 
   async #sleep(durationUs: number): Promise<void> {
@@ -122,12 +134,44 @@ export class VirtualClock {
     void this.advanceUs(elapsedUs * this.#speed);
   }
 
+  async #settled(): Promise<void> {
+    if (this.#disposed) {
+      await never();
+    }
+    if (this.#pumping === undefined) {
+      await runReady();
+      if (this.#disposed) {
+        await never();
+      }
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.#settling.push(resolve);
+    });
+  }
+
+  #hasAlarmNow(): boolean {
+    const [next] = this.#alarms;
+    return next !== undefined && next.atUs <= this.#nowUs;
+  }
+
+  /** All alarms of one moment come before those who wait for it to settle. */
+  async #settle(): Promise<void> {
+    await runReady();
+    while (!this.#disposed && this.#settling.length > 0 && !this.#hasAlarmNow()) {
+      for (const resolve of this.#settling.splice(0)) {
+        resolve();
+      }
+      await runReady();
+    }
+  }
+
   async #pump(): Promise<void> {
-    await settle();
+    await this.#settle();
     for (let alarm = this.#takeDue(); alarm; alarm = this.#takeDue()) {
       this.#nowUs = alarm.atUs;
       alarm.fire();
-      await settle();
+      await this.#settle();
     }
     this.#nowUs = this.#targetUs;
     this.#pumping = undefined;

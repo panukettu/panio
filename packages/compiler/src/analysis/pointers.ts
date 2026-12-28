@@ -1,11 +1,13 @@
 import {
   type ConditionalExpression,
   type Node,
+  type ObjectLiteralExpression,
   isBinaryExpression,
   isBindingElement,
   isConditionalExpression,
   isExpression,
   isNewExpression,
+  isObjectLiteralExpression,
   isParameterDeclaration,
   isPropertyAssignment,
   isVariableDeclaration,
@@ -74,14 +76,21 @@ function flowTo(to: ArrayFlow["to"], value: Node, ref: Ref | undefined): readonl
   return from === undefined ? [] : [{ to, from, value }];
 }
 
+function arraysIn(fields: ObjectLiteralExpression): readonly ArrayNode[] {
+  return fields.properties.flatMap((property) => {
+    const value = isPropertyAssignment(property) ? unwrap(property.initializer) : undefined;
+    if (value !== undefined && isObjectLiteralExpression(value)) {
+      return arraysIn(value);
+    }
+    return value && isArrayNode(value) ? [value] : [];
+  });
+}
+
 /** The arrays that the state fields of a program start with. */
 function stateArrays(analysis: Analysis, node: Node): readonly ArrayNode[] {
   const program = isNewExpression(node) ? resolveInstance(analysis, node, "Program") : undefined;
   const section = program && programConfig(analysis, program.node, "state");
-  return (section?.properties ?? []).flatMap((property) => {
-    const value = isPropertyAssignment(property) ? unwrap(property.initializer) : undefined;
-    return value && isArrayNode(value) ? [value] : [];
-  });
+  return section ? arraysIn(section) : [];
 }
 
 function initialFlows(analysis: Analysis, node: Node): readonly ArrayFlow[] {

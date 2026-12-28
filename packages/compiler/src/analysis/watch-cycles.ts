@@ -30,6 +30,8 @@ import { addAll } from "./length-steps.ts";
 import { resolveRef } from "./refs.ts";
 import { calledFunctions, fieldSource } from "./usage.ts";
 
+type FieldWatcher = Pick<WatchRegistration, "field" | "handler">;
+
 /** An assignment of `source + offset` or `!source`. */
 interface Move {
   readonly node: Node;
@@ -88,7 +90,7 @@ function stepIn(analysis: Analysis, node: Node): Move | undefined {
 /** The write that always gives `target` a value one step from the one that started the watcher. */
 function moveOf(
   analysis: Analysis,
-  { field, handler }: WatchRegistration,
+  { field, handler }: FieldWatcher,
   target: string,
   writes: readonly Place[],
 ): Move | undefined {
@@ -148,7 +150,7 @@ function warn({ reporter }: Analysis, node: Node | undefined, message: string): 
   }
 }
 
-function checkOwn(analysis: Analysis, watch: WatchRegistration, writes: readonly Place[]): void {
+function checkOwn(analysis: Analysis, watch: FieldWatcher, writes: readonly Place[]): void {
   const { field, handler } = watch;
   const name = `\`${field.name}\``;
   if (field.kind === "array") {
@@ -163,7 +165,7 @@ function checkOwn(analysis: Analysis, watch: WatchRegistration, writes: readonly
 /** `a` writes `b` one step on and `b` does the same to `a`; opposite steps settle. */
 function checkPair(
   analysis: Analysis,
-  [a, b]: readonly [WatchRegistration, WatchRegistration],
+  [a, b]: readonly [FieldWatcher, FieldWatcher],
   writes: readonly Place[],
 ): void {
   const there = moveOf(analysis, a, b.field.name, writes)?.offset;
@@ -177,8 +179,8 @@ function checkPair(
 /** Everything that a watcher and those that it starts can write, once for each place in the code. */
 function writesAfter(
   analysis: Analysis,
-  watches: readonly WatchRegistration[],
-  { field }: WatchRegistration,
+  watches: readonly FieldWatcher[],
+  { field }: FieldWatcher,
 ): readonly Place[] {
   const changed = new Set<Place>([field.name]);
   const writes: Place[] = [];
@@ -197,7 +199,10 @@ function writesAfter(
 
 /** Reports watchers that always start themselves again, which keeps the core busy. */
 export function checkWatchers(analysis: Analysis, { registrations }: ProgramModel): void {
-  const watches = registrations.filter((entry) => entry.kind === "watch");
+  const watches = registrations.flatMap((entry): FieldWatcher[] => {
+    const field = entry.kind === "watch" || entry.kind === "value" ? entry.field : undefined;
+    return field ? [{ field, handler: entry.handler }] : [];
+  });
   for (const [index, watch] of watches.entries()) {
     const writes = writesAfter(analysis, watches, watch);
     checkOwn(analysis, watch, writes);

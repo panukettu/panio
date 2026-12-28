@@ -52,6 +52,8 @@ import { resolveBinding } from "../scope.ts";
 import type { Analysis, ArraySource, FunctionNode, TypeFact } from "../types.ts";
 import { arrayHome, arraySource, changeAt } from "./arrays.ts";
 import { type ArrayCall, arrayCallAt } from "./callbacks.ts";
+import { registrationMethod } from "./program.ts";
+import { readsCharText } from "./radios.ts";
 import { entryOf, propertyKey, resolveRef } from "./refs.ts";
 import { isRouteInput } from "./sockets.ts";
 import { listDevice, packetSocket, scanDevice, textDevice } from "./transfers.ts";
@@ -62,9 +64,9 @@ export type Message = NewExpression | "message";
 
 /**
  * Where a text can be: a variable, an array, the result of a function, the request itself, a
- * `Message`, or something that lives longer than those.
+ * `Message`, a characteristic, or something that lives longer than those.
  */
-type Place = Node | "message" | "request" | "static";
+type Place = Node | "characteristic" | "message" | "request" | "static";
 
 /** What each parameter of a function gets from one call. */
 type PassedTexts = ReadonlyMap<Place, readonly Place[]>;
@@ -284,18 +286,22 @@ export function isBorrowable(analysis: Analysis, node: Node): boolean {
   );
 }
 
+/** Where `node` reads a text that only lasts until something else takes its place. */
+function borrowedPlace(analysis: Analysis, node: Node): Place | undefined {
+  if (isRequestText(analysis, node)) {
+    return "request";
+  }
+  return readsCharText(analysis, node) ? "characteristic" : borrowedMessage(analysis, node);
+}
+
 /** Where the texts in the value of an expression come from; those that it builds are new. */
 function sourcesOf(analysis: Analysis, node: Node): readonly Place[] {
   const target = unwrap(node);
-  if (isRequestText(analysis, target)) {
-    return ["request"];
+  const borrowed = borrowedPlace(analysis, target);
+  if (borrowed !== undefined) {
+    return [borrowed];
   }
-  const { facts } = analysis.project;
-  const message = borrowedMessage(analysis, target);
-  if (message !== undefined) {
-    return [message];
-  }
-  const fact = facts.ofNode.get(target);
+  const fact = analysis.project.facts.ofNode.get(target);
   if (fact !== undefined && !holdsBorrowed(fact) && !isNamedArray(analysis, target)) {
     return [];
   }
@@ -554,6 +560,26 @@ export function escapingTexts(analysis: Analysis, nodes: readonly Node[]): reado
     .map(({ node }) => node);
 }
 
+/** The function that `program.watch` compares the results of. */
+function watchedFunction(analysis: Analysis, node: Node): FunctionNode | undefined {
+  const isWatch = isCallExpression(node) && registrationMethod(analysis, node) === "watch";
+  const ref = isWatch && node.arguments[0] && resolveRef(analysis, node.arguments[0]);
+  return ref && ref.kind === "function" ? ref.node : undefined;
+}
+
+/** The watched functions that can give the text of a characteristic. */
+export function watchedCharTexts(
+  analysis: Analysis,
+  nodes: readonly Node[],
+): readonly FunctionNode[] {
+  const watched = nodes.flatMap((node) => watchedFunction(analysis, node) ?? []);
+  if (watched.length === 0 || !nodes.some((node) => readsCharText(analysis, node))) {
+    return [];
+  }
+  const origins = findOrigins(textFlows(analysis, nodes));
+  return watched.filter((read) => origins.get(read)?.has("characteristic"));
+}
+
 /** Finds out which messages an expression has something of. */
 export function messageReads(
   analysis: Analysis,
@@ -583,6 +609,17 @@ function reportEscape({ project, reporter }: Analysis, node: Node, isSent: boole
   reporter.error(node, isText ? "BORROWED_TEXT" : "DYNAMIC_ALLOC", message);
 }
 
+/** Without a heap, nothing keeps the previous value of a watched function for the next check. */
+function checkWatchedTexts(analysis: Analysis, nodes: readonly Node[]): boolean {
+  const watched = analysis.heap === undefined ? watchedCharTexts(analysis, nodes) : [];
+  for (const read of watched) {
+    const message =
+      'this gives the text of a characteristic, which the next write replaces, so there is no previous value to compare it to; watch a comparison such as `text === "on"`, use `program.on` with the `write` event, or set `memory.heap` in panio.config.ts to keep a copy';
+    analysis.reporter.error(read, "BORROWED_TEXT", message);
+  }
+  return watched.length === 0;
+}
+
 /** Without a heap, a text of a request or message is gone when the next one arrives. */
 export function checkBorrowed(analysis: Analysis, nodes: readonly Node[]): boolean {
   const { heap, project } = analysis;
@@ -593,5 +630,5 @@ export function checkBorrowed(analysis: Analysis, nodes: readonly Node[]): boole
   for (const node of new Set(escaping)) {
     reportEscape(analysis, node, isCallExpression(node.parent) && isSend(analysis, node.parent));
   }
-  return escaping.length === 0;
+  return checkWatchedTexts(analysis, nodes) && escaping.length === 0;
 }

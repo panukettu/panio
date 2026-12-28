@@ -36,6 +36,7 @@ export class VirtualSleep implements SleepHal {
     this.clock = {
       ...hardware.clock.hal,
       sleep: async (duration) => this.#waitForTick(duration.us),
+      settled: async () => this.#waitForSettled(),
     };
     hardware.events.subscribe((event) => {
       if (event.type === "pin_change") {
@@ -61,6 +62,17 @@ export class VirtualSleep implements SleepHal {
         }
       });
     });
+  }
+
+  async #waitForSettled(): Promise<void> {
+    const boot = this.#request;
+    if (this.#sleeping) {
+      await new Promise<void>(() => undefined);
+    }
+    await this.#hardware.clock.hal.settled();
+    if (this.#sleeping || boot !== this.#request) {
+      await new Promise<void>(() => undefined);
+    }
   }
 
   deepSleep({ timerMs, wakePin, wakeLevel }: SleepConfig): never {

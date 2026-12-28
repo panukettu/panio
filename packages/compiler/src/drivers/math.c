@@ -11,6 +11,12 @@ static int32_t panio_trunc_i32(float value) {
   return (int32_t)value;
 }
 
+/* @snippet panio_f32_same */
+/* Like Object.is: NaN is the same as NaN, but 0 is not the same as -0. */
+static bool panio_f32_same(float a, float b) {
+  return a != a ? b != b : memcmp(&a, &b, sizeof a) == 0;
+}
+
 /* @snippet panio_trunc_u32 */
 static uint32_t panio_trunc_u32(float value) {
   if (!(value > 0.0f)) return 0;

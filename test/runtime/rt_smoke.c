@@ -371,12 +371,80 @@ static panio_poll_t eager_poll(void *frame, const panio_ctx_t *ctx) {
   return PANIO_POLL_PENDING;
 }
 
+/* Two tasks that wake each other more often than one step allows; level is 5 for a moment. */
+static uint8_t partners[2];
+static uint16_t turns;
+
+static panio_poll_t ping_poll(void *frame, const panio_ctx_t *ctx) {
+  uint16_t *limit = frame;
+  if (turns == *limit) return PANIO_POLL_READY;
+  state.level = ++turns == *limit / 2 ? 5 : 0;
+  panio_rt_wake_task(ctx->rt, partners[ctx->task_id == partners[0]]);
+  return PANIO_POLL_PENDING;
+}
+
+static uint16_t turns_at_check;
+
+static bool note_check(void) {
+  if (turns_at_check == 0) turns_at_check = turns;
+  return false;
+}
+
+static void test_conditions_wait_for_tasks_but_not_forever(void) {
+  boot(0);
+  memset(&state, 0, sizeof state);
+  turns = 0;
+  uint16_t limit = 40 * PANIO_MAX_TASKS;
+  level_frame_t waiter = {.level = 5, .limit_ms = 10};
+  panio_rt_spawn(&rt, level_poll, &waiter);
+  for (uint8_t i = 0; i < 2; i++) partners[i] = panio_rt_spawn(&rt, ping_poll, &limit);
+  mock_run_for(&rt, 20);
+  CHECK_TRACE("5:late ");
+  boot(0);
+  uint16_t endless = UINT16_MAX;
+  turns = turns_at_check = 0;
+  panio_rt_on_settled(&rt, note_check);
+  for (uint8_t i = 0; i < 2; i++) partners[i] = panio_rt_spawn(&rt, ping_poll, &endless);
+  for (uint16_t i = 0; i < 300; i++) panio_rt_step(&rt);
+  CHECK(turns_at_check > 100 * PANIO_MAX_TASKS);
+}
+
 static void test_met_conditions_take_turns(void) {
   boot(0);
   uint16_t rounds[3] = {0};
   for (uint8_t i = 0; i < 3; i++) panio_rt_spawn(&rt, eager_poll, &rounds[i]);
   for (uint8_t i = 0; i < 30; i++) CHECK(panio_rt_step(&rt));
   CHECK(rounds[0] == 11 && rounds[1] == 11 && rounds[2] == 11);
+}
+
+static uint8_t next_fair_handler;
+static uint16_t fair_handlers[2];
+
+static bool check_fair_handlers(void) {
+  if (next_fair_handler == 0) {
+    fair_handlers[0]++;
+    next_fair_handler = 1;
+    return true;
+  }
+  if (next_fair_handler <= 1) {
+    fair_handlers[1]++;
+    next_fair_handler = 2;
+    return true;
+  }
+  next_fair_handler = 0;
+  return false;
+}
+
+static void test_handlers_and_waiters_take_turns(void) {
+  boot(0);
+  next_fair_handler = 0;
+  fair_handlers[0] = fair_handlers[1] = 0;
+  uint16_t waiters[2] = {0};
+  panio_rt_on_settled(&rt, check_fair_handlers);
+  for (uint8_t i = 0; i < 2; i++) panio_rt_spawn(&rt, eager_poll, &waiters[i]);
+  for (uint8_t i = 0; i < 20; i++) CHECK(panio_rt_step(&rt));
+  CHECK(fair_handlers[0] == 5 && fair_handlers[1] == 5);
+  CHECK(waiters[0] == 6 && waiters[1] == 6);
 }
 
 static void test_met_conditions_do_not_starve_timers(void) {
@@ -798,7 +866,9 @@ int main(void) {
   RUN(conditions_fire_when_they_become_true);
   RUN(until_waits_for_a_condition_or_its_timeout);
   RUN(conditions_only_see_settled_state);
+  RUN(conditions_wait_for_tasks_but_not_forever);
   RUN(met_conditions_take_turns);
+  RUN(handlers_and_waiters_take_turns);
   RUN(met_conditions_do_not_starve_timers);
   RUN(alarm_that_fires_before_sleep_is_not_lost);
   RUN(async_hal_completion_wakes_task);

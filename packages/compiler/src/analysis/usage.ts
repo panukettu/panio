@@ -417,6 +417,9 @@ function routeRoots(
 /** The functions that the executor calls for a registration. */
 export function registeredFunctions(registration: Registration): readonly FunctionNode[] {
   const { kind, handler } = registration;
+  if (kind === "value") {
+    return [registration.read, handler];
+  }
   return kind === "when" ? [registration.condition, handler] : [handler];
 }
 

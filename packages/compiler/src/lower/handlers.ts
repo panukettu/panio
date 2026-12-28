@@ -11,6 +11,7 @@ import type {
   Handler,
   Registration,
   StateField,
+  ValueRegistration,
   WatchRegistration,
 } from "../types.ts";
 import { arrayOf, handlerSlot } from "./arrays.ts";
@@ -25,6 +26,18 @@ function eventName(origin: EventOrigin): string {
   return `${origin.device.name}_${event}`;
 }
 
+/** The stem of the C names for a watched function. */
+export function valueName(codegen: Codegen, registration: ValueRegistration): string {
+  const { watchedValues } = codegen;
+  const known = watchedValues.get(registration);
+  if (known !== undefined) {
+    return known;
+  }
+  const name = uniqueName(codegen, "watch", declaredName(registration.read) ?? "value");
+  watchedValues.set(registration, name);
+  return name;
+}
+
 function stemOf(codegen: Codegen, registration: Registration): string {
   switch (registration.kind) {
     case "on": {
@@ -35,6 +48,9 @@ function stemOf(codegen: Codegen, registration: Registration): string {
     }
     case "watch": {
       return uniqueName(codegen, "watch", registration.field.name);
+    }
+    case "value": {
+      return valueName(codegen, registration);
     }
     case "when": {
       return uniqueName(codegen, "when", declaredName(registration.condition) ?? "met");
@@ -82,6 +98,10 @@ function watchedTypes(codegen: Codegen, field: StateField): readonly CType[] {
 function argumentTypes(codegen: Codegen, registration: Registration): readonly CType[] {
   if (registration.kind === "watch") {
     return watchedTypes(codegen, registration.field);
+  }
+  if (registration.kind === "value") {
+    const { returns } = unitOf(codegen, registration.read);
+    return [returns, returns];
   }
   return registration.kind === "on" ? payloadTypes(registration.origin) : [];
 }
@@ -136,6 +156,9 @@ function checkConnection(
 }
 
 function conditionUnit(codegen: Codegen, registration: Registration): Pick<Handler, "condition"> {
+  if (registration.kind === "value") {
+    return { condition: unitOf(codegen, registration.read) };
+  }
   return registration.kind === "when" ? { condition: unitOf(codegen, registration.condition) } : {};
 }
 

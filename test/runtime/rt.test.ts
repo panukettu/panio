@@ -129,6 +129,7 @@ const SINGLE_CORE_TESTS = [
   "conditions_fire_when_they_become_true",
   "until_waits_for_a_condition_or_its_timeout",
   "conditions_only_see_settled_state",
+  "conditions_wait_for_tasks_but_not_forever",
   "met_conditions_take_turns",
   "met_conditions_do_not_starve_timers",
   "alarm_that_fires_before_sleep_is_not_lost",
