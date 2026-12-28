@@ -3,12 +3,14 @@ import path from "node:path";
 
 import { type BoardId, type BoardManifest, getBoard } from "#boards";
 
-import { ConfigError, DEFAULT_ENTRY, findConfig, loadConfig } from "./config.ts";
+import { ConfigError, findConfig, loadConfig } from "./config.ts";
 import { discardEvent } from "./events.ts";
 import { writeBoardDts } from "./project.ts";
 import {
+  DEFAULT_LAYOUT,
   DEFAULT_TEMPLATE,
   type TemplateFile,
+  type TemplateLayout,
   supportsTemplate,
   templateFiles,
   templateSource,
@@ -31,9 +33,8 @@ const TSCONFIG = `{
 }
 `;
 
-interface ProjectPlan {
+interface ProjectPlan extends TemplateLayout {
   readonly configFile: string;
-  readonly entry: string;
   readonly board: BoardManifest;
 }
 
@@ -152,20 +153,14 @@ async function scaffold(file: string, content: string, onEvent: EventSink): Prom
   return { path: file, created };
 }
 
-/** A `panio.config.ts` that imports `@0xp/panio` loads only once the package is installed. */
-async function canPlan(root: string): Promise<boolean> {
-  const configFile = await findConfig(root);
-  return configFile === undefined || configFile.endsWith(".json") || (await isInstalled(root));
-}
-
 async function locateProject(root: string, board: BoardId): Promise<ProjectPlan> {
   const configFile = await findConfig(root);
   if (configFile === undefined) {
     const newConfig = path.join(root, "panio.config.ts");
-    return { configFile: newConfig, entry: DEFAULT_ENTRY, board: getBoard(board) };
+    return { configFile: newConfig, ...DEFAULT_LAYOUT, board: getBoard(board) };
   }
-  const { entry, board: configured } = await loadConfig(root);
-  return { configFile, entry, board: getBoard(configured) };
+  const { entry, api, board: configured } = await loadConfig(root);
+  return { configFile, entry, api, board: getBoard(configured) };
 }
 
 async function planProject(
@@ -180,6 +175,28 @@ async function planProject(
   return plan;
 }
 
+async function planBeforeInstall(
+  root: string,
+  options: InitOptions,
+): Promise<ProjectPlan | undefined> {
+  try {
+    return await planProject(root, options);
+  } catch (error) {
+    const cause = error instanceof ConfigError ? error.cause : undefined;
+    if (
+      !(cause instanceof ResolveMessage) ||
+      cause.code !== "ERR_MODULE_NOT_FOUND" ||
+      cause.specifier !== PACKAGE_NAME ||
+      options.installPackages === false
+    ) {
+      throw error;
+    }
+    // Bun caches failed imports, including the config that will be retried after installation.
+    Reflect.deleteProperty(import.meta.require.cache, cause.referrer);
+    return undefined;
+  }
+}
+
 async function preparePackage(
   root: string,
   { name = path.basename(root), installPackages }: InitOptions,
@@ -192,15 +209,15 @@ async function preparePackage(
 }
 
 function projectFiles(
-  { configFile, entry, board }: ProjectPlan,
+  { configFile, board, ...layout }: ProjectPlan,
   { targets = [], template = DEFAULT_TEMPLATE }: InitOptions,
 ): readonly TemplateFile[] {
   return [
     { path: path.basename(configFile), content: configSource(board, targets) },
     { path: "tsconfig.json", content: TSCONFIG },
-    { path: entry, content: templateSource(template, board) },
-    { path: DEFAULT_TEST, content: templateTestSource(template, board) },
-    ...templateFiles(template, board),
+    { path: layout.entry, content: templateSource(template, board) },
+    { path: DEFAULT_TEST, content: templateTestSource(template, board, layout) },
+    ...templateFiles(template, board, layout),
   ];
 }
 
@@ -210,7 +227,7 @@ export async function initProject(
   onEvent: EventSink = discardEvent,
 ): Promise<InitResult> {
   const root = path.resolve(options.projectRoot);
-  const early = (await canPlan(root)) ? await planProject(root, options) : undefined;
+  const early = await planBeforeInstall(root, options);
   const files = [await preparePackage(root, options, onEvent)];
   const plan = early ?? (await planProject(root, options));
   for (const { path: name, content } of projectFiles(plan, options)) {

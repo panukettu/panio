@@ -9,11 +9,12 @@ import {
   describeBoard,
   initProject,
   listProjectBoards,
+  loadConfig,
   supportsTemplate,
 } from "@0xp/panio";
 
 import { canPrompt, createTerminalPrompt } from "./prompt.ts";
-import type { CommandContext, ExitCodes, PromptChoice, PromptUi } from "./types.ts";
+import type { CommandContext, CommandFlags, ExitCodes, PromptChoice, PromptUi } from "./types.ts";
 
 const DEFAULT_PROJECT_NAME = "my-panio-app";
 const DEFAULT_BOARD: BoardId = "pico";
@@ -40,8 +41,10 @@ async function hasConfig(root: string): Promise<boolean> {
   return checks.some(Boolean);
 }
 
-function boardChoices(): readonly PromptChoice<BoardId>[] {
-  return listProjectBoards().map(({ id, name }) => ({ value: id, label: id, hint: name }));
+function boardChoices(template: TemplateId | undefined): readonly PromptChoice<BoardId>[] {
+  return listProjectBoards()
+    .filter((board) => template === undefined || supportsTemplate(template, board))
+    .map(({ id, name }) => ({ value: id, label: id, hint: name }));
 }
 
 function templateChoices(board: BoardId): readonly PromptChoice<TemplateId>[] {
@@ -86,41 +89,57 @@ async function resolveTarget(
 }
 
 function toBoardSelection(boards: readonly BoardId[]): BoardSelection {
-  const [board] = boards;
+  const [board = DEFAULT_BOARD] = boards;
   return {
-    ...(board !== undefined && { board }),
+    board,
     ...(boards.length > 1 && { targets: boards }),
   };
 }
 
 async function resolveBoards(
-  projectRoot: string,
-  given: readonly BoardId[] | undefined,
+  { boards, template }: CommandFlags,
   prompt: PromptUi | undefined,
 ): Promise<BoardSelection | undefined> {
-  if (given !== undefined && given.length > 0) {
-    return toBoardSelection(given);
+  if (boards !== undefined && boards.length > 0) {
+    return toBoardSelection(boards);
   }
-  if (prompt === undefined || (await hasConfig(projectRoot))) {
+  if (prompt === undefined) {
     return {};
   }
-  const selected = await prompt.multiSelect("Boards?", boardChoices(), [DEFAULT_BOARD]);
+  const choices = boardChoices(template);
+  const initial = choices.find(({ value }) => value === DEFAULT_BOARD) ?? choices[0];
+  const selected = await prompt.multiSelect("Boards?", choices, initial ? [initial.value] : []);
   return selected === undefined ? undefined : toBoardSelection(selected);
+}
+
+async function configuredProject(projectRoot: string) {
+  try {
+    return await loadConfig(projectRoot);
+  } catch (error) {
+    const cause = error instanceof ConfigError ? error.cause : undefined;
+    if (cause instanceof ResolveMessage && cause.specifier === "@0xp/panio") {
+      // initProject can install the missing dependency before retrying the config.
+      return undefined;
+    }
+    throw error;
+  }
 }
 
 async function resolveTemplate(
   projectRoot: string,
-  { board = DEFAULT_BOARD }: BoardSelection,
+  { board }: BoardSelection,
   given: TemplateId | undefined,
   prompt: PromptUi | undefined,
 ): Promise<TemplateId | undefined | null> {
-  if (given !== undefined) {
+  if (given !== undefined || prompt === undefined) {
     return given;
   }
-  if (prompt === undefined || (await fileExists(path.join(projectRoot, "src/main.ts")))) {
+  const project =
+    board === undefined ? await configuredProject(projectRoot) : { board, entry: "src/main.ts" };
+  if (project === undefined || (await fileExists(path.join(projectRoot, project.entry)))) {
     return undefined;
   }
-  const selected = await prompt.select("Template?", templateChoices(board));
+  const selected = await prompt.select("Template?", templateChoices(project.board));
   return selected ?? null;
 }
 
@@ -152,7 +171,9 @@ async function gatherInitOptions(context: CommandContext): Promise<InitOptions |
   if (target === undefined) {
     return undefined;
   }
-  const boards = await resolveBoards(target.projectRoot, context.flags.boards, prompt);
+  const boards = (await hasConfig(target.projectRoot))
+    ? {}
+    : await resolveBoards(context.flags, prompt);
   if (boards === undefined) {
     return undefined;
   }

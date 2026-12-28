@@ -5,6 +5,7 @@ enum {
   SEND_IF_COND = 8,
   SEND_CSD = 9,
   STOP_TRANSMISSION = 12,
+  SEND_STATUS = 13,
   SET_BLOCKLEN = 16,
   READ_SINGLE = 17,
   READ_MULTIPLE = 18,
@@ -100,7 +101,7 @@ static panio_sd_err_t reset_card(panio_sd_spi_t *sd) {
   for (unsigned i = 0; i < 5; ++i) {
     uint8_t r1;
     panio_sd_err_t err = control(sd, GO_IDLE, 0, &r1, NULL);
-    if (err && err != PANIO_SD_ERR_TIMEOUT) return err;
+    if (err == PANIO_SD_ERR_IO) return err;
     if (!err && r1 == 1) return PANIO_SD_OK;
     if ((uint32_t)(now(sd) - start) >= INIT_MS) break;
   }
@@ -132,7 +133,7 @@ static panio_sd_err_t identify(panio_sd_spi_t *sd) {
     if (err) return err;
     err = control(sd, READ_OCR, 0, &r1, response);
     if (err) return err;
-    if (r1) return PANIO_SD_ERR_UNSUPPORTED;
+    if (r1 || !(response[0] & 0x80)) return PANIO_SD_ERR_UNSUPPORTED;
     sd->card_type = (response[0] & 0x40) ? PANIO_SD_CARD_SDHC : PANIO_SD_CARD_SDSC_V2;
   } else if (r1 & 4) {
     err = activate(sd, 0);
@@ -242,7 +243,7 @@ static bool block_address(const panio_sd_spi_t *sd, uint32_t lba, const void *bu
   return true;
 }
 
-static panio_sd_err_t stop_read(panio_sd_spi_t *sd) {
+static panio_sd_err_t stop_transmission(panio_sd_spi_t *sd) {
   uint8_t r1;
   panio_sd_err_t err = command(sd, STOP_TRANSMISSION, 0, &r1);
   if (err) return err;
@@ -263,7 +264,7 @@ panio_sd_err_t panio_sd_spi_read_blocks(panio_sd_spi_t *sd, uint32_t lba, uint8_
     buf += SECTOR_SIZE;
   }
   if (multi) {
-    panio_sd_err_t stop = stop_read(sd);
+    panio_sd_err_t stop = stop_transmission(sd);
     if (!err) err = stop;
   }
   return deselect(sd, err);
@@ -292,6 +293,15 @@ static panio_sd_err_t stop_write(panio_sd_spi_t *sd) {
   return wait_ready(sd);
 }
 
+static panio_sd_err_t write_status(panio_sd_spi_t *sd) {
+  uint8_t r1, r2;
+  panio_sd_err_t err = command(sd, SEND_STATUS, 0, &r1);
+  /* Even an R1 with the CRC flag has a second status byte. */
+  if (err && err != PANIO_SD_ERR_CRC) return err;
+  if (!transfer(sd, NULL, &r2, 1)) return PANIO_SD_ERR_IO;
+  return r1 || r2 ? PANIO_SD_ERR_WRITE_REJECTED : PANIO_SD_OK;
+}
+
 panio_sd_err_t panio_sd_spi_write_blocks(panio_sd_spi_t *sd, uint32_t lba, const uint8_t *buf,
                                          uint32_t count) {
   uint32_t address;
@@ -304,11 +314,11 @@ panio_sd_err_t panio_sd_spi_write_blocks(panio_sd_spi_t *sd, uint32_t lba, const
     if (err) break;
     buf += SECTOR_SIZE;
   }
-  /* A stop token is valid only between complete packets while the card is ready. */
-  if (multi && err != PANIO_SD_ERR_IO && err != PANIO_SD_ERR_TIMEOUT) {
-    panio_sd_err_t stop = stop_write(sd);
-    if (!err) err = stop;
-  }
+  if (multi && !err)
+    err = stop_write(sd);
+  else if (multi && (err == PANIO_SD_ERR_CRC || err == PANIO_SD_ERR_WRITE_REJECTED))
+    (void)stop_transmission(sd);
+  if (!err) err = write_status(sd);
   return deselect(sd, err);
 }
 

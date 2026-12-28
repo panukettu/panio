@@ -446,6 +446,66 @@ describe("init and check", () => {
     },
   );
 
+  test.each([{ args: ["init"] }, { args: ["init", "--board", "pico"] }])(
+    "offers web-server for an existing Wi-Fi config with %p",
+    async ({ args }) => {
+      const cwd = await createDir();
+      await Bun.write(path.join(cwd, "panio.config.ts"), 'export default { board: "picow" };');
+      const result = await run(args, {
+        cwd,
+        prompt: {
+          text: async () => ".",
+          multiSelect: async () => undefined,
+          select: async (_, choices) => choices.find(({ value }) => value === "web-server")?.value,
+        },
+      });
+      expect(result).toMatchObject({ code: 0, stderr: "" });
+      expect(await Bun.file(path.join(cwd, "src/api/status/route.ts")).exists()).toBe(true);
+    },
+  );
+
+  test("init --template web-server offers only Wi-Fi boards and selects the first", async () => {
+    const cwd = await createDir();
+    const wifi = listProjectBoards().filter(({ wireless }) => wireless.includes("wifi"));
+    const offered: string[] = [];
+    const selected: string[] = [];
+    const result = await run(["init", "--template", "web-server"], {
+      cwd,
+      prompt: {
+        text: async () => ".",
+        multiSelect: async (_, choices, initial = []) => {
+          offered.push(...choices.map(({ value }) => value));
+          selected.push(...initial);
+          return initial;
+        },
+        select: async () => undefined,
+      },
+    });
+    expect(offered).toEqual(wifi.map(({ id }) => id));
+    expect(selected).toEqual(offered.slice(0, 1));
+    expect(result).toMatchObject({ code: 0, stderr: "" });
+  });
+
+  test("init can install the package needed to load an existing TypeScript config", async () => {
+    const cwd = await mkdtemp(path.join(workDir, "uninstalled-"));
+    await Bun.write(
+      path.join(cwd, "panio.config.ts"),
+      `import { defineConfig } from "@0xp/panio";
+export default defineConfig({ board: "picow", entry: "src/app.ts" });`,
+    );
+    const result = await run(["init"], {
+      cwd,
+      installPackages: async ({ projectRoot }) => linkPanio(projectRoot),
+      prompt: {
+        text: async () => ".",
+        multiSelect: async () => undefined,
+        select: async (_, choices) => choices.find(({ value }) => value === "blinker")?.value,
+      },
+    });
+    expect(result).toMatchObject({ code: 0, stderr: "" });
+    expect(await Bun.file(path.join(cwd, "src/app.ts")).text()).toContain("Raspberry Pi Pico W");
+  });
+
   test("points at errors from the working directory", async () => {
     const cwd = await createProject("pico");
     await breakSource(cwd);

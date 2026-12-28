@@ -286,6 +286,16 @@ async function starterDisplay(projectRoot: string) {
   }
 }
 
+async function expectStarterPasses(projectRoot: string, board: BoardId) {
+  expect(typecheck(projectRoot)).toEqual({ exitCode: 0, stdout: "" });
+  const checked = await check({ projectRoot });
+  expect(checked).toMatchObject({ ok: true, board, diagnostics: [], memory: { fits: true } });
+  const tested = Bun.spawnSync([process.execPath, "test", "test/main.test.ts"], {
+    cwd: projectRoot,
+  });
+  expect({ code: tested.exitCode, stderr: tested.stderr.toString() }).toMatchObject({ code: 0 });
+}
+
 describe("initProject", () => {
   test.each([...BOARD_IDS])(
     "scaffolds a project that typechecks and passes check: %s",
@@ -319,13 +329,7 @@ describe("initProject", () => {
       const root = await createProject();
       const board = template === "web-server" ? "picow" : "pico";
       await initProject({ projectRoot: root, board, template });
-      expect(typecheck(root)).toEqual({ exitCode: 0, stdout: "" });
-      const checked = await check({ projectRoot: root });
-      expect(checked).toMatchObject({ ok: true, board, diagnostics: [], memory: { fits: true } });
-      const tested = Bun.spawnSync([process.execPath, "test"], { cwd: root });
-      expect({ code: tested.exitCode, stderr: tested.stderr.toString() }).toMatchObject({
-        code: 0,
-      });
+      await expectStarterPasses(root, board);
     },
   );
 
@@ -347,17 +351,63 @@ describe("initProject", () => {
     expect(report?.http).toMatchObject({ routes: 1, assets: 2 });
   });
 
+  test("web-server starter follows the configured entry, route directory, assets and prefix", async () => {
+    const root = await createProject({
+      "panio.config.ts": configFor(
+        "picow",
+        `entry: "src/app/index.ts",
+        api: { path: "src/routes", static: "src/web", prefix: "/v1" }`,
+      ),
+    });
+    await initProject({ projectRoot: root, template: "web-server" });
+    expect(await Bun.file(path.join(root, "src/routes/status/route.ts")).exists()).toBe(true);
+    const page = await Bun.file(path.join(root, "src/web/index.html")).text();
+    expect(page).toContain("/v1/status");
+    expect(page).not.toContain("/api/status");
+    await expectStarterPasses(root, "picow");
+  });
+
+  test("web-server starter logs access point failure and leaves HTTP stopped", async () => {
+    const projectRoot = await createProject();
+    await initProject({ projectRoot, board: "picow", template: "web-server" });
+    const entry = Bun.file(path.join(projectRoot, "src/main.ts"));
+    await Bun.write(entry, (await entry.text()).replace("panio1234", "short"));
+    const sim = await startSimProject({ projectRoot, clock: "stepped", httpPort: 0, watch: false });
+    try {
+      const { logs, httpServer } = await sim.snapshot();
+      expect(logs.map(({ message }) => message)).toEqual(["io_error"]);
+      expect(httpServer).toBeUndefined();
+    } finally {
+      await sim.stop();
+    }
+  });
+
   test.each<[string, Files]>([
     ["requested", {}],
     ["configured", { "panio.config.json": `{ "board": "pico" }` }],
+    ["hoisted", { "panio.config.ts": configFor("pico") }],
   ])("web-server starter leaves no files behind without Wi-Fi: %s board", async (kind, files) => {
-    const root = await createProject(files);
+    const root = await mkdtemp(path.join(await createProject(), "app-"));
+    await write(root, files);
     const { events, onEvent } = recorder();
     const board = kind === "requested" ? "pico" : "picow";
-    const init = initProject({ projectRoot: root, board, template: "web-server" }, onEvent);
-    await expect(init).rejects.toMatchObject({ name: "ConfigError", code: "CONFIG_INVALID" });
+    const installs: PackageInstallRequest[] = [];
+    const init = initProject(
+      {
+        projectRoot: root,
+        board,
+        template: "web-server",
+        installPackages: async (request) => void installs.push(request),
+      },
+      onEvent,
+    );
+    await expect(init).rejects.toMatchObject({
+      code: "CONFIG_INVALID",
+      message: expect.stringContaining("needs a board with Wi-Fi"),
+    });
+    expect(installs).toEqual([]);
     expect(events).toEqual([]);
-    expect((await readdir(root)).toSorted()).toEqual(["node_modules", ...Object.keys(files)]);
+    expect(await readdir(root)).toEqual(Object.keys(files));
   });
 
   test.each([

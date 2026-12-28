@@ -8,7 +8,8 @@ enum { BLOCK = 512, HC_SECTORS = 76355584, SC_SECTORS = 704000 };
 
 typedef enum {
   NORMAL, ABSENT, BAD_ECHO, BAD_VOLTAGE, NEVER_READY, REJECT_APP, NO_TOKEN,
-  BAD_CRC, REJECT_WRITE, BUS_ERROR, RELEASE_ERROR, STALLED_WRITE, BROKEN_PACKET
+  BAD_CRC, REJECT_WRITE, BUS_ERROR, RELEASE_ERROR, STALLED_WRITE, BROKEN_PACKET,
+  RESET_CRC, OCR_BUSY, STATUS_IO
 } fault_t;
 
 typedef struct {
@@ -22,6 +23,7 @@ typedef struct {
   uint32_t ms, hz, lba;
   bool selected, ready, idle, app, block_len_set;
   unsigned high_bytes, busy, polls, commands[64], stops;
+  uint16_t status;
   uint8_t csd[16], cmd[6], stream;
   size_t cmd_len;
   uint8_t reply[BLOCK + 4];
@@ -97,6 +99,7 @@ static void init_command(card_t *c, unsigned index, uint32_t arg) {
     case 0:
       assert(arg == 0 && c->cmd[5] == 0x95);
       c->idle = true;
+      if (c->fault == RESET_CRC && c->commands[0] == 1) respond(c, 0x09);
       if (c->fault != ABSENT && c->commands[0] > 1) respond(c, 1);
       break;
     case 8:
@@ -118,7 +121,7 @@ static void init_command(card_t *c, unsigned index, uint32_t arg) {
     case 58:
       assert(!c->idle && arg == 0 && c->type != PANIO_SD_CARD_SDSC_V1);
       respond(c, 0);
-      push(c, c->type == PANIO_SD_CARD_SDHC ? 0xc0 : 0x80);
+      push(c, (c->fault == OCR_BUSY ? 0 : 0x80) | (c->type == PANIO_SD_CARD_SDHC ? 0x40 : 0));
       push(c, 0xff);
       push(c, 0x80);
       push(c, 0);
@@ -161,7 +164,7 @@ static void command(card_t *c) {
   }
   assert(c->block_len_set || c->type == PANIO_SD_CARD_SDHC);
   if (index == 12) {
-    assert(c->stream == 18 && arg == 0);
+    assert((c->stream == 18 || c->stream == 25) && arg == 0);
     c->stream = 0;
     push(c, 0x04); /* Stuff byte looks like an illegal-command response. */
     push(c, 0);
@@ -169,13 +172,16 @@ static void command(card_t *c) {
     return;
   }
   assert(!c->stream);
+  if (index == 13) {
+    assert(arg == 0);
+    respond(c, (uint8_t)(c->status >> 8));
+    push(c, (uint8_t)c->status);
+    return;
+  }
   respond(c, 0);
   if (index == 9) {
     assert(arg == 0 && c->hz == 400000);
     if (c->fault != NO_TOKEN) data_packet(c, c->csd, sizeof c->csd);
-  } else if (index == 13) {
-    assert(arg == 0);
-    push(c, 0);
   } else {
     assert(index == 17 || index == 18 || index == 24 || index == 25);
     uint32_t unit = c->type == PANIO_SD_CARD_SDHC ? 1 : BLOCK;
@@ -281,6 +287,7 @@ static bool transfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len) {
   for (size_t i = 0; i < len; ++i) {
     uint8_t byte = exchange(c, tx ? tx[i] : 0xff);
     if (rx) rx[i] = byte;
+    if (c->fault == STATUS_IO && c->selected && c->commands[13] && !c->end) return false;
     if (c->fault == BROKEN_PACKET && c->writing && c->received == BLOCK / 2) return false;
   }
   return c->selected || c->fault != RELEASE_ERROR;
@@ -365,6 +372,16 @@ static void expect_init_error(card_t *c, panio_sd_err_t expected) {
   assert(c->hz == 400000);
 }
 
+static void warm_reset(void) {
+  card_t card = card_for(PANIO_SD_CARD_SDHC);
+  panio_sd_spi_io_t io = callbacks(&card);
+  panio_sd_spi_t sd;
+  card.fault = RESET_CRC;
+  assert(panio_sd_spi_init(&sd, &io, 0) == PANIO_SD_OK);
+  assert(card.commands[0] == 2 && sd.initialized);
+  released(&card);
+}
+
 static void init_errors(void) {
   card_t card = card_for(PANIO_SD_CARD_SDHC);
   card.fault = ABSENT;
@@ -383,6 +400,10 @@ static void init_errors(void) {
   card.fault = REJECT_APP;
   expect_init_error(&card, PANIO_SD_ERR_UNSUPPORTED);
   card = card_for(PANIO_SD_CARD_SDHC);
+  card.fault = OCR_BUSY;
+  expect_init_error(&card, PANIO_SD_ERR_UNSUPPORTED);
+  assert(card.commands[58] == 1 && !card.commands[9]);
+  card = card_for(PANIO_SD_CARD_SDHC);
   card.fault = NO_TOKEN;
   expect_init_error(&card, PANIO_SD_ERR_TIMEOUT);
   card = card_for(PANIO_SD_CARD_SDHC);
@@ -395,7 +416,30 @@ static void init_errors(void) {
   expect_init_error(&card, PANIO_SD_ERR_UNSUPPORTED);
 }
 
-static void io_errors(void) {
+static void write_status(void) {
+  card_t card = card_for(PANIO_SD_CARD_SDHC);
+  panio_sd_spi_io_t io = callbacks(&card);
+  panio_sd_spi_t sd;
+  uint8_t buf[2 * BLOCK] = {1};
+  assert(panio_sd_spi_init(&sd, &io, 0) == PANIO_SD_OK);
+  card.status = 0x20;
+  for (uint32_t count = 1; count <= 2; ++count) {
+    assert(panio_sd_spi_write_blocks(&sd, 5, buf, count) == PANIO_SD_ERR_WRITE_REJECTED);
+    assert(card.commands[13] == count && card.stops == count - 1);
+    released(&card);
+  }
+  card.status = 0x0800;
+  assert(panio_sd_spi_write_blocks(&sd, 5, buf, 1) == PANIO_SD_ERR_WRITE_REJECTED);
+  released(&card);
+
+  card = card_for(PANIO_SD_CARD_SDHC);
+  assert(panio_sd_spi_init(&sd, &io, 0) == PANIO_SD_OK);
+  card.fault = STATUS_IO;
+  assert(panio_sd_spi_write_blocks(&sd, 5, buf, 1) == PANIO_SD_ERR_IO);
+  released(&card);
+}
+
+static void rejected_writes(void) {
   card_t card = card_for(PANIO_SD_CARD_SDHC);
   panio_sd_spi_io_t io = callbacks(&card);
   panio_sd_spi_t sd;
@@ -404,11 +448,23 @@ static void io_errors(void) {
   card.fault = BAD_CRC;
   assert(panio_sd_spi_write_blocks(&sd, 5, buf, 1) == PANIO_SD_ERR_CRC);
   released(&card);
-  assert(card.ready && !card.used);
+  assert(card.ready && !card.commands[12]);
+  assert(panio_sd_spi_write_blocks(&sd, 5, buf, 2) == PANIO_SD_ERR_CRC);
+  released(&card);
+  assert(card.ready && card.commands[12] == 1);
   card.fault = REJECT_WRITE;
   assert(panio_sd_spi_write_blocks(&sd, 5, buf, 2) == PANIO_SD_ERR_WRITE_REJECTED);
   released(&card);
-  assert(card.ready && card.stops == 1 && !card.used);
+  assert(card.ready && card.commands[12] == 2);
+  assert(!card.stops && !card.commands[13] && !card.used);
+}
+
+static void io_errors(void) {
+  card_t card = card_for(PANIO_SD_CARD_SDHC);
+  panio_sd_spi_io_t io = callbacks(&card);
+  panio_sd_spi_t sd;
+  uint8_t buf[2 * BLOCK] = {1};
+  assert(panio_sd_spi_init(&sd, &io, 0) == PANIO_SD_OK);
   card.fault = NO_TOKEN;
   card.ms = UINT32_MAX - 30;
   assert(panio_sd_spi_read_blocks(&sd, 5, buf, 2) == PANIO_SD_ERR_TIMEOUT);
@@ -490,7 +546,10 @@ int main(void) {
   exercise(PANIO_SD_CARD_SDHC, 0, 12000000);
   exercise(PANIO_SD_CARD_SDSC_V1, 8000000, 8000000);
   exercise(PANIO_SD_CARD_SDSC_V2, UINT32_MAX, 25000000);
+  warm_reset();
   init_errors();
+  rejected_writes();
+  write_status();
   io_errors();
   interrupted_writes();
   invalid_arguments();
