@@ -34,6 +34,7 @@ import st7789 from "./st7789.c" with { type: "text" };
 import strings from "./strings.c" with { type: "text" };
 import text from "./text.c" with { type: "text" };
 import uart from "./uart.c" with { type: "text" };
+import udp from "./udp.c" with { type: "text" };
 import ultrasonic from "./ultrasonic.c" with { type: "text" };
 import wifi from "./wifi.c" with { type: "text" };
 import ws from "./ws.c" with { type: "text" };
@@ -83,6 +84,7 @@ const SNIPPETS: readonly CSnippet[] = [
   ads1115,
   pca9685,
   wifi,
+  udp,
   http,
   ws,
   ble,

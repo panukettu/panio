@@ -15,6 +15,7 @@ import { uartTextFrame } from "../drivers/structs.ts";
 import type {
   CType,
   ChannelInstance,
+  Device,
   Expr,
   FunctionScope,
   InstanceRef,
@@ -34,6 +35,7 @@ import { awaitSocket } from "./sockets.ts";
 import { awaitWrite } from "./streams.ts";
 import { lowerTextInto } from "./text.ts";
 import { awaitTransfer } from "./transfers.ts";
+import { awaitUdp } from "./udp.ts";
 import { INVALID, fail, temporary, use } from "./values.ts";
 
 const DONE: Expr = { code: "", type: VOID };
@@ -198,6 +200,25 @@ function awaitDevice(
   return DONE;
 }
 
+/** Operations on texts and arrays that a device copies. */
+function awaitCopied(
+  scope: FunctionScope,
+  call: CallExpression,
+  device: Device,
+  name: string,
+): Expr | undefined {
+  if (device.kind === "Uart" && name === "write") {
+    return awaitSerial(scope, call, device);
+  }
+  if (device.kind === "UdpSocket") {
+    return awaitUdp(scope, call, device, name);
+  }
+  const transfer = transferAt(scope.codegen.analysis, call);
+  return transfer !== undefined && "bufferBytes" in device
+    ? awaitTransfer(scope, transfer, device)
+    : undefined;
+}
+
 function awaitInstance(
   scope: FunctionScope,
   call: CallExpression,
@@ -207,16 +228,9 @@ function awaitInstance(
   if (owner.className === "Channel") {
     return awaitChannel(scope, call, owner, name);
   }
-  const { analysis, model } = scope.codegen;
-  const device = model.devices.get(owner.node);
-  if (device?.kind === "Uart" && name === "write") {
-    return awaitSerial(scope, call, device);
-  }
-  const transfer = transferAt(analysis, call);
-  if (transfer !== undefined && device !== undefined && "bufferBytes" in device) {
-    return awaitTransfer(scope, transfer, device);
-  }
-  return awaitDevice(scope, call, owner, name);
+  const device = scope.codegen.model.devices.get(owner.node);
+  const copied = device && awaitCopied(scope, call, device, name);
+  return copied ?? awaitDevice(scope, call, owner, name);
 }
 
 function awaitMember(scope: FunctionScope, call: CallExpression, { owner, name }: MemberRef): Expr {

@@ -2039,12 +2039,12 @@ describe("Static Panio TS", () => {
     expect(await build([tft])).toEqual({
       codes: [],
       hal: 12_288,
-      features: { wifi: false, ble: false, http: false, ws: false },
+      features: { wifi: false, ble: false, http: false, ws: false, udp: false },
     });
     expect(await build([tft, wifi])).toEqual({
       codes: [],
       hal: 12_288 + 49_152,
-      features: { wifi: true, ble: false, http: false, ws: false },
+      features: { wifi: true, ble: false, http: false, ws: false, udp: false },
     });
     expect(await build([tft, wifi, `ble: ${bleDevice(led)}`])).toEqual({
       codes: ["SRAM_OVERFLOW"],
@@ -2144,7 +2144,7 @@ test("reports the devices, channels and executor slots of a program", async () =
     watchers: 1,
     events: 3,
     timers: 1,
-    features: { wifi: false, ble: false, http: false, ws: false },
+    features: { wifi: false, ble: false, http: false, ws: false, udp: false },
     devices: [
       { name: "btn", kind: "Button", core: 0, pins: ["GP15"] },
       { name: "knob", kind: "RotaryEncoder", core: 0, pins: ["GP12", "GP13"] },

@@ -17,6 +17,7 @@ import {
   U16,
   U32,
   U8,
+  UDP_ERROR,
   VOID,
   WIFI_ERROR,
   arrayPointer,
@@ -36,6 +37,7 @@ import type {
   StructRegistry,
   StructType,
   UartDevice,
+  UdpSocketDevice,
   WifiDevice,
 } from "../types.ts";
 
@@ -504,6 +506,54 @@ export function httpWsReceiveOp(structs: StructRegistry, text: ScalarType): Stru
     is_idle: BOOL,
     is_text: BOOL,
   });
+}
+
+/* ---- UDP ---- */
+
+/** The longest IPv4 address and its NUL. */
+const IP_BYTES = 16;
+
+/** `ip` is the sender of the last packet, in a program that keeps no strings. */
+export const UDP = struct("udp", {
+  rx: DATA,
+  port: U16,
+  max_packet: U16,
+  depth: U8,
+  slot: U8,
+  ip: bytes(IP_BYTES, CHAR),
+});
+
+/** `waits` until the HAL has woken the task, which it does once for each call that it accepts. */
+const UDP_CALL = struct("udp_call", { err: UDP_ERROR, refused: ERROR, waits: BOOL });
+
+export function udpSendOp(structs: StructRegistry): StructType {
+  return struct("udp_send_op", { result: resultOf(structs, VOID), call: UDP_CALL });
+}
+
+/** `text` is the type of all strings that the program gets. */
+export function udpPacket(structs: StructRegistry, text: ScalarType): StructType {
+  const fields = fieldsOf({ ip: text, port: U16, length: U16 });
+  return internStruct(structs, "record", "UdpPacket", fields);
+}
+
+function udpRecvOp(structs: StructRegistry, text: ScalarType): StructType {
+  return struct("udp_recv_op", {
+    result: resultOf(structs, udpPacket(structs, text)),
+    call: UDP_CALL,
+    len: U16,
+    port: U16,
+    ip: bytes(IP_BYTES, CHAR),
+  });
+}
+
+/** The operation together with the packet, which is as long as the socket allows. */
+export function udpPacketFrame(
+  structs: StructRegistry,
+  text: ScalarType,
+  { cName, maxPacketSize }: UdpSocketDevice,
+): StructType {
+  const op = udpRecvOp(structs, text);
+  return struct(`${cName}_packet`, { op, bytes: bytes(maxPacketSize) });
 }
 
 export function bleStartOp(structs: StructRegistry): StructType {

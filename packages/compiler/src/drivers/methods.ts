@@ -313,8 +313,12 @@ function pca9685Methods(structs: StructRegistry): Methods {
   };
 }
 
-function radioCall(fn: string, returns: MethodSpec["returns"] = VOID): MethodSpec {
-  return { ...method(fn, {}, returns), takesDevice: false };
+function radioCall(
+  fn: string,
+  returns: MethodSpec["returns"] = VOID,
+  types: Readonly<Record<string, ScalarType>> = {},
+): MethodSpec {
+  return { ...method(fn, types, returns), takesDevice: false };
 }
 
 const RSSI: ScalarType = { kind: "scalar", name: "i8" };
@@ -359,6 +363,7 @@ function wifiMethods(structs: StructRegistry): Methods {
       op: wifiConnectOp(structs),
     },
     disconnect: radioCall("panio_hal_wifi_disconnect"),
+    setPowerSave: radioCall("panio_hal_wifi_set_power_save", VOID, { enabled: BOOL }),
     isConnected: radioCall("panio_hal_wifi_is_connected", BOOL),
     rssi: radioCall("panio_hal_wifi_rssi", RSSI),
     ip: radioCall("panio_hal_wifi_ip", STRING),
@@ -395,6 +400,13 @@ function serverMethods(structs: StructRegistry): Methods {
   };
 }
 
+/** `bind`, `send` and `recv` are lowered separately. */
+const UDP_METHODS: Methods = {
+  close: method("panio_udp_close"),
+  isOpen: method("panio_udp_is_open", {}, BOOL),
+  port: method("panio_udp_port", {}, U16),
+};
+
 const DEVICE_METHODS: Readonly<
   Record<ProgramDevice["kind"], (structs: StructRegistry) => Methods>
 > = {
@@ -430,6 +442,7 @@ const DEVICE_METHODS: Readonly<
   Wifi: wifiMethods,
   Ble: bleMethods,
   HttpServer: serverMethods,
+  UdpSocket: () => UDP_METHODS,
 };
 
 function own(methods: Methods, name: string): MethodSpec | undefined {

@@ -267,7 +267,13 @@ function usesHeap(codegen: Codegen): boolean {
 function hasHeaders({ ownership, analysis, counted }: Codegen): boolean {
   const { resized, project } = analysis;
   const isReceived = project.facts.receives.size > 0;
-  return ownership.passedArrays.size > 0 || resized.size > 0 || counted.size > 0 || isReceived;
+  return (
+    ownership.passedArrays.size > 0 ||
+    resized.size > 0 ||
+    counted.size > 0 ||
+    analysis.getsPayloads ||
+    isReceived
+  );
 }
 
 /** Texts of a request need the type for them, also if the program has no server. */
@@ -281,16 +287,18 @@ function featuresOf({
   const kinds = new Set([...devices.values()].map(({ kind }) => kind));
   const http = server !== undefined || isSlice(analysis.project.facts.text);
   const ws = server !== undefined && hasWebSockets;
-  return { wifi: http || kinds.has("Wifi"), ble: kinds.has("Ble"), http, ws };
+  const udp = kinds.has("UdpSocket");
+  return { wifi: http || udp || kinds.has("Wifi"), ble: kinds.has("Ble"), http, ws, udp };
 }
 
 /** Without its flag, `panio_hal.h` leaves the functions of a feature out. */
-function radioChecks({ wifi, ble, http, ws }: Features): readonly string[] {
+function radioChecks({ wifi, ble, http, ws, udp }: Features): readonly string[] {
   const flags = [
     ...(wifi ? ["PANIO_USE_WIFI"] : []),
     ...(ble ? ["PANIO_USE_BLE"] : []),
     ...(http ? ["PANIO_USE_HTTP"] : []),
     ...(ws ? ["PANIO_USE_WS"] : []),
+    ...(udp ? ["PANIO_USE_UDP"] : []),
   ];
   return flags.flatMap((flag) => [
     `#if !defined(${flag}) || !${flag}`,

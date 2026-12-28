@@ -52,16 +52,16 @@ import { arrayName, recordProperty, replacedArray, resolveRef } from "./refs.ts"
 import { projectNodes } from "./resizes.ts";
 import { routeHandlers } from "./routes.ts";
 import { isInvocation, isLiveCallback, liveBody } from "./streams.ts";
-import { transferAt } from "./transfers.ts";
+import { receivesPacket, transferAt } from "./transfers.ts";
 import { arraysFor, callsAt } from "./usage.ts";
 
-/** The array of a state field, or the last message of a WebSocket. */
+/** The array of a state field, or the last message of a WebSocket or a UDP socket. */
 type Replaced = ArrayNode | "message";
 
 /**
  * After `program.state.xs = ...`, JavaScript lets old names keep the old array, and C has only one
  * place for both. So nothing may hold the array of a field while the field is replaced. Without a
- * heap, there also is only one place for the messages of a WebSocket.
+ * heap, there also is only one place for the messages of a socket.
  */
 interface Replacements {
   readonly analysis: Analysis;
@@ -77,7 +77,8 @@ const NONE: ReadonlySet<Replaced> = new Set();
 
 function replacedBySelf(analysis: Analysis, node: Node): readonly Replaced[] {
   const { project, heap } = analysis;
-  const isReceived = heap === undefined && project.facts.receives.has(node);
+  const isReceived =
+    heap === undefined && (project.facts.receives.has(node) || receivesPacket(analysis, node));
   const replaced = isReceived ? "message" : replacedArray(analysis, node);
   return replaced === undefined ? [] : [replaced];
 }
@@ -135,7 +136,7 @@ function replacedBy(
 function replacedAt(replacements: Replacements, node: Node): ReadonlySet<Replaced> {
   const { analysis, byHandlers } = replacements;
   if (isAwaitExpression(node) || transferAt(analysis, node) !== undefined) {
-    return byHandlers;
+    return new Set([...byHandlers, ...replacedBySelf(analysis, node)]);
   }
   if (isInvocation(node)) {
     const inner = callParts(analysis, node).flatMap((part) => [...replacedBy(replacements, part)]);
@@ -154,7 +155,7 @@ function heldBy({ analysis, all, isMessage }: Replacements, node: Node): Readonl
 
 function reportMessage({ reporter }: Analysis, node: Node): void {
   const message =
-    "the next `receive` replaces the message that this still uses; use it before that, or set `memory.heap` in panio.config.ts";
+    "receiving the next message replaces the one that this still uses; use it before that, or set `memory.heap` in panio.config.ts";
   reporter.error(node, "BORROWED_TEXT", message);
 }
 
@@ -189,10 +190,10 @@ interface Hold {
   readonly during: readonly Node[];
 }
 
-/** A transfer needs its arrays until the bus is done, while other handlers run. */
+/** A transfer needs its arrays until it is done, while other handlers run. */
 function transferHolds(analysis: Analysis, node: CallExpression): readonly Hold[] {
-  const arrays = transferAt(analysis, node)?.call.arguments ?? [];
-  return arrays.map((array) => ({ array, during: [node] }));
+  const { tx, rx } = transferAt(analysis, node) ?? {};
+  return [tx, rx].flatMap((array) => (array ? [{ array, during: [node] }] : []));
 }
 
 /** A call needs its receiver after all arguments, and each argument after those that follow. */

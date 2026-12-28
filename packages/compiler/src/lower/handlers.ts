@@ -17,7 +17,7 @@ import { arrayOf, handlerSlot } from "./arrays.ts";
 import { connectArrays, headerPointer } from "./elements.ts";
 import { createScope, declaredName, unitOf } from "./functions.ts";
 import { fieldPointer } from "./pointers.ts";
-import { CHAR_TYPES } from "./radios.ts";
+import { payloadType } from "./radios.ts";
 import { fail, uniqueName } from "./values.ts";
 
 function eventName(origin: EventOrigin): string {
@@ -45,7 +45,7 @@ function stemOf(codegen: Codegen, registration: Registration): string {
 function payloadTypes(origin: EventOrigin): readonly CType[] {
   switch (origin.kind) {
     case "write": {
-      return [CHAR_TYPES[origin.char.type]];
+      return [payloadType(origin.char.type)];
     }
     case "turn": {
       return [I32];

@@ -1,9 +1,15 @@
 import path from "node:path";
 
-import { type Node, isNewExpression } from "typescript/ast";
+import { type Node, isCallExpression, isNewExpression } from "typescript/ast";
 import type { Program } from "typescript/async";
 
-import { checkBorrowed, escapingTexts, isTextJson, readsRequest } from "./analysis/borrowed.ts";
+import {
+  checkBorrowed,
+  escapingTexts,
+  isTextJson,
+  readsRequest,
+  receivesMessage,
+} from "./analysis/borrowed.ts";
 import { checkComparators } from "./analysis/comparators.ts";
 import { checkHeld } from "./analysis/held.ts";
 import { checkJson } from "./analysis/json.ts";
@@ -21,6 +27,7 @@ import {
 } from "./analysis/pointers.ts";
 import { buildModel } from "./analysis/program.ts";
 import { checkPwm } from "./analysis/pwm.ts";
+import { passesPayload } from "./analysis/radios.ts";
 import { resolveRef } from "./analysis/refs.ts";
 import { checkReplacements } from "./analysis/replacements.ts";
 import { passedArrays, projectNodes, resizedArrays } from "./analysis/resizes.ts";
@@ -131,15 +138,17 @@ function createAnalysis(project: Project, reporter: DiagnosticLog, heap?: HeapPl
     flows: [],
     bindings: new Map(),
     observed: new Set(),
+    getsPayloads: false,
   };
   const nodes = projectNodes(base);
+  const getsPayloads = nodes.filter(isCallExpression).some((node) => passesPayload(base, node));
   const flows = pointerFlows(base, nodes);
   const passed = [
     ...passedArrays(base, nodes).flatMap((arrays) => [...arrays]),
     ...flows.map(({ to, from }) => [to, from] as const),
   ];
   const observed = observedSources(base, nodes, passed);
-  const named = { ...base, flows, bindings: bindArrays(passed), observed };
+  const named = { ...base, flows, bindings: bindArrays(passed), observed, getsPayloads };
   planPointers(named, nodes);
   const analysis = { ...named, resized: resizedArrays(named) };
   planResized(analysis);
@@ -232,9 +241,10 @@ function isServer(analysis: Analysis, node: Node): boolean {
 /** Whether the program keeps strings that it does not have from the start, if it has a heap. */
 function keepsTexts(analysis: Analysis, nodes: readonly Node[]): boolean {
   return (
-    analysis.project.facts.receives.size > 0 ||
-    nodes.some((node) => buildsText(analysis, node) || isTextJson(analysis, node)) ||
-    escapingTexts(analysis, nodes).length > 0
+    nodes.some(
+      (node) =>
+        buildsText(analysis, node) || isTextJson(analysis, node) || receivesMessage(analysis, node),
+    ) || escapingTexts(analysis, nodes).length > 0
   );
 }
 

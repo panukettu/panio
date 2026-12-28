@@ -26,6 +26,7 @@ import { lowerAs } from "./expressions.ts";
 import { checkOperandOrder } from "./order.ts";
 import { isUndefined } from "./presence.ts";
 import { lowerText, lowerTextInto } from "./text.ts";
+import { lowerBind } from "./udp.ts";
 import { fail, use } from "./values.ts";
 
 /** The buffers of an operation in flight belong to the HAL, so nothing is stored while busy. */
@@ -138,6 +139,10 @@ export function lowerDeviceCall(
   owner: InstanceRef,
   name: string,
 ): Expr {
+  const device = deviceAt(scope, owner);
+  if (device?.kind === "UdpSocket" && name === "bind") {
+    return lowerBind(scope, device);
+  }
   const found = deviceSpec(scope, owner, name);
   if (found === undefined) {
     return unknownMethod(scope, call);

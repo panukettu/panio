@@ -51,6 +51,7 @@ import { arrayHome, arraySource, changeAt } from "./arrays.ts";
 import { type ArrayCall, arrayCallAt } from "./callbacks.ts";
 import { entryOf, propertyKey, resolveRef } from "./refs.ts";
 import { isRouteInput } from "./sockets.ts";
+import { receivesPacket } from "./transfers.ts";
 import { arraysFor } from "./usage.ts";
 
 /**
@@ -145,6 +146,11 @@ function declarationOf({ project }: Analysis, node: Node): readonly Place[] {
 export function isTextJson({ project: { facts } }: Analysis, node: Node): boolean {
   const fact = facts.ofNode.get(node);
   return facts.json.has(node) && fact !== undefined && holdsText(fact);
+}
+
+/** Whether `node` gets a message of a WebSocket or a UDP socket. */
+export function receivesMessage(analysis: Analysis, node: Node): boolean {
+  return analysis.project.facts.receives.has(node) || receivesPacket(analysis, node);
 }
 
 /** Whether `node` reads a text of the request. */
@@ -263,7 +269,7 @@ function sourcesOf(analysis: Analysis, node: Node): readonly Place[] {
     return ["request"];
   }
   const { facts } = analysis.project;
-  if (facts.receives.has(target)) {
+  if (receivesMessage(analysis, target)) {
     return ["message"];
   }
   const fact = facts.ofNode.get(target);
@@ -501,7 +507,7 @@ export function readsRequest(analysis: Analysis, nodes: readonly Node[]): boolea
   return nodes.some(
     (node) =>
       isRequestText(analysis, node) ||
-      analysis.project.facts.receives.has(node) ||
+      receivesMessage(analysis, node) ||
       [...bindingFlows(analysis, node), ...parameterFlows(analysis, node)].some(({ from }) =>
         from.includes("request"),
       ),
@@ -533,18 +539,21 @@ export function messageReads(analysis: Analysis, nodes: readonly Node[]): (node:
 
 function reportEscape({ project, reporter }: Analysis, node: Node, isSent: boolean): void {
   const fact = project.facts.ofNode.get(unwrap(isSpreadElement(node) ? node.expression : node));
-  const owner = project.facts.receives.size > 0 ? "its request or message" : "the request";
   const advice = isSent
     ? "send a number, a boolean or a literal instead"
     : "set `memory.heap` in panio.config.ts to keep a copy";
-  const message = `\`${node.getText()}\` belongs to ${owner}, which does not last; ${advice}`;
+  const message = `\`${node.getText()}\` belongs to a request or message, which does not last; ${advice}`;
   const isText = fact === undefined || holdsText(fact);
   reporter.error(node, isText ? "BORROWED_TEXT" : "DYNAMIC_ALLOC", message);
 }
 
-/** Without a heap, a text of a request is gone when its connection gets the next one. */
+/** Without a heap, a text of a request or message is gone when the next one arrives. */
 export function checkBorrowed(analysis: Analysis, nodes: readonly Node[]): boolean {
-  const escaping = isSlice(analysis.project.facts.text) ? escapingTexts(analysis, nodes) : [];
+  const { heap, project } = analysis;
+  const canBorrow =
+    isSlice(project.facts.text) ||
+    (heap === undefined && nodes.some((node) => receivesPacket(analysis, node)));
+  const escaping = canBorrow ? escapingTexts(analysis, nodes) : [];
   for (const node of new Set(escaping)) {
     reportEscape(analysis, node, isCallExpression(node.parent) && isSend(analysis, node.parent));
   }

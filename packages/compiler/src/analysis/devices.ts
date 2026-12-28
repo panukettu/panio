@@ -31,7 +31,7 @@ import {
   numberChoice,
   option,
 } from "./options.ts";
-import { buildBle, buildHttpServer, buildWifi } from "./radios.ts";
+import { buildBle, buildHttpServer, buildUdpSocket, buildWifi } from "./radios.ts";
 import { claim } from "./wiring.ts";
 
 type DeviceBuilder = (context: DeviceContext) => ProgramDevice | undefined;
@@ -281,6 +281,7 @@ const BUILDERS: Readonly<Record<string, DeviceBuilder>> = {
   PCA9685: buildPca9685,
   Wifi: buildWifi,
   HttpServer: buildHttpServer,
+  UdpSocket: buildUdpSocket,
   Ble: buildBle,
 };
 

@@ -192,7 +192,8 @@ export function observedSources(
 
 /** Whether clients can send arrays, which are on the heap if there is one. */
 function getsArrays(analysis: Analysis): boolean {
-  return readsArrays(analysis) || analysis.project.facts.receives.size > 0;
+  const { getsPayloads, project } = analysis;
+  return readsArrays(analysis) || getsPayloads || project.facts.receives.size > 0;
 }
 
 /** Whether any array of the program is on the heap. */

@@ -1,13 +1,29 @@
 import type { BleValueType } from "@0xp/panio/hal";
-import type { CallExpression } from "typescript/ast";
+import type { CallExpression, Node } from "typescript/ast";
 
-import { BOOL, F32, I32, STRING, U32, VOID, cIdentifier } from "../ctypes.ts";
-import type { BleChar, BoundChar, Codegen, Expr, FunctionScope, ScalarType } from "../types.ts";
+import { BOOL, F32, I32, STRING, U32, U8, VOID, arrayPointer, cIdentifier } from "../ctypes.ts";
+import type {
+  BleChar,
+  BoundChar,
+  CType,
+  Codegen,
+  Expr,
+  FunctionScope,
+  ScalarType,
+} from "../types.ts";
+import { restart, slotOf } from "./arrays.ts";
+import { lengthOf } from "./elements.ts";
 import { lowerAs } from "./expressions.ts";
+import { reserve } from "./items.ts";
+import { matchTypes } from "./sizes.ts";
 import { lowerText } from "./text.ts";
-import { fail, use } from "./values.ts";
+import { bytesOf, dataOf } from "./transfers.ts";
+import { INVALID, fail, use } from "./values.ts";
 
-export const CHAR_TYPES: Readonly<Record<BleValueType, ScalarType>> = {
+/** A characteristic whose value fits a variable. */
+type ScalarValue = Exclude<BleValueType, "bytes">;
+
+const CHAR_TYPES: Readonly<Record<ScalarValue, ScalarType>> = {
   bool: BOOL,
   u32: U32,
   i32: I32,
@@ -15,21 +31,64 @@ export const CHAR_TYPES: Readonly<Record<BleValueType, ScalarType>> = {
   text: STRING,
 };
 
+export function payloadType(type: BleValueType): CType {
+  return type === "bytes" ? arrayPointer(U8) : CHAR_TYPES[type];
+}
+
+export function charName(prefix: string, { device, char }: BoundChar): string {
+  return `${prefix}_${cIdentifier(device.name)}_${cIdentifier(char.name)}`;
+}
+
 /** The buffer behind `get()` of a text; it holds the text until the next call. */
-export function textBuffer({ device, char }: BoundChar): string {
-  return `text_${cIdentifier(device.name)}_${cIdentifier(char.name)}`;
+export function textBuffer(bound: BoundChar): string {
+  return charName("text", bound);
 }
 
 /** Reads a characteristic. A text is copied into `buffer`, which must outlive its users. */
-export function readChar(codegen: Codegen, { id, type }: BleChar, buffer: string): Expr {
+export function readChar(
+  codegen: Codegen,
+  { id }: BleChar,
+  type: ScalarValue,
+  buffer: string,
+): Expr {
   const args = type === "text" ? [id, use(codegen, buffer), `sizeof ${buffer}`] : [id];
   const code = `${use(codegen, `panio_ble_get_${type}`)}(${args.join(", ")})`;
   return { code, type: CHAR_TYPES[type] };
 }
 
+/** Copies the value into the array that the call creates. */
+function getBytes(scope: FunctionScope, call: CallExpression, { id, maxLength }: BleChar): Expr {
+  const array = slotOf(scope, call);
+  if (array === undefined) {
+    return INVALID;
+  }
+  if (!matchTypes(scope.codegen, call, arrayPointer(U8), arrayPointer(array.element))) {
+    return fail(scope, call, "a characteristic has bytes; declare the array as `readonly u8[]`");
+  }
+  restart(scope, call, array);
+  if (array.storage === "param") {
+    reserve(scope, call, array, String(maxLength));
+  }
+  const read = `panio_hal_ble_char_read(${id}, ${dataOf(array)}, ${maxLength})`;
+  return { code: `${lengthOf(array)} = ${read}`, type: VOID };
+}
+
+/** The HAL leaves out what is longer than the characteristic. */
+function setBytes(scope: FunctionScope, value: Node, { id, notify }: BleChar): Expr {
+  const array = bytesOf(scope, value);
+  if (array === undefined) {
+    return INVALID;
+  }
+  const args = [id, dataOf(array), lengthOf(array), notify];
+  return { code: `panio_hal_ble_char_write(${args.join(", ")})`, type: VOID };
+}
+
 function lowerSet(scope: FunctionScope, call: CallExpression, char: BleChar): Expr {
   const { id, type, maxLength, notify } = char;
   const [value = call] = call.arguments;
+  if (type === "bytes") {
+    return setBytes(scope, value, char);
+  }
   const set = (code: string): string =>
     `${use(scope.codegen, `panio_ble_set_${type}`)}(${id}, ${code}, ${notify})`;
   return type === "text"
@@ -44,10 +103,18 @@ export function lowerCharCall(
   bound: BoundChar,
   name: string,
 ): Expr {
+  const { char } = bound;
   if (name === "set") {
-    return lowerSet(scope, call, bound.char);
+    return lowerSet(scope, call, char);
   }
-  return name === "get"
-    ? readChar(scope.codegen, bound.char, textBuffer(bound))
-    : fail(scope, call, `\`${call.expression.getText()}\` is not a method of a characteristic`);
+  if (name !== "get") {
+    return fail(
+      scope,
+      call,
+      `\`${call.expression.getText()}\` is not a method of a characteristic`,
+    );
+  }
+  return char.type === "bytes"
+    ? getBytes(scope, call, char)
+    : readChar(scope.codegen, char, char.type, textBuffer(bound));
 }

@@ -22,6 +22,7 @@ import type {
   ArrayNode,
   ArraySource,
   ArrayTerm,
+  BleChar,
   FunctionNode,
   LengthSteps,
   ResizeStep,
@@ -37,9 +38,12 @@ import { isElided, returnedArray } from "./results.ts";
 /* ---- Terms ---- */
 
 /** Arrays on the heap can get longer, and pointers can stand for any of them: they share one index. */
-export function indexOf({ analysis, arrays }: Draft, source: ArraySource): number {
-  const isLimited = isCreatedArray(source) && analysis.heap?.arrays.has(source) !== true;
-  const key = isLimited ? source : undefined;
+export function indexOf(draft: Draft, source: ArraySource): number {
+  const isLimited = isCreatedArray(source) && draft.analysis.heap?.arrays.has(source) !== true;
+  return measuredIndex(draft, isLimited ? source : undefined);
+}
+
+export function measuredIndex({ arrays }: Draft, key: ArrayNode | BleChar | undefined): number {
   const index = arrays.get(key) ?? arrays.size;
   arrays.set(key, index);
   return index;

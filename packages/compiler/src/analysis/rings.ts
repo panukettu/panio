@@ -1,10 +1,10 @@
-import type { Expression, Node } from "typescript/ast";
+import { type Expression, type Node, isCallExpression } from "typescript/ast";
 
 import { isArrayNode } from "../ast.ts";
 import type { Analysis, ArrayNode, OwnershipModel } from "../types.ts";
 import { arraySource, arrayStorage } from "./arrays.ts";
 import { arrayCallAt } from "./callbacks.ts";
-import { resolveRef } from "./refs.ts";
+import { resolveRef, rootOf } from "./refs.ts";
 import { projectNodes } from "./resizes.ts";
 import { transferAt } from "./transfers.ts";
 import { arraysFor } from "./usage.ts";
@@ -18,10 +18,24 @@ function arraysAt(analysis: Analysis, node: Expression): readonly ArrayNode[] {
   return source === undefined ? [] : arraysFor(analysis.bindings, source);
 }
 
+/** Which argument of a method has the bytes that a radio copies right away. */
+const SENT_ARGUMENTS: Readonly<Record<string, number>> = { "Ble.set": 0, "UdpSocket.send": 2 };
+
+function sentBytes(analysis: Analysis, node: Node): Expression | undefined {
+  const callee = isCallExpression(node) ? resolveRef(analysis, node.expression) : undefined;
+  if (!isCallExpression(node) || callee?.kind !== "member") {
+    return undefined;
+  }
+  const root = rootOf(callee);
+  const method = root.kind === "instance" ? `${root.className}.${callee.name}` : "";
+  const index = SENT_ARGUMENTS[method];
+  return index === undefined ? undefined : node.arguments[index];
+}
+
 /** Drivers copy whole arrays. */
 function transferred(analysis: Analysis, node: Node): readonly Expression[] {
   const { tx, rx } = transferAt(analysis, node) ?? {};
-  return [tx, rx].filter((array) => array !== undefined);
+  return [tx, rx, sentBytes(analysis, node)].filter((array) => array !== undefined);
 }
 
 /** Whether all code that uses the array knows it by itself, instead of getting its header. */

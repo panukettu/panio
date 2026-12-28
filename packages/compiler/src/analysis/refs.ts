@@ -75,6 +75,7 @@ import { arraySource } from "./arrays.ts";
 import { type ArrayCall, COPYING_METHODS, IN_PLACE_METHODS, arrayCallAt } from "./callbacks.ts";
 import { isPure } from "./constants.ts";
 import { heldArrays, isArrayValue, isGroupEntry } from "./held.ts";
+import { readsBytes } from "./radios.ts";
 import { returnedArray, returnsArrays } from "./results.ts";
 import { arraysFor } from "./usage.ts";
 
@@ -404,6 +405,9 @@ function callRef(analysis: Analysis, node: CallExpression): Ref | undefined {
     return methodRef(analysis, method);
   }
   const callee = resolveRef(analysis, node.expression);
+  if (readsBytes(analysis, node, callee)) {
+    return { kind: "array", node };
+  }
   return callee?.kind === "function" ? resultRef(analysis, node, callee.node) : undefined;
 }
 

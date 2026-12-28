@@ -33,6 +33,7 @@ const DEVICE_OPERATIONS: Readonly<Record<string, ReadonlySet<string>>> = {
   Wifi: new Set(["connect", "disconnect", "startAp", "stopAp", "httpGet", "httpPost"]),
   Ble: new Set(["startAdvertising"]),
   HttpServer: new Set(["start", "stop"]),
+  UdpSocket: new Set(["send", "recv"]),
   Channel: new Set(["send", "recv"]),
 };
 

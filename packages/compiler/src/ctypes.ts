@@ -48,6 +48,7 @@ export const ERROR = scalar("error");
 export const WIFI_ERROR = scalar("wifi_error");
 export const BLE_ERROR = scalar("ble_error");
 export const TCP_ERROR = scalar("tcp_error");
+export const UDP_ERROR = scalar("udp_error");
 
 const SCALAR_NAMES: Readonly<Record<ScalarName, string>> = {
   bool: "bool",
@@ -72,6 +73,7 @@ const SCALAR_NAMES: Readonly<Record<ScalarName, string>> = {
   wifi_error: "panio_wifi_err_t",
   ble_error: "panio_ble_err_t",
   tcp_error: "panio_tcp_err_t",
+  udp_error: "panio_udp_err_t",
 };
 
 const INT_RANGES: Readonly<Record<IntName, readonly [min: number, max: number]>> = {
@@ -273,6 +275,7 @@ function scalarBytes(name: Exclude<ScalarName, TextStruct>, abi: Abi): number {
     wifi_error: abi.errorBytes,
     ble_error: abi.errorBytes,
     tcp_error: abi.errorBytes,
+    udp_error: abi.errorBytes,
   };
   return sizes[name];
 }

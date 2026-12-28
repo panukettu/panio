@@ -3,6 +3,7 @@ import type {
   BleCharSpec,
   BusKind,
   HttpServerConfig,
+  UdpConfig,
   HttpServerMethod,
   NeoPixelOrder,
   PinDefinition,
@@ -232,8 +233,8 @@ export interface CheckResult {
 
 export type RadioKind = "wifi" | "ble";
 
-/** What the firmware needs: `PANIO_USE_WIFI`, `PANIO_USE_BLE`, `PANIO_USE_HTTP` and `PANIO_USE_WS`. */
-export type Features = Readonly<Record<RadioKind | "http" | "ws", boolean>>;
+/** What the firmware needs, each with a `PANIO_USE_` flag of its own. */
+export type Features = Readonly<Record<RadioKind | "http" | "ws" | "udp", boolean>>;
 
 export interface CompileOutput {
   /** `app.c` */
@@ -278,7 +279,8 @@ export type ScalarName =
   | "error"
   | "wifi_error"
   | "ble_error"
-  | "tcp_error";
+  | "tcp_error"
+  | "udp_error";
 
 export interface VoidType {
   readonly kind: "void";
@@ -751,6 +753,8 @@ export interface Analysis {
   readonly bindings: ArrayBindings;
   /** Names for arrays that the program reads from `program.state`: only those can fire `watch`. */
   readonly observed: ReadonlySet<ArraySource>;
+  /** Whether handlers get the bytes that a central writes, which are on the heap if there is one. */
+  readonly getsPayloads: boolean;
 }
 
 /* ---- Program model ---- */
@@ -1084,6 +1088,10 @@ export interface BleDevice extends DeviceBase {
 
 export type RadioDevice = WifiDevice | BleDevice;
 
+export interface UdpSocketDevice extends DeviceBase, UdpConfig {
+  readonly kind: "UdpSocket";
+}
+
 export type Device =
   | DigitalOutDevice
   | DigitalInDevice
@@ -1114,7 +1122,8 @@ export type Device =
   | Ld2410cDevice
   | Ads1115Device
   | Pca9685Device
-  | RadioDevice;
+  | RadioDevice
+  | UdpSocketDevice;
 
 export type DeviceKind = Device["kind"];
 

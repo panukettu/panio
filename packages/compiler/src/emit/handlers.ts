@@ -24,7 +24,7 @@ import {
   sharedValue,
 } from "../lower/managed.ts";
 import { putCall, renewCall } from "../lower/pointers.ts";
-import { readChar } from "../lower/radios.ts";
+import { charName, readChar } from "../lower/radios.ts";
 import { coerce, constantExpr, isSameValue, use } from "../lower/values.ts";
 import type {
   ArrayParam,
@@ -53,6 +53,7 @@ import type {
 } from "../types.ts";
 import { emitterOf } from "./devices.ts";
 import { defineFunction } from "./format.ts";
+import { deliverCalls, deliveryUnit, finishCalls, writtenBytes } from "./payloads.ts";
 
 const NO_INIT = { 0: [], 1: [] };
 
@@ -213,6 +214,13 @@ function latestInput({ name }: Device): string {
   return `latest_${cIdentifier(name)}`;
 }
 
+function writtenValue(codegen: Codegen, handler: Handler, bound: BoundChar): Expr {
+  const { type } = bound.char;
+  return type === "bytes"
+    ? writtenBytes(codegen, bound)
+    : readChar(codegen, bound.char, type, writtenText(handler));
+}
+
 function latestPayload(codegen: Codegen, handler: Handler, origin: EventOrigin): readonly Expr[] {
   switch (origin.kind) {
     case "turn": {
@@ -225,8 +233,7 @@ function latestPayload(codegen: Codegen, handler: Handler, origin: EventOrigin):
       return [{ code: `${origin.device.cName}.pressed`, type: BOOL }];
     }
     case "write": {
-      const isRead = handler.unit.params.length > 0;
-      return isRead ? [readChar(codegen, origin.char, writtenText(handler))] : [];
+      return handler.unit.params.length > 0 ? [writtenValue(codegen, handler, origin)] : [];
     }
     default: {
       return [];
@@ -294,6 +301,7 @@ function asyncHandler(codegen: Codegen, handler: Handler, frame: StructType): Co
       "(void)raw;",
       `while (poll_${unit.cName}(&frame_${name}, ctx) == PANIO_POLL_READY) {`,
       ...frameDrops(codegen, handler),
+      ...finishCalls(registration),
       `pending_${name} -= 1;`,
       `if (pending_${name} == 0) return PANIO_POLL_READY;`,
       `load_${name}();`,
@@ -542,17 +550,24 @@ function writtenObject(handler: Handler, { type, maxLength }: BleChar): readonly
 
 function writes(
   codegen: Codegen,
-  { device, char }: BoundChar,
+  bound: BoundChar,
   subscribers: readonly Subscriber[],
 ): readonly CodeUnit[] {
+  const { char } = bound;
   const own = subscribers.filter(({ origin }) => origin.kind === "write" && origin.char === char);
   const calls = own.map(({ handler, origin }) =>
     call(codegen, handler, latestPayload(codegen, handler, origin)),
   );
-  const name = `write_${cIdentifier(device.name)}_${cIdentifier(char.name)}`;
-  const unit = listener(name, `PANIO_EVENT_BLE_WRITE, ${char.id}`, calls);
+  if (own.length === 0) {
+    return [];
+  }
+  const [name, source] = [charName("write", bound), `PANIO_EVENT_BLE_WRITE, ${char.id}`];
+  if (char.type === "bytes") {
+    const delivery = { bound, handlers: own.map(({ handler }) => handler), calls };
+    return [deliveryUnit(codegen, delivery), listener(name, source, deliverCalls(delivery))];
+  }
   const statics = own.flatMap(({ handler }) => writtenObject(handler, char));
-  return own.length === 0 ? [] : [{ ...unit, statics }];
+  return [{ ...listener(name, source, calls), statics }];
 }
 
 function eventUnits(

@@ -46,7 +46,9 @@ import type {
   Analysis,
   ArrayNode,
   ArrayTerm,
+  BleChar,
   BlockStep,
+  BoundChar,
   BranchStep,
   Constant,
   CountStep,
@@ -71,6 +73,7 @@ import {
   assignmentSteps,
   creationSteps,
   indexOf,
+  measuredIndex,
   methodLengths,
   resultTerms,
   returnSteps,
@@ -78,17 +81,22 @@ import {
 } from "./length-arrays.ts";
 import { solveLengths } from "./length-solver.ts";
 import { innerSteps, testedSteps } from "./length-steps.ts";
+import { boundChar, readsBytes } from "./radios.ts";
 import { arrayName, resolveRef } from "./refs.ts";
 import { returnedArray } from "./results.ts";
 import { routeHandlers } from "./routes.ts";
 import { liveBody } from "./streams.ts";
 import { fieldSource } from "./usage.ts";
 
+/** An array of the source, or the bytes that a central writes to a characteristic. */
+type Measured = ArrayNode | BleChar;
+
 /** What is known so far about the lengths in a program. */
 export interface Draft {
   readonly analysis: Analysis;
   /** Those without a limit share the key `undefined`. */
-  readonly arrays: Map<ArrayNode | undefined, number>;
+  readonly arrays: Map<Measured | undefined, number>;
+  readonly devices: ProgramModel["devices"];
   readonly helpers: Map<FunctionNode, number>;
   /** What each helper does. */
   readonly bodies: LengthSteps[];
@@ -412,9 +420,21 @@ function callSteps(draft: Draft, node: CallExpression | NewExpression): LengthSt
   return helperSteps(draft, node);
 }
 
+/** `<ble>.chars.<name>.get()` */
+function readSteps(draft: Draft, node: CallExpression, bound: BoundChar | undefined): LengthSteps {
+  const to = termOf(draft, node);
+  return to === undefined || bound === undefined
+    ? []
+    : [{ kind: "resize", to, from: [], add: bound.char.maxLength, node }];
+}
+
 function helperSteps(draft: Draft, node: CallExpression): LengthSteps {
-  const callee = resolveRef(draft.analysis, node.expression);
+  const { analysis, devices } = draft;
+  const callee = resolveRef(analysis, node.expression);
   const before = childSteps(draft, node);
+  if (readsBytes(analysis, node, callee) && callee?.kind === "member") {
+    return [...before, ...readSteps(draft, node, boundChar(devices, callee.owner))];
+  }
   if (callee?.kind !== "function") {
     return before;
   }
@@ -478,16 +498,26 @@ export function stepsOf(draft: Draft, node: Node | undefined): LengthSteps {
   return HANDLERS[node.kind]?.(draft, node) ?? childSteps(draft, node);
 }
 
+function isPayload(measured: Measured): measured is BleChar {
+  return "maxLength" in measured;
+}
+
+/** The array that the program gives a handler. */
+function givenArray(draft: Draft, registration: Registration): number | undefined {
+  if (registration.kind === "watch" && registration.field.kind === "array") {
+    return indexOf(draft, fieldSource(draft.analysis, registration.field.array));
+  }
+  const origin = registration.kind === "on" ? registration.origin : undefined;
+  return origin?.kind === "write" ? measuredIndex(draft, origin.char) : undefined;
+}
+
 /** Tasks run once; all other handlers can run again. */
 function handlerOf(draft: Draft, registration: Registration): LengthHandler {
   const { kind, handler, node } = registration;
-  const isWatcher = kind === "watch" && registration.field.kind === "array";
-  const watched = isWatcher
-    ? indexOf(draft, fieldSource(draft.analysis, registration.field.array))
-    : undefined;
+  const given = givenArray(draft, registration);
   const isNew = returnedArray(draft.analysis, handler)?.kind === "new";
   const args = [
-    ...[...handler.parameters].map((_, index) => (index === 0 ? watched : undefined)),
+    ...[...handler.parameters].map((_, index) => (index === 0 ? given : undefined)),
     ...(isNew ? [indexOf(draft, node)] : []),
   ];
   return {
@@ -501,9 +531,12 @@ function isLocal(analysis: Analysis, node: ArrayNode): boolean {
   return isCreatedOften && analysis.resized.has(node);
 }
 
-function initialLength(analysis: Analysis, node: ArrayNode | undefined): number {
+function initialLength(analysis: Analysis, node: Measured | undefined): number {
   if (node === undefined) {
     return Infinity;
+  }
+  if (isPayload(node)) {
+    return node.maxLength;
   }
   return isLocal(analysis, node) ? 0 : (arrayLength(analysis, node) ?? 0);
 }
@@ -525,7 +558,9 @@ function programOf(draft: Draft, model: ProgramModel): LengthProgram {
     ...httpHandlers(draft, model),
   ];
   const initial = [...arrays.keys()].map((node) => initialLength(analysis, node));
-  const locals = [...arrays].filter(([node]) => node !== undefined && isLocal(analysis, node));
+  const locals = [...arrays].filter(
+    ([node]) => node && !isPayload(node) && isLocal(analysis, node),
+  );
   return {
     initial,
     locals: new Set(locals.map(([, index]) => index)),
@@ -587,7 +622,7 @@ function reportConflict(
   { node, over, isOther }: LengthConflict,
 ): void {
   const array = [...arrays.keys()][over];
-  if (node === undefined || array === undefined) {
+  if (node === undefined || array === undefined || isPayload(array)) {
     return;
   }
   const name = arrayName(analysis, array);
@@ -600,13 +635,13 @@ function reportConflict(
 /** Puts arrays without a limit on the heap, which leaves only those that are too long for any array. */
 function planUnlimited(
   { heap }: Analysis,
-  arrays: readonly (ArrayNode | undefined)[],
+  arrays: readonly (Measured | undefined)[],
   { problems, conflicts }: LengthResult,
 ): void {
   const open = [...problems].filter(([, { isTooLong }]) => !isTooLong).map(([index]) => index);
   for (const index of [...open, ...conflicts.map(({ over }) => over)]) {
     const array = arrays[index];
-    if (array !== undefined) {
+    if (array !== undefined && !isPayload(array)) {
       heap?.arrays.add(array);
     }
   }
@@ -617,7 +652,8 @@ export function analyzeLengths(
   analysis: Analysis,
   model: ProgramModel,
 ): ReadonlyMap<ArrayNode, number> {
-  const draft: Draft = { analysis, arrays: new Map(), helpers: new Map(), bodies: [] };
+  const { devices } = model;
+  const draft: Draft = { analysis, devices, arrays: new Map(), helpers: new Map(), bodies: [] };
   const result = solveLengths(programOf(draft, model));
   const { limits, problems, conflicts } = result;
   if (analysis.heap !== undefined) {
@@ -630,6 +666,8 @@ export function analyzeLengths(
     reportProblem(draft, problem);
   }
   return new Map(
-    [...draft.arrays].flatMap(([node, index]) => (node ? [[node, limits[index] ?? 0]] : [])),
+    [...draft.arrays].flatMap(([node, index]) =>
+      node && !isPayload(node) ? [[node, limits[index] ?? 0]] : [],
+    ),
   );
 }

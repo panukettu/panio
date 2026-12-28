@@ -39,7 +39,7 @@ import type {
 import { isConstantArray } from "./arrays.ts";
 import { evaluate, isStaticVariable } from "./constants.ts";
 import { buildDevice } from "./devices.ts";
-import { boundChar, checkSingleRadios, isRadioDevice } from "./radios.ts";
+import { boundChar, checkSingleRadios, checkSockets } from "./radios.ts";
 import {
   type Entry,
   entryOf,
@@ -180,6 +180,7 @@ function buildDevices(analysis: Analysis, node: NewExpression): Pick<Draft, "dev
     .map((property) => buildDeviceEntry(analysis, property))
     .filter((device) => device !== undefined);
   checkSingleRadios(analysis, devices);
+  checkSockets(analysis, devices);
   const server = devices.find((device) => device.kind === "HttpServer");
   const drivers = devices.filter((device) => device.kind !== "HttpServer");
   return {
@@ -192,7 +193,8 @@ function buildDevices(analysis: Analysis, node: NewExpression): Pick<Draft, "dev
 
 function linkOrigin(device: Device, name: string): EventOrigin | undefined {
   const event = LINK_EVENTS.find((candidate) => candidate === name);
-  return isRadioDevice(device) ? event && { kind: "link", device, event } : undefined;
+  const hasLink = device.kind === "Wifi" || device.kind === "Ble";
+  return event && hasLink ? { kind: "link", device, event } : undefined;
 }
 
 function deviceEvent(device: Device, name: string): EventOrigin | undefined {

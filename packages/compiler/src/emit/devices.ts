@@ -33,6 +33,7 @@ import {
   SSD1306_MIN_TX,
   ST7789,
   UART,
+  UDP,
   ULTRASONIC,
   wifiStruct,
 } from "../drivers/structs.ts";
@@ -59,6 +60,7 @@ import type {
   LedDevice,
   MotorDevice,
   NeoPixelDevice,
+  RadioDevice,
   RawI2cDevice,
   RawSpiDevice,
   ScalarType,
@@ -67,6 +69,7 @@ import type {
   StaticObject,
   StructType,
   UartDevice,
+  UdpSocketDevice,
   UltrasonicDevice,
   WifiDevice,
 } from "../types.ts";
@@ -402,15 +405,45 @@ function wifiObjects(device: WifiDevice, { snippets }: Codegen): readonly Static
   return isUsed ? [{ name: cName, category: "devices", type: wifiStruct(device), label }] : [];
 }
 
+/** Only a program that binds a socket receives anything. */
+function udpObjects(device: UdpSocketDevice, codegen: Codegen): readonly StaticObject[] {
+  const { port, maxPacketSize, queueDepth } = device;
+  const { model, snippets } = codegen;
+  const sockets = [...model.devices.values()].filter(({ kind }) => kind === "UdpSocket");
+  const values = {
+    port,
+    max_packet: maxPacketSize,
+    depth: queueDepth,
+    slot: sockets.indexOf(device),
+  };
+  if (!snippets.has("panio_udp_bind")) {
+    return [deviceObject(device, UDP, values)];
+  }
+  const queue = buffer(device, "rx", maxPacketSize * queueDepth, "receive queue");
+  return [queue, deviceObject(device, UDP, { rx: queue.name, ...values })];
+}
+
 function charTable({ name }: BleDevice): string {
   return `chars_${cIdentifier(name)}`;
 }
 
-function charDefinition({ serviceUuid, uuid, read, write, notify, maxLength }: BleChar): string {
+/** Without a handler to take the writes, the queue for all characteristics would fill up. */
+function isQueued({ model }: Codegen, char: BleChar): boolean {
+  return (
+    char.type === "bytes" &&
+    model.registrations.some(
+      (entry) => entry.kind === "on" && entry.origin.kind === "write" && entry.origin.char === char,
+    )
+  );
+}
+
+function charDefinition(codegen: Codegen, char: BleChar): string {
+  const { serviceUuid, uuid, read, write, notify, maxLength } = char;
   const props = [
     ...(read ? ["PANIO_BLE_PROP_READ"] : []),
     ...(write ? ["PANIO_BLE_PROP_WRITE"] : []),
     ...(notify ? ["PANIO_BLE_PROP_NOTIFY"] : []),
+    ...(isQueued(codegen, char) ? ["PANIO_BLE_PROP_WRITE_FIFO"] : []),
   ];
   return initializer({
     service_uuid: stringLiteral(serviceUuid),
@@ -420,18 +453,18 @@ function charDefinition({ serviceUuid, uuid, read, write, notify, maxLength }: B
   });
 }
 
-function bleObjects(device: BleDevice, { snippets }: Codegen): readonly StaticObject[] {
+function bleObjects(device: BleDevice, codegen: Codegen): readonly StaticObject[] {
   const { name, chars } = device;
   const table: StaticObject = {
     name: charTable(device),
     category: "devices",
     type: { kind: "array", element: BLE_CHAR_DEF, length: chars.length },
-    initializer: `{${chars.map(charDefinition).join(", ")}}`,
+    initializer: `{${chars.map((char) => charDefinition(codegen, char)).join(", ")}}`,
     label: `${name} characteristics`,
   };
   const texts = chars
     .map((char) => ({ char, buffer: textBuffer({ device, char }) }))
-    .filter(({ buffer }) => snippets.has(buffer))
+    .filter(({ buffer }) => codegen.snippets.has(buffer))
     .map(({ char, buffer }): StaticObject => ({
       name: buffer,
       category: "devices",
@@ -441,9 +474,32 @@ function bleObjects(device: BleDevice, { snippets }: Codegen): readonly StaticOb
   return [...(chars.length === 0 ? [] : [table]), ...texts];
 }
 
+type NetworkDevice = RadioDevice | UdpSocketDevice;
+
+function isNetworkDevice(device: Device): device is NetworkDevice {
+  return device.kind === "Wifi" || device.kind === "Ble" || device.kind === "UdpSocket";
+}
+
+function networkObjects(device: NetworkDevice, codegen: Codegen): readonly StaticObject[] {
+  switch (device.kind) {
+    case "Wifi": {
+      return wifiObjects(device, codegen);
+    }
+    case "Ble": {
+      return bleObjects(device, codegen);
+    }
+    default: {
+      return udpObjects(device, codegen);
+    }
+  }
+}
+
 function objectsOf(codegen: Codegen, device: Device): readonly StaticObject[] {
   if ("canvas" in device) {
     return displayObjects(device);
+  }
+  if (isNetworkDevice(device)) {
+    return networkObjects(device, codegen);
   }
   switch (device.kind) {
     case "NeoPixel": {
@@ -455,12 +511,6 @@ function objectsOf(codegen: Codegen, device: Device): readonly StaticObject[] {
     }
     case "Uart": {
       return uartObjects(device, codegen);
-    }
-    case "Wifi": {
-      return wifiObjects(device, codegen);
-    }
-    case "Ble": {
-      return bleObjects(device, codegen);
     }
     default: {
       return [deviceObject(device, ...stateOf(codegen, device))];

@@ -410,7 +410,7 @@ function printWhole(
   return { code: `{ ${lines.join(" ")} }`, type: VOID };
 }
 
-function printParts(
+export function printParts(
   scope: FunctionScope,
   parts: readonly TextPart[],
   sink: TextSink,

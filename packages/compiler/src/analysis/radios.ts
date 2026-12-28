@@ -16,7 +16,6 @@ import type {
   Device,
   HttpServerDevice,
   ProgramDevice,
-  RadioDevice,
   RadioKind,
   Ref,
 } from "../types.ts";
@@ -33,7 +32,8 @@ import {
   literalAt,
   option,
 } from "./options.ts";
-import { type Entry, entryOf, propertyKey, resolveRef } from "./refs.ts";
+import { registrationMethod } from "./program.ts";
+import { type Entry, entryOf, propertyKey, resolveRef, rootOf } from "./refs.ts";
 
 const RADIO_NAMES: Readonly<Record<RadioKind, string>> = { wifi: "Wi-Fi", ble: "BLE" };
 
@@ -46,15 +46,31 @@ const MAX_SERVER_TX_BYTES = 0xff_ff - TX_FRAMING_BYTES;
 const UUID = /^(?:[\dA-Fa-f]{4}|[\dA-Fa-f]{8}(?:-[\dA-Fa-f]{4}){3}-[\dA-Fa-f]{12})$/u;
 const MAX_CHARS = 16;
 /** What one packet carries at the usual maximum MTU of 247. */
-const MAX_TEXT_BYTES = 244;
+const MAX_LENGTH = 244;
 /** What the HALs reserve for the values of all characteristics. */
 const MAX_VALUE_BYTES = 1024;
 /** What fits a scan response. */
 const MAX_NAME_BYTES = 29;
-const VALUE_TYPES: readonly BleValueType[] = ["bool", "u32", "i32", "f32", "text"];
+const VALUE_TYPES: readonly BleValueType[] = ["bool", "u32", "i32", "f32", "text", "bytes"];
 
-export function isRadioDevice(device: ProgramDevice): device is RadioDevice | HttpServerDevice {
-  return device.kind === "Wifi" || device.kind === "Ble" || device.kind === "HttpServer";
+/** What `PANIO_UDP_MAX_SLOTS` says. */
+const MAX_UDP_SOCKETS = 4;
+
+const RADIO_KINDS: ReadonlySet<ProgramDevice["kind"]> = new Set([
+  "Wifi",
+  "Ble",
+  "HttpServer",
+  "UdpSocket",
+]);
+
+export function isRadioDevice({ kind }: ProgramDevice): boolean {
+  return RADIO_KINDS.has(kind);
+}
+
+/** Whether `ref` is the radio itself, or the `Wifi` device for it. */
+function isRadio(ref: Ref | undefined, radio: RadioKind): boolean {
+  const isDevice = ref?.kind === "instance" && ref.className === "Wifi" && radio === "wifi";
+  return isDevice || (ref?.kind === "radio" && ref.radio === radio);
 }
 
 function checkRadio(context: DeviceContext, radio: RadioKind): void {
@@ -65,7 +81,7 @@ function checkRadio(context: DeviceContext, radio: RadioKind): void {
   if (!board.wireless.includes(radio)) {
     const message = `${board.name} has no ${RADIO_NAMES[radio]} radio`;
     analysis.reporter.error(node, "NO_RADIO", message);
-  } else if (source !== undefined && !(ref?.kind === "radio" && ref.radio === radio)) {
+  } else if (source !== undefined && !isRadio(ref, radio)) {
     const message = `the radio must be written as \`board.${radio}\``;
     analysis.reporter.error(source, "NOT_CONSTANT", message);
   }
@@ -194,8 +210,8 @@ function uuidOption(context: OptionContext, key: string): string {
 }
 
 function valueBytes(context: OptionContext, type: BleValueType): number {
-  if (type === "text") {
-    return intOption(context, { key: "maxLength", fallback: 20, min: 1, max: MAX_TEXT_BYTES });
+  if (type === "text" || type === "bytes") {
+    return intOption(context, { key: "maxLength", fallback: 20, min: 1, max: MAX_LENGTH });
   }
   return type === "bool" ? 1 : 4;
 }
@@ -256,6 +272,17 @@ function isDeviceName(text: string): boolean {
   return length > 0 && length <= MAX_NAME_BYTES;
 }
 
+export function buildUdpSocket(context: DeviceContext): Device {
+  checkRadio(context, "wifi");
+  return {
+    ...deviceBase(context, []),
+    kind: "UdpSocket",
+    port: intOption(context, { key: "port", min: 0, max: 65_535, fallback: 0 }),
+    maxPacketSize: intOption(context, { key: "maxPacketSize", min: 1, max: 1472, fallback: 512 }),
+    queueDepth: intOption(context, { key: "queueDepth", min: 1, max: 8, fallback: 4 }),
+  };
+}
+
 export function buildBle(context: DeviceContext): Device {
   checkRadio(context, "ble");
   return {
@@ -276,12 +303,46 @@ export function checkSingleRadios({ reporter }: Analysis, devices: readonly Prog
   }
 }
 
+export function checkSockets({ reporter }: Analysis, devices: readonly ProgramDevice[]): void {
+  const sockets = devices.filter(({ kind }) => kind === "UdpSocket");
+  for (const { node } of sockets.slice(MAX_UDP_SOCKETS)) {
+    const message = `a program has at most ${MAX_UDP_SOCKETS} \`UdpSocket\` devices`;
+    reporter.error(node, "LIMIT_EXCEEDED", message);
+  }
+}
+
 function charsOwner(devices: ReadonlyMap<NewExpression, Device>, ref: Ref): BleDevice | undefined {
   if (ref.kind !== "member" || ref.name !== "chars" || ref.owner.kind !== "instance") {
     return undefined;
   }
   const device = devices.get(ref.owner.node);
   return device?.kind === "Ble" ? device : undefined;
+}
+
+/** Whether `callee` is the `get` of a characteristic with bytes, which copies them for each call. */
+export function readsBytes(
+  { project }: Analysis,
+  call: CallExpression,
+  callee: Ref | undefined,
+): boolean {
+  const root = callee?.kind === "member" && callee.name === "get" ? rootOf(callee) : undefined;
+  return (
+    root?.kind === "instance" &&
+    root.className === "Ble" &&
+    project.facts.ofNode.get(call)?.kind === "sequence"
+  );
+}
+
+/** Whether `node` registers a handler that takes the bytes of a write. */
+export function passesPayload(analysis: Analysis, node: CallExpression): boolean {
+  const [, argument] = node.arguments;
+  const handler =
+    argument && registrationMethod(analysis, node) === "on"
+      ? resolveRef(analysis, argument)
+      : undefined;
+  const parameter = handler?.kind === "function" ? handler.node.parameters[0] : undefined;
+  const fact = parameter && analysis.project.facts.ofNode.get(parameter.name);
+  return fact?.kind === "sequence";
 }
 
 /** The characteristic that `<ble>.chars.<name>` refers to. */

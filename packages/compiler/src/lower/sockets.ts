@@ -87,9 +87,13 @@ function awaitSend(scope: FunctionScope, call: CallExpression, isText: boolean):
 /* ---- Receiving ---- */
 
 /** A timeout that is missing when the program runs counts as none, too. */
-function lowerTimeout(scope: FunctionScope, node: Node | undefined): string {
+export function lowerTimeout(
+  scope: FunctionScope,
+  node: Node | undefined,
+  none: "PANIO_TCP_NO_TIMEOUT" | "PANIO_UDP_NO_TIMEOUT",
+): string {
   if (node === undefined || isUndefined(scope, node)) {
-    return "PANIO_TCP_NO_TIMEOUT";
+    return none;
   }
   const { facts, structs } = scope.codegen.analysis.project;
   if (!isMaybe(facts.ofNode.get(unwrap(node)))) {
@@ -97,14 +101,14 @@ function lowerTimeout(scope: FunctionScope, node: Node | undefined): string {
   }
   const type = optionalOf(structs, DURATION);
   const timeout = evaluatedOnce(scope, { code: lowerAs(scope, node, type), type });
-  return `(${timeout.isPresent} ? ${timeout.value.code} : PANIO_TCP_NO_TIMEOUT)`;
+  return `(${timeout.isPresent} ? ${timeout.value.code} : ${none})`;
 }
 
 /** Without a heap, the message is only borrowed: the next call of `receive` overwrites it. */
 function awaitReceive(scope: FunctionScope, call: CallExpression): Expr {
   const { codegen } = scope;
   const { heap, project } = codegen.analysis;
-  const ms = lowerTimeout(scope, call.arguments[0]);
+  const ms = lowerTimeout(scope, call.arguments[0], "PANIO_TCP_NO_TIMEOUT");
   const frame = httpWsReceiveOp(project.structs, project.facts.text);
   const op = childFrame(scope, "http_ws_receive", frame);
   scope.lines.push(`${use(codegen, "panio_http_ws_receive_begin")}(conn, &${op}, ${ms});`);

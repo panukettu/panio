@@ -23,20 +23,20 @@ const FUNCTIONS: Readonly<Record<string, string>> = {
 
 /* ---- Arrays ---- */
 
-function bytesOf(scope: FunctionScope, node: Node): ArrayView | undefined {
+export function bytesOf(scope: FunctionScope, node: Node): ArrayView | undefined {
   scope.expected.set(unwrap(node), U8);
   const view = arrayView(scope, node);
   if (view === undefined) {
     return undefined;
   }
   if (!matchTypes(scope.codegen, node, arrayPointer(U8), arrayPointer(view.element))) {
-    fail(scope, node, `a bus transfers bytes; declare \`${view.name}\` as \`u8[]\``);
+    fail(scope, node, `only bytes can be sent or received; declare \`${view.name}\` as \`u8[]\``);
     return undefined;
   }
   return view;
 }
 
-function filledBytes(scope: FunctionScope, node: Node): ArrayView | undefined {
+export function filledBytes(scope: FunctionScope, node: Node): ArrayView | undefined {
   const view = bytesOf(scope, node);
   if (view !== undefined && !isWritable(scope, node, view)) {
     fail(scope, node, "this array is `readonly` or has no name, so nothing can be read into it");
@@ -45,7 +45,7 @@ function filledBytes(scope: FunctionScope, node: Node): ArrayView | undefined {
   return view;
 }
 
-function dataOf(view: ArrayView): string {
+export function dataOf(view: ArrayView): string {
   return view.storage === "param" ? `${view.code}->data` : view.code;
 }
 
