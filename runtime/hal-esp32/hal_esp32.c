@@ -1,4 +1,4 @@
-/* HAL over ESP-IDF 5.5 drivers for ESP32-C3, -S3, -C5 and -C6.
+/* HAL over ESP-IDF 5.5 drivers for ESP32, ESP32-C3, -S3, -C5 and -C6.
  *
  * Each executor is a FreeRTOS task that sleeps on its task notification. I2C, SPI and UART
  * transfers run in one worker task per direction and bus, which blocks on the driver's interrupts;
@@ -27,6 +27,7 @@
 #include "freertos/task.h"
 #include "soc/gpio_sig_map.h"
 #include "soc/soc_caps.h"
+#include "soc/spi_periph.h"
 
 #if (defined(PANIO_USE_WIFI) && PANIO_USE_WIFI) || (defined(PANIO_USE_BLE) && PANIO_USE_BLE)
 #include "esp_event.h"
@@ -45,6 +46,7 @@
 #define MIN_BUS_HZ 10000
 #define I2C_MAX_HZ 800000
 #define I2C_TIMEOUT_MARGIN_MS 100
+#define SPI_MAX_HZ 80000000
 #define SPI_CHUNK 16384 /* the DMA moves at most 32 KB per transaction */
 #define UART_RX_BUFFER 256
 #define UART_EVENTS 16
@@ -166,8 +168,15 @@ void panio_hal_sleep_until_irq(void) {
 /* ---- Pins ---- */
 
 /* The IDF macros shift by the pin number, which PANIO_PIN_NONE would overflow. */
-static bool is_gpio(uint8_t pin) { return pin < GPIO_NUM_MAX && GPIO_IS_VALID_GPIO(pin); }
-static bool is_output(uint8_t pin) { return pin < GPIO_NUM_MAX && GPIO_IS_VALID_OUTPUT_GPIO(pin); }
+static bool available_pin(uint8_t pin) {
+#ifdef PANIO_ESP32_POWER_HOLD_PIN
+  if (pin == PANIO_ESP32_POWER_HOLD_PIN) return false;
+#endif
+  return pin < GPIO_NUM_MAX;
+}
+
+static bool is_gpio(uint8_t pin) { return available_pin(pin) && GPIO_IS_VALID_GPIO(pin); }
+static bool is_output(uint8_t pin) { return available_pin(pin) && GPIO_IS_VALID_OUTPUT_GPIO(pin); }
 
 /* ---- WS2812 over RMT ---- */
 
@@ -420,9 +429,9 @@ static gpio_pull_mode_t gpio_pull_of(panio_gpio_pull_t pull) {
 }
 
 /* Takes the pin back from PWM, RMT and other peripherals. Outputs start low, open-drain pins start
- * released. */
+ * released. Pads without an output driver have no pull resistors either. */
 void panio_hal_gpio_configure(uint8_t pin, panio_gpio_mode_t mode, panio_gpio_pull_t pull) {
-  if (!is_gpio(pin)) return;
+  if (mode == PANIO_GPIO_INPUT ? !is_gpio(pin) : !is_output(pin)) return;
   if (mode == PANIO_GPIO_OUTPUT && rgb_led_claim(pin)) return;
   rgb_led_release(pin);
   if (strip.pin == pin) ws2812_close(&strip);
@@ -430,7 +439,7 @@ void panio_hal_gpio_configure(uint8_t pin, panio_gpio_mode_t mode, panio_gpio_pu
   gpio_num_t gpio = (gpio_num_t)pin;
   gpio_reset_pin(gpio);
   panio_hal_gpio_write(pin, mode == PANIO_GPIO_OPEN_DRAIN);
-  gpio_set_pull_mode(gpio, gpio_pull_of(pull));
+  if (is_output(pin)) gpio_set_pull_mode(gpio, gpio_pull_of(pull));
   gpio_set_direction(gpio, gpio_mode_of(mode));
   if (mode != PANIO_GPIO_INPUT)
     esp_rom_gpio_connect_out_signal(pin, SIG_GPIO_OUT_IDX, false, false);
@@ -438,7 +447,7 @@ void panio_hal_gpio_configure(uint8_t pin, panio_gpio_mode_t mode, panio_gpio_pu
 
 bool panio_hal_gpio_read(uint8_t pin) {
   if (rgb_led_active(pin)) return rgb_led_level > 0;
-  return is_gpio(pin) && gpio_get_level((gpio_num_t)pin) != 0;
+  return pin < GPIO_NUM_MAX && GPIO_IS_VALID_GPIO(pin) && gpio_get_level((gpio_num_t)pin) != 0;
 }
 
 void panio_hal_gpio_write(uint8_t pin, bool level) {
@@ -521,7 +530,8 @@ panio_err_t panio_hal_adc_read_async(uint8_t pin, uint8_t task_id, uint16_t *out
   static adc_oneshot_unit_handle_t units[SOC_ADC_PERIPH_NUM];
   adc_unit_t unit;
   adc_channel_t channel;
-  if (adc_oneshot_io_to_channel(pin, &unit, &channel) != ESP_OK) return PANIO_ERR_INVALID;
+  if (!is_gpio(pin) || adc_oneshot_io_to_channel(pin, &unit, &channel) != ESP_OK)
+    return PANIO_ERR_INVALID;
   if (units[unit] == NULL) {
     adc_oneshot_unit_init_cfg_t config = {.unit_id = unit};
     if (adc_oneshot_new_unit(&config, &units[unit]) != ESP_OK) return PANIO_ERR_INVALID;
@@ -676,6 +686,30 @@ typedef struct {
 
 static spi_bus_t spi_buses[SPI_BUSES];
 
+#if CONFIG_IDF_TARGET_ESP32
+
+/* Bus 0 is VSPI: boards expose its direct pins, and PSRAM takes HSPI. */
+static spi_host_device_t spi_host_of(uint8_t bus) { return (spi_host_device_t)(SPI3_HOST - bus); }
+
+/* Through the GPIO matrix, MISO arrives too late for the driver to accept faster clocks. */
+static int spi_max_hz(spi_host_device_t host, uint8_t mosi, uint8_t miso, uint8_t sck) {
+  const spi_signal_conn_t *direct = &spi_periph_signal[host];
+  bool is_direct = mosi == direct->spid_iomux_pin && miso == direct->spiq_iomux_pin &&
+                   sck == direct->spiclk_iomux_pin;
+  return miso == PANIO_PIN_NONE || is_direct ? SPI_MAX_HZ : spi_get_freq_limit(true, 0);
+}
+
+#else
+
+static spi_host_device_t spi_host_of(uint8_t bus) { return (spi_host_device_t)(SPI2_HOST + bus); }
+
+static int spi_max_hz(spi_host_device_t host, uint8_t mosi, uint8_t miso, uint8_t sck) {
+  (void)host, (void)mosi, (void)miso, (void)sck;
+  return SPI_MAX_HZ;
+}
+
+#endif
+
 /* CS stays low from the first chunk to the last. */
 static esp_err_t spi_transfer(const spi_bus_t *bus) {
   esp_err_t err = ESP_OK;
@@ -724,7 +758,8 @@ panio_err_t panio_hal_spi_configure(uint8_t bus, uint8_t mosi, uint8_t miso, uin
   if (!spi_pins_ok(mosi, miso, sck, cs)) return PANIO_ERR_INVALID;
   spi_bus_t *state = &spi_buses[bus];
   if (state->op.owner != 0) return PANIO_ERR_BUSY;
-  spi_host_device_t host = (spi_host_device_t)(SPI2_HOST + bus);
+  spi_host_device_t host = spi_host_of(bus);
+  int max_hz = spi_max_hz(host, mosi, miso, sck);
   spi_close(host, state);
   uint8_t pins[] = {mosi, miso, sck, cs};
   for (size_t i = 0; i < sizeof pins; i++) {
@@ -740,7 +775,7 @@ panio_err_t panio_hal_spi_configure(uint8_t bus, uint8_t mosi, uint8_t miso, uin
   };
   spi_device_interface_config_t device_config = {
       .mode = mode,
-      .clock_speed_hz = (int)(freq_hz < PWM_CLOCK_HZ ? freq_hz : PWM_CLOCK_HZ),
+      .clock_speed_hz = freq_hz < (uint32_t)max_hz ? (int)freq_hz : max_hz,
       .spics_io_num = optional_pin(cs),
       /* Without MISO there is no input timing that limits the clock. */
       .flags = miso == PANIO_PIN_NONE ? SPI_DEVICE_NO_DUMMY : 0,
@@ -914,7 +949,27 @@ esp_err_t panio_esp32_event_loop_init(void) {
 
 /* ---- Lifecycle & dual-core ---- */
 
+#ifdef PANIO_ESP32_POWER_HOLD_PIN
+
+/* The pin latches the battery supply. Its level is set before its driver turns on, so that it never
+ * pulls the latch low. */
+static void hold_power(void) {
+  gpio_set_level(PANIO_ESP32_POWER_HOLD_PIN, 1);
+  gpio_config_t config = {
+      .pin_bit_mask = UINT64_C(1) << PANIO_ESP32_POWER_HOLD_PIN,
+      .mode = GPIO_MODE_INPUT_OUTPUT,
+  };
+  gpio_config(&config);
+}
+
+#else
+
+static void hold_power(void) {}
+
+#endif
+
 void panio_hal_init(void) {
+  hold_power();
   esp_log_level_set("gpio", ESP_LOG_NONE);
   executors[0] = xTaskGetCurrentTaskHandle();
 }

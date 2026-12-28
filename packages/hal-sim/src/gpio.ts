@@ -59,6 +59,7 @@ export class PinHal {
     this.adc = { read: async ({ id }) => pins.state(id).adcValue };
     this.neopixel = {
       write: async ({ id }, pixels, order) => {
+        pins.requireMode(id, "output");
         pins.update(id, { mode: "neopixel", pwm: undefined, rgbLevel: undefined });
         strips.show(id, pixels, order);
       },
@@ -67,6 +68,7 @@ export class PinHal {
 
   /** Outputs start low. */
   #configureGpio(id: number, mode: GpioMode, pull: GpioPull): void {
+    this.#pins.requireMode(id, mode, pull);
     const released = { mode, pull, outputHigh: false, pwm: undefined, rgbLevel: undefined };
     this.#pins.update(id, released);
     if (mode === "output") {
@@ -75,6 +77,7 @@ export class PinHal {
   }
 
   #write(id: number, high: boolean): void {
+    this.#pins.requireMode(id, "output");
     const { mode, rgbLevel } = this.#pins.state(id);
     if (mode === "output") {
       this.#pins.trackOutput(id, high);
@@ -87,6 +90,7 @@ export class PinHal {
   }
 
   #configurePwm(id: number, hz: number): void {
+    this.#pins.requireMode(id, "output");
     this.#pins.update(id, { mode: "pwm", pull: "none", pwm: { hz, duty: 0, dutyU16: 0 } });
     this.#claimRgbLed(id);
     this.#reportPwm(id);

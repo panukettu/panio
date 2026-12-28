@@ -23,28 +23,39 @@ const MAX_REVISION = 0xff_ff;
 const MMU_PAGE = 0x1_00_00;
 /** A mapped segment must not end within the first bytes of a cache page. */
 const MIN_PAGE_TAIL = 0x24;
-const FLASH_WINDOWS = [
-  [0x3c_00_00_00, 0x3e_00_00_00],
-  [0x42_00_00_00, 0x44_00_00_00],
-] as const;
-
 const ERASED = 0xff;
 const PARTITION_TABLE_OFFSET = 0x80_00;
 const PARTITION_TABLE_BYTES = 0xc_00;
 export const APPLICATION_OFFSET = 0x1_00_00;
+
+/** Addresses from `first` up to, but not including, `end`. */
+type AddressWindow = readonly [first: number, end: number];
 
 interface EspChip {
   readonly id: number;
   /** Header code for an 80 MHz flash clock. */
   readonly freq80m: number;
   readonly bootloaderOffset: number;
+  /** Where the cache maps flash for constants and code. */
+  readonly flashWindows: readonly AddressWindow[];
 }
 
+/** They overlap the internal RAM of later chips. */
+const LX6_FLASH: readonly AddressWindow[] = [
+  [0x3f_40_00_00, 0x3f_80_00_00],
+  [0x40_0d_00_00, 0x40_40_00_00],
+];
+const FLASH: readonly AddressWindow[] = [
+  [0x3c_00_00_00, 0x3e_00_00_00],
+  [0x42_00_00_00, 0x44_00_00_00],
+];
+
 const CHIPS = {
-  esp32c3: { id: 5, freq80m: 0xf, bootloaderOffset: 0 },
-  esp32s3: { id: 9, freq80m: 0xf, bootloaderOffset: 0 },
-  esp32c6: { id: 13, freq80m: 0, bootloaderOffset: 0 },
-  esp32c5: { id: 23, freq80m: 0xf, bootloaderOffset: 0x20_00 },
+  esp32: { id: 0, freq80m: 0xf, bootloaderOffset: 0x10_00, flashWindows: LX6_FLASH },
+  esp32c3: { id: 5, freq80m: 0xf, bootloaderOffset: 0, flashWindows: FLASH },
+  esp32s3: { id: 9, freq80m: 0xf, bootloaderOffset: 0, flashWindows: FLASH },
+  esp32c6: { id: 13, freq80m: 0, bootloaderOffset: 0, flashWindows: FLASH },
+  esp32c5: { id: 23, freq80m: 0xf, bootloaderOffset: 0x20_00, flashWindows: FLASH },
 } as const satisfies Record<string, EspChip>;
 
 function isEsp32Mcu(mcu: string): mcu is keyof typeof CHIPS {
@@ -59,8 +70,8 @@ function chipFor(board: Esp32BoardId): EspChip {
   return CHIPS[mcu];
 }
 
-function isFlashMapped(address: number): boolean {
-  return FLASH_WINDOWS.some(([first, end]) => address >= first && address < end);
+function isFlashMapped({ flashWindows }: EspChip, address: number): boolean {
+  return flashWindows.some(([first, end]) => address >= first && address < end);
 }
 
 function concat(parts: readonly Uint8Array[]): Bytes {
@@ -176,9 +187,10 @@ export function elfToEspImage(elf: Elf32, options: EspImageOptions): Bytes {
   const segments = mergeAdjacent(elf.loaded).toSorted(
     (a, b) => descriptorRank(a) - descriptorRank(b) || a.address - b.address,
   );
+  const chip = chipFor(options.board);
   const writer = new ImageWriter();
-  const waiting: MemoryChunk[] = segments.filter(({ address }) => !isFlashMapped(address));
-  for (const segment of segments.filter(({ address }) => isFlashMapped(address))) {
+  const waiting: MemoryChunk[] = segments.filter(({ address }) => !isFlashMapped(chip, address));
+  for (const segment of segments.filter(({ address }) => isFlashMapped(chip, address))) {
     writeFiller(writer, segment.address, waiting);
     writer.writeMapped(segment);
   }

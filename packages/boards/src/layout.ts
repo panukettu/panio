@@ -38,11 +38,14 @@ function pinsByCapability({
 }
 
 export function definePins(layout: PinLayout): PinMap {
+  const { inputOnly = [], noPull = [] } = layout;
   const table = [...pinsByCapability(layout)];
   const pins = layout.labels.map(({ id, name }) => ({
     id,
     name,
     capabilities: table.filter(([, ids]) => ids.includes(id)).map(([capability]) => capability),
+    ...(inputOnly.includes(id) && { inputOnly: true as const }),
+    ...(noPull.includes(id) && { noPull: true as const }),
   }));
   return { pins, buses: layout.buses, pwm: layout.pwm };
 }

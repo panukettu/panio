@@ -48,6 +48,8 @@ export interface BoardManifest extends BoardSpec {
   readonly sdkBoard?: string;
   /** Pin of an onboard WS2812, which needs RMT instead of a plain level. */
   readonly rgbLedPin?: number;
+  /** Pin that keeps a battery-powered board on while it is high. The HAL raises it at start-up. */
+  readonly powerHoldPin?: number;
 }
 
 export interface BoardFilter {
@@ -61,10 +63,16 @@ export interface PinLabel {
   readonly name: string;
 }
 
+/** Pads that lack part of the usual GPIO hardware. */
+export interface PadLimits {
+  readonly inputOnly?: readonly number[];
+  readonly noPull?: readonly number[];
+}
+
 export type PinFunction = Exclude<PinCapability, BusSignal<BusKind> | "pwm">;
 
 /** Single source for a board's pins: capabilities are derived from `functions`, `pwm` and `buses`. */
-export interface PinLayout {
+export interface PinLayout extends PadLimits {
   readonly labels: readonly PinLabel[];
   readonly pwm: BoardPwm;
   readonly functions: Readonly<Record<PinFunction, readonly number[]>>;
@@ -73,11 +81,12 @@ export interface PinLayout {
 
 export type PinMap = Pick<BoardManifest, "pins" | "buses" | "pwm">;
 
-export interface Esp32Chip {
+export interface Esp32Chip extends PadLimits {
   readonly labels: readonly PinLabel[];
   readonly adc: readonly number[];
   readonly led: number;
   readonly rgbLedPin?: number;
+  readonly powerHoldPin?: number;
   readonly ledcChannels: number;
   readonly busCounts: Readonly<Record<BusKind, number>>;
 }

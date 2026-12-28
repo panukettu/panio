@@ -30,7 +30,7 @@ import { Canvas } from "@0xp/panio/std/gfx";
 
 import { buildFirmware } from "#builder";
 
-import { linkPanio } from "../link-panio.ts";
+import { linkBuildPackages, linkPanio } from "../link-panio.ts";
 import { RADIO_APP } from "../radio-app.ts";
 
 const ROOT = path.join(import.meta.dir, "../..");
@@ -41,7 +41,7 @@ const NO_TOOLCHAINS: SearchPaths = { cacheDir: "/nonexistent", path: "", fallbac
 type Files = Readonly<Record<string, string>>;
 type EventOf<T extends PanioEvent["type"]> = Extract<PanioEvent, { readonly type: T }>;
 
-const { boards: readiness } = await doctor({ projectRoot: ROOT, boards: BOARD_IDS });
+const { boards: readiness, cacheDir } = await doctor({ projectRoot: ROOT, boards: BOARD_IDS });
 const readyBoards = new Set(readiness.filter(({ ready }) => ready).map(({ board }) => board));
 const testOn = (...boards: BoardId[]) => test.skipIf(boards.some((id) => !readyBoards.has(id)));
 
@@ -50,7 +50,9 @@ const savedCacheDir = process.env["PANIO_CACHE_DIR"];
 
 beforeAll(async () => {
   workDir = await realpath(await mkdtemp(path.join(tmpdir(), "panio-core-")));
-  process.env["PANIO_CACHE_DIR"] = path.join(workDir, "cache");
+  const cache = path.join(workDir, "cache");
+  await linkBuildPackages(cacheDir, cache);
+  process.env["PANIO_CACHE_DIR"] = cache;
 });
 
 afterAll(async () => {
@@ -433,6 +435,21 @@ describe("initProject", () => {
       });
     },
   );
+
+  for (const board of ["esp32", "m5stickc-plus2"] as const) {
+    testOn(board)(
+      `ST7789 starter fits classic ESP32 DRAM on ${board}`,
+      async () => {
+        const projectRoot = await createProject();
+        await initProject({ projectRoot, board, template: "st7789" });
+        await expectStarterPasses(projectRoot, board);
+        const result = await build({ projectRoot });
+        if (!result.ok) throw new Error(result.message);
+        expect(result.firmware.artifactFormat).toBe("bin");
+      },
+      60_000,
+    );
+  }
 
   test("templates without large RGB565 framebuffers pass check across families", async () => {
     const boards: readonly BoardId[] = [

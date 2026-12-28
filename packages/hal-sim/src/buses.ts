@@ -127,7 +127,7 @@ export class SpiBuses {
     this.devices = new AttachedDevices(pins, emit, clock);
     this.hal = {
       configure: ({ id }, { sck, mosi, miso, cs }) => {
-        pins.claimForBus("spi", "none", [sck, mosi, miso, cs]);
+        pins.claimForBus("spi", "none", [sck, mosi, cs], miso);
         this.#chipSelects.set(id, cs?.id);
       },
       write: async ({ id }, data) => this.#transact(id, data, NO_BYTES),
@@ -189,9 +189,9 @@ export class UartPorts {
     this.hal = {
       configure: ({ id }, { tx, rx }) => {
         const port = this.#port(id);
+        pins.claimForBus("uart", "up", [tx], rx);
         wakeReaders(port.readers);
         port.readers = new Set();
-        pins.claimForBus("uart", "up", [tx, rx]);
       },
       write: async ({ id }, data) => this.#write(id, data),
       read: async ({ id }, into) => this.#read(id, into),

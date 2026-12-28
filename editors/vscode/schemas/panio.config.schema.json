@@ -29,7 +29,9 @@
         "maker-pi-pico-mini-w",
         "feather-rp2040",
         "beetle-rp2350",
-        "ws-rp2040-round"
+        "ws-rp2040-round",
+        "esp32",
+        "m5stickc-plus2"
       ]
     }
   },

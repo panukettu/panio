@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, expectTypeOf, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,7 @@ import {
   type BoardId,
   type GpioEdge,
   type WifiError,
+  type WifiRef,
   err,
   hz,
   ok,
@@ -508,6 +509,17 @@ describe("radios", () => {
       connected: false,
       characteristics: [],
     });
+  });
+
+  test.each(["esp32", "m5stickc-plus2"] as const)("%s has Wi-Fi only", (boardId) => {
+    const { board, sim } = createSimBoard(boardId);
+    expectTypeOf(board.wifi).toEqualTypeOf<WifiRef>();
+    expectTypeOf(board.ble).toEqualTypeOf<undefined>();
+    expect(board.wifi).toEqual({ __kind: "wifi" });
+    for (const owner of [board, board.hal, sim.snapshot()]) {
+      expect(owner).not.toContainKey("ble");
+    }
+    expect(() => sim.bleConnect()).toThrow(`${boardId} has no BLE`);
   });
 
   test.each(["pico", "arduino-nano"] as const)("%s has none", (boardId) => {
@@ -1082,6 +1094,89 @@ describe("SimController", () => {
   });
 });
 
+describe.each(["esp32", "m5stickc-plus2"] as const)("GPIO34 to GPIO39 of %s", (boardId) => {
+  const board = boards.getBoard(boardId);
+  const names = board.pins.filter(({ id }) => id >= 34).map(({ name }) => name);
+
+  test.each(names)("%s reads levels but rejects outputs and pulls", async (name) => {
+    const { board, sim } = createSimBoard(boardId);
+    const { gpio, pwm, neopixel } = board.hal;
+    const pin = sim.pin(name);
+    const inputOnly = `${name} of ${boardId} is input-only`;
+    expect(() => gpio.configure(pin, "output")).toThrow(inputOnly);
+    expect(() => gpio.write(pin, true)).toThrow(inputOnly);
+    expect(() => pwm.configure(pin, hz(1000))).toThrow(inputOnly);
+    await expect(neopixel.write(pin, Uint8Array.of(1, 2, 3), "grb")).rejects.toThrow(inputOnly);
+    for (const pull of ["up", "down"] as const) {
+      expect(() => gpio.configure(pin, "input", pull)).toThrow(
+        `${name} of ${boardId} has no internal pull-${pull}; use an external resistor`,
+      );
+    }
+    expect(pinState(sim, name)?.mode).toBe("unset");
+
+    gpio.configure(pin, "input");
+    sim.setPin(name, true);
+    expect(gpio.read(pin)).toBe(true);
+  });
+
+  test("GPIO36 works as MISO and RX without a pull, but cannot drive a bus", () => {
+    const { board, sim } = createSimBoard(boardId);
+    const { spi, uart, i2c } = board.hal;
+    const input = sim.pin("GPIO36");
+    const sck = sim.pin("GPIO32");
+    const mosi = sim.pin("GPIO33");
+    const bus = { sck, mosi, mode: 0, frequency: hz(1_000_000) } as const;
+    expect(() => spi.configure(board.spi0, { ...bus, cs: input })).toThrow("input-only");
+    expect(() =>
+      i2c.configure(board.i2c0, { sda: input, scl: sck, frequency: hz(100_000) }),
+    ).toThrow("input-only");
+    expect(() => uart.configure(board.uart1, { tx: input, rx: mosi, baud: 9600 })).toThrow(
+      "input-only",
+    );
+    expect(pinState(sim, "GPIO32")?.mode).toBe("unset");
+    spi.configure(board.spi0, { ...bus, miso: input });
+    expect(pinState(sim, "GPIO36")).toMatchObject({ mode: "spi", pull: "none" });
+    uart.configure(board.uart1, { tx: mosi, rx: input, baud: 9600 });
+    expect(pinState(sim, "GPIO36")).toMatchObject({ mode: "uart", pull: "none" });
+  });
+
+  test("other pins still drive and pull", () => {
+    const { board, sim } = createSimBoard(boardId);
+    const pin = sim.pin("GPIO33");
+    board.hal.gpio.configure(pin, "input", "up");
+    expect(board.hal.gpio.read(pin)).toBe(true);
+    board.hal.gpio.configure(pin, "output");
+    board.hal.gpio.write(pin, true);
+    expect(pinState(sim, "GPIO33")).toMatchObject({ mode: "output", level: true });
+  });
+});
+
+test("the M5StickC Plus2 powers up with GPIO4 held high and reserved", () => {
+  const { board, sim } = createSimBoard("m5stickc-plus2");
+  const pin = sim.pin("POWER_HOLD");
+  expect(pinState(sim, "GPIO4")).toMatchObject({ mode: "output", level: true });
+  expect(() => board.hal.gpio.configure(pin, "input")).toThrow("power hold");
+  expect(() => board.hal.gpio.write(pin, false)).toThrow("power hold");
+  expect(board.hal.gpio.read(pin)).toBe(true);
+});
+
+test("the M5StickC Plus2 buttons press with their external pull-ups", async () => {
+  const { board, sim } = createSimBoard("m5stickc-plus2");
+  const program = new Program(board, {
+    devices: { btn: new Button(sim.pin("BTN_A"), { activeLow: true }) },
+  });
+  let presses = 0;
+  sim.setPin("BTN_A", true);
+  program.on(program.devices.btn.press, () => {
+    presses += 1;
+  });
+  await sim.advance(100);
+  sim.pulsePin("BTN_A", false, 50);
+  await sim.advance(100);
+  expect(presses).toBe(1);
+  program.stop();
+});
+
 describe("dual-core boards", () => {
   async function runOnCore1(board: BoardHandle<2>, sim: SimController): Promise<void> {
     const program = new Program(board);
@@ -1093,10 +1188,12 @@ describe("dual-core boards", () => {
     expect(sim.snapshot().logs).toEqual([{ timestampMs: 10, message: "core 1" }]);
   }
 
-  test("run spawn1 on pico and esp32-s3", async () => {
+  test("run spawn1 on pico, esp32 and esp32-s3", async () => {
     const pico = createSimBoard("pico");
+    const lx6 = createSimBoard("esp32");
     const s3 = createSimBoard("esp32-s3");
     await runOnCore1(pico.board, pico.sim);
+    await runOnCore1(lx6.board, lx6.sim);
     await runOnCore1(s3.board, s3.sim);
   });
 

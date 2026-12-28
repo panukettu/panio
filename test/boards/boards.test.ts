@@ -40,7 +40,7 @@ function capabilitiesOf(id: BoardId, pinName: string): readonly string[] | undef
 }
 
 describe("registry", () => {
-  test("holds all 22 native flasher boards keyed by their own id", async () => {
+  test("holds all 24 native flasher boards keyed by their own id", async () => {
     const protocol = await Bun.file(
       new URL("../../native/flasher/src/protocol.rs", import.meta.url),
     ).text();
@@ -53,14 +53,16 @@ describe("registry", () => {
   });
 
   test("filters by phase, hal, and core count", () => {
-    expect(listBoards()).toHaveLength(22);
+    expect(listBoards()).toHaveLength(24);
     expect(sortedIds(listBoards({ phase: 1 }))).toEqual(["arduino-nano", "esp32-c3", "pico"]);
     expect(sortedIds(listBoards({ dualCore: true }))).toEqual([
       "beetle-rp2350",
+      "esp32",
       "esp32-s3",
       "esp32-s3-n16r8",
       "esp32-s3-supermini",
       "feather-rp2040",
+      "m5stickc-plus2",
       "maker-pi-pico-mini-w",
       "pico",
       "pico-lipo",
@@ -83,7 +85,7 @@ describe("registry", () => {
   test("narrows board ids and dual-core boards", () => {
     expect(isBoardId("pico2w")).toBe(true);
     expect(isBoardId("toString")).toBe(false);
-    expect(isBoardId("esp32")).toBe(false);
+    expect(isBoardId("esp32-s2")).toBe(false);
     const board = getBoard("esp32-s3");
     if (!isDualCore(board)) {
       throw new Error("esp32-s3 must be dual-core");
@@ -140,6 +142,7 @@ describe("hardware facts", () => {
         wifi === undefined && ble === undefined ? [] : [{ id, wifi, ble }],
     );
     expect(reserved.toSorted((a, b) => a.id.localeCompare(b.id))).toEqual([
+      { id: "esp32", wifi: 65_536, ble: undefined },
       { id: "esp32-c3", wifi: 65_536, ble: 49_152 },
       { id: "esp32-c3-oled", wifi: 65_536, ble: 49_152 },
       { id: "esp32-c3-supermini", wifi: 65_536, ble: 49_152 },
@@ -149,6 +152,7 @@ describe("hardware facts", () => {
       { id: "esp32-s3", wifi: 65_536, ble: 49_152 },
       { id: "esp32-s3-n16r8", wifi: 65_536, ble: 49_152 },
       { id: "esp32-s3-supermini", wifi: 65_536, ble: 49_152 },
+      { id: "m5stickc-plus2", wifi: 65_536, ble: undefined },
       { id: "maker-pi-pico-mini-w", wifi: 49_152, ble: 32_768 },
       { id: "pico2w", wifi: 49_152, ble: 32_768 },
       { id: "picow", wifi: 49_152, ble: 32_768 },
@@ -252,6 +256,74 @@ test("N16R8 resolves the Freenove camera and 1-bit SDMMC pins", () => {
   for (const [alias, id] of Object.entries(aliases)) {
     expect(board.pins[alias], alias).toMatchObject({ id, name: `GPIO${id}` });
   }
+});
+
+describe("classic ESP32", () => {
+  const INPUT_ONLY = ["GPIO34", "GPIO35", "GPIO36", "GPIO37", "GPIO38", "GPIO39"];
+
+  test.each([
+    ["esp32", ["GPIO34", "GPIO35", "GPIO36", "GPIO39"]],
+    ["m5stickc-plus2", INPUT_ONLY],
+  ] as const)("%s gives GPIO34 to GPIO39 neither outputs nor pulls", (id, expected) => {
+    const { pins } = getBoard(id);
+    const limited = pins.filter(({ inputOnly, noPull }) => inputOnly || noPull);
+    expect(limited).toEqual(
+      expected.map((name) => ({
+        id: Number(name.slice(4)),
+        name,
+        capabilities: ["gpio", "adc", "spi_miso", "uart_rx"],
+        inputOnly: true,
+        noPull: true,
+      })),
+    );
+    expect(capabilitiesOf(id, "GPIO33")).toEqual([
+      "gpio",
+      "pwm",
+      "adc",
+      "i2c_sda",
+      "i2c_scl",
+      "spi_mosi",
+      "spi_miso",
+      "spi_sck",
+      "spi_cs",
+      "uart_tx",
+      "uart_rx",
+      "neopixel",
+    ]);
+  });
+
+  test("other boards have no limited pads", () => {
+    const limited = listBoards().filter(({ pins }) => pins.some((pin) => pin.inputOnly));
+    expect(sortedIds(limited)).toEqual(["esp32", "m5stickc-plus2"]);
+  });
+
+  test("pins of the flash and PSRAM stay hidden", () => {
+    const ids = (id: BoardId) => getBoard(id).pins.map((pin) => pin.id);
+    expect(ids("esp32")).toEqual([
+      0, 1, 2, 3, 4, 5, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, 33, 34, 35, 36,
+      39,
+    ]);
+    expect(ids("m5stickc-plus2")).toEqual([
+      0, 1, 2, 3, 4, 5, 12, 13, 14, 15, 19, 21, 22, 26, 27, 32, 33, 34, 35, 36, 37, 38, 39,
+    ]);
+  });
+
+  test("only the M5StickC Plus2 has to hold its own power", () => {
+    const held = listBoards().filter(({ powerHoldPin }) => powerHoldPin !== undefined);
+    expect(held.map(({ id, powerHoldPin }) => [id, powerHoldPin])).toEqual([["m5stickc-plus2", 4]]);
+    expect(getPinByName(getBoard("m5stickc-plus2"), "POWER_HOLD")).toEqual({
+      id: 4,
+      name: "GPIO4",
+      capabilities: ["gpio"],
+    });
+  });
+
+  test("the M5StickC Plus2 leaves one SPI host to the PSRAM", () => {
+    const { board } = createSimBoard("m5stickc-plus2");
+    expectTypeOf(board.spi1).toEqualTypeOf<undefined>();
+    expect(board.spi1).toBeUndefined();
+    expect(createSimBoard("esp32").board.spi1.id).toBe(1);
+  });
 });
 
 describe("ESP32 variants", () => {
@@ -376,6 +448,7 @@ test.each([
   "esp32-c5",
   "esp32-c6",
   "esp32-c6-supermini",
+  "m5stickc-plus2",
 ] as const)("%s has two typed simulator UARTs", (id) => {
   const { board } = createSimBoard(id);
   expectTypeOf(board.uart1).toEqualTypeOf<UartBusRef<1>>();
@@ -384,7 +457,7 @@ test.each([
   expect(board.uart2).toBeUndefined();
 });
 
-test.each(["esp32-s3", "xiao-esp32-s3", "esp32-s3-n16r8", "esp32-s3-supermini"] as const)(
+test.each(["esp32", "esp32-s3", "xiao-esp32-s3", "esp32-s3-n16r8", "esp32-s3-supermini"] as const)(
   "%s has three typed simulator UARTs",
   (id) => {
     const { board } = createSimBoard(id);
@@ -436,7 +509,8 @@ describe("PWM resources", () => {
   );
 
   test.each(listBoards({ hal: "esp32" }))("$id separates LEDC and RGB LED output", (board) => {
-    expect(board.pwm.ledc).toEqual({ maxTimers: 4, maxChannels: board.mcu === "esp32s3" ? 8 : 6 });
+    const maxChannels = isDualCore(board) ? 8 : 6;
+    expect(board.pwm.ledc).toEqual({ maxTimers: 4, maxChannels });
     for (const [id, pin] of Object.entries(board.pwm.pins)) {
       const rgb = Number(id) === board.rgbLedPin;
       expect(pin).toEqual({ group: rgb ? "RMT" : "LEDC", exactFreq: !rgb });

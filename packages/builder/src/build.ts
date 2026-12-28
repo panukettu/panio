@@ -144,7 +144,7 @@ async function produceArtifact(job: Job, elfPath: string): Promise<Artifact> {
   if (plan.convert === null) {
     return { path: elfPath, size: NO_SIZE };
   }
-  const elf = parseElf32(await Bun.file(elfPath).bytes());
+  const elf = parseElf32(await Bun.file(elfPath).bytes(), getBoard(options.board).arch);
   const { flashBytes, sramBytes, sections } = elf;
   const size = { flashBytes, sramBytes, sections };
   emit({ type: "size_report", board: options.board, ...size });

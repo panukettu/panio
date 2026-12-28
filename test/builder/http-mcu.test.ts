@@ -8,8 +8,7 @@ import {
   spyOn,
   test,
 } from "bun:test";
-import { existsSync } from "node:fs";
-import { mkdtemp, rm, symlink } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -21,6 +20,8 @@ import {
   defaultSearch,
   doctor,
 } from "#builder";
+
+import { linkBuildPackages } from "../link-panio.ts";
 
 const APP = `#include "panio_rt.h"
 
@@ -147,13 +148,7 @@ const STRICT_FILES = /^(?:panio_net_lwip|panio_udp_lwip|panio_dhcp|hal_\w+_wifi)
 const workDir = await mkdtemp(path.join(tmpdir(), "panio-http-mcu-"));
 const defaults = defaultSearch();
 const search = { ...defaults, cacheDir: workDir };
-// Keep installed packages visible while forcing a fresh HAL archive for the strict flags.
-for (const kind of ["sdks", "toolchains"]) {
-  const root = path.join(defaults.cacheDir, kind);
-  if (existsSync(root)) {
-    await symlink(root, path.join(workDir, kind), "junction");
-  }
-}
+await linkBuildPackages(defaults.cacheDir, workDir);
 const boards = Object.keys(BASELINE) as BoardId[];
 const readiness = await doctor({ boards, search });
 const readyBoards = readiness.boards.filter(({ ready }) => ready).map(({ board }) => board);

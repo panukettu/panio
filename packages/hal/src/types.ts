@@ -98,6 +98,8 @@ export type BoardId =
   | "feather-rp2040"
   | "beetle-rp2350"
   | "ws-rp2040-round"
+  | "esp32"
+  | "m5stickc-plus2"
   | "esp32-s3"
   | "xiao-esp32-s3"
   | "esp32-s3-n16r8"
@@ -113,12 +115,19 @@ export type BoardId =
   | "arduino-uno-v2";
 
 export type HalFamily = "avr" | "rp2" | "esp32";
-export type McuArch = "avr" | "cortex-m0plus" | "cortex-m33" | "riscv32" | "xtensa-lx7";
+export type McuArch =
+  | "avr"
+  | "cortex-m0plus"
+  | "cortex-m33"
+  | "riscv32"
+  | "xtensa-lx6"
+  | "xtensa-lx7";
 export type FlashProtocol = "uf2-picoboot" | "espflash" | "stk500v1" | "avr109" | "updi";
 export type ToolchainId =
   | "avr-gcc"
   | "arm-none-eabi-gcc"
   | "riscv32-esp-elf-gcc"
+  | "xtensa-esp32-elf-gcc"
   | "xtensa-esp32s3-elf-gcc";
 export type WirelessCapability = "wifi" | "ble" | "zigbee" | "thread";
 
@@ -131,6 +140,10 @@ export interface PinDefinition {
   readonly id: number;
   readonly name: string;
   readonly capabilities: readonly PinCapability[];
+  /** The pad has no output driver. */
+  readonly inputOnly?: true;
+  /** The pad has no internal pull resistors. */
+  readonly noPull?: true;
 }
 
 export type BusSignal<Kind extends BusKind> = Extract<PinCapability, `${Kind}_${string}`>;

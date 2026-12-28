@@ -8,23 +8,38 @@ Write, typecheck, build, flash and monitor event-driven panio TypeScript project
 
 ## 2. Target Board Matrix
 
-All 11 boards are modeled in `#boards` across 3 C11 HALs. Bring-up is split into two phases so the full pipeline is proven end-to-end before expanding variants.
+`#boards` models 24 boards across 3 C11 HALs. Phase 1 covers one board per family.
 
-| Phase          | Board ID         | MCU / Arch            | SRAM   | Flash | HAL         | Flash Protocol      |
-| -------------- | ---------------- | --------------------- | ------ | ----- | ----------- | ------------------- |
-| **P1 (Slice)** | `pico`           | RP2040 (Cortex-M0+)   | 264 KB | 2 MB  | `hal-rp2`   | UF2 / PICOBOOT      |
-| **P1 (Slice)** | `esp32-c3`       | ESP32-C3 (RISC-V)     | 400 KB | 4 MB  | `hal-esp32` | `espflash`          |
-| **P1 (Slice)** | `arduino-nano`   | ATmega328P (AVR)      | 2 KB   | 32 KB | `hal-avr`   | STK500v1            |
-| **P2**         | `picow`          | RP2040 + CYW43        | 264 KB | 2 MB  | `hal-rp2`   | UF2 / PICOBOOT      |
-| **P2**         | `pico2`          | RP2350 (Cortex-M33)   | 520 KB | 4 MB  | `hal-rp2`   | UF2 / PICOBOOT      |
-| **P2**         | `pico2w`         | RP2350 + CYW43        | 520 KB | 4 MB  | `hal-rp2`   | UF2 / PICOBOOT      |
-| **P2**         | `esp32-s3`       | ESP32-S3 (Xtensa LX7) | 512 KB | 8 MB  | `hal-esp32` | `espflash`          |
-| **P2**         | `esp32-c6`       | ESP32-C6 (RISC-V)     | 512 KB | 4 MB  | `hal-esp32` | `espflash`          |
-| **P2**         | `esp32-c5`       | ESP32-C5 (RISC-V)     | 384 KB | 4 MB  | `hal-esp32` | `espflash`          |
-| **P2**         | `arduino-micro`  | ATmega32U4 (AVR)      | 2.5 KB | 32 KB | `hal-avr`   | AVR109 (1200-touch) |
-| **P2**         | `arduino-uno-v2` | ATmega4809 (megaAVR)  | 6 KB   | 48 KB | `hal-avr`   | UPDI / jtag2updi    |
+| Phase          | Board ID               | MCU / Arch             | SRAM   | Flash | HAL         | Flash Protocol      |
+| -------------- | ---------------------- | ---------------------- | ------ | ----- | ----------- | ------------------- |
+| **P1 (Slice)** | `pico`                 | RP2040 (Cortex-M0+)    | 264 KB | 2 MB  | `hal-rp2`   | UF2 / PICOBOOT      |
+| **P1 (Slice)** | `esp32-c3`             | ESP32-C3 (RISC-V)      | 400 KB | 4 MB  | `hal-esp32` | `espflash`          |
+| **P1 (Slice)** | `arduino-nano`         | ATmega328P (AVR)       | 2 KB   | 32 KB | `hal-avr`   | STK500v1            |
+| **P2**         | `picow`                | RP2040 + CYW43         | 264 KB | 2 MB  | `hal-rp2`   | UF2 / PICOBOOT      |
+| **P2**         | `pico2`                | RP2350 (Cortex-M33)    | 520 KB | 4 MB  | `hal-rp2`   | UF2 / PICOBOOT      |
+| **P2**         | `pico2w`               | RP2350 + CYW43         | 520 KB | 4 MB  | `hal-rp2`   | UF2 / PICOBOOT      |
+| **P2**         | `esp32-s3`             | ESP32-S3 (Xtensa LX7)  | 512 KB | 8 MB  | `hal-esp32` | `espflash`          |
+| **P2**         | `esp32-c6`             | ESP32-C6 (RISC-V)      | 512 KB | 4 MB  | `hal-esp32` | `espflash`          |
+| **P2**         | `esp32-c5`             | ESP32-C5 (RISC-V)      | 384 KB | 4 MB  | `hal-esp32` | `espflash`          |
+| **P2**         | `arduino-micro`        | ATmega32U4 (AVR)       | 2.5 KB | 32 KB | `hal-avr`   | AVR109 (1200-touch) |
+| **P2**         | `arduino-uno-v2`       | ATmega4809 (megaAVR)   | 6 KB   | 48 KB | `hal-avr`   | UPDI / jtag2updi    |
+| **P2**         | `esp32`                | ESP32-WROOM-32 (LX6)   | 320 KB | 4 MB  | `hal-esp32` | `espflash`          |
+| **P2**         | `m5stickc-plus2`       | ESP32-PICO-V3-02 (LX6) | 320 KB | 8 MB  | `hal-esp32` | `espflash`          |
+| **P2**         | `esp32-c3-supermini`   | ESP32-C3 (RISC-V)      | 400 KB | 4 MB  | `hal-esp32` | `espflash`          |
+| **P2**         | `esp32-c3-oled`        | ESP32-C3 (RISC-V)      | 400 KB | 4 MB  | `hal-esp32` | `espflash`          |
+| **P2**         | `esp32-c6-supermini`   | ESP32-C6 (RISC-V)      | 512 KB | 4 MB  | `hal-esp32` | `espflash`          |
+| **P2**         | `xiao-esp32-s3`        | ESP32-S3 (Xtensa LX7)  | 512 KB | 8 MB  | `hal-esp32` | `espflash`          |
+| **P2**         | `esp32-s3-n16r8`       | ESP32-S3 (Xtensa LX7)  | 512 KB | 16 MB | `hal-esp32` | `espflash`          |
+| **P2**         | `esp32-s3-supermini`   | ESP32-S3 (Xtensa LX7)  | 512 KB | 4 MB  | `hal-esp32` | `espflash`          |
+| **P2**         | `pico-lipo`            | RP2040 (Cortex-M0+)    | 264 KB | 16 MB | `hal-rp2`   | UF2 / PICOBOOT      |
+| **P2**         | `maker-pi-pico-mini-w` | RP2040 + CYW43         | 264 KB | 2 MB  | `hal-rp2`   | UF2 / PICOBOOT      |
+| **P2**         | `feather-rp2040`       | RP2040 (Cortex-M0+)    | 264 KB | 8 MB  | `hal-rp2`   | UF2 / PICOBOOT      |
+| **P2**         | `beetle-rp2350`        | RP2350 (Cortex-M33)    | 520 KB | 2 MB  | `hal-rp2`   | UF2 / PICOBOOT      |
+| **P2**         | `ws-rp2040-round`      | RP2040 (Cortex-M0+)    | 264 KB | 2 MB  | `hal-rp2`   | UF2 / PICOBOOT      |
 
-_Wi-Fi and BLE are implemented on all 6 wireless boards (`picow`, `pico2w`, `esp32-s3`, `esp32-c3`, `esp32-c6`, `esp32-c5`) and in the simulator. Zigbee, Thread and OTA flashing are deferred to v1._
+All ESP32 and CYW43 boards support Wi-Fi and HTTP. Of these, `esp32` and `m5stickc-plus2` lack a NimBLE host in the pinned SDK. The other 13 wireless boards support BLE. The simulator follows the same capabilities. Zigbee, Thread and OTA flashing are deferred to v1.
+
+On both LX6 boards, exposed GPIO34–39 accept inputs without internal pulls. Use external resistors where needed. The M5StickC Plus2 reserves GPIO4 for battery power hold and has 2 MiB of PSRAM outside the SRAM budget. Its ST7789 starter uses the onboard 135×240 panel. The `esp32` starter assumes an external panel of the same size on `SCK`, `MOSI`, `SS` and GPIO21 (DC).
 
 ---
 
@@ -113,7 +128,7 @@ program.spawn(async () => {
 });
 ```
 
-_(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `program.spawn1(async () => { ... })` is also available and type-gated by `.panio/board.d.ts`.)_
+On RP2 and dual-core Xtensa boards, `.panio/board.d.ts` also exposes `program.spawn1(async () => { ... })`.
 
 ### VS Code Integration (v0)
 
@@ -197,7 +212,7 @@ _(On dual-core boards — `pico`, `picow`, `pico2`, `pico2w`, `esp32-s3` — `pr
 - `uart`: async `write`/`read` + `log(...)`
 - `neopixel`: raw RGB/RGBW buffer write (PIO on RP2, RMT on ESP32, cycle-timed C/asm on AVR)
 
-On the 6 wireless boards only (`hal-rp2` and `hal-esp32`, see `specs/architecture.md` §5):
+The board matrix in §2 determines which radio APIs are available.
 
 - `wifi`: async station `connect` / `disconnect`, `rssi`, `ip`, link events, async HTTP GET/POST (HTTPS on ESP32 only)
 - `ble`: GATT server with a static characteristic table, `startAdvertising` / `stopAdvertising`, notifications, link and write events
@@ -254,4 +269,4 @@ On AVR, `Uart.readLine()` can return an unmanaged `PANIO_STR_RAM` view of the re
 3. **AVR footprint**: `arduino-nano` blink + button + UART log compiles to **< 1,024 B SRAM** (< 50% of ATmega328P) and **< 8 KB flash**.
 4. **Incremental rebuild speed**: Editing `src/main.ts` and rebuilding against cached HAL `.a` completes in **< 1.5 s** on macOS.
 5. **Zero Python**: Clean machine without `python` / `python3` in `PATH` completes `panio doctor`, `panio build`, `panio flash`, and `panio monitor`.
-6. **All 11 boards passing build + flash smoke test** by end of Phase 2.
+6. **All 24 boards passing build + flash smoke test** by end of Phase 2.

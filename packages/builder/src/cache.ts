@@ -51,10 +51,14 @@ function isToolchain(id: PackageId): id is ToolchainId {
   return Object.hasOwn(TOOLCHAINS, id);
 }
 
-/** `avr-libc` resolves to the directory of the toolchain that contains it. */
-function installDir(spec: PackageSpec, cacheDir: string): string {
-  const name = spec.id === "avr-libc" ? "avr-gcc" : spec.id;
-  return path.join(cacheDir, spec.kind, `${name}-${spec.version}`);
+/** Packages that one archive provides share its installation. */
+const SHARED_INSTALLS: Partial<Record<PackageId, ToolchainId>> = {
+  "avr-libc": "avr-gcc",
+  "xtensa-esp32-elf-gcc": "xtensa-esp32s3-elf-gcc",
+};
+
+function installDir({ id, kind, version }: PackageSpec, cacheDir: string): string {
+  return path.join(cacheDir, kind, `${SHARED_INSTALLS[id] ?? id}-${version}`);
 }
 
 async function isInstalled(root: string, spec: PackageSpec): Promise<boolean> {

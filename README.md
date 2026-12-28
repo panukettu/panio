@@ -48,11 +48,13 @@ The optional [VS Code extension](editors/vscode/) checks on save, ranks pins by 
 
 ## Boards
 
-| Family       | IDs                                             |
-| ------------ | ----------------------------------------------- |
-| Raspberry Pi | `pico` `picow` `pico2` `pico2w`                 |
-| ESP32        | `esp32-s3` `esp32-c3` `esp32-c5` `esp32-c6`     |
-| Arduino      | `arduino-nano` `arduino-micro` `arduino-uno-v2` |
+| Family       | IDs                                                                  |
+| ------------ | -------------------------------------------------------------------- |
+| Raspberry Pi | `pico` `picow` `pico2` `pico2w`                                      |
+| ESP32        | `esp32` `m5stickc-plus2` `esp32-s3` `esp32-c3` `esp32-c5` `esp32-c6` |
+| Arduino      | `arduino-nano` `arduino-micro` `arduino-uno-v2`                      |
+
+See the [full board matrix](specs/spec-v0.md#2-target-board-matrix) for variants and memory sizes.
 
 ## Library
 
@@ -72,6 +74,6 @@ Use plain `T[]` for parameters, return values and reactive state. panio infers c
 ## Limits
 
 - Firmware uses a typed subset of TypeScript without arbitrary npm packages or dynamic JavaScript
-- Wi-Fi and Bluetooth LE on Pico W, Pico 2 W and ESP32 boards only. HTTPS requires ESP32
+- Wi-Fi on CYW43 and ESP32 boards. Bluetooth LE is available on those boards except `esp32` and `m5stickc-plus2`. HTTPS requires ESP32
 
 MIT

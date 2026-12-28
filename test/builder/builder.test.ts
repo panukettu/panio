@@ -23,6 +23,8 @@ import {
   parseElf32,
 } from "#builder";
 
+import { linkBuildPackages } from "../link-panio.ts";
+
 const ROOT = path.join(import.meta.dir, "../..");
 const MOCK_HAL = path.join(ROOT, "test/runtime/mock_hal.c");
 
@@ -34,6 +36,8 @@ interface EspImageCase {
 }
 
 const ESP32_IMAGES: readonly EspImageCase[] = [
+  { board: "esp32", chipId: 0, flashHeader: 0x2f, bootloaderOffset: 0x1000 },
+  { board: "m5stickc-plus2", chipId: 0, flashHeader: 0x3f, bootloaderOffset: 0x1000 },
   { board: "esp32-c3", chipId: 5, flashHeader: 0x2f, bootloaderOffset: 0 },
   { board: "esp32-c3-supermini", chipId: 5, flashHeader: 0x2f, bootloaderOffset: 0 },
   { board: "esp32-c3-oled", chipId: 5, flashHeader: 0x2f, bootloaderOffset: 0 },
@@ -51,7 +55,9 @@ const savedCacheDir = process.env["PANIO_CACHE_DIR"];
 
 beforeAll(async () => {
   workDir = await mkdtemp(path.join(tmpdir(), "panio-builder-"));
-  process.env["PANIO_CACHE_DIR"] = path.join(workDir, "cache");
+  const cache = path.join(workDir, "cache");
+  await linkBuildPackages(readiness.cacheDir, cache);
+  process.env["PANIO_CACHE_DIR"] = cache;
 });
 
 afterAll(async () => {
@@ -173,7 +179,11 @@ test("a compile error rejects with the compiler's message", async () => {
 
 /* ---- Firmware builds, for the toolchains this machine has ---- */
 
-function firmwareApp(led: number): string {
+function firmwareApp(board: BoardId): string {
+  const { pinAliases } = getBoard(board);
+  const led = pinAliases["LED"] ?? 0;
+  const button = pinAliases["BTN_A"] ?? (led === 2 ? 0 : 2);
+  const pull = board === "m5stickc-plus2" ? "PANIO_GPIO_PULL_NONE" : "PANIO_GPIO_PULL_UP";
   return `#include "panio_rt.h"
 
 static panio_rt_t rt;
@@ -194,10 +204,10 @@ int main(void) {
   panio_hal_init();
   panio_rt_init(&rt);
   panio_hal_gpio_configure(${led}, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
-  panio_hal_gpio_configure(2, PANIO_GPIO_INPUT, PANIO_GPIO_PULL_UP);
-  panio_hal_gpio_watch_edge(2, PANIO_GPIO_EDGE_BOTH);
+  panio_hal_gpio_configure(${button}, PANIO_GPIO_INPUT, ${pull});
+  panio_hal_gpio_watch_edge(${button}, PANIO_GPIO_EDGE_BOTH);
   panio_rt_every(&rt, 500, on_tick, NULL);
-  panio_rt_on_event(&rt, PANIO_EVENT_GPIO_EDGE, 2, on_button, NULL);
+  panio_rt_on_event(&rt, PANIO_EVENT_GPIO_EDGE, ${button}, on_button, NULL);
   panio_rt_run(&rt);
 }
 `;
@@ -223,6 +233,14 @@ async function expectFirmwareLayout(board: BoardId, result: BuildResult) {
   }
   const expected = ESP32_IMAGES.find((item) => item.board === board);
   if (expected) {
+    expect(result.sections.find(({ name }) => name === ".flash.text")).toMatchObject({
+      inFlash: true,
+      inSram: false,
+    });
+    expect(result.sections.find(({ name }) => name === ".iram0.text")).toMatchObject({
+      inFlash: true,
+      inSram: true,
+    });
     const image = Buffer.from(await Bun.file(result.artifactPath).bytes());
     for (const offset of [expected.bootloaderOffset, 0x1_0000]) {
       expect(image[offset + 3]).toBe(expected.flashHeader);
@@ -233,12 +251,12 @@ async function expectFirmwareLayout(board: BoardId, result: BuildResult) {
 }
 
 async function firmwareOptions(board: BoardId) {
-  const { pinAliases, flashBytes, hal } = getBoard(board);
+  const { flashBytes, hal } = getBoard(board);
   const appSource = path.join(workDir, `${board}.c`);
   const options = { board, appSource, outDir: path.join(workDir, board) };
   const size =
     hal === "rp2" ? `_Static_assert(PICO_FLASH_SIZE_BYTES == ${flashBytes}, "flash size");\n` : "";
-  await Bun.write(appSource, size + firmwareApp(pinAliases["LED"] ?? 0));
+  await Bun.write(appSource, size + firmwareApp(board));
   if (hal !== "rp2") {
     return options;
   }
@@ -295,8 +313,13 @@ const WIRED_BYTES: Record<string, [flash: number, sram: number]> = {
   rp2040: [264_272, 11_148],
   rp2350: [263_696, 10_760],
 };
-const RADIO_BOARDS = BOARD_IDS.filter((id) => getBoard(id).wireless.length > 0);
-const readyRadioBoards = readyBoards.filter((id) => RADIO_BOARDS.includes(id));
+const boardsWith = (radio: "wifi" | "ble") =>
+  BOARD_IDS.filter((id) => getBoard(id).wireless.includes(radio));
+const WIFI_BOARDS = boardsWith("wifi");
+const BLE_BOARDS = boardsWith("ble");
+const readyRadioBoards = readyBoards.filter((id) => BLE_BOARDS.includes(id));
+const wifiOnlyBoards = WIFI_BOARDS.filter((id) => !BLE_BOARDS.includes(id));
+const readyWifiOnlyBoards = wifiOnlyBoards.filter((id) => readyBoards.includes(id));
 
 /** Reaches every radio function of the HAL, so that the linker has to resolve all of them. */
 const RADIO_TASKS = `#include "panio_rt.h"
@@ -319,6 +342,35 @@ static panio_poll_t wifi_task(void *frame, const panio_ctx_t *ctx) {
       if (panio_hal_wifi_is_connected() && panio_hal_wifi_rssi() < 0) panio_hal_uart_log(rx);
       panio_hal_uart_log(panio_hal_wifi_ip());
       panio_hal_wifi_disconnect();
+      return PANIO_POLL_READY;
+  }
+}
+#endif
+
+#if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
+static panio_poll_t server_task(void *frame, const panio_ctx_t *ctx) {
+  static panio_wifi_err_t wifi_err;
+  static panio_tcp_err_t err;
+  static uint8_t rx[64];
+  static uint16_t len;
+  uint8_t *step = frame;
+  switch ((*step)++) {
+    case 0:
+      panio_hal_wifi_start_ap_async("panio", "password", 0, ctx->task_id, &wifi_err);
+      return PANIO_POLL_PENDING;
+    case 1:
+      panio_hal_tcp_listen(80, 4);
+      panio_hal_tcp_accept_async(0, ctx->task_id, &err);
+      return PANIO_POLL_PENDING;
+    case 2:
+      panio_hal_tcp_recv_async(0, rx, sizeof rx, 5000, &len, ctx->task_id, &err);
+      return PANIO_POLL_PENDING;
+    case 3:
+      panio_hal_tcp_send_async(0, rx, len, 0, ctx->task_id, &err);
+      return PANIO_POLL_PENDING;
+    default:
+      panio_hal_tcp_stop();
+      panio_hal_wifi_stop_ap();
       return PANIO_POLL_READY;
   }
 }
@@ -349,7 +401,7 @@ static void on_ble_write(const panio_isr_event_t *event, void *ctx) {
 #endif
 
 static void start_radios(panio_rt_t *rt) {
-  static uint8_t steps[2];
+  static uint8_t steps[3];
   (void)rt, (void)steps;
 #if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
   panio_rt_spawn(rt, wifi_task, &steps[0]);
@@ -359,42 +411,53 @@ static void start_radios(panio_rt_t *rt) {
   panio_rt_on_event(rt, PANIO_EVENT_BLE_WRITE, 1, on_ble_write, NULL);
   panio_rt_spawn(rt, ble_task, &steps[1]);
 #endif
+#if defined(PANIO_USE_HTTP) && PANIO_USE_HTTP
+  panio_rt_spawn(rt, server_task, &steps[2]);
+#endif
 }
 `;
 
-function radioApp(led: number): string {
-  return RADIO_TASKS + firmwareApp(led).replace("panio_rt_run(&rt);", "start_radios(&rt);\n  $&");
+function radioApp(board: BoardId): string {
+  return RADIO_TASKS + firmwareApp(board).replace("panio_rt_run(&rt);", "start_radios(&rt);\n  $&");
 }
+
+async function buildRadioApp(board: BoardId, mode: string, features?: BuildFeatures) {
+  const { hal, flashBytes, sramBytes } = getBoard(board);
+  const outDir = path.join(workDir, `${board}-${mode}`);
+  const appSource = path.join(outDir, "radio.c");
+  await Bun.write(appSource, radioApp(board));
+  const result = await buildFirmware({ board, appSource, outDir, ...(features && { features }) });
+  console.log(`${board} ${mode}: flash ${result.flashBytes} B, sram ${result.sramBytes} B`);
+  const image = await Bun.file(result.artifactPath).bytes();
+  const magic = hal === "esp32" ? image[0x1_0000] : new DataView(image.buffer).getUint32(0, true);
+  expect(magic).toBe(hal === "esp32" ? 0xe9 : 0x0a32_4655);
+  expect(parseElf32(await Bun.file(result.elfPath).bytes()).flashBytes).toBe(result.flashBytes);
+  expect(result.flashBytes).toBeLessThan(flashBytes);
+  expect(result.sramBytes).toBeLessThan(sramBytes);
+  return result;
+}
+
+test.skipIf(readyWifiOnlyBoards.length === 0).each(readyWifiOnlyBoards)(
+  "%s links Wi-Fi and the web server without a BLE stack",
+  async (board) => {
+    const wired = await buildRadioApp(board, "wired");
+    const wifi = await buildRadioApp(board, "wifi", RADIO_MODES.wifi);
+    const http = await buildRadioApp(board, "http", { http: true });
+    expect(new Set([wired, wifi, http].map(({ halArchive }) => halArchive)).size).toBe(3);
+    expect(wifi.flashBytes).toBeGreaterThan(wired.flashBytes);
+    expect(http.flashBytes).toBeGreaterThan(wifi.flashBytes);
+  },
+  60_000,
+);
 
 test.skipIf(readyRadioBoards.length === 0).each(readyRadioBoards)(
   "%s links radios only when asked to",
   async (board) => {
-    const { pinAliases, hal, flashBytes, sramBytes } = getBoard(board);
-    const appSource = path.join(workDir, `${board}-radio.c`);
-    await Bun.write(appSource, radioApp(pinAliases["LED"] ?? 0));
-    const build = async (mode: string, features?: BuildFeatures) => {
-      const outDir = path.join(workDir, `${board}-${mode}`);
-      const result = await buildFirmware({
-        board,
-        appSource,
-        outDir,
-        ...(features && { features }),
-      });
-      console.log(`${board} ${mode}: flash ${result.flashBytes} B, sram ${result.sramBytes} B`);
-      const image = await Bun.file(result.artifactPath).bytes();
-      const magic =
-        hal === "esp32" ? image[0x1_0000] : new DataView(image.buffer).getUint32(0, true);
-      expect(magic).toBe(hal === "esp32" ? 0xe9 : 0x0a32_4655);
-      expect(parseElf32(await Bun.file(result.elfPath).bytes()).flashBytes).toBe(result.flashBytes);
-      expect(result.flashBytes).toBeLessThan(flashBytes);
-      expect(result.sramBytes).toBeLessThan(sramBytes);
-      return result;
-    };
-    const wired = await build("wired");
-    const off = await build("off", { wifi: false, ble: false });
-    const wifi = await build("wifi", RADIO_MODES.wifi);
-    const ble = await build("ble", RADIO_MODES.ble);
-    const both = await build("both", RADIO_MODES.both);
+    const wired = await buildRadioApp(board, "wired");
+    const off = await buildRadioApp(board, "off", { wifi: false, ble: false });
+    const wifi = await buildRadioApp(board, "wifi", RADIO_MODES.wifi);
+    const ble = await buildRadioApp(board, "ble", RADIO_MODES.ble);
+    const both = await buildRadioApp(board, "both", RADIO_MODES.both);
 
     const [flash = 0, sram = 0] = WIRED_BYTES[getBoard(board).mcu] ?? [];
     expect(wired.flashBytes).toBeLessThan(flash + 1024);
@@ -455,7 +518,13 @@ test("host apps with both radios run against the mock HAL", async () => {
   expect(stdout.toString()).toBe("0 192.168.4.2\n3\n");
 }, 30_000);
 
-test.each(BOARD_IDS.filter((id) => !RADIO_BOARDS.includes(id)))(
+test.each(wifiOnlyBoards)("%s rejects BLE", async (board) => {
+  const options = { board, appSource: "unused.c", outDir: path.join(workDir, "rejected") };
+  const build = buildFirmware({ ...options, features: RADIO_MODES.both });
+  await expect(build).rejects.toThrow(`${getBoard(board).name} has no ble radio`);
+});
+
+test.each(BOARD_IDS.filter((id) => !WIFI_BOARDS.includes(id)))(
   "%s builds reject radios",
   async (board) => {
     const options = { board, appSource: "unused.c", outDir: path.join(workDir, "rejected") };
@@ -567,6 +636,7 @@ const ALLOC = 2;
 const WRITE_ALLOC = 3;
 const EM_ARM = 40;
 const EM_AVR = 83;
+const EM_XTENSA = 94;
 const EM_RISCV = 243;
 
 /** Content that differs between sections and between bytes. */
@@ -642,6 +712,49 @@ describe("ELF32", () => {
     ]);
   });
 
+  test.each([
+    ["esp32", 0x400d_0000, false],
+    ["esp32", 0x3ff8_1ff0, false],
+    ["esp32", 0x4037_0000, false],
+    ["esp32", 0x403f_fffc, false],
+    ["esp32-s3", 0x4037_0000, true],
+    ["esp32-s3", 0x403d_fffc, true],
+    ["esp32-s3", 0x403e_0000, false],
+  ] as const)("%s classifies .text at %i by target address", (board, address, inSram) => {
+    const file = makeElf(EM_XTENSA, [
+      { name: ".text", address, load: address, bytes: 4, flags: ALLOC },
+    ]);
+    const elf = parseElf32(file, getBoard(board).arch);
+    expect(elf.sections[0]).toMatchObject({ inFlash: true, inSram });
+  });
+
+  test.each([
+    ["esp32", { iram: 0x4008_0000, dram: 0x3ffb_db60, code: 0x400d_0020, constants: 0x3f40_0020 }],
+    [
+      "esp32-s3",
+      { iram: 0x4037_4000, dram: 0x3fc9_0000, code: 0x4200_0020, constants: 0x3c00_0020 },
+    ],
+  ])(
+    "%s counts RAM as SRAM and mapped flash only as flash",
+    (_, { iram, dram, code, constants }) => {
+      const elf = makeElf(EM_XTENSA, [
+        { name: ".iram0.text", address: iram, load: iram, bytes: 1000, flags: ALLOC },
+        { name: ".dram0.data", address: dram, load: dram, bytes: 200, flags: WRITE_ALLOC },
+        { name: ".dram0.bss", address: dram + 200, bytes: 30, flags: WRITE_ALLOC },
+        {
+          name: ".flash.rodata",
+          address: constants,
+          load: constants,
+          bytes: 4000,
+          flags: WRITE_ALLOC,
+        },
+        { name: ".flash.text", address: code, load: code, bytes: 50_000, flags: ALLOC },
+      ]);
+      const { sramBytes, flashBytes } = parseElf32(elf);
+      expect({ sramBytes, flashBytes }).toEqual({ sramBytes: 1230, flashBytes: 55_200 });
+    },
+  );
+
   test("rejects files that are not 32-bit ELF", () => {
     expect(() => parseElf32(new Uint8Array(64))).toThrow("not a 32-bit little-endian ELF");
   });
@@ -694,6 +807,20 @@ test("Intel HEX records carry valid checksums and reproduce flash across 64 KB",
 
 /* ---- ESP32 images ---- */
 
+interface EspAddresses {
+  ram: number;
+  text: number;
+  descriptor: number;
+}
+
+const CHIP_MEMORY: Record<string, EspAddresses> = {
+  esp32: { ram: 0x4008_0000, text: 0x400d_0020, descriptor: 0x3f40_0020 },
+  esp32c3: { ram: 0x4038_0000, text: 0x4200_0020, descriptor: 0x3c00_0020 },
+  esp32s3: { ram: 0x4037_8000, text: 0x4200_0020, descriptor: 0x3c01_0020 },
+  esp32c6: { ram: 0x4080_0000, text: 0x4200_0020, descriptor: 0x4201_0020 },
+  esp32c5: { ram: 0x4080_0000, text: 0x4200_0020, descriptor: 0x4201_0020 },
+};
+
 describe("ESP32 images", () => {
   test.each(ESP32_IMAGES)(
     "$board places its bootloader and factory partition",
@@ -725,42 +852,36 @@ describe("ESP32 images", () => {
   test.each(ESP32_IMAGES)(
     "$board application image maps flash segments in place",
     ({ board, chipId, flashHeader }) => {
-      const elf = makeElf(EM_RISCV, [
-        {
-          name: ".dram0.data",
-          address: 0x4080_0000,
-          load: 0x4080_0000,
-          bytes: 1002,
-          flags: WRITE_ALLOC,
-        },
-        { name: ".flash.text", address: 0x4200_0020, load: 0x4200_0020, bytes: 5000, flags: ALLOC },
-        {
-          name: ".flash.appdesc",
-          address: 0x4201_0020,
-          load: 0x4201_0020,
-          bytes: 256,
-          flags: ALLOC,
-        },
+      const { flashBytes, mcu, arch } = getBoard(board);
+      const memory = CHIP_MEMORY[mcu];
+      if (!memory) throw new Error(`Missing test addresses for ${mcu}`);
+      const { ram, text, descriptor } = memory;
+      const elf = makeElf(arch === "riscv32" ? EM_RISCV : EM_XTENSA, [
+        { name: ".iram0.text", address: ram, load: ram, bytes: 1002, flags: ALLOC },
+        { name: ".flash.text", address: text, load: text, bytes: 5000, flags: ALLOC },
+        { name: ".flash.appdesc", address: descriptor, load: descriptor, bytes: 256, flags: ALLOC },
       ]);
-      const flashBytes = getBoard(board).flashBytes;
-      const image = Buffer.from(elfToEspImage(parseElf32(elf), { board, flashBytes }));
+      const image = Buffer.from(elfToEspImage(parseElf32(elf, arch), { board, flashBytes }));
       expect(image[0]).toBe(0xe9);
       expect(image[3]).toBe(flashHeader);
       expect(image.readUInt16LE(12)).toBe(chipId);
 
-      const loaded = new Map<number, Buffer>();
+      const loaded: [address: number, data: Buffer][] = [];
       let offset = 24;
       let checksum = 0xef;
       for (let i = 0; i < (image[1] ?? 0); i += 1) {
         const address = image.readUInt32LE(offset);
         const data = image.subarray(offset + 8, offset + 8 + image.readUInt32LE(offset + 4));
-        if (address >= 0x4200_0000) expect((offset + 8) % 0x1_0000).toBe(address % 0x1_0000);
-        if (address !== 0) loaded.set(address, data);
+        if (address === text || address === descriptor) {
+          expect((offset + 8) % 0x1_0000).toBe(address % 0x1_0000);
+        }
+        loaded.push([address, data]);
         for (const byte of data) checksum ^= byte;
         offset += 8 + data.byteLength;
       }
-      expect([...loaded.keys()].find((address) => address >= 0x4200_0000)).toBe(0x4201_0020);
-      expect(loaded.get(0x4200_0020)?.subarray(0, 5000)).toEqual(
+      // RAM starts to fill the gap in front of the mapped code, zeros do the rest
+      expect(loaded.map(([address]) => address)).toEqual([descriptor, ram, 0, text]);
+      expect(loaded.at(-1)?.[1].subarray(0, 5000)).toEqual(
         Buffer.from(pattern(".flash.text", 5000)),
       );
       expect(image.at(-33)).toBe(checksum);
@@ -789,6 +910,11 @@ const LARGE_EXECUTOR = [
 ];
 
 const BOARD_FLAGS: Record<BoardId, { defines: string[]; cpu: string }> = {
+  esp32: { defines: ["-DPANIO_CORES=2"], cpu: "-fstrict-volatile-bitfields" },
+  "m5stickc-plus2": {
+    defines: ["-DPANIO_CORES=2", "-DPANIO_ESP32_POWER_HOLD_PIN=4"],
+    cpu: "-fstrict-volatile-bitfields",
+  },
   pico: { defines: ["-DPANIO_CORES=2"], cpu: "-mcpu=cortex-m0plus" },
   picow: { defines: ["-DPANIO_CORES=2", "-DPANIO_BOARD_CYW43=1"], cpu: "-mcpu=cortex-m0plus" },
   pico2: { defines: ["-DPANIO_CORES=2"], cpu: "-mcpu=cortex-m33" },
@@ -900,6 +1026,25 @@ describe("doctor", () => {
     });
     const nano = await doctor({ boards: ["arduino-nano"], search });
     expect(nano.ok).toBe(true);
+  });
+
+  test("the installed ESP32-S3 archive also serves classic ESP32 without a download", async () => {
+    const search = isolated("xtensa");
+    const root = path.join(
+      search.cacheDir,
+      "toolchains",
+      "xtensa-esp32s3-elf-gcc-esp-14.2.0_20251107",
+    );
+    const tools = ["esp32", "esp32s3"].flatMap((chip) => [
+      `bin/xtensa-${chip}-elf-gcc`,
+      `bin/xtensa-${chip}-elf-gcc-ar`,
+    ]);
+    await Promise.all(tools.map(async (file) => Bun.write(path.join(root, file), "")));
+    const { toolchains } = await doctor({ boards: ["esp32", "esp32-s3"], search });
+    expect(toolchains.map(({ id, installed }) => ({ id, root: installed?.root }))).toEqual([
+      { id: "xtensa-esp32-elf-gcc", root },
+      { id: "xtensa-esp32s3-elf-gcc", root },
+    ]);
   });
 
   test("a Pico SDK installed before the radio stacks were added is downloaded again", async () => {

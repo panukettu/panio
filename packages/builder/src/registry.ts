@@ -13,6 +13,42 @@ function archive(url: string, sha256: string): readonly Download[] {
   return [{ url, sha256, into: "." }];
 }
 
+/** One archive with a compiler driver per chip; `cache.ts` installs it once for all of them. */
+const XTENSA_DOWNLOADS: PackageSpec["downloads"] = {
+  "darwin-arm64": archive(
+    `${ESP_CROSSTOOL}/xtensa-esp-elf-14.2.0_20251107-aarch64-apple-darwin.tar.gz`,
+    "4f2765f2ecbeaf5de42a26277462ca0dc3f013d15fe85f1f1b2d3a69633abb70",
+  ),
+  "darwin-x64": archive(
+    `${ESP_CROSSTOOL}/xtensa-esp-elf-14.2.0_20251107-x86_64-apple-darwin.tar.gz`,
+    "26a05cecf704c660ed5eeb90737be27135fd686267c63fda0fb8b4046880b7b5",
+  ),
+  "linux-x64": archive(
+    `${ESP_CROSSTOOL}/xtensa-esp-elf-14.2.0_20251107-x86_64-linux-gnu.tar.gz`,
+    "c8aced923fe9bb8d3614212aee94b9f354f1c47992ac987f74138997212e0393",
+  ),
+  "linux-arm64": archive(
+    `${ESP_CROSSTOOL}/xtensa-esp-elf-14.2.0_20251107-aarch64-linux-gnu.tar.gz`,
+    "d290e34fcf10ac53157add3de4954d8d10b732f7b7763b7494686ada1d7a4e49",
+  ),
+  "win32-x64": archive(
+    `${ESP_CROSSTOOL}/xtensa-esp-elf-14.2.0_20251107-x86_64-w64-mingw32.zip`,
+    "b0de5062da2f05d1773d1537421134e2a7517bd74a06c3b5763b07f94e38bece",
+  ),
+};
+
+function xtensaToolchain(target: "xtensa-esp32-elf" | "xtensa-esp32s3-elf"): ToolchainSpec {
+  return {
+    id: `${target}-gcc`,
+    version: ESP_VERSION,
+    kind: "toolchains",
+    toolPrefix: `${target}-`,
+    markers: [`bin/${target}-gcc`, `bin/${target}-gcc-ar`],
+    fallbacks: ["packages/esp32/tools/esp-x32/*"],
+    downloads: XTENSA_DOWNLOADS,
+  };
+}
+
 export const TOOLCHAINS: Readonly<Record<ToolchainId, ToolchainSpec>> = {
   "avr-gcc": {
     id: "avr-gcc",
@@ -105,36 +141,8 @@ export const TOOLCHAINS: Readonly<Record<ToolchainId, ToolchainSpec>> = {
       ),
     },
   },
-  "xtensa-esp32s3-elf-gcc": {
-    id: "xtensa-esp32s3-elf-gcc",
-    version: ESP_VERSION,
-    kind: "toolchains",
-    toolPrefix: "xtensa-esp32s3-elf-",
-    markers: ["bin/xtensa-esp32s3-elf-gcc", "bin/xtensa-esp32s3-elf-gcc-ar"],
-    fallbacks: ["packages/esp32/tools/esp-x32/*"],
-    downloads: {
-      "darwin-arm64": archive(
-        `${ESP_CROSSTOOL}/xtensa-esp-elf-14.2.0_20251107-aarch64-apple-darwin.tar.gz`,
-        "4f2765f2ecbeaf5de42a26277462ca0dc3f013d15fe85f1f1b2d3a69633abb70",
-      ),
-      "darwin-x64": archive(
-        `${ESP_CROSSTOOL}/xtensa-esp-elf-14.2.0_20251107-x86_64-apple-darwin.tar.gz`,
-        "26a05cecf704c660ed5eeb90737be27135fd686267c63fda0fb8b4046880b7b5",
-      ),
-      "linux-x64": archive(
-        `${ESP_CROSSTOOL}/xtensa-esp-elf-14.2.0_20251107-x86_64-linux-gnu.tar.gz`,
-        "c8aced923fe9bb8d3614212aee94b9f354f1c47992ac987f74138997212e0393",
-      ),
-      "linux-arm64": archive(
-        `${ESP_CROSSTOOL}/xtensa-esp-elf-14.2.0_20251107-aarch64-linux-gnu.tar.gz`,
-        "d290e34fcf10ac53157add3de4954d8d10b732f7b7763b7494686ada1d7a4e49",
-      ),
-      "win32-x64": archive(
-        `${ESP_CROSSTOOL}/xtensa-esp-elf-14.2.0_20251107-x86_64-w64-mingw32.zip`,
-        "b0de5062da2f05d1773d1537421134e2a7517bd74a06c3b5763b07f94e38bece",
-      ),
-    },
-  },
+  "xtensa-esp32-elf-gcc": xtensaToolchain("xtensa-esp32-elf"),
+  "xtensa-esp32s3-elf-gcc": xtensaToolchain("xtensa-esp32s3-elf"),
 };
 
 const PICO_SDK_DOWNLOADS: readonly Download[] = [
@@ -192,7 +200,9 @@ export const SDKS: Readonly<Record<SdkId, PackageSpec>> = {
     id: "esp-idf",
     version: "5.5-9bb7aa84-v2",
     kind: "sdks",
-    markers: ["esp32c3", "esp32s3", "esp32c6", "esp32c5"].map((chip) => `${chip}/flags/ld_scripts`),
+    markers: ["esp32", "esp32c3", "esp32s3", "esp32c6", "esp32c5"].map(
+      (chip) => `${chip}/flags/ld_scripts`,
+    ),
     fallbacks: ["packages/esp32/tools/esp32-arduino-libs/*"],
     downloads: {
       any: archive(

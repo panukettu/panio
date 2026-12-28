@@ -1,7 +1,7 @@
 import type { BoardId, BoardSpec, PinDefinition } from "@0xp/panio/hal";
 
 import { ARDUINO_MICRO, ARDUINO_NANO, ARDUINO_UNO_V2 } from "./avr.ts";
-import { ESP32_C3, ESP32_C5, ESP32_C6, ESP32_S3 } from "./esp32.ts";
+import { ESP32, ESP32_C3, ESP32_C5, ESP32_C6, ESP32_S3 } from "./esp32.ts";
 import { PICO, PICO_2, PICO_2_W, PICO_W } from "./rp2.ts";
 import type { BoardFilter, BoardManifest } from "./types.ts";
 import {
@@ -12,6 +12,7 @@ import {
   ESP32_S3_N16R8,
   ESP32_S3_SUPERMINI,
   FEATHER_RP2040,
+  M5STICKC_PLUS2,
   MAKER_PI_PICO_MINI_W,
   PICO_LIPO,
   WS_RP2040_ROUND,
@@ -41,6 +42,8 @@ export const BOARDS: Readonly<Record<BoardId, BoardManifest>> = {
   "feather-rp2040": FEATHER_RP2040,
   "beetle-rp2350": BEETLE_RP2350,
   "ws-rp2040-round": WS_RP2040_ROUND,
+  esp32: ESP32,
+  "m5stickc-plus2": M5STICKC_PLUS2,
 };
 
 export const BOARD_IDS: readonly BoardId[] = Object.keys(BOARDS).filter(isBoardId);

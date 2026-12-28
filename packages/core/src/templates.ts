@@ -131,6 +131,16 @@ function oledConfig(board: BoardManifest): OledConfig {
 }
 
 function pickSpiPins(board: BoardManifest): SpiDisplayPins {
+  if (board.id === "m5stickc-plus2") {
+    return { sck: "LCD_SCK", mosi: "LCD_MOSI", cs: "LCD_CS", dc: "LCD_DC" };
+  }
+  if (board.id === "esp32") {
+    return { sck: "SCK", mosi: "MOSI", cs: "SS", dc: "GPIO21" };
+  }
+  return freeSpiPins(board);
+}
+
+function freeSpiPins(board: BoardManifest): SpiDisplayPins {
   const [spi0] = board.buses.spi;
   if (spi0 === undefined) {
     throw new Error(`${board.id} has no SPI bus`);
@@ -274,8 +284,27 @@ function ssd1306Source(board: BoardManifest): string {
   ].join("\n");
 }
 
-function st7789Source(board: BoardManifest): string {
+function st7789Options(board: BoardManifest): string[] {
   const { sck, mosi, cs, dc } = pickSpiPins(board);
+  // A 240×240 RGB565 framebuffer exceeds ESP-IDF's static DRAM region on LX6.
+  const narrow = board.arch === "xtensa-lx6";
+  const controls =
+    board.id === "m5stickc-plus2"
+      ? [`      rst: board.pins.LCD_RST,`, `      bl: board.pins.LCD_BL,`]
+      : [];
+  return [
+    `      sck: board.pins.${sck},`,
+    `      mosi: board.pins.${mosi},`,
+    `      cs: board.pins.${cs},`,
+    `      dc: board.pins.${dc},`,
+    ...controls,
+    ...(narrow ? [`      xOffset: 52,`, `      yOffset: 40,`] : []),
+    `      width: ${narrow ? 135 : 240},`,
+    `      height: 240,`,
+  ];
+}
+
+function st7789Source(board: BoardManifest): string {
   return [
     `import { board } from "@0xp/panio/board";`,
     `import { Program, log } from "@0xp/panio/std/core";`,
@@ -285,12 +314,7 @@ function st7789Source(board: BoardManifest): string {
     `const program = new Program(board, {`,
     `  devices: {`,
     `    display: new ST7789(board.spi0, {`,
-    `      sck: board.pins.${sck},`,
-    `      mosi: board.pins.${mosi},`,
-    `      cs: board.pins.${cs},`,
-    `      dc: board.pins.${dc},`,
-    `      width: 240,`,
-    `      height: 240,`,
+    ...st7789Options(board),
     `    }),`,
     `  },`,
     `});`,
@@ -476,7 +500,7 @@ function displayTest(label: string, { name }: BoardManifest): string {
     `test("renders Hello world! on the ${label} display", async () => {`,
     `  const sim = await startSimProject({ projectRoot: import.meta.dir + "/..", clock: "stepped", watch: false });`,
     `  try {`,
-    `    await sim.send({ type: "step", ms: 200 });`,
+    `    await sim.send({ type: "step", ms: ${label === "ST7789" ? 350 : 200} });`,
     `    const snap = await sim.snapshot();`,
     `    expect(snap.displays).toHaveLength(1);`,
     `    expect(snap.displays[0]?.displayOn).toBe(true);`,

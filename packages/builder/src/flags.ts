@@ -13,6 +13,17 @@ const RP2350_CPU = [
   "-mcmse",
 ];
 
+/** The code generation of ESP-IDF's own objects, without what only PSRAM data needs. */
+const LX6_CPU = [
+  "-mlongcalls",
+  "-fno-builtin-memcpy",
+  "-fno-builtin-memset",
+  "-fno-builtin-bzero",
+  "-fno-builtin-stpcpy",
+  "-fno-builtin-strncpy",
+  "-fstrict-volatile-bitfields",
+];
+
 /** Capacities of `panio_rt_t`; `#compiler` sizes its SRAM report with the same numbers. */
 function executorDefines({ hal, cores }: BoardManifest): readonly string[] {
   const tiny = hal === "avr";
@@ -35,8 +46,11 @@ function hardwareDefines(board: BoardManifest): readonly string[] {
       return board.wireless.length > 0 ? ["-DPANIO_BOARD_CYW43=1"] : [];
     }
     case "esp32": {
-      const { rgbLedPin } = board;
-      return rgbLedPin === undefined ? [] : [`-DPANIO_ESP32_RGB_LED_PIN=${rgbLedPin}`];
+      const { rgbLedPin, powerHoldPin } = board;
+      return [
+        ...(rgbLedPin === undefined ? [] : [`-DPANIO_ESP32_RGB_LED_PIN=${rgbLedPin}`]),
+        ...(powerHoldPin === undefined ? [] : [`-DPANIO_ESP32_POWER_HOLD_PIN=${powerHoldPin}`]),
+      ];
     }
     default: {
       return board.hal satisfies never;
@@ -94,6 +108,9 @@ function cpuFlags(board: BoardManifest): readonly string[] {
     }
     case "riscv32": {
       return [`-march=${riscvArch(board)}`, "-mabi=ilp32"];
+    }
+    case "xtensa-lx6": {
+      return LX6_CPU;
     }
     case "xtensa-lx7": {
       return ["-mlongcalls"];

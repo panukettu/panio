@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, symlink } from "node:fs/promises";
 import path from "node:path";
 
@@ -6,4 +7,15 @@ export async function linkPanio(projectRoot: string): Promise<void> {
   const scope = path.join(projectRoot, "node_modules/@0xp");
   await mkdir(scope, { recursive: true });
   await symlink(path.join(import.meta.dir, ".."), path.join(scope, "panio"));
+}
+
+/** Reuse the packages found by doctor while keeping the HAL cache empty. */
+export async function linkBuildPackages(source: string, cache: string): Promise<void> {
+  await mkdir(cache, { recursive: true });
+  for (const kind of ["sdks", "toolchains"]) {
+    const root = path.resolve(source, kind);
+    if (existsSync(root)) {
+      await symlink(root, path.join(cache, kind), "junction");
+    }
+  }
 }

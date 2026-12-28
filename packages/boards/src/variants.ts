@@ -1,6 +1,6 @@
 import { hz } from "@0xp/panio/hal";
 
-import { ESP32_BASE, ESP32_S3, RISCV_BASE, matrixPins } from "./esp32.ts";
+import { ESP32_BASE, ESP32_S3, LX6_BASE, LX6_PADS, RISCV_BASE, matrixPins } from "./esp32.ts";
 import { definePins, labelPins, range } from "./layout.ts";
 import { PICO, PICO_2, PICO_W, RP2040_BUSES, RP2350_BUSES, rp2Buses, slices } from "./rp2.ts";
 import type { BoardManifest, PinMap } from "./types.ts";
@@ -178,6 +178,60 @@ export const ESP32_S3_SUPERMINI: BoardManifest = {
     RX: 44,
     LED: 48,
     RGB_LED: 48,
+  },
+};
+
+/** ESP32-PICO-V3-02, whose GPIO6-11, GPIO16 and GPIO17 serve the flash and PSRAM in the package. */
+export const M5STICKC_PLUS2: BoardManifest = {
+  ...LX6_BASE,
+  ...matrixPins({
+    labels: [
+      ...labelPins("GPIO", 0, 5),
+      ...labelPins("GPIO", 12, 15),
+      { id: 19, name: "GPIO19" },
+      ...labelPins("GPIO", 21, 22),
+      ...labelPins("GPIO", 26, 27),
+      ...labelPins("GPIO", 32, 39),
+    ],
+    adc: range(32, 39),
+    led: 19,
+    ledcChannels: 8,
+    // The PSRAM takes the other SPI host
+    busCounts: { i2c: 2, spi: 1, uart: 2 },
+    ...LX6_PADS,
+    powerHoldPin: 4,
+  }),
+  id: "m5stickc-plus2",
+  name: "M5StickC Plus2",
+  flashBytes: 8_388_608,
+  psramBytes: 2_097_152,
+  usb: [
+    { vid: 0x1a_86, pid: 0x55_d4 },
+    { vid: 0x10_c4, pid: 0xea_60 },
+  ],
+  pinAliases: {
+    LED: 19,
+    IR: 19,
+    BUZZER: 2,
+    POWER_HOLD: 4,
+    BTN_A: 37,
+    BTN_B: 39,
+    BTN_C: 35,
+    BAT_ADC: 38,
+    SDA: 32,
+    SCL: 33,
+    INT_SDA: 21,
+    INT_SCL: 22,
+    LCD_CS: 5,
+    LCD_DC: 14,
+    LCD_RST: 12,
+    LCD_BL: 27,
+    LCD_SCK: 13,
+    LCD_MOSI: 15,
+    MIC_CLK: 0,
+    MIC_DATA: 34,
+    TX: 1,
+    RX: 3,
   },
 };
 

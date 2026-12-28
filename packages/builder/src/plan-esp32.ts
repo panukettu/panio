@@ -134,12 +134,21 @@ const BLE: ComponentSet = {
   libraries: ["ble_app", "bt", "btdm_app"],
 };
 
+/** Classic ESP32 coexistence calls the Bluetooth controller even without the BLE host. */
+const LX6_WIFI: ComponentSet = {
+  headers: WIFI.headers,
+  libraries: [...WIFI.libraries, "rtc", "btdm_app"],
+};
+
 /** Start-up hooks requested by name for components that are not linked, and by Arduino. */
 const UNUSED_ROOTS =
   /^(?:_Z5setupv|_Z4loopv|nvs_sec_provider_\w+|esp_system_include_coredump_init|__ubsan_include|__cx\w+_dummy)$/u;
 
-/** Linker options that only make sense with the `RADIO` libraries. */
-const RADIO_OPTIONS = /mbedtls|^include_esp_phy_override$/u;
+/** Linker options that only make sense with the libraries of a component. */
+const COMPONENT_OPTIONS: readonly (readonly [ComponentSet, RegExp])[] = [
+  [RADIO, /mbedtls|^include_esp_phy_override$/u],
+  [BLE, /^ld_include_hli_vectors_bt$/u],
+];
 
 interface Esp32Context {
   readonly board: Esp32BoardId;
@@ -152,8 +161,14 @@ interface Esp32Context {
   readonly features: BuildFeatures;
 }
 
-function componentSets({ wifi = false, ble = false }: BuildFeatures): readonly ComponentSet[] {
-  return [WIRED, ...(wifi || ble ? [RADIO] : []), ...(wifi ? [WIFI] : []), ...(ble ? [BLE] : [])];
+function componentSets(mcu: string, { wifi, ble }: BuildFeatures): readonly ComponentSet[] {
+  const wifiStack = mcu === "esp32" ? LX6_WIFI : WIFI;
+  return [
+    WIRED,
+    ...(wifi || ble ? [RADIO] : []),
+    ...(wifi ? [wifiStack] : []),
+    ...(ble ? [BLE] : []),
+  ];
 }
 
 function isEsp32Board(
@@ -199,8 +214,9 @@ async function halSources(
 /* ---- Link ---- */
 
 /** Keeps `-u <symbol>` pairs and linker options, minus those for components left out. */
-function linkOptions(flags: readonly string[], hasRadio: boolean): string[] {
-  const isWanted = (flag: string): boolean => hasRadio || !RADIO_OPTIONS.test(flag);
+function linkOptions(flags: readonly string[], components: readonly ComponentSet[]): string[] {
+  const unwanted = COMPONENT_OPTIONS.filter(([component]) => !components.includes(component));
+  const isWanted = (flag: string): boolean => !unwanted.some(([, options]) => options.test(flag));
   const roots = flags
     .filter((_, index) => flags[index - 1] === "-u")
     .filter((symbol) => !UNUSED_ROOTS.test(symbol) && isWanted(symbol));
@@ -224,7 +240,7 @@ async function linkEsp32(
   return [
     ...cpu,
     "-nostartfiles",
-    ...linkOptions(flags, components.includes(RADIO)),
+    ...linkOptions(flags, components),
     `-L${path.join(chipDir, FLASH_VARIANT)}`,
     `-L${path.join(chipDir, "ld")}`,
     `-L${path.join(chipDir, "lib")}`,
@@ -246,7 +262,8 @@ async function linkEsp32(
 
 async function mergedImage(context: Esp32Context, application: Elf32): Promise<Uint8Array> {
   const { board, chipDir, flashBytes } = context;
-  const bootloader = parseElf32(await Bun.file(path.join(chipDir, "bin", BOOTLOADER)).bytes());
+  const file = Bun.file(path.join(chipDir, "bin", BOOTLOADER));
+  const bootloader = parseElf32(await file.bytes(), getBoard(board).arch);
   return packEsp32MergedImage({
     board,
     bootloader: elfToEspImage(bootloader, { board, flashBytes }),
@@ -265,7 +282,7 @@ function createContext(
   }
   const { cpu, defines } = boardFlags(manifest, features);
   const { id: board, flashBytes, mcu } = manifest;
-  const components = componentSets(features);
+  const components = componentSets(mcu, features);
   return { board, flashBytes, chipDir: path.join(sdk, mcu), cpu, defines, components, features };
 }
 

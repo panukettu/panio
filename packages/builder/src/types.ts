@@ -244,6 +244,8 @@ export interface MemoryChunk {
 export type Uf2Family = "rp2040" | "rp2350-arm-s";
 
 export type Esp32BoardId =
+  | "esp32"
+  | "m5stickc-plus2"
   | "esp32-c3"
   | "esp32-c3-supermini"
   | "esp32-c3-oled"
