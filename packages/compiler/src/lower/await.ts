@@ -28,6 +28,7 @@ import type {
 import { awaitCentral } from "./ble-central.ts";
 import { type PreparedCall, callFunction, prepareCall, calledValue } from "./calls.ts";
 import { channelOf } from "./channels.ts";
+import { awaitUntil } from "./conditions.ts";
 import { deviceArgument, deviceSpec, lowerDeviceCall, methodArguments } from "./devices.ts";
 import { lowerWait } from "./durations.ts";
 import { lowerAs } from "./expressions.ts";
@@ -44,10 +45,10 @@ import { awaitTransfer } from "./transfers.ts";
 import { awaitUdp } from "./udp.ts";
 import { INVALID, fail, temporary, use } from "./values.ts";
 
-const DONE: Expr = { code: "", type: VOID };
+export const DONE: Expr = { code: "", type: VOID };
 
 /** Records where the task resumes and returns the matching `case`. */
-function suspensionPoint(scope: FunctionScope, node: Node): string {
+export function suspensionPoint(scope: FunctionScope, node: Node): string {
   scope.suspensions.push(node);
   const state = scope.suspensions.length;
   scope.lines.push(`f->state = ${state};`);
@@ -277,6 +278,9 @@ function awaitInstance(
 ): Expr | undefined {
   if (owner.className === "Channel") {
     return awaitChannel(scope, call, owner, name);
+  }
+  if (owner.className === "Program" && name === "until") {
+    return awaitUntil(scope, call);
   }
   const device = scope.codegen.model.devices.get(owner.node);
   const copied = device && awaitCopied(scope, call, device, name);

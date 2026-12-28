@@ -29,6 +29,7 @@ import {
   arrayPointer,
 } from "../ctypes.ts";
 import type {
+  Codegen,
   ArrayView,
   CType,
   Captured,
@@ -76,9 +77,9 @@ type BuiltinCall = (scope: FunctionScope, node: CallExpression, args: readonly N
 /* ---- Builtins ---- */
 
 /** Whole milliseconds, rounded up, in `count` units of `unitUs` microseconds. */
-function toMs(count: string, unitUs: number): string {
+function toMs(codegen: Codegen, count: string, unitUs: number): string {
   if (unitUs < 1000) {
-    return `((${count} + 999u) / 1000u)`;
+    return `${use(codegen, "panio_us_to_ms")}(${count})`;
   }
   return unitUs === 1000 ? count : `(${count} * ${unitUs / 1000}u)`;
 }
@@ -94,7 +95,7 @@ function lowerDuration(unitUs: number): BuiltinCall {
       const ms = { code: `${ceil}(${count.code} * ${floatLiteral(unitUs / 1000)})`, type: I32 };
       return { code: saturate(scope, ms, "u32"), type: DURATION };
     }
-    return { code: toMs(saturate(scope, count, "u32"), unitUs), type: DURATION };
+    return { code: toMs(scope.codegen, saturate(scope, count, "u32"), unitUs), type: DURATION };
   };
 }
 

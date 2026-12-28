@@ -55,6 +55,9 @@ void panio_rt_init(panio_rt_t *rt) {
   rt->runnable_mask = 0;
   rt->dirty_mask = 0;
   rt->sleeping_mask = 0;
+  rt->waiting_mask = 0;
+  rt->check = NULL;
+  rt->next_waiter = 0;
   rt->isr_head = 0;
   rt->isr_tail = 0;
   rt->watcher_count = 0;
@@ -105,6 +108,8 @@ bool panio_rt_watch(panio_rt_t *rt, uint8_t bit, panio_cb_t cb, void *user_ctx) 
   return true;
 }
 
+void panio_rt_on_settled(panio_rt_t *rt, panio_check_fn_t check) { rt->check = check; }
+
 /* ---- Wake sources ---- */
 
 void panio_rt_wake_task(panio_rt_t *rt, uint8_t task_id) {
@@ -120,6 +125,26 @@ void panio_rt_mark_dirty(panio_rt_t *rt, uint8_t bit) {
 void panio_rt_sleep_ms(panio_rt_t *rt, uint8_t task_id, uint32_t delay_ms) {
   rt->tasks[task_id].wake_at_ms = panio_hal_now_ms() + delay_ms;
   rt->sleeping_mask |= mask_of(task_id);
+}
+
+void panio_rt_wait(const panio_ctx_t *ctx) { ctx->rt->waiting_mask |= mask_of(ctx->task_id); }
+
+bool panio_rt_until(const panio_ctx_t *ctx, bool is_met) {
+  if (is_met) {
+    ctx->rt->has_met = true;
+  } else {
+    panio_rt_wait(ctx);
+  }
+  return is_met;
+}
+
+/* Every poll cancels the sleep of its task, but wake_at_ms stays. */
+bool panio_rt_until_due(const panio_ctx_t *ctx, bool is_met, bool *in_time) {
+  *in_time = is_met;
+  bool is_late = is_due(panio_hal_now_ms(), ctx->rt->tasks[ctx->task_id].wake_at_ms);
+  bool is_over = panio_rt_until(ctx, is_met || is_late);
+  if (!is_over) ctx->rt->sleeping_mask |= mask_of(ctx->task_id);
+  return is_over;
 }
 
 bool panio_rt_isr_push(panio_isr_event_t event) {
@@ -192,10 +217,12 @@ static bool fire_timers(panio_rt_t *rt, uint32_t now_ms) {
   return worked;
 }
 
+/* A condition with a time limit is checked once more after everything else, not when time is up. */
 static void wake_sleepers(panio_rt_t *rt, uint32_t now_ms) {
   uint32_t mask = 1;
   for (uint8_t id = 0; id < PANIO_MAX_TASKS; id++, mask <<= 1) {
-    if ((rt->sleeping_mask & mask) == 0 || !is_due(now_ms, rt->tasks[id].wake_at_ms)) continue;
+    if ((rt->sleeping_mask & ~rt->waiting_mask & mask) == 0) continue;
+    if (!is_due(now_ms, rt->tasks[id].wake_at_ms)) continue;
     rt->sleeping_mask &= ~mask;
     rt->runnable_mask |= mask;
   }
@@ -205,6 +232,7 @@ static void poll_task(panio_rt_t *rt, uint8_t task_id) {
   panio_task_t *task = &rt->tasks[task_id];
   if (task->poll == NULL) return;
   rt->sleeping_mask &= ~mask_of(task_id);
+  rt->waiting_mask &= ~mask_of(task_id);
   const panio_ctx_t ctx = {rt, task_id};
   if (task->poll(task->frame, &ctx) == PANIO_POLL_READY) task->poll = NULL;
 }
@@ -224,6 +252,22 @@ static bool poll_runnable(panio_rt_t *rt) {
   return worked;
 }
 
+/* Returns whether a handler ran or a task went on. That ends the checks, because it can change what
+ * the others read. A task whose condition is still false did no work. */
+static bool check_conditions(panio_rt_t *rt) {
+  if (rt->check != NULL && rt->check()) return true;
+  rt->has_met = false;
+  for (uint8_t i = 0; i < PANIO_MAX_TASKS && rt->waiting_mask != 0; i++) {
+    uint8_t id = (uint8_t)((rt->next_waiter + i) % PANIO_MAX_TASKS);
+    if ((rt->waiting_mask & mask_of(id)) == 0) continue;
+    poll_task(rt, id);
+    if (!rt->has_met) continue;
+    rt->next_waiter = (uint8_t)(id + 1);
+    return true;
+  }
+  return false;
+}
+
 bool panio_rt_step(panio_rt_t *rt) {
   bool worked = drain_isr_ring(rt);
   worked |= dispatch_watchers(rt);
@@ -231,6 +275,7 @@ bool panio_rt_step(panio_rt_t *rt) {
   worked |= fire_timers(rt, now_ms);
   wake_sleepers(rt, now_ms);
   worked |= poll_runnable(rt);
+  if (rt->dirty_mask == 0) worked |= check_conditions(rt);
   return worked;
 }
 
@@ -260,10 +305,12 @@ void panio_rt_run(panio_rt_t *rt) {
     while (panio_rt_step(rt)) {
     }
     uint32_t deadline_ms;
-    if (panio_rt_next_deadline_ms(rt, &deadline_ms)) panio_hal_arm_alarm_ms(deadline_ms);
-    /* Recheck with IRQs masked: an ISR may have fired since the last step. */
+    bool has_deadline = panio_rt_next_deadline_ms(rt, &deadline_ms);
+    if (has_deadline) panio_hal_arm_alarm_ms(deadline_ms);
+    /* Recheck with IRQs masked: an ISR may have fired since the last step, also that of the alarm. */
     uint32_t irq = panio_hal_irq_save();
-    if (!has_pending_work(rt)) panio_hal_sleep_until_irq();
+    bool is_late = has_deadline && is_due(panio_hal_now_ms(), deadline_ms);
+    if (!is_late && !has_pending_work(rt)) panio_hal_sleep_until_irq();
     panio_hal_irq_restore(irq);
   }
 }

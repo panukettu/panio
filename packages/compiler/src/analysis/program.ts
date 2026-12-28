@@ -287,6 +287,28 @@ function registerWatch(
   return { kind: "watch", field, handler, node: call };
 }
 
+function registerWhen(
+  analysis: Analysis,
+  _: Draft,
+  call: CallExpression,
+  handler: FunctionNode,
+): Registration | undefined {
+  const [argument = call] = call.arguments;
+  const condition = resolveRef(analysis, argument);
+  if (condition?.kind !== "function") {
+    const message = "conditions must be function literals or names of declared functions";
+    analysis.reporter.error(argument, "PROGRAM_SHAPE", message);
+    return undefined;
+  }
+  if (condition.node.parameters.length > 0) {
+    const message =
+      "nothing passes arguments to a condition; call the function in one without parameters: `() => isReady(3)`";
+    analysis.reporter.error(argument, "CONDITION", message);
+    return undefined;
+  }
+  return { kind: "when", condition: condition.node, handler, node: call };
+}
+
 function registerSpawn1(
   { project, reporter }: Analysis,
   _: Draft,
@@ -305,6 +327,7 @@ const REGISTRARS: Readonly<Record<string, Registrar>> = {
   on: registerOn,
   every: registerEvery,
   watch: registerWatch,
+  when: registerWhen,
   spawn: (_analysis, _model, call, handler) => ({ kind: "spawn", handler, node: call }),
   spawn1: registerSpawn1,
 };

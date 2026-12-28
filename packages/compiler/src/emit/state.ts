@@ -69,6 +69,9 @@ function growingElements({ arrays }: Codegen): readonly StaticObject[] {
     .map(elementsObject);
 }
 
+/** Marks a change that only conditions look at. The bits of watched fields start at 0. */
+const CONDITION_BIT = 31;
+
 function stateObject(
   codegen: Codegen,
   name: string,
@@ -94,23 +97,33 @@ function stateObject(
   return { name: `g_${name}`, category: "state", type, initializer: initial, label };
 }
 
+/** Wakes the executors that have to look at a field again. */
+function marks({ watched, conditions }: Codegen, name: string): readonly string[] {
+  const bit = watched.get(name);
+  const isRead = conditions.sharedFields.has(name);
+  return [
+    ...(bit === undefined ? [] : [`panio_rt_mark_dirty(&g_rt0, ${bit});`]),
+    ...(isRead && bit === undefined ? [`panio_rt_mark_dirty(&g_rt0, ${CONDITION_BIT});`] : []),
+    ...(isRead ? [`panio_rt_mark_dirty(&g_rt1, ${CONDITION_BIT});`] : []),
+  ];
+}
+
 function setter(codegen: Codegen, field: StateScalar): readonly string[] {
   const { name, cName, type, node } = field;
   const place = `g_state.${cName}`;
   return defineFunction(`static void state_set_${cName}(${declare(type, "value")})`, [
     `if (${isSameValue(codegen, type, place, "value")}) return;`,
     `${putValue(codegen, place, { node, type, value: "value" })};`,
-    `panio_rt_mark_dirty(&g_rt0, ${codegen.watched.get(name) ?? 0});`,
+    ...marks(codegen, name),
   ]);
 }
 
-/** Watchers live on core 0, so writes from either core mark its executor dirty. */
+/** Watchers live on core 0, so writes from either core mark its executor dirty. Conditions can be on both. */
 export function emitState(codegen: Codegen, isWritten: (setter: string) => boolean): CodeUnit {
   const fields = [...codegen.model.state.values()];
-  const watched = fields
-    .filter((field) => field.kind === "scalar")
-    .filter(({ name }) => codegen.watched.has(name));
-  const written = watched.filter(({ cName }) => isWritten(`state_set_${cName}`));
+  const scalars = fields.filter((field) => field.kind === "scalar");
+  const watched = scalars.filter(({ name }) => codegen.watched.has(name));
+  const written = scalars.filter(({ cName }) => isWritten(`state_set_${cName}`));
   return {
     statics: [
       ...growingElements(codegen),

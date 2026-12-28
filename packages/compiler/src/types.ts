@@ -95,6 +95,7 @@ export type DiagnosticCode =
   | "BUS_PIN"
   | "CHANNEL_SPSC"
   | "CLOCK_WRAP"
+  | "CONDITION"
   | "CROSS_CORE_ARRAY"
   | "CROSS_CORE_CHANNEL"
   | "CROSS_CORE_DEVICE"
@@ -494,6 +495,8 @@ export interface TypeFacts {
   readonly receives: ReadonlySet<Node>;
   /** Expressions with a method call on them whose type is a JavaScript array. */
   readonly arrays: ReadonlySet<Node>;
+  /** The functions that `program.until` calls have in place. */
+  readonly conditions: ReadonlySet<FunctionNode>;
   /** What every `string` of the program is. */
   readonly text: ScalarType;
 }
@@ -1476,6 +1479,11 @@ export interface WatchRegistration extends RegistrationBase {
   readonly field: StateField;
 }
 
+export interface WhenRegistration extends RegistrationBase {
+  readonly kind: "when";
+  readonly condition: FunctionNode;
+}
+
 export interface SpawnRegistration extends RegistrationBase {
   readonly kind: "spawn" | "spawn1";
 }
@@ -1484,7 +1492,16 @@ export type Registration =
   | OnRegistration
   | EveryRegistration
   | WatchRegistration
+  | WhenRegistration
   | SpawnRegistration;
+
+/** What conditions read that can change while their executor sleeps. */
+export interface ConditionReads {
+  /** State fields that core 1 uses too. */
+  readonly sharedFields: ReadonlySet<string>;
+  /** Pins, which only wake the board if something listens to them. */
+  readonly inputs: ReadonlySet<ProgramDevice>;
+}
 
 export type RouteMethod = HttpServerMethod | "WS";
 
@@ -1824,6 +1841,7 @@ export interface Codegen {
   readonly pools: ReadonlyMap<string, string>;
   /** Fields that need compare-and-set writes, with their dirty bit. */
   readonly watched: ReadonlyMap<string, number>;
+  readonly conditions: ConditionReads;
   readonly units: PerUnit<FunctionUnit>;
   readonly functions: Map<FunctionUnit, LoweredFunction>;
   readonly channels: Map<NewExpression, ChannelInstance>;
@@ -2045,6 +2063,8 @@ export interface Handler {
   /** Stem of the C names that belong to this registration. */
   readonly name: string;
   readonly unit: FunctionUnit;
+  /** Decides when the handler of a `when` runs. */
+  readonly condition?: FunctionUnit;
   /** Gets the array that the function returns, which nothing looks at. */
   readonly out?: ArrayView;
 }

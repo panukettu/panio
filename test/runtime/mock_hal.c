@@ -30,6 +30,7 @@ static mock_irq_t irqs[MOCK_IRQ_QUEUE];
 static mock_irq_t before_sleep;
 static panio_gpio_edge_t watched[MOCK_PINS];
 static bool alarm_armed;
+static bool loses_alarm;
 static uint32_t alarm_ms;
 static uint32_t stop_ms;
 static jmp_buf stopped;
@@ -491,8 +492,15 @@ void panio_hal_sleep_until_irq(void) {
   raise_due_irqs();
 }
 
+/* As on the RP2, where the interrupt of an alarm only wakes a core that already sleeps. */
+void mock_lose_next_alarm(void) { loses_alarm = true; }
+
 uint32_t panio_hal_irq_save(void) {
   if (irq_depth == 0 && before_sleep.pending) raise_irq(&before_sleep);
+  if (irq_depth == 0 && loses_alarm && alarm_armed) {
+    mock.now_ms = alarm_ms;
+    alarm_armed = loses_alarm = false;
+  }
   return irq_depth++;
 }
 

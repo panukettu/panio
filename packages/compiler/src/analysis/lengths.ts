@@ -86,7 +86,7 @@ import { arrayName, resolveRef } from "./refs.ts";
 import { returnedArray } from "./results.ts";
 import { routeHandlers } from "./routes.ts";
 import { liveBody } from "./streams.ts";
-import { fieldSource } from "./usage.ts";
+import { fieldSource, registeredFunctions } from "./usage.ts";
 
 /** An array of the source, or the bytes that a central writes to a characteristic. */
 type Measured = ArrayNode | BleChar;
@@ -492,8 +492,11 @@ function childSteps(draft: Draft, node: Node): LengthSteps {
 
 /** What `node` does to lengths, in the order in which it runs. */
 export function stepsOf(draft: Draft, node: Node | undefined): LengthSteps {
-  if (node === undefined || isFunctionNode(node)) {
+  if (node === undefined) {
     return [];
+  }
+  if (isFunctionNode(node)) {
+    return draft.analysis.project.facts.conditions.has(node) ? childSteps(draft, node) : [];
   }
   return HANDLERS[node.kind]?.(draft, node) ?? childSteps(draft, node);
 }
@@ -520,10 +523,15 @@ function handlerOf(draft: Draft, registration: Registration): LengthHandler {
     ...[...handler.parameters].map((_, index) => (index === 0 ? given : undefined)),
     ...(isNew ? [indexOf(draft, node)] : []),
   ];
-  return {
-    isRepeated: kind !== "spawn" && kind !== "spawn1",
-    body: [{ kind: "call", helper: helperOf(draft, handler), args }],
-  };
+  const calls = registeredFunctions(registration).map(
+    (called) =>
+      ({
+        kind: "call",
+        helper: helperOf(draft, called),
+        args: called === handler ? args : [],
+      }) as const,
+  );
+  return { isRepeated: kind !== "spawn" && kind !== "spawn1", body: calls };
 }
 
 function isLocal(analysis: Analysis, node: ArrayNode): boolean {

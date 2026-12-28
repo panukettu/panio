@@ -146,11 +146,11 @@ test("BLOCKING_LOOP for an array of the task, which nothing else can change", as
 const FLAG = "program.spawn1(async () => { state.go = true; });";
 
 test.each([
-  ["a task", task("while (!state.go) {} //!"), "it; `await` inside it"],
+  ["a task", task("while (!state.go) {} //!"), "it; `await program.until(...)` inside it"],
   [
     "a handler",
     "program.every(ms(50), () => { while (!state.go) {} }); //!",
-    "`async`, and `await`",
+    "`async`, and `await program.until(...)`",
   ],
   ["the module body", `while (!state.go) {} //!\n${FLAG}`, "started with `program.spawn`, and"],
 ])("BLOCKING_LOOP tells how to wait in %s", async (_, source, advice) => {

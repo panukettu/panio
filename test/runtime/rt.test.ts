@@ -8,7 +8,7 @@ interface Build {
   defines: string[];
   tests: string[];
   cores: number;
-  /** `sizeof(panio_rt_t)` on a 64-bit host. The same layout is 313 B on AVR, 916 B on 32-bit MCUs. */
+  /** `sizeof(panio_rt_t)` on a 64-bit host. The same layout is 321 B on AVR, 924 B on 32-bit MCUs. */
   rtBytes: number;
 }
 
@@ -126,6 +126,12 @@ const SINGLE_CORE_TESTS = [
   "gpio_edge_reaches_listener",
   "edge_racing_with_sleep_is_not_lost",
   "watch_fires_only_on_change",
+  "conditions_fire_when_they_become_true",
+  "until_waits_for_a_condition_or_its_timeout",
+  "conditions_only_see_settled_state",
+  "met_conditions_take_turns",
+  "met_conditions_do_not_starve_timers",
+  "alarm_that_fires_before_sleep_is_not_lost",
   "async_hal_completion_wakes_task",
   "edge_storm_does_not_drop_task_wakes",
   "channel_blocks_and_wakes_both_ends",
@@ -145,13 +151,13 @@ const RADIO_TESTS = [
 ];
 
 const BUILDS: Build[] = [
-  { name: "default", defines: [], tests: SINGLE_CORE_TESTS, cores: 1, rtBytes: 1560 },
+  { name: "default", defines: [], tests: SINGLE_CORE_TESTS, cores: 1, rtBytes: 1568 },
   {
     name: "radio",
     defines: ["-DPANIO_USE_WIFI=1", "-DPANIO_USE_BLE=1"],
     tests: [...SINGLE_CORE_TESTS, ...RADIO_TESTS],
     cores: 1,
-    rtBytes: 1560,
+    rtBytes: 1568,
   },
   {
     name: "avr-sized",
@@ -165,14 +171,14 @@ const BUILDS: Build[] = [
     ],
     tests: SINGLE_CORE_TESTS,
     cores: 1,
-    rtBytes: 792,
+    rtBytes: 800,
   },
   {
     name: "dual-core",
     defines: ["-DPANIO_CORES=2"],
     tests: [...SINGLE_CORE_TESTS, ...DUAL_CORE_TESTS],
     cores: 2,
-    rtBytes: 1560,
+    rtBytes: 1568,
   },
 ];
 
@@ -236,7 +242,7 @@ test("deep sleep reboots on the first armed source, even across clock wrap", asy
 #include "mock_hal.h"
 #include <assert.h>
 
-_Static_assert(sizeof(panio_rt_t) == 1560, "executor size");
+_Static_assert(sizeof(panio_rt_t) == 1568, "executor size");
 int main(void) {
   jmp_buf reboot;
   mock_reset(UINT32_MAX - 2);

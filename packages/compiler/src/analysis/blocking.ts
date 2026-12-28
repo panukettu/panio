@@ -39,11 +39,12 @@ import type { Analysis, CoreId, MemberRef, ProgramDevice, ProgramModel } from ".
 import { arraySource, changeAt } from "./arrays.ts";
 import { arrayCallAt, bodyDescendants, ownerFunction } from "./callbacks.ts";
 import { type ClockName, type Place, clockAt, isOrderTest, placeAt } from "./clocks.ts";
+import { codeOf, conditionsOf } from "./conditions.ts";
 import { evaluate } from "./constants.ts";
 import { addAll } from "./length-steps.ts";
 import { resolveRef, rootOf } from "./refs.ts";
 import { routeHandlers } from "./routes.ts";
-import { calledFunctions } from "./usage.ts";
+import { calledFunctions, registeredFunctions } from "./usage.ts";
 
 type Loop = WhileStatement | DoStatement | ForStatement;
 
@@ -245,6 +246,8 @@ interface LoopScope {
   readonly own: Effects;
   /** What changes at the same time, on the other core. */
   readonly parallel: Effects | undefined;
+  /** Whether it runs with a condition, which cannot wait for anything. */
+  readonly isInCondition: boolean;
 }
 
 /** Whether `variable` is one of a callback in the loop, or of a function that the loop calls. */
@@ -360,13 +363,25 @@ function isLongWait(analysis: Analysis, { kinds, tests }: Readings): boolean {
 }
 
 /** How a loop can let others run, depending on what is around it. */
-function adviceFor({ analysis, loop }: LoopScope, runner: Runner, pause = "await"): string {
+function adviceFor(
+  { analysis, loop, isInCondition }: LoopScope,
+  runner: Runner,
+  pause = "await",
+): string {
+  if (isInCondition) {
+    return "a condition has to end at once, so return what this loop waits for";
+  }
   const home = ownerFunction(analysis.project, loop);
   const inside = `\`${pause}\` inside it`;
   if (runner === "boot" || home === undefined) {
     return `move it into a task started with \`program.spawn\`, and ${inside}`;
   }
   return isAsync(home) ? inside : `make its function \`async\`, and ${inside}`;
+}
+
+/** `until` can wait for state and devices, but not for a channel. */
+function pauseFor({ kinds }: Readings): string {
+  return kinds.has("shared") && !kinds.has("channelRead") ? "await program.until(...)" : "await";
 }
 
 function keptMessage({ kinds }: Readings, advice: string): string | undefined {
@@ -403,7 +418,7 @@ function blockingMessage(scope: LoopScope, { runner, isAlone }: Root): string | 
     return undefined;
   }
   if (!(["now", "nowUs", "link", "pin"] as const).some((kind) => readings.kinds.has(kind))) {
-    return keptMessage(readings, adviceFor(scope, runner));
+    return keptMessage(readings, adviceFor(scope, runner, pauseFor(readings)));
   }
   return isAlone || runner === "boot" ? undefined : waitMessage(scope, readings, runner);
 }
@@ -425,7 +440,9 @@ interface Root {
 function rootsOf(analysis: Analysis, { registrations, http, boot }: ProgramModel): readonly Root[] {
   const tasks = registrations.filter(({ kind }) => kind === "spawn1");
   const started: readonly (readonly [Runner, Node])[] = [
-    ...registrations.map(({ kind, handler }) => [kind === "spawn1" ? 1 : 0, handler] as const),
+    ...registrations.flatMap((entry) =>
+      registeredFunctions(entry).map((node) => [entry.kind === "spawn1" ? 1 : 0, node] as const),
+    ),
     ...routeHandlers(http).map((handler) => [0, handler] as const),
     ...boot.map((node) => ["boot", node] as const),
   ];
@@ -443,6 +460,9 @@ export function checkBlocking(analysis: Analysis, model: ProgramModel): void {
     const nodes = roots.filter(({ runner }) => runner === core).flatMap((root) => root.nodes);
     return effectsOf(analysis, model, [...new Set(nodes)]);
   });
+  const conditions = new Set(
+    conditionsOf(analysis, model).flatMap((node) => codeOf(analysis, node)),
+  );
   const parallels = { 0: core1, 1: core0, boot: undefined };
   const runs = roots.flatMap((root) =>
     root.nodes
@@ -451,7 +471,8 @@ export function checkBlocking(analysis: Analysis, model: ProgramModel): void {
   );
   for (const { root, loop } of runs) {
     const own = effectsOf(analysis, model, runNodes(analysis, loop));
-    const scope = { analysis, model, loop, own, parallel: parallels[root.runner] };
+    const parallel = parallels[root.runner];
+    const scope = { analysis, model, loop, own, parallel, isInCondition: conditions.has(loop) };
     const message = blockingMessage(scope, root);
     if (message !== undefined) {
       analysis.reporter.warn(loop, "BLOCKING_LOOP", message);

@@ -1160,7 +1160,7 @@ test.skipIf(!sleepBoards.length).each(sleepBoards)(
     await Bun.write(
       appSource,
       `#include "panio_rt.h"
-_Static_assert(sizeof(panio_rt_t) == ${hal === "avr" ? 313 : 916}, "executor size");
+_Static_assert(sizeof(panio_rt_t) == ${hal === "avr" ? 321 : 924}, "executor size");
 int main(void) {
   panio_hal_init();
   panio_sleep_cfg_t cfg = { .timer_ms = 1000, .wake_pin = 2, .wake_level = PANIO_WAKE_LEVEL_HIGH };
@@ -1218,7 +1218,7 @@ test.each(["picow", "esp32-s3"] as const)(
 #include "panio_pulse_proto.h"
 #include "panio_pdm_cic.h"
 #include "panio_jpeg.h"
-_Static_assert(sizeof(panio_rt_t) == 916 && PANIO_STEPPER_MAX_SLOTS == 4, "layout");
+_Static_assert(sizeof(panio_rt_t) == 924 && PANIO_STEPPER_MAX_SLOTS == 4, "layout");
 int probe(void);
 int main(void) {
   panio_hal_init();

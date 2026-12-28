@@ -591,6 +591,14 @@ function attachOption(device: Device): readonly string[] {
   return "pull" in device ? [`PANIO_GPIO_PULL_${device.pull.toUpperCase()}`] : [];
 }
 
+/** An input that only conditions read still has to wake the board. */
+function wakeUp(codegen: Codegen, device: Device): readonly string[] {
+  const isUnheard = device.kind === "DigitalIn" && handledEvents(codegen, device).size === 0;
+  return isUnheard && codegen.conditions.inputs.has(device)
+    ? [`panio_hal_gpio_watch_edge(${device.cName}.pin, PANIO_GPIO_EDGE_BOTH);`]
+    : [];
+}
+
 function attach(codegen: Codegen, device: Device): readonly string[] {
   if (device.kind === "Ble") {
     return [configureBle(device)];
@@ -601,7 +609,7 @@ function attach(codegen: Codegen, device: Device): readonly string[] {
     return UNATTACHED.has(device.kind) ? [] : [`(void)&${device.cName};`];
   }
   const args = [`&${device.cName}`, ...attachOption(device)].join(", ");
-  return [`${use(codegen, fn)}(${args});`];
+  return [`${use(codegen, fn)}(${args});`, ...wakeUp(codegen, device)];
 }
 
 /** Interrupts of an SPI bus go to the core that sets it up first, also for an unused device. */

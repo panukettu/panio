@@ -75,6 +75,7 @@ const DEVICE_OPERATIONS: Readonly<Record<string, ReadonlySet<string>>> = {
   HttpServer: new Set(["start", "stop"]),
   UdpSocket: new Set(["send", "recv"]),
   Channel: new Set(["send", "recv"]),
+  Program: new Set(["until"]),
 };
 
 export function isAsyncMethod(className: string, name: string): boolean {

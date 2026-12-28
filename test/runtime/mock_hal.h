@@ -237,6 +237,8 @@ void mock_gpio_edge(uint8_t pin, bool level);
 void mock_gpio_edge_at(uint32_t at_ms, uint8_t pin, bool level);
 /* Fires after the executor has gone idle but before it masks IRQs to sleep. */
 void mock_gpio_edge_before_sleep(uint8_t pin, bool level);
+/* The next alarm fires after it was armed, but before the executor sleeps, and leaves no trace. */
+void mock_lose_next_alarm(void);
 
 #if defined(PANIO_USE_WIFI) && PANIO_USE_WIFI
 /* Gains or loses the access point. */

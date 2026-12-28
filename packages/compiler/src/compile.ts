@@ -11,6 +11,7 @@ import {
   receivesMessage,
 } from "./analysis/borrowed.ts";
 import { checkComparators } from "./analysis/comparators.ts";
+import { checkConditions } from "./analysis/conditions.ts";
 import { checkConstants } from "./analysis/constant-misuse.ts";
 import { checkDeviceUse } from "./analysis/device-use.ts";
 import { checkHalDevices } from "./analysis/hal-devices.ts";
@@ -213,6 +214,7 @@ function checkWiring(analysis: Analysis, model: ProgramModel): void {
   checkHalDevices(analysis, devices);
   checkSignalDevices(analysis, devices);
   checkConstants(analysis);
+  checkConditions(analysis, model);
 }
 
 /** The result is only valid if `isSettled` still holds at the end. */

@@ -1,3 +1,7 @@
+/* @snippet panio_us_to_ms */
+/* Rounds up; adding first could overflow. */
+static uint32_t panio_us_to_ms(uint32_t us) { return us / 1000u + (us % 1000u != 0); }
+
 /* @snippet panio_trunc_i32 */
 /* Out-of-range floats saturate; converting them directly is undefined in C. */
 static int32_t panio_trunc_i32(float value) {

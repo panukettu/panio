@@ -2404,7 +2404,7 @@ test("fits a history on an arduino-nano, and counts what a filter finds in it", 
   ]);
   const [headerBytes, firstSlotBytes] = [8, 2];
   expect(memory?.arraysBytes).toBe(33 * 8 + headerBytes + firstSlotBytes);
-  expect(memory?.totalSramBytes).toBe(1035);
+  expect(memory?.totalSramBytes).toBe(1043);
   expect(memory?.fits).toBe(true);
 });
 
@@ -2534,7 +2534,7 @@ describe("generated C11", () => {
     const { memory } = await execute("nano", "arduino-nano", { "main.ts": app }, AVR_SIZING);
     expect(memory).toMatchObject({
       halOverheadBytes: 192,
-      rtOverheadBytes: 313,
+      rtOverheadBytes: 321,
       sramLimitBytes: 2048,
       fits: true,
     });
@@ -2590,6 +2590,25 @@ describe("generated C11", () => {
       });`;
     const { stdout } = await execute("language", "pico", { "main.ts": app });
     expect(stdout).toBe("0 0 1 3 128x64");
+  });
+
+  test("conditions on both cores see what the other one changes", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board, { state: { go: false, done: false } });
+      program.spawn1(async () => {
+        await program.until(() => program.state.go);
+        program.state.done = true;
+      });
+      program.spawn(async () => {
+        await sleep(ms(5));
+        program.state.go = true;
+      });
+      program.when(() => {
+        const { done } = program.state;
+        return done;
+      }, () => log("done "));
+    `;
+    await execute("conditions-dual", "pico", { "main.ts": app }, ["-DPANIO_CORES=2"]);
   });
 
   test("shares state and a channel between cores", async () => {
@@ -2999,6 +3018,15 @@ describe("generated C11", () => {
     };
     const { stdout } = await execute("language", "pico", files);
     expect(stdout.split("\n")).toEqual((await runInBun(path)).split("\n"));
+  });
+
+  test("checks conditions in C as in JavaScript", async () => {
+    const path = join(ROOT, "test/compiler/conditions.ts");
+    const main = await Bun.file(path).text();
+    const files = { "main.ts": main.slice(main.indexOf("\n")) };
+    const expected = (await runInBun(path)).split("\n");
+    const { stdout } = await execute("language", "pico", files);
+    expect(stdout.split("\n")).toEqual(expected);
   });
 
   const SCRIPTS = ["arrays", "array-results", "numbers", "optional-fields"];

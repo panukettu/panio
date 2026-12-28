@@ -3,7 +3,7 @@ import { type Node, isArrayLiteralExpression, isCallExpression } from "typescrip
 import { arrayHome, isDefaultValue, isSharedSlot } from "../analysis/arrays.ts";
 import { addAll } from "../analysis/length-steps.ts";
 import { routeHandlers } from "../analysis/routes.ts";
-import { calledFunctions } from "../analysis/usage.ts";
+import { calledFunctions, registeredFunctions } from "../analysis/usage.ts";
 import { abiOf, isManaged, layoutOf, typeName } from "../ctypes.ts";
 import type { ArrayInstance, Codegen, FunctionNode } from "../types.ts";
 import { arrayType } from "./arrays.ts";
@@ -27,8 +27,10 @@ function arraysByCore(
   }
   const core0 = new Set<FunctionNode>();
   const core1 = new Set<FunctionNode>();
-  for (const { kind, handler } of model.registrations) {
-    addAll(kind === "spawn1" ? core1 : core0, calledFunctions(analysis, handler));
+  for (const registration of model.registrations) {
+    for (const node of registeredFunctions(registration)) {
+      addAll(registration.kind === "spawn1" ? core1 : core0, calledFunctions(analysis, node));
+    }
   }
   for (const node of [...model.boot, ...routeHandlers(model.http)]) {
     addAll(core0, calledFunctions(analysis, node));

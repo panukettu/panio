@@ -36,13 +36,17 @@ export function arrayCallAt({ facts }: Project, node: Node): ArrayCall | undefin
   return facts.arrays.has(receiver) ? { call: node, receiver, method: name.text } : undefined;
 }
 
-/** Whether `node` is a function that runs in place, for an array method or a response. */
+/** Whether `node` is a function that runs in place: for an array method, a response or `until`. */
 export function isInlineCallback(project: Project, node: Node): node is FunctionNode {
   if (!isFunctionNode(node)) {
     return false;
   }
   const { parent } = outermost(node);
-  return arrayCallAt(project, parent) !== undefined || isLiveCallback(project, node);
+  return (
+    arrayCallAt(project, parent) !== undefined ||
+    project.facts.conditions.has(node) ||
+    isLiveCallback(project, node)
+  );
 }
 
 /** Everything that runs as part of `root`: inline callbacks too, but no other functions. */

@@ -16,7 +16,7 @@ import type {
 } from "./types.ts";
 
 /** `sizeof(panio_rt_t)` with the table sizes from `emit/limits.ts`. */
-const RT_BYTES = { avr: 313, rp2: 916, esp32: 916 };
+const RT_BYTES = { avr: 321, rp2: 924, esp32: 924 };
 
 /**
  * Room for the calls of a firmware on AVR, where the stack grows towards the static data without a

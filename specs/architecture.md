@@ -113,7 +113,7 @@ panio compiles a strict, statically analyzable TypeScript subset so standard TS 
 - **Strings**: literals, which stay in flash, and strings that the program builds with templates, `+`, `+=` and `xs.join(separator)` (see Strings below).
 - **Optional values** include `T | undefined` and optional struct fields (`field?: T`). They support `??`, `?.`, `!` and comparisons to `undefined`.
 - **Channels** use a static single-producer, single-consumer ring buffer. `Channel.length`, `isFull()` and `isEmpty()` read the queued count through `panio_channel_len`. `Channel<T, N>` copies elements between cores, so `T` cannot contain array references or managed strings, even inside structs or unions.
-- **Concurrency**: `async function`, `await`, `program.spawn(...)`, `program.spawn1(...)` (dual-core boards only), `program.on(event, handler)`, `program.watch(stateKey, handler)`, `program.every(duration, handler)`, `sleep(duration)`.
+- **Concurrency**: `async function`, `await`, `program.spawn(...)`, `program.spawn1(...)` (dual-core boards only), `program.on(event, handler)`, `program.watch(stateKey, handler)`, `program.when(condition, handler)`, `program.every(duration, handler)`, `program.until(condition)`, `sleep(duration)`.
 - **Modules** use static ES imports and exports. Project modules are bundled. Use named imports for compiler intrinsics from `@0xp/panio/board`, `@0xp/panio/hal`, `@0xp/panio/std` and its exported subpaths.
 
 `#compiler` **does not yet lower** array methods beyond those listed below, `Bytes<N>`, `FixedString<N>`, `timeout`, direct `board.hal.*` calls, a standalone `Canvas` or `break` before the end of a `case`.
@@ -183,7 +183,8 @@ Create a `T[]` with a literal (including spread) or `new Array<T>(length).fill(v
 - Without `memory.heap`, arrays with no proven bound, nested arrays, array fields in structs or unions and runtime-built strings that the program keeps.
 - Exceptions (`try`/`catch`/`throw`) — use explicit `Result<T, E>`.
 - Recursion in `async` functions (prohibits static frame sizing).
-- Registrations (`spawn`, `spawn1`, `on`, `every`, `watch`) and device construction outside module level.
+- Conditions of `when` and `until` that do more than read state and devices (`CONDITION`), or that read what changes without waking the executor: the clock, `Math.random()`, a channel, a `Stepper` position, the link of a `BleCentral`, or whether a WebSocket or a stream is open.
+- Registrations (`spawn`, `spawn1`, `on`, `every`, `watch`, `when`) and device construction outside module level.
 - Promises that are neither awaited nor spawned.
 - Expressions whose result depends on operand order, which C11 leaves unspecified, or that `await` after another operand was read.
 - Constants outside a fixed range (`NUMBER_RANGE`): a `NeoPixel` index past the strip, brightness, duty, speed or HSV ratios outside their range, and `clamp` with its limits swapped.
@@ -219,8 +220,8 @@ Each `Program` and `async function` compiles to:
 1. A flat `panio_state_t` for `program.state` with one dirty bit per watched field. Scalar assignments compare the old and new values. Arrays (§3) mark writes through their aliases and helpers. In Bun, `@0xp/panio/std` wraps state and its arrays in a `Proxy`.
 2. Static peripheral instances for `program.devices` with compile-time pin collision and cross-core peripheral ownership checks, plus only the C11 driver functions the app uses.
 3. For each `async function`, a flat frame `struct` containing `uint8_t state`, locals live across `await` points, and a `union` of awaited child frames, paired with `panio_poll_t fn_poll(void *frame, const panio_ctx_t *ctx)`.
-4. Every `program.spawn(...)`, `program.spawn1(...)`, `program.on(...)`, `program.watch(...)`, and `program.every(...)` registration emits statically allocated frames in BSS.
-5. An `async` handler has one frame, so its runs never overlap. Parameterless `on` handlers count up to 255 pending triggers. Value handlers, `every` and `watch` coalesce pending runs. BLE byte writes use a FIFO (§5).
+4. Every `program.spawn(...)`, `program.spawn1(...)`, `program.on(...)`, `program.watch(...)`, `program.when(...)`, and `program.every(...)` registration emits statically allocated frames in BSS.
+5. An `async` handler has one frame, so its runs never overlap. Parameterless `on` handlers count up to 255 pending triggers. Value handlers, `every`, `watch` and `when` coalesce pending runs. BLE byte writes use a FIFO (§5).
 
 ### Dual-Core Execution (`spawn1`)
 
@@ -244,10 +245,19 @@ On all RP2 and Xtensa boards, `.panio/board.d.ts` exposes `program.spawn1(...)`.
 boot -> panio_hal_init() -> init devices and tasks -> repeat:
   1. Drain the ISR ring and dispatch dirty state watchers
   2. Fire due timers and wake sleeping tasks
-  3. Poll runnable tasks and repeat while work remains
-  4. Arm the next deadline, mask IRQs and recheck pending work
-  5. Wait for an interrupt or task notification
+  3. Poll runnable tasks
+  4. Once no watcher is pending, check the conditions of `when` and `until`
+  5. Repeat while work remains
+  6. Arm the next deadline, mask IRQs and recheck pending work
+  7. Wait for an interrupt or task notification
 ```
+
+### Conditions
+
+- `program.when(condition, handler)` runs the handler each time that the condition becomes true, also if it holds at the start. A condition that is true for less than one cycle goes unseen.
+- `await program.until(condition)` pauses a task until the condition holds. With `{ timeout }` it gives a `Result<void, "timeout">`. It always ends the current cycle first, so a loop of met conditions leaves others their turn. When time is up, the condition is checked once more.
+- Conditions only see settled state: a cycle checks them after its tasks and watchers, and ends with the first handler or task that one of them starts.
+- A `DigitalIn` in a condition gets an edge interrupt. Writes to state that both cores use wake the executors of both. In Bun, `@0xp/panio/std` checks conditions once everything has settled after a state change, and every millisecond.
 
 ### Deep sleep and wake
 
@@ -263,8 +273,8 @@ boot -> panio_hal_init() -> init devices and tasks -> repeat:
 
 | HAL            | `PANIO_MAX_TASKS` | `PANIO_MAX_WATCHERS` | `PANIO_MAX_EVENTS` | `PANIO_MAX_TIMERS` | `PANIO_ISR_RING_CAP` | `sizeof(panio_rt_t)` |
 | -------------- | ----------------- | -------------------- | ------------------ | ------------------ | -------------------- | -------------------- |
-| `avr`          | 8                 | 8                    | 8                  | 4                  | 16                   | 313 B                |
-| `rp2`, `esp32` | 16                | 16                   | 16                 | 8                  | 32                   | 916 B per core       |
+| `avr`          | 8                 | 8                    | 8                  | 4                  | 16                   | 321 B                |
+| `rp2`, `esp32` | 16                | 16                   | 16                 | 8                  | 32                   | 924 B per core       |
 
 Each `spawn`, `spawn1`, suspending handler and `Button` takes one task slot on its core. `HttpServer` reserves an additional `maxConnections` tasks on core 0. Event slots are counted per source.
 

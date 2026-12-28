@@ -81,14 +81,14 @@ const STEPS: Partial<Record<SyntaxKind, SyntaxKind>> = {
 };
 
 function statePlace(scope: FunctionScope, node: Node, name: string): Place | undefined {
-  const { model, watched } = scope.codegen;
+  const { model, watched, conditions } = scope.codegen;
   const field = model.state.get(name);
   if (field?.kind !== "scalar") {
     return undefined;
   }
   const { cName, type } = field;
   const store = (value: string): string =>
-    watched.has(name)
+    watched.has(name) || conditions.sharedFields.has(name)
       ? `state_set_${cName}(${value});`
       : `${putValue(scope.codegen, `g_state.${cName}`, { node, type, value })};`;
   return { type, store };

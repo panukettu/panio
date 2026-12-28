@@ -36,6 +36,9 @@ function stemOf(codegen: Codegen, registration: Registration): string {
     case "watch": {
       return uniqueName(codegen, "watch", registration.field.name);
     }
+    case "when": {
+      return uniqueName(codegen, "when", declaredName(registration.condition) ?? "met");
+    }
     default: {
       return uniqueName(codegen, "task", registration.kind === "spawn1" ? "core1" : "core0");
     }
@@ -132,6 +135,10 @@ function checkConnection(
   }
 }
 
+function conditionUnit(codegen: Codegen, registration: Registration): Pick<Handler, "condition"> {
+  return registration.kind === "when" ? { condition: unitOf(codegen, registration.condition) } : {};
+}
+
 function lowerHandler(codegen: Codegen, registration: Registration): Handler {
   const name = stemOf(codegen, registration);
   const args = argumentTypes(codegen, registration);
@@ -146,7 +153,13 @@ function lowerHandler(codegen: Codegen, registration: Registration): Handler {
   if (out !== undefined && unit.out !== undefined) {
     connectArrays(createScope(codegen), out, unit.out.array);
   }
-  return { registration, name, unit, ...(out && { out }) };
+  return {
+    registration,
+    name,
+    unit,
+    ...conditionUnit(codegen, registration),
+    ...(out && { out }),
+  };
 }
 
 export function lowerHandlers(codegen: Codegen): readonly Handler[] {

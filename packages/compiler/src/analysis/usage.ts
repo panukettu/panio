@@ -414,6 +414,12 @@ function routeRoots(
   return [{ core: 0, usages: used }];
 }
 
+/** The functions that the executor calls for a registration. */
+export function registeredFunctions(registration: Registration): readonly FunctionNode[] {
+  const { kind, handler } = registration;
+  return kind === "when" ? [registration.condition, handler] : [handler];
+}
+
 function buildRoots(
   analysis: Analysis,
   model: ProgramModel,
@@ -422,7 +428,10 @@ function buildRoots(
 ): readonly Root[] {
   const registered = model.registrations.map((registration): Root => ({
     core: registration.kind === "spawn1" ? 1 : 0,
-    usages: [...follow(usages, [registration.handler]), triggerUsage(analysis, registration, boot)],
+    usages: [
+      ...follow(usages, registeredFunctions(registration)),
+      triggerUsage(analysis, registration, boot),
+    ],
   }));
   const booted = [
     boot,

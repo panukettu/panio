@@ -33,6 +33,16 @@ export interface ProgramConfig<S extends object, D extends object> {
 
 export type TaskFn = () => Promise<void>;
 export type TickHandler = () => void | Promise<void>;
+/** Only reads state and devices. */
+export type Condition = () => boolean;
+
+/** Checks one condition, and returns whether that started a handler or let a task go on. */
+export type ConditionCheck = () => boolean;
+
+export interface UntilOptions {
+  readonly timeout: Duration;
+}
+
 /** An array stays the same object when it changes, so there is no previous one. */
 export type WatchHandler<T> = [T] extends [readonly unknown[]]
   ? (value: T) => void | Promise<void>

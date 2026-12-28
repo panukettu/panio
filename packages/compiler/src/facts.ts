@@ -620,6 +620,25 @@ async function arrayReceivers(
   return new Set(receivers.filter((_, index) => isArray[index]));
 }
 
+/** The functions that calls of `program.until` have in place. */
+async function untilConditions(
+  checker: Checker,
+  nodes: readonly Node[],
+): Promise<ReadonlySet<FunctionNode>> {
+  const calls = nodes
+    .filter(isCallExpression)
+    .filter(({ expression }) => isNamed(unwrap(expression), "until"));
+  const receivers = calls.map(({ expression }) => {
+    const callee = unwrap(expression);
+    return isPropertyAccessExpression(callee) ? callee.expression : callee;
+  });
+  const types = await checker.getTypeAtLocation(receivers);
+  const symbols = await Promise.all(types.map(async (type) => type.getSymbol()));
+  const own = calls.filter((_, index) => symbols[index]?.name === "Program");
+  const conditions = own.flatMap(({ arguments: [first] }) => (first ? [unwrap(first)] : []));
+  return new Set(conditions.filter(isFunctionNode));
+}
+
 /** A method of one of the types for HTTP. */
 interface HttpMethod {
   readonly owner: HttpValue;
@@ -653,9 +672,10 @@ export async function collectFacts(
   const conversion: Conversion = { checker, structs, text, known: new Map(), path: [] };
   const nodes = [...modules].flatMap(({ file }) => descendants(file));
   const functions = nodes.filter(isFunctionNode);
-  const [values, arrays, returns] = await Promise.all([
+  const [values, arrays, conditions, returns] = await Promise.all([
     nodeFacts(conversion, nodes),
     arrayReceivers(checker, nodes),
+    untilConditions(checker, nodes),
     Promise.all(functions.map(async (node) => functionFact(conversion, node))),
   ]);
   const ofFunction = new Map(functions.map((node, index) => [node, returns[index]]));
@@ -664,6 +684,7 @@ export async function collectFacts(
   return {
     ...values,
     arrays,
+    conditions,
     ofFunction: withoutGaps(ofFunction),
     json: await jsonSchemas(conversion, read),
     receives: new Set(receives),

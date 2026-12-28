@@ -1,5 +1,6 @@
 import type { Node } from "typescript/ast";
 
+import { conditionReads } from "./analysis/conditions.ts";
 import { checkLimits } from "./emit/limits.ts";
 import { emitProgram } from "./emit/program.ts";
 import { arrayOf, createElements } from "./lower/arrays.ts";
@@ -25,7 +26,15 @@ import type {
 /** What to compile, and the sizes that all passes share. */
 type Input = Pick<
   Codegen,
-  "analysis" | "model" | "ownership" | "capacities" | "rings" | "pools" | "elements" | "inferences"
+  | "analysis"
+  | "model"
+  | "ownership"
+  | "capacities"
+  | "rings"
+  | "pools"
+  | "elements"
+  | "inferences"
+  | "conditions"
 >;
 
 interface Problem {
@@ -153,9 +162,12 @@ function shareRooms(input: Input): Pass {
 }
 
 /** Turns an analyzed program into C. The result is only valid when nothing was reported. */
-export function generate(analyzed: Omit<Input, "inferences" | "pools">): GeneratedProgram {
-  const { analysis } = analyzed;
-  const pass = shareRooms({ ...analyzed, inferences: new Map(), pools: new Map() });
+export function generate(
+  analyzed: Omit<Input, "inferences" | "pools" | "conditions">,
+): GeneratedProgram {
+  const { analysis, model, ownership } = analyzed;
+  const conditions = conditionReads(analysis, model, ownership);
+  const pass = shareRooms({ ...analyzed, conditions, inferences: new Map(), pools: new Map() });
   const { codegen, handlers, routes, boot, problems } = pass;
   const usage = checkLimits(codegen, handlers);
   const program = emitProgram(codegen, { handlers, routes, boot, usage });

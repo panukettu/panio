@@ -51,6 +51,8 @@ typedef struct {
 typedef panio_poll_t (*panio_poll_fn_t)(void *frame, const panio_ctx_t *ctx);
 typedef void (*panio_cb_t)(void *user_ctx);
 typedef void (*panio_event_cb_t)(const panio_isr_event_t *event, void *user_ctx);
+/* Runs at most one handler, and returns whether it did. */
+typedef bool (*panio_check_fn_t)(void);
 
 typedef struct {
   panio_poll_fn_t poll;
@@ -83,6 +85,8 @@ struct panio_rt {
   PANIO_SHARED uint32_t runnable_mask;
   PANIO_SHARED uint32_t dirty_mask;
   uint32_t sleeping_mask;
+  uint32_t waiting_mask; /* tasks that check a condition at the end of each cycle */
+  panio_check_fn_t check;
   panio_task_t tasks[PANIO_MAX_TASKS];
   panio_watcher_t watchers[PANIO_MAX_WATCHERS];
   panio_listener_t listeners[PANIO_MAX_EVENTS];
@@ -93,6 +97,8 @@ struct panio_rt {
   uint8_t watcher_count;
   uint8_t listener_count;
   uint8_t timer_count;
+  bool has_met;
+  uint8_t next_waiter; /* tasks take turns, so that none keeps the others waiting */
 #if PANIO_CORES > 1
   uint8_t core;
 #endif
@@ -115,6 +121,17 @@ bool panio_rt_watch(panio_rt_t *rt, uint8_t bit, panio_cb_t cb, void *user_ctx);
 
 /* bit is 0..31. With PANIO_CORES > 1 this and panio_rt_wake_task are callable from either core. */
 void panio_rt_mark_dirty(panio_rt_t *rt, uint8_t bit);
+
+/* Calls check at the end of each cycle, once the watchers of all changes have run. After a handler
+ * or a task that goes on, the next condition waits for the next cycle. */
+void panio_rt_on_settled(panio_rt_t *rt, panio_check_fn_t check);
+
+/* Polls the task again at the end of each cycle; return PENDING next. On each of those polls, call
+ * one of the others with the state of the condition, and return PENDING while the result is false.
+ * With a time limit, call panio_rt_sleep_ms first. */
+void panio_rt_wait(const panio_ctx_t *ctx);
+bool panio_rt_until(const panio_ctx_t *ctx, bool is_met);
+bool panio_rt_until_due(const panio_ctx_t *ctx, bool is_met, bool *in_time);
 
 /* Runs one executor cycle and returns whether any work ran. */
 bool panio_rt_step(panio_rt_t *rt);

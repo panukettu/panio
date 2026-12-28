@@ -19,7 +19,7 @@ import { linkBuildPackages } from "../link-panio.ts";
 
 const APP = `#include "panio_rt.h"
 
-_Static_assert(sizeof(panio_rt_t) == 916, "executor size");
+_Static_assert(sizeof(panio_rt_t) == 924, "executor size");
 static panio_rt_t rt;
 
 static panio_poll_t advertise(void *frame, const panio_ctx_t *ctx) {

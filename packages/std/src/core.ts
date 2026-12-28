@@ -8,6 +8,7 @@ import {
   asU32,
   err,
   type f32,
+  ms,
   ok,
   type u32,
 } from "@0xp/panio/hal";
@@ -15,6 +16,8 @@ import {
 import type {
   ArrayWatchCall,
   ChangeListener,
+  Condition,
+  ConditionCheck,
   DirtyListener,
   HalDevice,
   HandlerQueue,
@@ -24,6 +27,7 @@ import type {
   TaskFn,
   TickHandler,
   TimerHandle,
+  UntilOptions,
   WatchCall,
   WatchHandler,
   WrappedArray,
@@ -31,13 +35,27 @@ import type {
 
 export { Channel, err, hz, isErr, isOk, ms, ok, sec, us } from "@0xp/panio/hal";
 export type { Duration, Frequency, Result } from "@0xp/panio/hal";
-export type { HalDevice, ProgramConfig, TaskFn, TickHandler, WatchHandler } from "./types.ts";
+export type {
+  Condition,
+  HalDevice,
+  ProgramConfig,
+  TaskFn,
+  TickHandler,
+  UntilOptions,
+  WatchHandler,
+} from "./types.ts";
 
 /** The device counts events without a value; for a value, it runs once more with the latest. */
 const MAX_QUEUED_EVENTS = 255;
 const MAX_QUEUED_VALUES = 2;
 
 const JOBS_PER_CYCLE = 32;
+
+/** Devices do not report every change, so conditions are checked again this often. */
+const CONDITION_INTERVAL = ms(1);
+
+/** Virtual time only moves on while all programs wait, so conditions that keep coming true have to. */
+const CHECKS_PER_INTERVAL = 32;
 
 let activeSession: ProgramSession | undefined;
 
@@ -105,6 +123,12 @@ function reactive<S extends object>(initialState: S, onChange: ChangeListener): 
       return written;
     },
   });
+}
+
+async function runJobs(): Promise<void> {
+  for (let job = 0; job < JOBS_PER_CYCLE; job += 1) {
+    await Promise.resolve();
+  }
 }
 
 async function never(): Promise<void> {
@@ -184,6 +208,11 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
   /** State fields that changed in this cycle. */
   readonly #dirtyKeys = new Set<PropertyKey>();
   readonly #subscriptions = new Set<() => void>();
+  readonly #conditionChecks = new Set<ConditionCheck>();
+  #isChecking = false;
+  /** Whether state changed, or a check was added, since the last time that everything settled. */
+  #hasChanged = false;
+  #recheck: (() => void) | undefined;
 
   constructor(board: B, config?: ProgramConfig<S, D>) {
     this.board = board;
@@ -245,6 +274,44 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
     };
   }
 
+  /** Runs `handler` each time that `condition` becomes true, also if it holds from the start. */
+  when(condition: Condition, handler: TickHandler): () => void {
+    let wasMet = false;
+    const queue: HandlerQueue = { run: handler, limit: MAX_QUEUED_VALUES, outstanding: 0 };
+    return this.#observe(() => {
+      const isMet = condition();
+      const isNew = isMet && !wasMet;
+      wasMet = isMet;
+      if (isNew) {
+        void this.#run(async () => this.#trigger(queue));
+      }
+      return isNew;
+    });
+  }
+
+  /** Waits for `condition`. Other tasks and handlers get a turn even if it already holds. */
+  until(condition: Condition): Promise<void>;
+  until(condition: Condition, options: UntilOptions): Promise<Result<void, "timeout">>;
+  async until(
+    condition: Condition,
+    options?: UntilOptions,
+  ): Promise<void | Result<void, "timeout">> {
+    const { clock } = this.board.hal;
+    const start = clock.nowMs();
+    const limit = options ? Math.ceil(options.timeout.us / 1000) : Number.POSITIVE_INFINITY;
+    return new Promise((resolve) => {
+      const stop = this.#observe(() => {
+        const isMet = condition();
+        const isOver = isMet || (clock.nowMs() - start) >>> 0 >= limit;
+        if (isOver) {
+          stop();
+          resolve(options && (isMet ? ok(undefined) : err("timeout")));
+        }
+        return isOver;
+      });
+    });
+  }
+
   spawn(task: TaskFn): void {
     void this.#runNextCycle(task);
   }
@@ -260,6 +327,7 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
     }
     this.#subscriptions.clear();
     this.#watchers.clear();
+    this.#conditionChecks.clear();
     this.#work.clear();
     for (const device of this.#halDevices()) {
       device.detachHal?.();
@@ -285,6 +353,8 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
       void this.#runNextCycle(async () => this.#dispatchWatchers());
     }
     this.#dirtyKeys.add(key);
+    this.#hasChanged = true;
+    this.#recheck?.();
   }
 
   #dispatchWatchers(): void {
@@ -293,6 +363,54 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
     for (const notify of this.#watchers) {
       notify(dirtyKeys);
     }
+  }
+
+  #observe(check: ConditionCheck): () => void {
+    this.#conditionChecks.add(check);
+    this.#hasChanged = true;
+    this.#recheck?.();
+    if (!this.#isChecking) {
+      void this.#checkConditions();
+    }
+    return () => {
+      this.#conditionChecks.delete(check);
+    };
+  }
+
+  /** Like the device, checks conditions once nothing else runs, and again after each one that holds. */
+  async #checkConditions(): Promise<void> {
+    this.#isChecking = true;
+    for (let round = 1; this.#conditionChecks.size > 0; round += 1) {
+      let hasRun = false;
+      await this.#run(async () => {
+        await this.#settle();
+        hasRun = [...this.#conditionChecks].some((check) => check());
+      });
+      if (round % CHECKS_PER_INTERVAL === 0) {
+        await this.board.hal.clock.sleep(CONDITION_INTERVAL);
+      } else if (!hasRun && !this.#hasChanged) {
+        await this.#nextCheck();
+      }
+    }
+    this.#isChecking = false;
+  }
+
+  /** Waits until no watcher has to run, and tasks that can go on have done so. */
+  async #settle(): Promise<void> {
+    for (let quiet = 0; quiet < 2; quiet += 1) {
+      this.#hasChanged = false;
+      await runJobs();
+      if (this.#hasChanged || this.#dirtyKeys.size > 0) {
+        quiet = -1;
+      }
+    }
+  }
+
+  async #nextCheck(): Promise<void> {
+    const changed = new Promise<void>((resolve) => {
+      this.#recheck = resolve;
+    });
+    await Promise.race([changed, this.board.hal.clock.sleep(CONDITION_INTERVAL)]);
   }
 
   async #run(work: TaskFn): Promise<void> {
@@ -335,9 +453,7 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
    */
   async #runNextCycle(work: TaskFn): Promise<void> {
     await this.#run(async () => {
-      for (let job = 0; job < JOBS_PER_CYCLE; job += 1) {
-        await Promise.resolve();
-      }
+      await runJobs();
       await this.#run(work);
     });
   }

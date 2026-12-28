@@ -69,12 +69,15 @@ interface Pause {
   readonly end: number;
 }
 
-/** The head of a response goes out before the function runs that writes the rest. */
+/** The head of a response goes out before the function runs that writes the rest, and a condition is
+ * only checked after a pause. */
 function pauseAt(project: Project, node: Node): readonly Pause[] {
   if (isAwaitExpression(node)) {
     return [{ node, end: node.end }];
   }
-  return isFunctionNode(node) && isLiveCallback(project, node) ? [{ node, end: node.pos }] : [];
+  const startsPaused =
+    isFunctionNode(node) && (isLiveCallback(project, node) || project.facts.conditions.has(node));
+  return startsPaused ? [{ node, end: node.pos }] : [];
 }
 
 /** Whether `use` can run after the task resumed from a pause, directly or in the next iteration. */

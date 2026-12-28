@@ -38,6 +38,7 @@ export {
   us,
 } from "./core.ts";
 export type {
+  Condition,
   Duration,
   Frequency,
   HalDevice,
@@ -45,6 +46,7 @@ export type {
   Result,
   TaskFn,
   TickHandler,
+  UntilOptions,
   WatchHandler,
 } from "./core.ts";
 export { ADS1115, type ADS1115Options } from "./drivers/ads1115.ts";

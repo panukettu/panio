@@ -227,6 +227,171 @@ static void test_watch_fires_only_on_change(void) {
   CHECK(mock.levels[25]);
 }
 
+/* ---- conditions ---- */
+
+static bool was_bright;
+
+/* What the compiler makes of `program.when(() => state.level >= 2, ...)`. */
+static bool check_level(void) {
+  bool is_bright = state.level >= 2;
+  bool fired = is_bright && !was_bright;
+  was_bright = is_bright;
+  if (fired) trace_time("bright");
+  return fired;
+}
+
+static void set_level_from(void *user_ctx) {
+  uint8_t *levels = user_ctx;
+  set_level(levels[panio_hal_now_ms() / 10]);
+}
+
+static void test_conditions_fire_when_they_become_true(void) {
+  boot(0);
+  memset(&state, 0, sizeof state);
+  was_bright = false;
+  uint8_t levels[] = {0, 1, 2, 3, 1, 2};
+  panio_rt_watch(&rt, STATE_LEVEL, on_level, NULL);
+  panio_rt_on_settled(&rt, check_level);
+  panio_rt_every(&rt, 10, set_level_from, levels);
+  mock_run_for(&rt, 50);
+  /* Watchers see a change first. */
+  CHECK_TRACE("level=1 level=2 bright@20 level=3 level=1 level=2 bright@50 ");
+}
+
+typedef struct {
+  uint8_t state;
+  bool in_time;
+} until_frame_t;
+
+static panio_poll_t until_poll(void *frame, const panio_ctx_t *ctx) {
+  until_frame_t *f = frame;
+  switch (f->state) {
+    case 0:
+      panio_rt_wait(ctx);
+      f->state = 1;
+      return PANIO_POLL_PENDING;
+    case 1:
+      if (!panio_rt_until(ctx, state.level >= 2)) return PANIO_POLL_PENDING;
+      trace_time("met");
+      panio_rt_sleep_ms(ctx->rt, ctx->task_id, 15);
+      panio_rt_wait(ctx);
+      f->state = 2;
+      return PANIO_POLL_PENDING;
+    case 2:
+      if (!panio_rt_until_due(ctx, state.level >= 9, &f->in_time)) return PANIO_POLL_PENDING;
+      trace_time(f->in_time ? "early" : "late");
+      panio_rt_sleep_ms(ctx->rt, ctx->task_id, 100);
+      panio_rt_wait(ctx);
+      f->state = 3;
+      return PANIO_POLL_PENDING;
+    default:
+      if (!panio_rt_until_due(ctx, state.level >= 3, &f->in_time)) return PANIO_POLL_PENDING;
+      trace_time(f->in_time ? "early" : "late");
+      return PANIO_POLL_READY;
+  }
+}
+
+static void test_until_waits_for_a_condition_or_its_timeout(void) {
+  boot(UINT32_MAX - 24);
+  memset(&state, 0, sizeof state);
+  until_frame_t frame = {0};
+  panio_rt_spawn(&rt, until_poll, &frame);
+  uint32_t deadline_ms;
+  mock_run_for(&rt, 5);
+  CHECK(!panio_rt_next_deadline_ms(&rt, &deadline_ms));
+  set_level(2);
+  mock_run_for(&rt, 30);
+  set_level(3);
+  mock_run_for(&rt, 5);
+  CHECK_TRACE("met@4294967276 late@4294967291 early@10 ");
+  CHECK(!panio_rt_next_deadline_ms(&rt, &deadline_ms));
+}
+
+/* Waits for a level, logs it and sets another one. */
+typedef struct {
+  uint8_t state;
+  uint8_t level;
+  uint8_t next;
+  uint32_t limit_ms;
+} level_frame_t;
+
+static panio_poll_t level_poll(void *frame, const panio_ctx_t *ctx) {
+  level_frame_t *f = frame;
+  bool in_time;
+  if (f->state == 0) {
+    panio_rt_sleep_ms(ctx->rt, ctx->task_id, f->limit_ms);
+    panio_rt_wait(ctx);
+    f->state = 1;
+    return PANIO_POLL_PENDING;
+  }
+  if (!panio_rt_until_due(ctx, state.level == f->level, &in_time)) return PANIO_POLL_PENDING;
+  tracef("%u:%s ", f->level, in_time ? "met" : "late");
+  if (in_time) set_level(f->next);
+  return PANIO_POLL_READY;
+}
+
+static void clear_level(void *user_ctx) {
+  (void)user_ctx;
+  if (state.level == 5) set_level(0);
+}
+
+static void raise_level(void *user_ctx) {
+  (void)user_ctx;
+  set_level(5);
+}
+
+static void test_conditions_only_see_settled_state(void) {
+  boot(0);
+  memset(&state, 0, sizeof state);
+  level_frame_t first = {.level = 0, .next = 5, .limit_ms = 100};
+  level_frame_t second = {.level = 5, .limit_ms = 10};
+  panio_rt_watch(&rt, STATE_LEVEL, clear_level, NULL);
+  panio_rt_every(&rt, 10, raise_level, NULL);
+  panio_rt_spawn(&rt, level_poll, &first);
+  panio_rt_spawn(&rt, level_poll, &second);
+  mock_run_for(&rt, 15);
+  /* The watcher clears level 5 before the second task sees it, also when its time is up. */
+  CHECK_TRACE("0:met 5:late ");
+}
+
+static void test_alarm_that_fires_before_sleep_is_not_lost(void) {
+  boot(0);
+  blink_frame_t frame = {.tag = 'a', .remaining = 1, .delay_ms = 5};
+  panio_rt_spawn(&rt, blink_poll, &frame);
+  mock_lose_next_alarm();
+  mock_run_for(&rt, 50);
+  CHECK_TRACE("a@0 a:done ");
+}
+
+static panio_poll_t eager_poll(void *frame, const panio_ctx_t *ctx) {
+  uint16_t *rounds = frame;
+  if (*rounds > 0) panio_rt_until(ctx, true);
+  ++*rounds;
+  panio_rt_wait(ctx);
+  return PANIO_POLL_PENDING;
+}
+
+static void test_met_conditions_take_turns(void) {
+  boot(0);
+  uint16_t rounds[3] = {0};
+  for (uint8_t i = 0; i < 3; i++) panio_rt_spawn(&rt, eager_poll, &rounds[i]);
+  for (uint8_t i = 0; i < 30; i++) CHECK(panio_rt_step(&rt));
+  CHECK(rounds[0] == 11 && rounds[1] == 11 && rounds[2] == 11);
+}
+
+static void test_met_conditions_do_not_starve_timers(void) {
+  boot(0);
+  uint16_t rounds = 0;
+  panio_rt_spawn(&rt, eager_poll, &rounds);
+  panio_rt_every(&rt, 10, trace_time, "t");
+  for (uint8_t i = 0; i < 25; i++) {
+    CHECK(panio_rt_step(&rt));
+    mock.now_ms++;
+  }
+  CHECK(rounds == 25 + 1);
+  CHECK_TRACE("t@10 t@20 ");
+}
+
 /* ---- HAL completions ---- */
 
 typedef struct {
@@ -630,6 +795,12 @@ int main(void) {
   RUN(gpio_edge_reaches_listener);
   RUN(edge_racing_with_sleep_is_not_lost);
   RUN(watch_fires_only_on_change);
+  RUN(conditions_fire_when_they_become_true);
+  RUN(until_waits_for_a_condition_or_its_timeout);
+  RUN(conditions_only_see_settled_state);
+  RUN(met_conditions_take_turns);
+  RUN(met_conditions_do_not_starve_timers);
+  RUN(alarm_that_fires_before_sleep_is_not_lost);
   RUN(async_hal_completion_wakes_task);
   RUN(edge_storm_does_not_drop_task_wakes);
   RUN(channel_blocks_and_wakes_both_ends);

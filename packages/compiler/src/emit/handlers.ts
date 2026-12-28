@@ -600,6 +600,48 @@ function eventUnits(
   }
 }
 
+/* ---- Conditions ---- */
+
+function whenSteps(codegen: Codegen, handler: Handler): readonly string[] {
+  const { name, condition } = handler;
+  return condition === undefined
+    ? []
+    : [
+        `is_new = ${condition.cName}();`,
+        `if (is_new != was_${name}) {`,
+        `was_${name} = is_new;`,
+        "if (is_new) {",
+        call(codegen, handler, []),
+        "return true;",
+        "}",
+        "}",
+      ];
+}
+
+/**
+ * One check for all conditions of `when`, which start out as not met. It ends with the first handler
+ * that runs, whose changes the watchers see before other conditions do.
+ */
+function conditionUnits(codegen: Codegen, handlers: readonly Handler[]): readonly CodeUnit[] {
+  const own = handlers.filter(({ condition }) => condition !== undefined);
+  if (own.length === 0) {
+    return [];
+  }
+  const statics = own.map(({ name }): StaticObject => ({
+    name: `was_${name}`,
+    category: "tasks",
+    type: BOOL,
+    label: `last check of ${name}`,
+  }));
+  const functions = defineFunction("static bool check_conditions(void)", [
+    "bool is_new;",
+    ...own.flatMap((handler) => whenSteps(codegen, handler)),
+    "return false;",
+  ]);
+  const init = { ...NO_INIT, 0: ["panio_rt_on_settled(&g_rt0, check_conditions);"] };
+  return [{ statics, prototypes: [], functions, init }];
+}
+
 /* ---- Program ---- */
 
 function watchedField({ registration }: Handler): StateField | undefined {
@@ -626,5 +668,6 @@ export function emitHandlers(codegen: Codegen, handlers: readonly Handler[]): re
     ...handlers.flatMap((handler) => handlerUnits(codegen, handler)),
     ...[...watched].flatMap(([field, group]) => (field ? [watcher(codegen, field, group)] : [])),
     ...devices.flatMap((device) => eventUnits(codegen, device, subscribers)),
+    ...conditionUnits(codegen, handlers),
   ];
 }
