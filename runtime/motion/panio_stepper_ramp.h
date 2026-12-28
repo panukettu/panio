@@ -25,6 +25,7 @@ typedef struct {
   int8_t dir;
   uint8_t phase; /* panio_stepper_phase_t for the pending interval */
   bool stopping;
+  bool triangular;
 
   uint8_t repeats;
   uint32_t last_accel_us;
@@ -42,8 +43,8 @@ bool panio_stepper_ramp_plan(panio_stepper_ramp_t *ramp, int32_t delta_steps,
 /* Set DIR after planning, then arm the first pulse with this delay. Zero means idle. */
 uint32_t panio_stepper_ramp_first_delay_us(const panio_stepper_ramp_t *ramp);
 
-/* On timer expiry, true commits one pulse NOW. Rearm after *out_next_delay_us
-   or disarm on zero, including the final pulse. False means no pulse (idle). */
+/* On timer expiry, true commits one pulse NOW. The optional out_next_delay_us
+   gives the rearm delay or zero to disarm. False means no pulse (idle). */
 bool panio_stepper_ramp_step(panio_stepper_ramp_t *ramp, uint32_t *out_next_delay_us);
 
 /* At a pulse boundary, replace the pending delay with cur_delay_us. With no

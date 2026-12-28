@@ -12,11 +12,29 @@ static void check_idle(panio_stepper_ramp_t *ramp) {
   assert(!panio_stepper_ramp_step(ramp, &next) && next == 0);
 }
 
+static void check_nulls(void) {
+  panio_stepper_ramp_init(NULL);
+  assert(!panio_stepper_ramp_plan(NULL, 1, 100, 1));
+  panio_stepper_ramp_abort(NULL);
+  panio_stepper_ramp_stop_smooth(NULL);
+  assert(panio_stepper_ramp_first_delay_us(NULL) == 0);
+  uint32_t next = 1;
+  assert(!panio_stepper_ramp_step(NULL, &next) && next == 0);
+  assert(!panio_stepper_ramp_step(NULL, NULL));
+
+  panio_stepper_ramp_t ramp;
+  panio_stepper_ramp_init(&ramp);
+  assert(panio_stepper_ramp_plan(&ramp, 2, 600, 800));
+  assert(panio_stepper_ramp_step(&ramp, NULL) && ramp.position == 1);
+  assert(panio_stepper_ramp_step(&ramp, NULL) && ramp.position == 2);
+  assert(!panio_stepper_ramp_step(&ramp, NULL));
+  check_idle(&ramp);
+}
+
 static void check_inputs(void) {
   panio_stepper_ramp_t ramp;
   panio_stepper_ramp_init(&ramp);
   check_idle(&ramp);
-  assert(!panio_stepper_ramp_plan(NULL, 1, 100, 1));
   assert(!panio_stepper_ramp_plan(&ramp, 1, 0, 0));
   assert(!panio_stepper_ramp_plan(&ramp, 1, 100001, 1));
   assert(panio_stepper_ramp_plan(&ramp, 5, 1, 0));
@@ -30,7 +48,7 @@ static void check_inputs(void) {
 
 typedef struct {
   int32_t delta;
-  uint32_t speed, accel, accel_steps, cruise_us, first_us;
+  uint32_t speed, accel, accel_steps, min_us, first_us;
 } move_t;
 
 static void check_interval(const panio_stepper_ramp_t *ramp, uint32_t *history, uint32_t prev) {
@@ -40,7 +58,8 @@ static void check_interval(const panio_stepper_ramp_t *ramp, uint32_t *history, 
     assert(ramp->phase == PANIO_STEPPER_ACCEL && delay <= prev);
     history[ramp->steps_done] = delay;
   } else if (ramp->steps_done < ramp->decel_start) {
-    assert(ramp->phase == PANIO_STEPPER_CRUISE && delay == ramp->min_delay_us);
+    assert(ramp->phase == PANIO_STEPPER_CRUISE && delay <= prev);
+    if (!ramp->triangular) assert(delay == ramp->min_delay_us);
   } else {
     assert(ramp->phase == PANIO_STEPPER_DECEL && delay >= prev);
     assert(delay == history[ramp->remaining - 1]);
@@ -53,7 +72,7 @@ static uint64_t check_move(move_t move) {
   assert(panio_stepper_ramp_plan(&ramp, move.delta, move.speed, move.accel));
   uint32_t count = (uint32_t)(move.delta < 0 ? -(int64_t)move.delta : move.delta);
   assert(ramp.accel_steps == move.accel_steps && ramp.decel_start == count - move.accel_steps);
-  assert(ramp.min_delay_us == move.cruise_us);
+  assert(ramp.min_delay_us == move.min_us);
   uint32_t history[5000];
   assert(move.accel_steps <= sizeof history / sizeof history[0]);
   uint32_t delay = panio_stepper_ramp_first_delay_us(&ramp);
@@ -86,7 +105,7 @@ static void check_profiles(void) {
   }
   check_move((move_t){11, 1, 1, 1, 1000000, 1000000});
   check_move((move_t){13, 100000, UINT32_MAX, 1, 10, 22});
-  check_move((move_t){101, 100000, 1, 50, 10, 1000000});
+  check_move((move_t){-451, 600, 800, 225, 1667, 50000});
 }
 
 static void check_time(move_t move, uint64_t expected_us) {
@@ -97,10 +116,42 @@ static void check_time(move_t move, uint64_t expected_us) {
 
 static void check_physics(void) {
   /* Triangle: 2 sqrt(N/a). Trapezoid: two ramps of v/a and (N - v^2/a)/v cruise. */
+  check_time((move_t){3, 600, 800, 1, 1667, 50000}, 122474);
   check_time((move_t){10, 1000, 1000, 5, 1000, 44721}, 200000);
   check_time((move_t){200, 800, 800, 100, 1250, 50000}, 1000000);
   check_time((move_t){10000, 100000, 1000000, 5000, 10, 1414}, 200000);
   check_time((move_t){-10000, 2000, 1000, 2000, 500, 44721}, 7000000);
+  /* At a=1 the first and last intervals are capped at one second each. */
+  check_time((move_t){101, 100000, 1, 50, 10, 1000000}, 20099751 - 2 * 414214);
+}
+
+static void check_apex(panio_stepper_ramp_t *ramp, uint32_t prev, uint32_t apex) {
+  assert(ramp->phase == PANIO_STEPPER_ACCEL && ramp->cur_delay_us == prev);
+  uint32_t delay;
+  assert(panio_stepper_ramp_step(ramp, &delay));
+  assert(ramp->phase == PANIO_STEPPER_CRUISE && delay == apex);
+  assert(delay > ramp->min_delay_us && delay <= prev);
+  assert(panio_stepper_ramp_step(ramp, &delay));
+  assert(ramp->phase == PANIO_STEPPER_DECEL && delay == prev);
+}
+
+static void check_odd_triangles(void) {
+  panio_stepper_ramp_t ramp;
+  panio_stepper_ramp_init(&ramp);
+  assert(panio_stepper_ramp_plan(&ramp, 3, 600, 800));
+  check_apex(&ramp, 50000, 20711);
+
+  assert(panio_stepper_ramp_plan(&ramp, 101, 100000, 1));
+  for (int i = 0; i < 49; ++i) assert(panio_stepper_ramp_step(&ramp, NULL));
+  check_apex(&ramp, 100505, 99505);
+
+  assert(panio_stepper_ramp_plan(&ramp, INT32_MAX, 100000, 1));
+  /* Skip a billion pulses to the final acceleration interval, rounded to 22 us. */
+  ramp.steps_done = INT32_MAX / 2u - 1u;
+  ramp.position = (int32_t)ramp.steps_done;
+  ramp.remaining -= ramp.steps_done;
+  ramp.cur_delay_us = 22;
+  check_apex(&ramp, 22, 22);
 }
 
 static void check_stop(uint32_t after, uint32_t braking, uint8_t phase) {
@@ -178,9 +229,11 @@ static void check_limits(void) {
 }
 
 int main(void) {
+  check_nulls();
   check_inputs();
   check_profiles();
   check_physics();
+  check_odd_triangles();
   check_stop(37, 37, PANIO_STEPPER_ACCEL);
   check_stop(300, 225, PANIO_STEPPER_CRUISE);
   check_halts();

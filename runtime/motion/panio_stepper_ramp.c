@@ -20,7 +20,8 @@ static void plan_accel(panio_stepper_ramp_t *ramp) {
   uint64_t speed = ramp->max_speed_sps;
   uint64_t steps = speed * speed / (2ULL * ramp->accel_sps2);
   if (!steps) steps = 1;
-  if (steps > ramp->remaining / 2u) steps = ramp->remaining / 2u;
+  ramp->triangular = steps > ramp->remaining / 2u;
+  if (ramp->triangular) steps = ramp->remaining / 2u;
   ramp->accel_steps = (uint32_t)steps;
   ramp->decel_start -= ramp->accel_steps;
   uint64_t time_squared = TIME_SCALE / ramp->accel_sps2;
@@ -88,10 +89,12 @@ static uint32_t interval(panio_stepper_ramp_t *ramp, uint32_t k) {
 }
 
 void panio_stepper_ramp_init(panio_stepper_ramp_t *ramp) {
+  if (!ramp) return;
   *ramp = (panio_stepper_ramp_t){0};
 }
 
 void panio_stepper_ramp_abort(panio_stepper_ramp_t *ramp) {
+  if (!ramp) return;
   ramp->remaining = 0;
   ramp->cur_delay_us = 0;
   ramp->dir = 0;
@@ -120,7 +123,7 @@ bool panio_stepper_ramp_plan(panio_stepper_ramp_t *ramp, int32_t delta_steps,
 }
 
 uint32_t panio_stepper_ramp_first_delay_us(const panio_stepper_ramp_t *ramp) {
-  return ramp->cur_delay_us;
+  return ramp ? ramp->cur_delay_us : 0u;
 }
 
 static void start_decel(panio_stepper_ramp_t *ramp) {
@@ -130,6 +133,7 @@ static void start_decel(panio_stepper_ramp_t *ramp) {
 }
 
 void panio_stepper_ramp_stop_smooth(panio_stepper_ramp_t *ramp) {
+  if (!ramp) return;
   if (ramp->phase == PANIO_STEPPER_IDLE || ramp->phase == PANIO_STEPPER_DECEL) return;
   if (!ramp->steps_done || !ramp->accel_steps) {
     panio_stepper_ramp_abort(ramp);
@@ -148,16 +152,20 @@ static void advance(panio_stepper_ramp_t *ramp) {
       ramp->cur_delay_us = interval(ramp, ramp->steps_done + 1u);
       return;
     }
-    ramp->phase = PANIO_STEPPER_CRUISE;
-    ramp->cur_delay_us = ramp->min_delay_us;
+    if (ramp->steps_done < ramp->decel_start) {
+      ramp->phase = PANIO_STEPPER_CRUISE;
+      ramp->cur_delay_us = ramp->triangular ? interval(ramp, ramp->accel_steps + 1u)
+                                           : ramp->min_delay_us;
+      return;
+    }
   }
   if (ramp->steps_done == ramp->decel_start) start_decel(ramp);
   else if (ramp->phase == PANIO_STEPPER_DECEL) ramp->cur_delay_us = interval(ramp, ramp->remaining);
 }
 
 bool panio_stepper_ramp_step(panio_stepper_ramp_t *ramp, uint32_t *out_next_delay_us) {
-  if (!ramp->remaining) {
-    *out_next_delay_us = 0;
+  if (!ramp || !ramp->remaining) {
+    if (out_next_delay_us) *out_next_delay_us = 0;
     return false;
   }
   ramp->position = (int32_t)((uint32_t)ramp->position + ramp->dir);
@@ -166,6 +174,6 @@ bool panio_stepper_ramp_step(panio_stepper_ramp_t *ramp, uint32_t *out_next_dela
   if (!ramp->remaining) panio_stepper_ramp_abort(ramp);
   else if (ramp->repeats) --ramp->repeats;
   else advance(ramp);
-  *out_next_delay_us = ramp->cur_delay_us;
+  if (out_next_delay_us) *out_next_delay_us = ramp->cur_delay_us;
   return true;
 }
