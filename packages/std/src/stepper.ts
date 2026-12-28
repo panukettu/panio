@@ -124,7 +124,14 @@ export class Stepper implements HalDevice {
   }
 
   async moveTo(target: i32, options?: StepperMoveOptions): Promise<Result<void, StepperError>> {
-    return this.move((target - this.position()) | 0, options);
+    if ((target | 0) !== target) {
+      return err("invalid");
+    }
+    const delta = target - this.position();
+    if ((delta | 0) !== delta || delta === -0x80_00_00_00) {
+      return err("invalid");
+    }
+    return this.move(delta, options);
   }
 
   stop(smooth: bool = false): void {

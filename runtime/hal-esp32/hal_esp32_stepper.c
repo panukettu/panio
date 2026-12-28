@@ -10,10 +10,14 @@
 #include "esp_rom_sys.h"
 
 typedef struct {
+  uint8_t core, task_id;
+} wake_t;
+
+typedef struct {
   panio_stepper_ramp_t ramp;
   uint64_t due_us;
   panio_err_t *out_err;
-  uint8_t task_id, core;
+  wake_t owner;
   uint8_t step, dir, enable;
   bool invert_dir, invert_enable, configured;
 } stepper_t;
@@ -38,9 +42,13 @@ static void IRAM_ATTR rearm(void) {
   gptimer_set_alarm_action(timer, next == UINT64_MAX ? NULL : &alarm);
 }
 
-static void IRAM_ATTR finish(stepper_t *s) {
+static wake_t IRAM_ATTR finish(stepper_t *s) {
   if (s->out_err) *s->out_err = PANIO_OK;
-  panio_esp32_push(s->core, (panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = s->task_id});
+  return s->owner;
+}
+
+static void IRAM_ATTR push_wake(wake_t wake) {
+  panio_esp32_push(wake.core, (panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = wake.task_id});
 }
 
 /* Pulse coincident axes together before computing any of their next intervals. */
@@ -49,6 +57,8 @@ static bool IRAM_ATTR on_alarm(gptimer_handle_t handle, const gptimer_alarm_even
   (void)handle;
   (void)event;
   (void)context;
+  wake_t wakes[PANIO_STEPPER_MAX_SLOTS];
+  uint8_t count = 0;
   uint32_t irq = panio_hal_irq_save();
   uint64_t now = now_us();
   uint8_t due = 0;
@@ -68,10 +78,11 @@ static bool IRAM_ATTR on_alarm(gptimer_handle_t handle, const gptimer_alarm_even
     uint32_t next_us;
     panio_stepper_ramp_step(&s->ramp, &next_us);
     if (next_us) s->due_us = now + next_us;
-    else finish(s);
+    else wakes[count++] = finish(s);
   }
   rearm();
   panio_hal_irq_restore(irq);
+  for (uint8_t i = 0; i < count; i++) push_wake(wakes[i]);
   return false;
 }
 
@@ -174,6 +185,8 @@ void panio_hal_stepper_set_position(uint8_t slot, int32_t pos) {
 panio_err_t panio_hal_stepper_move_async(uint8_t slot, int32_t delta, uint32_t speed,
                                          uint32_t accel, uint8_t task_id, panio_err_t *out_err) {
   if (slot >= PANIO_STEPPER_MAX_SLOTS) return PANIO_ERR_INVALID;
+  wake_t wake;
+  bool completed = false;
   stepper_t *s = &axes[slot];
   uint32_t irq = panio_hal_irq_save();
   panio_err_t err = PANIO_OK;
@@ -181,24 +194,30 @@ panio_err_t panio_hal_stepper_move_async(uint8_t slot, int32_t delta, uint32_t s
   else if (!s->configured || !panio_stepper_ramp_plan(&s->ramp, delta, speed, accel))
     err = PANIO_ERR_INVALID;
   else {
-    s->task_id = task_id;
+    s->owner.task_id = task_id;
     s->out_err = out_err;
 #if PANIO_CORES > 1
-    s->core = panio_hal_core_id();
+    s->owner.core = panio_hal_core_id();
 #endif
     uint32_t delay = panio_stepper_ramp_first_delay_us(&s->ramp);
     if (delay) {
       gpio_set_level(s->dir, (delta > 0) != s->invert_dir);
       s->due_us = now_us() + delay;
       rearm();
-    } else finish(s);
+    } else {
+      wake = finish(s);
+      completed = true;
+    }
   }
   panio_hal_irq_restore(irq);
+  if (completed) push_wake(wake);
   return err;
 }
 
 void panio_hal_stepper_stop(uint8_t slot, bool smooth) {
   if (slot >= PANIO_STEPPER_MAX_SLOTS) return;
+  wake_t wake;
+  bool completed = false;
   stepper_t *s = &axes[slot];
   uint32_t irq = panio_hal_irq_save();
   if (s->ramp.remaining) {
@@ -206,10 +225,14 @@ void panio_hal_stepper_stop(uint8_t slot, bool smooth) {
     if (smooth) panio_stepper_ramp_stop_smooth(&s->ramp);
     else panio_stepper_ramp_abort(&s->ramp);
     if (s->ramp.remaining) s->due_us = last + s->ramp.cur_delay_us;
-    else finish(s);
+    else {
+      wake = finish(s);
+      completed = true;
+    }
     rearm();
   }
   panio_hal_irq_restore(irq);
+  if (completed) push_wake(wake);
 }
 
 #endif

@@ -21,7 +21,7 @@ const success = ok(undefined);
 function setup(options: StepperOptions = {}) {
   const hardware = new VirtualHardware(getBoard("pico"), {});
   const { clock, hal } = hardware;
-  const stepper = new VirtualStepper(clock, hal.gpio);
+  const stepper = new VirtualStepper(clock, hal.gpio, hardware.pins);
   const motor = new Stepper(step, dir, options);
   const boardHal = { ...hal, stepper };
   motor.attachHal(boardHal);
@@ -76,6 +76,23 @@ test("moveTo uses the current origin and only overrides defaults for one move", 
   expect(motor.position()).toBe(12);
 });
 
+test.each([
+  [0, NaN],
+  [0, 1.5],
+  [0x7fff_ffff, 0x8000_0000],
+  [-0x8000_0000, 0x7fff_ffff],
+  [0x7fff_ffff, -0x8000_0000],
+  [0, -0x8000_0000],
+])("moveTo from %p to %p rejects invalid targets and excessive travel", async (origin, target) => {
+  const { motor, clock } = setup();
+  motor.setPosition(origin);
+  const result = motor.moveTo(target);
+  await clock.advanceUs(1002);
+  motor.stop();
+  expect(await result).toEqual(err("invalid"));
+  expect(motor.position()).toBe(origin);
+});
+
 test.each([false, true])("enable and direction respect inversion = %p", async (invert) => {
   const { motor, gpio, clock } = setup({ enable, invertDir: invert, invertEnable: invert });
   expect(gpio.read(enable)).toBe(invert);
@@ -88,6 +105,30 @@ test.each([false, true])("enable and direction respect inversion = %p", async (i
   motor.disable();
   expect(gpio.read(enable)).toBe(invert);
 });
+
+test.each(["m5stickc-plus2", "esp32"] as const)(
+  "%s rejects unavailable outputs before changing any pins",
+  (board) => {
+    const { clock, hal, pins, events } = new VirtualHardware(getBoard(board), {});
+    const stepper = new VirtualStepper(clock, hal.gpio, pins);
+    const changes: number[] = [];
+    events.subscribe((event) => {
+      if (event.type === "pin_change") changes.push(event.pinId);
+    });
+    const invalid = err("invalid" as const);
+    expect(stepper.configure(0, { ...config, stepPin: pin(99) })).toEqual(invalid);
+    expect(stepper.configure(0, { ...config, dirPin: pin(34) })).toEqual(invalid);
+    expect(stepper.configure(0, { ...config, enablePin: pin(39) })).toEqual(invalid);
+    if (board === "m5stickc-plus2") {
+      expect(stepper.configure(0, { ...config, enablePin: enable })).toEqual(invalid);
+      expect(hal.gpio.read(enable)).toBe(true);
+    }
+    expect(changes).toEqual([]);
+    if (board === "esp32") {
+      expect(stepper.configure(0, { ...config, enablePin: enable })).toEqual(success);
+    }
+  },
+);
 
 test("busy moves and reconfiguration leave the original move intact", async () => {
   const { motor, clock, hal } = setup();
@@ -114,6 +155,35 @@ test("an immediate stop completes the move and cancels its pending pulse across 
   await clock.advanceUs(10_003);
   expect(await reverse).toEqual(success);
   expect(motor.position()).toBe(0);
+});
+
+test("stopping during a pulse immediately releases STEP and cancels its falling edge", async () => {
+  const { motor, clock, gpio } = setup();
+  const moving = motor.move(2);
+  await clock.advanceUs(1000);
+  expect(gpio.read(step)).toBe(true);
+  motor.stop(false);
+  expect(gpio.read(step)).toBe(false);
+  expect(await moving).toEqual(success);
+  gpio.write(step, true);
+  await clock.advanceUs(2);
+  expect(gpio.read(step)).toBe(true);
+});
+
+test("detaching on the final pulse lets the next axis reuse STEP as DIR", async () => {
+  const { motor, clock, gpio, hal } = setup();
+  const moving = motor.move(1);
+  await clock.advanceUs(1001);
+  expect(gpio.read(step)).toBe(true);
+  motor.detachHal();
+  expect(gpio.read(step)).toBe(false);
+  expect(await moving).toEqual(success);
+  const next = new Stepper(dir, step);
+  next.attachHal(hal);
+  const forward = next.move(1);
+  await clock.advanceUs(1002);
+  expect(gpio.read(step)).toBe(true);
+  expect(await forward).toEqual(success);
 });
 
 test("smooth stop mirrors the completed ramp, replacing the pending shorter interval", async () => {
@@ -177,6 +247,7 @@ test("positions wrap as signed 32-bit pulse counters", async () => {
   await clock.advanceUs(12);
   expect(await forward).toEqual(success);
   expect(motor.position()).toBe(-0x8000_0000);
+  expect(await motor.moveTo(-0x8000_0000)).toEqual(success);
 });
 
 test("four axes share a board, and detaching releases only the owner's slot", async () => {

@@ -13,6 +13,7 @@ import {
 } from "@0xp/panio/hal";
 
 import type { VirtualClock } from "./clock.ts";
+import type { PinBank } from "./pins.ts";
 
 type Completion = Result<void, HalError>;
 
@@ -32,15 +33,28 @@ interface Axis {
   readonly pins: StepperConfig;
   position: i32;
   motion: Motion | undefined;
+  pulseToken: number;
+  pulseActive: boolean;
 }
 
-function validPins({ stepPin, dirPin, enablePin }: StepperConfig): boolean {
-  return stepPin.id !== dirPin.id && enablePin?.id !== stepPin.id && enablePin?.id !== dirPin.id;
-}
-
-function complete(axis: Axis, motion: Motion): void {
-  axis.motion = undefined;
-  motion.resolve(ok(undefined));
+function validPins(bank: PinBank, { stepPin, dirPin, enablePin }: StepperConfig): boolean {
+  const enable = enablePin?.id;
+  if (stepPin.id === dirPin.id || enable === stepPin.id || enable === dirPin.id) {
+    return false;
+  }
+  try {
+    bank.requireMode(stepPin.id, "output");
+    bank.requireMode(dirPin.id, "output");
+    if (enable !== undefined) {
+      bank.requireMode(enable, "output");
+    }
+    return true;
+  } catch (error) {
+    if (error instanceof RangeError) {
+      return false;
+    }
+    throw error;
+  }
 }
 
 function validMotion(delta: number, speed: number, accel: number): boolean {
@@ -88,29 +102,44 @@ function delayUs({ done, remaining, minUs, acceleration, accelSteps, triangular 
 export class VirtualStepper implements StepperHal {
   readonly #clock: VirtualClock;
   readonly #gpio: GpioHal;
+  readonly #bank: PinBank;
   readonly #axes = new Map<u8, Axis>();
 
-  constructor(clock: VirtualClock, gpio: GpioHal) {
+  constructor(clock: VirtualClock, gpio: GpioHal, bank: PinBank) {
     this.#clock = clock;
     this.#gpio = gpio;
+    this.#bank = bank;
   }
 
   configure(slot: u8, pins: StepperConfig): Completion {
-    if (!Number.isInteger(slot) || slot < 0 || slot >= 4 || !validPins(pins)) {
+    if (!Number.isInteger(slot) || slot < 0 || slot >= 4 || !validPins(this.#bank, pins)) {
       return err("invalid");
     }
-    if (this.#axes.get(slot)?.motion) {
+    const previous = this.#axes.get(slot);
+    if (previous?.motion) {
       return err("busy");
     }
-    const { stepPin, dirPin, enablePin } = pins;
+    if (previous) {
+      this.#clearPulse(previous);
+    }
+    this.#configureOutputs(pins);
+    this.#axes.set(slot, {
+      pins,
+      position: 0,
+      motion: undefined,
+      pulseToken: 0,
+      pulseActive: false,
+    });
+    return ok(undefined);
+  }
+
+  #configureOutputs({ stepPin, dirPin, enablePin, invertEnable }: StepperConfig): void {
     this.#gpio.configure(stepPin, "output");
     this.#gpio.configure(dirPin, "output");
     if (enablePin) {
       this.#gpio.configure(enablePin, "output");
-      this.#gpio.write(enablePin, pins.invertEnable);
+      this.#gpio.write(enablePin, invertEnable);
     }
-    this.#axes.set(slot, { pins, position: 0, motion: undefined });
-    return ok(undefined);
   }
 
   setEnabled(slot: u8, enabled: bool): void {
@@ -156,11 +185,26 @@ export class VirtualStepper implements StepperHal {
     }
     const { done, accelSteps, remaining, lastUs } = motion;
     if (!smooth || !done || !accelSteps) {
-      complete(axis, motion);
+      this.#complete(axis, motion);
     } else if (remaining > accelSteps) {
       const elapsed = (this.#clock.hal.nowUs() - lastUs) >>> 0;
       this.#arm(axis, { ...motion, remaining: Math.min(done, accelSteps) }, elapsed);
     }
+  }
+
+  #clearPulse(axis: Axis): void {
+    if (!axis.pulseActive) {
+      return;
+    }
+    axis.pulseActive = false;
+    axis.pulseToken += 1;
+    this.#gpio.write(axis.pins.stepPin, false);
+  }
+
+  #complete(axis: Axis, motion: Motion): void {
+    axis.motion = undefined;
+    this.#clearPulse(axis);
+    motion.resolve(ok(undefined));
   }
 
   #arm(axis: Axis, motion: Motion, elapsed = 0): void {
@@ -179,12 +223,17 @@ export class VirtualStepper implements StepperHal {
     if (motion.remaining) {
       this.#arm(axis, motion);
     }
-    const { stepPin } = axis.pins;
-    this.#gpio.write(stepPin, true);
+    const token = axis.pulseToken;
+    axis.pulseActive = true;
+    this.#gpio.write(axis.pins.stepPin, true);
     this.#clock.schedule(2, () => {
-      this.#gpio.write(stepPin, false);
+      if (axis.pulseToken !== token) {
+        return;
+      }
       if (axis.motion === motion && !motion.remaining) {
-        complete(axis, motion);
+        this.#complete(axis, motion);
+      } else {
+        this.#clearPulse(axis);
       }
     });
   }

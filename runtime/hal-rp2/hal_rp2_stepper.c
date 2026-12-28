@@ -16,11 +16,12 @@ typedef struct {
 } stepper_t;
 
 static stepper_t axes[PANIO_STEPPER_MAX_SLOTS];
+static spin_lock_t *axis_lock;
 /* An alarm serves all moves on its core so that wakes reach their originating executor. */
 static int alarms[2] = {-1, -1};
 
-static spin_lock_t *axis_lock(void) {
-  return spin_lock_instance(PICO_SPINLOCK_ID_STRIPED_LAST);
+static void __attribute__((constructor)) claim_axis_lock(void) {
+  axis_lock = spin_lock_instance((uint)spin_lock_claim_unused(true));
 }
 
 static void finish(stepper_t *s) {
@@ -42,14 +43,16 @@ static void rearm(uint core) {
     hardware_alarm_unclaim(alarm);
     alarms[core] = -1;
   } else if (hardware_alarm_set_target(alarm, from_us_since_boot(next))) {
-    hardware_alarm_force_irq(alarm);
+    /* A past target leaves the SDK's high word unchanged, even for a forced IRQ. */
+    if (hardware_alarm_set_target(alarm, from_us_since_boot(time_us_64() + 4)))
+      hardware_alarm_force_irq(alarm);
   }
 }
 
 static void on_alarm(uint alarm) {
   (void)alarm;
   uint core = get_core_num();
-  uint32_t irq = spin_lock_blocking(axis_lock());
+  uint32_t irq = spin_lock_blocking(axis_lock);
   uint64_t now = time_us_64();
   uint32_t pins = 0;
   for (uint8_t i = 0; i < PANIO_STEPPER_MAX_SLOTS; i++) {
@@ -71,7 +74,7 @@ static void on_alarm(uint alarm) {
     else finish(s);
   }
   rearm(core);
-  spin_unlock(axis_lock(), irq);
+  spin_unlock(axis_lock, irq);
 }
 
 static bool claim_alarm(uint core) {
@@ -91,16 +94,17 @@ panio_err_t panio_hal_stepper_configure(uint8_t slot, uint8_t step, uint8_t dir,
       (enable != PANIO_PIN_NONE && !output_pin(enable)) ||
       step == dir || step == enable || dir == enable) return PANIO_ERR_INVALID;
   stepper_t *s = &axes[slot];
-  uint32_t irq = spin_lock_blocking(axis_lock());
+  uint32_t irq = spin_lock_blocking(axis_lock);
   if (s->active) {
-    spin_unlock(axis_lock(), irq);
+    spin_unlock(axis_lock, irq);
     return PANIO_ERR_BUSY;
   }
   panio_hal_gpio_configure(step, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
   panio_hal_gpio_configure(dir, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
   if (enable != PANIO_PIN_NONE) {
-    panio_hal_gpio_configure(enable, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
+    panio_hal_gpio_configure(enable, PANIO_GPIO_INPUT, PANIO_GPIO_PULL_NONE);
     gpio_put(enable, invert_enable);
+    gpio_set_dir(enable, GPIO_OUT);
   }
   panio_stepper_ramp_init(&s->ramp);
   s->step = step;
@@ -109,39 +113,39 @@ panio_err_t panio_hal_stepper_configure(uint8_t slot, uint8_t step, uint8_t dir,
   s->invert_dir = invert_dir;
   s->invert_enable = invert_enable;
   s->configured = true;
-  spin_unlock(axis_lock(), irq);
+  spin_unlock(axis_lock, irq);
   return PANIO_OK;
 }
 
 void panio_hal_stepper_set_enabled(uint8_t slot, bool enabled) {
   if (slot >= PANIO_STEPPER_MAX_SLOTS) return;
   stepper_t *s = &axes[slot];
-  uint32_t irq = spin_lock_blocking(axis_lock());
+  uint32_t irq = spin_lock_blocking(axis_lock);
   if (s->configured && s->enable != PANIO_PIN_NONE)
     gpio_put(s->enable, enabled != s->invert_enable);
-  spin_unlock(axis_lock(), irq);
+  spin_unlock(axis_lock, irq);
 }
 
 int32_t panio_hal_stepper_position(uint8_t slot) {
   if (slot >= PANIO_STEPPER_MAX_SLOTS) return 0;
-  uint32_t irq = spin_lock_blocking(axis_lock());
+  uint32_t irq = spin_lock_blocking(axis_lock);
   int32_t position = axes[slot].ramp.position;
-  spin_unlock(axis_lock(), irq);
+  spin_unlock(axis_lock, irq);
   return position;
 }
 
 void panio_hal_stepper_set_position(uint8_t slot, int32_t pos) {
   if (slot >= PANIO_STEPPER_MAX_SLOTS) return;
-  uint32_t irq = spin_lock_blocking(axis_lock());
+  uint32_t irq = spin_lock_blocking(axis_lock);
   if (axes[slot].configured) axes[slot].ramp.position = pos;
-  spin_unlock(axis_lock(), irq);
+  spin_unlock(axis_lock, irq);
 }
 
 panio_err_t panio_hal_stepper_move_async(uint8_t slot, int32_t delta, uint32_t speed,
                                          uint32_t accel, uint8_t task_id, panio_err_t *out_err) {
   if (slot >= PANIO_STEPPER_MAX_SLOTS) return PANIO_ERR_INVALID;
   stepper_t *s = &axes[slot];
-  uint32_t irq = spin_lock_blocking(axis_lock());
+  uint32_t irq = spin_lock_blocking(axis_lock);
   panio_err_t err = PANIO_OK;
   if (s->active) err = PANIO_ERR_BUSY;
   else if (!s->configured || !panio_stepper_ramp_plan(&s->ramp, delta, speed, accel))
@@ -161,14 +165,14 @@ panio_err_t panio_hal_stepper_move_async(uint8_t slot, int32_t delta, uint32_t s
       rearm(s->core);
     } else finish(s);
   }
-  spin_unlock(axis_lock(), irq);
+  spin_unlock(axis_lock, irq);
   return err;
 }
 
 void panio_hal_stepper_stop(uint8_t slot, bool smooth) {
   if (slot >= PANIO_STEPPER_MAX_SLOTS) return;
   stepper_t *s = &axes[slot];
-  uint32_t irq = spin_lock_blocking(axis_lock());
+  uint32_t irq = spin_lock_blocking(axis_lock);
   if (s->active && s->ramp.remaining) {
     uint64_t last = s->due_us - s->ramp.cur_delay_us;
     if (smooth) panio_stepper_ramp_stop_smooth(&s->ramp);
@@ -178,7 +182,7 @@ void panio_hal_stepper_stop(uint8_t slot, bool smooth) {
     else s->due_us = 0; /* The owner's IRQ delivers the wake without another pulse. */
     rearm(s->core);
   }
-  spin_unlock(axis_lock(), irq);
+  spin_unlock(axis_lock, irq);
 }
 
 #endif
