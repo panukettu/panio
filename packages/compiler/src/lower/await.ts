@@ -8,7 +8,7 @@ import {
 import { resolveRef } from "../analysis/refs.ts";
 import { isSocketWait } from "../analysis/sockets.ts";
 import { isWrite } from "../analysis/streams.ts";
-import { readsList, transferAt } from "../analysis/transfers.ts";
+import { listDevice, transferAt } from "../analysis/transfers.ts";
 import { unwrap } from "../ast.ts";
 import { VOID, resultOf, valueType } from "../ctypes.ts";
 import { uartTextFrame } from "../drivers/structs.ts";
@@ -209,7 +209,7 @@ function awaitDevice(
   const isImmediate = spec.op === undefined && isPromiseCall(analysis, call);
   if (!isImmediate) {
     const result = awaitOperation(scope, call, device.cName, spec);
-    return readsList(analysis, call) ? keepList(scope, call, result) : result;
+    return listDevice(analysis, call) ? keepList(scope, call, result) : result;
   }
   scope.lines.push(`${lowerDeviceCall(scope, call, owner, name).code};`);
   return DONE;

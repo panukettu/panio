@@ -59,23 +59,24 @@ import { arrayName, recordProperty, replacedArray, resolveRef } from "./refs.ts"
 import { projectNodes } from "./resizes.ts";
 import { routeHandlers } from "./routes.ts";
 import { isInvocation, isLiveCallback, liveBody } from "./streams.ts";
-import { transferAt } from "./transfers.ts";
+import { listDevice, transferAt } from "./transfers.ts";
 import { arraysFor, callsAt } from "./usage.ts";
 
-/** The array of a state field, or what a task borrows until it gets the next one. */
+/** The array of a state field, or what a task borrows until the next one is there. */
 type Replaced = ArrayNode | Message;
 
 /**
  * After `program.state.xs = ...`, JavaScript lets old names keep the old array, and C has only one
  * place for both. So nothing may hold the array of a field while the field is replaced. Without a
- * heap, a task also has only one place for the messages of each socket.
+ * heap, a task also has only one place for the messages of each socket, and all tasks share the one
+ * for the lists of a device.
  */
 interface Replacements {
   readonly analysis: Analysis;
   readonly byRoot: Map<Node, ReadonlySet<Replaced>>;
   /** Everything that some code replaces. */
   readonly all: ReadonlySet<Replaced>;
-  /** The arrays that some handler replaces, and so any `await` can. */
+  /** The arrays and lists that other handlers can replace during an `await`. */
   readonly byHandlers: ReadonlySet<Replaced>;
   readonly messagesIn: (node: Node) => readonly Message[];
 }
@@ -168,7 +169,7 @@ function heldBy({ analysis, all, messagesIn }: Replacements, node: Node): Readon
 
 function reportMessage({ reporter }: Analysis, node: Node): void {
   const message =
-    "receiving the next message replaces the one that this still uses; use it before that, or set `memory.heap` in panio.config.ts";
+    "the next message or list can replace the one that this still uses; use it before that and before any `await` that lets another task read one, or set `memory.heap` in panio.config.ts";
   reporter.error(node, "BORROWED_TEXT", message);
 }
 
@@ -626,20 +627,45 @@ function checkNames(
   follow({ replacements, names, targets: [], stale }, parts, stale);
 }
 
+/**
+ * What each task that can run beside the others replaces. The runs of a handler never overlap, but
+ * every connection can run any of the routes.
+ */
+function replacedByTasks(
+  context: Pick<Replacements, "analysis" | "byRoot">,
+  { registrations, http }: ProgramModel,
+): readonly ReadonlySet<Replaced>[] {
+  const routes = routeHandlers(http).flatMap((handler) => [...replacedBy(context, handler)]);
+  return [
+    ...registrations.map(({ handler }) => replacedBy(context, handler)),
+    ...Array.from({ length: http.server?.maxConnections ?? 1 }, () => new Set(routes)),
+  ];
+}
+
+/** A task only holds a list that it has read, so it takes a second one to replace that. */
+function sharedLists(
+  analysis: Analysis,
+  tasks: readonly ReadonlySet<Replaced>[],
+  nodes: readonly Node[],
+): readonly NewExpression[] {
+  const lists = new Set(nodes.flatMap((node) => listDevice(analysis, node) ?? []));
+  return [...lists].filter((list) => tasks.filter((replaced) => replaced.has(list)).length > 1);
+}
+
 function findReplacements(
   analysis: Analysis,
-  { registrations, http }: ProgramModel,
+  model: ProgramModel,
   nodes: readonly Node[],
 ): Replacements {
   const byRoot = new Map<Node, ReadonlySet<Replaced>>();
-  const handlers = [...registrations.map(({ handler }) => handler), ...routeHandlers(http)];
-  const byHandlers = handlers.flatMap((handler) => [...replacedBy({ analysis, byRoot }, handler)]);
+  const tasks = replacedByTasks({ analysis, byRoot }, model);
+  const arrays = withoutMessages(tasks.flatMap((replaced) => [...replaced]));
   const all = new Set(replacedIn(analysis, nodes));
   return {
     analysis,
     byRoot,
     all,
-    byHandlers: withoutMessages(byHandlers),
+    byHandlers: new Set([...arrays, ...sharedLists(analysis, tasks, nodes)]),
     messagesIn: [...all].some(isMessage) ? messageReads(analysis, nodes) : () => [],
   };
 }

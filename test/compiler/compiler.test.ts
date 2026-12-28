@@ -113,13 +113,24 @@ describe("generateBoardDts", () => {
   });
 });
 
+test("tells in the docs of a pin what its pad cannot do", () => {
+  const docs = generateBoardDts(getBoard("m5stickc-plus2")).split("\n");
+  const docOf = (name: string) =>
+    docs[docs.findIndex((line) => line.includes(` ${name}: Pin<`)) - 1]?.trim();
+  expect(docOf("GPIO36")).toEndWith(" · input-only, no internal pull */");
+  expect(docOf("BTN_A")).toEndWith(" · input-only, no internal pull */");
+  expect(docOf("GPIO4")).toEndWith(" · reserved for battery power hold */");
+  expect(docOf("POWER_HOLD")).toEndWith(" · reserved for battery power hold */");
+  expect(docOf("GPIO32")).not.toMatch(/input-only|pull|reserved/u);
+});
+
 /* ---- Compiling ---- */
 
 type Files = Readonly<Record<string, string>>;
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
 import { BME280, Ble, Button, Channel, Led, NeoPixel, Program, SSD1306, ST7789, Wifi, err, isErr, isOk, log, ms, ok, rgb565, sec, sleep, type Result } from "@0xp/panio/std";
-import { ADS1115, AnalogInput, Buzzer, DS3231, DigitalIn, DigitalOut, INA219, IP2363, IP2368, MPU6050, Motor, PCA9685, RotaryEncoder, Servo, Uart, Ultrasonic, hz } from "@0xp/panio/std";
+import { ADS1115, AnalogInput, Buzzer, DS3231, DigitalIn, DigitalOut, HX711, INA219, IP2363, IP2368, MPU6050, Motor, PCA9685, RotaryEncoder, Servo, Uart, Ultrasonic, XPT2046, hz } from "@0xp/panio/std";
 import { asI16, asU8, type f32, type i32, type u8, type u16, type u32 } from "@0xp/panio/hal";
 `;
 
@@ -1300,6 +1311,8 @@ describe("Static Panio TS", () => {
       'new DigitalIn(board.pins.GPIO36, { pull: "down" })',
       'new Button(board.pins.GPIO34, { pull: "up" })',
       "new RotaryEncoder(board.pins.GPIO32, board.pins.GPIO34)",
+      "new HX711(board.pins.GPIO34, board.pins.GPIO25)",
+      "new XPT2046(board.spi0, { sck: board.pins.GPIO18, mosi: board.pins.GPIO23, miso: board.pins.GPIO19, cs: board.pins.GPIO5, irq: board.pins.GPIO36 })",
     ].map((device) => ({
       name: `a pad of an esp32 that cannot do what ${device} needs`,
       code: "PIN_CAPABILITY",

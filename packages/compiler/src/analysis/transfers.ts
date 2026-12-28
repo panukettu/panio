@@ -74,12 +74,12 @@ export function transferAt(analysis: Analysis, node: Node): BusTransfer | undefi
   );
 }
 
-/** Whether `node` reads a list that the device keeps until it reads the next one. */
-export function readsList(analysis: Analysis, node: Node): boolean {
-  return (
+/** The device that `node` reads a list of, which it keeps until any task reads the next one. */
+export function listDevice(analysis: Analysis, node: Node): NewExpression | undefined {
+  const isRead =
     isCallExpression(node) &&
     isPropertyAccessExpression(node.expression) &&
-    node.expression.name.text === "readCapabilities" &&
-    calledDevice(analysis, node)?.className === "FUSB302"
-  );
+    node.expression.name.text === "readCapabilities";
+  const device = isRead ? calledDevice(analysis, node) : undefined;
+  return device?.className === "FUSB302" ? device.node : undefined;
 }

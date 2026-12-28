@@ -58,12 +58,17 @@ static panio_poll_t panio_ap33772s_read_status(panio_ap33772s_t *dev, panio_ap33
 }
 
 /* @snippet panio_ap33772s_read_pdo_count */
-static panio_poll_t panio_ap33772s_read_pdo_count(panio_ap33772s_t *dev, panio_ap33772s_op_t *op,
-                                                  const panio_ctx_t *ctx) {
+static panio_poll_t panio_ap33772s_count(panio_ap33772s_t *dev, panio_ap33772s_op_t *op,
+                                         const panio_ctx_t *ctx) {
   if (!op->step) return panio_ap33772s_transfer(dev, op, 0x20, 26, ctx);
   op->count.value = 0;
   for (uint8_t i = 1; i < 26; i += 2) op->count.value += op->rx[i] >> 7;
-  panio_poll_t poll = panio_ap33772s_finish(dev, op, 0);
+  return panio_ap33772s_finish(dev, op, 0);
+}
+
+static panio_poll_t panio_ap33772s_read_pdo_count(panio_ap33772s_t *dev, panio_ap33772s_op_t *op,
+                                                  const panio_ctx_t *ctx) {
+  panio_poll_t poll = panio_ap33772s_count(dev, op, ctx);
   op->count.ok = op->result.ok;
   op->count.error = op->result.error;
   return poll;

@@ -159,15 +159,18 @@ static void panio_fusb302_keep(panio_fusb302_t *dev, const panio_fusb302_op_t *o
   }
 }
 
+static panio_poll_t panio_fusb302_offers(panio_fusb302_t *dev, panio_fusb302_op_t *op,
+                                         const panio_ctx_t *ctx) {
+  if (op->step) return panio_fusb302_receive(dev, op, ctx);
+  op->expected = PANIO_PD_SOURCE_CAPS;
+  panio_poll_t poll = panio_fusb302_transfer(dev, op, ctx, 0x41, 1, 1);
+  if (op->step == 1) op->step = 2;
+  return poll;
+}
+
 static panio_poll_t panio_fusb302_read_capabilities(panio_fusb302_t *dev, panio_fusb302_op_t *op,
                                                     const panio_ctx_t *ctx) {
-  if (!op->step) {
-    op->expected = PANIO_PD_SOURCE_CAPS;
-    panio_poll_t poll = panio_fusb302_transfer(dev, op, ctx, 0x41, 1, 1);
-    if (op->step == 1) op->step = 2;
-    return poll;
-  }
-  if (panio_fusb302_receive(dev, op, ctx) == PANIO_POLL_PENDING) return PANIO_POLL_PENDING;
+  if (panio_fusb302_offers(dev, op, ctx) == PANIO_POLL_PENDING) return PANIO_POLL_PENDING;
   op->capabilities.ok = op->result.ok;
   op->capabilities.error = op->result.error;
   if (!op->result.ok) return PANIO_POLL_READY;

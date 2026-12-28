@@ -35,7 +35,7 @@ async function compile({
 }: App): Promise<CompileResult> {
   const entry = "src/main.ts";
   const main = `import { board } from "@0xp/panio/board";
-    import { Channel, Led, Program, UdpSocket, Wifi, ms, sleep } from "@0xp/panio/std";
+    import { Channel, FUSB302, Led, Program, UdpSocket, Wifi, ms, sleep } from "@0xp/panio/std";
     import type { u8 } from "@0xp/panio/hal";
     import { HttpServer } from "@0xp/panio/std/http";
     export const program = new Program(board, { devices: { ${devices} }, state: { ${state} } });
@@ -1092,6 +1092,27 @@ test.each([
           const got = await program.devices.udp.recv(program.state.bytes);
           if (!got.ok) return new Response("none");
           ${body}
+        }`,
+    },
+  };
+  expect(await socketCodes(app)).toEqual(codes);
+  expect(await socketCodes({ ...app, heapBytes: 4096 })).toEqual([]);
+});
+
+test.each([
+  [2, ["BORROWED_TEXT"]],
+  [1, []],
+])("a route can hold a list of an FUSB302 for %d connections: %j", async (connections, codes) => {
+  const app: App = {
+    devices: `server: new HttpServer(board.wifi, { maxConnections: ${connections} }),
+      pd: new FUSB302(board.i2c0, { sda: board.pins.GP4, scl: board.pins.GP5 })`,
+    files: {
+      "offers.ts": `${HTTP} import { ms, sleep } from "@0xp/panio/std";
+        import { program } from "../main.ts";
+        export async function GET() {
+          const offers = await program.devices.pd.readCapabilities();
+          await sleep(ms(5));
+          return Response.json({ count: offers.ok ? offers.value.length : 0 });
         }`,
     },
   };

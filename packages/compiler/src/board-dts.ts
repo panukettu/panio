@@ -75,6 +75,18 @@ function importLine(radios: readonly RadioKind[]): string {
   return `  import type { ${names.join(", ")} } from "@0xp/panio/hal";`;
 }
 
+/** What the program cannot do with a pin. */
+function padNotes({ powerHoldPin }: BoardManifest, pin: PinDefinition): readonly string[] {
+  const limits = [
+    ...(pin.inputOnly ? ["input-only"] : []),
+    ...(pin.noPull ? ["no internal pull"] : []),
+  ].join(", ");
+  return [
+    ...(limits === "" ? [] : [limits]),
+    ...(pin.id === powerHoldPin ? ["reserved for battery power hold"] : []),
+  ];
+}
+
 function pinLines(
   board: BoardManifest,
   buses: readonly Bus[],
@@ -94,7 +106,7 @@ function pinLines(
       ? [bus]
       : usable.map((signal) => `${bus}.${signal.name}`);
   });
-  const description = [`${names} (pin ${id})`, ...routes].join(" · ");
+  const description = [`${names} (pin ${id})`, ...routes, ...padNotes(board, pin)].join(" · ");
   const caps = capabilities.map((capability) => `"${capability}"`).join(" | ");
   return [`      /** ${description} */`, `      readonly ${name}: Pin<${id}, ${caps}>;`];
 }

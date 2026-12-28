@@ -9,7 +9,7 @@ const { toolchains } = await doctor({ boards: ["arduino-nano"] });
 const avr = toolchains[0]?.installed?.root;
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
-import { ADXL345, type Ds1307Time, AP33772S, AT24C32, BM8563, BMP085, DS1307, DigitalOut, FT6336U, FUSB302, ILI9341, ILI9486, IP2363, IP2366, IP2368, IP2369, ITG3205, MAX7219, MLX90393, MMC5603, MPU6500, MPU6886, MPU9250, MPU9255, Program, QMC5883L, RC522, SSD1680, ST7735S, SW2303, ShiftIn, ShiftOut, XPT2046, hz, log, ms, rgb565, sleep } from "@0xp/panio/std";
+import { ADXL345, type Ds1307Time, AP33772S, AT24C32, BM8563, BMP085, DS1307, DigitalIn, DigitalOut, FT6336U, FUSB302, ILI9341, ILI9486, IP2363, IP2366, IP2368, IP2369, ITG3205, MAX7219, MLX90393, MMC5603, MPU6500, MPU6886, MPU9250, MPU9255, Program, QMC5883L, RC522, SSD1680, ST7735S, SW2303, ShiftIn, ShiftOut, XPT2046, hz, log, ms, rgb565, sleep } from "@0xp/panio/std";
 import type { u16, u8 } from "@0xp/panio/hal";
 `;
 
@@ -526,6 +526,37 @@ test.concurrent("keeps the offers of a source on the heap while an FUSB302 reads
   expect(log).toBe("2 9000 1");
 });
 
+const FUSB = `new FUSB302(board.i2c0, { ${I2C} })`;
+const OTHER_FUSB = `new FUSB302(board.i2c0, { ${I2C}, address: 0x23 })`;
+
+test.concurrent("lends the offers of each FUSB302 until the only task that reads them reads more", async () => {
+  const source = `${program(FUSB, OTHER_FUSB)}
+    p.spawn(async () => {
+      const first = await p.devices.d0.readCapabilities();
+      const second = await p.devices.d1.readCapabilities();
+      await sleep(ms(20));
+      if (first.ok && second.ok) log(\`\${first.value.length} \${second.value.length}\`);
+    });
+    p.spawn(async () => { await sleep(ms(500)); await p.devices.d1.detectCc(); });`;
+  const { log } = await ran({ source }, { FIFO: `${ONE_OFFER},${TWO_OFFERS}` });
+  expect(log).toBe("1 2");
+});
+
+test.concurrent.each([
+  ["FUSB302", "readCapabilities()"],
+  ["AP33772S", "readPdoCount()"],
+])("tells why an %s cannot start to read", async (kind, call) => {
+  const device = `new ${kind}(board.i2c0, { ${I2C} })`;
+  const source = using({
+    device,
+    body: `const seen = await d.${call}; if (!seen.ok) log(seen.error);`,
+  });
+  const [timeout, bus] = await Promise.all(
+    ["PANIO_ERR_TIMEOUT", "PANIO_ERR_BUS"].map((error) => ran({ source }, { I2C_ERROR: error })),
+  );
+  expect([timeout?.log, bus?.log]).toEqual(["timeout", "bus_error"]);
+});
+
 /* ---- Diagnostics ---- */
 
 interface Rejection {
@@ -567,6 +598,25 @@ const REJECTIONS: Readonly<Record<string, Rejection>> = {
       "new ShiftOut(board.pins.D2, board.pins.D3, { latch: board.pins.D10 })",
     ),
   },
+  ...Object.fromEntries(
+    [
+      "new DigitalOut(board.pins.D12)",
+      "new ShiftOut(board.pins.D2, board.pins.D12)",
+      "new IP2368(board.i2c0, { sda: board.pins.A4, scl: board.pins.A5, intPin: board.pins.D12 })",
+    ].map((device) => [
+      `an output on the MISO pin of an arduino-nano that uses SPI in ${device}`,
+      {
+        code: "PIN_CONFLICT",
+        board: "arduino-nano",
+        source: wrong(`new MAX7219(board.spi0, { ${NANO_SPI}, cs: board.pins.D7 })`, device),
+      },
+    ]),
+  ),
+  "the MISO pin of an arduino-nano as the cs of an SPI device": {
+    code: "PIN_CONFLICT",
+    board: "arduino-nano",
+    source: wrong(`new MAX7219(board.spi0, { ${NANO_SPI}, cs: board.pins.D12 })`),
+  },
   "a clock on the data pin of a ShiftIn": {
     code: "PIN_CONFLICT",
     source: wrong("new ShiftIn(board.pins.GP13, board.pins.GP13, board.pins.GP15)"),
@@ -597,7 +647,17 @@ const REJECTIONS: Readonly<Record<string, Rejection>> = {
   },
   "the offers of a source after an FUSB302 has read others, without a heap": {
     code: "BORROWED_TEXT",
-    source: using({ device: `new FUSB302(board.i2c0, { ${I2C} })`, body: TWO_LISTS }),
+    source: using({ device: FUSB, body: TWO_LISTS }),
+  },
+  "the offers of a source that another task can replace during a sleep, without a heap": {
+    code: "BORROWED_TEXT",
+    source: `${program(FUSB)}
+      p.spawn(async () => {
+        const offers = await p.devices.d0.readCapabilities();
+        await sleep(ms(20));
+        if (offers.ok) log(\`\${offers.value.length}\`); //!
+      });
+      p.every(ms(5), async () => { await p.devices.d0.readCapabilities(); });`,
   },
   ...Object.fromEntries(
     [
@@ -625,6 +685,18 @@ test.concurrent.each(Object.entries(REJECTIONS))("rejects %s", async (_, rejecti
   const line = source.split("\n").findIndex((text) => text.endsWith("//!")) + 1;
   if (line > 0) expect(own[0]).toMatchObject({ line, severity: "error" });
   expect(output).toBeUndefined();
+});
+
+test.concurrent.each([
+  [
+    "an input beside SPI",
+    "new DigitalIn(board.pins.D12)",
+    `new MAX7219(board.spi0, { ${NANO_SPI}, cs: board.pins.D7 })`,
+  ],
+  ["an output without SPI", "new DigitalOut(board.pins.D12)", "new DigitalOut(board.pins.D11)"],
+])("lets the MISO pin of an arduino-nano be %s", async (_, first, second) => {
+  const { diagnostics } = await compile({ board: "arduino-nano", source: program(first, second) });
+  expect(diagnostics).toEqual([]);
 });
 
 test.concurrent("lets chips share a bus with an MPU9250 beside its magnetometer", async () => {

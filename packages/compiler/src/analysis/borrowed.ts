@@ -53,10 +53,10 @@ import { arrayHome, arraySource, changeAt } from "./arrays.ts";
 import { type ArrayCall, arrayCallAt } from "./callbacks.ts";
 import { entryOf, propertyKey, resolveRef } from "./refs.ts";
 import { isRouteInput } from "./sockets.ts";
-import { packetSocket, readsList } from "./transfers.ts";
+import { listDevice, packetSocket } from "./transfers.ts";
 import { arraysFor } from "./usage.ts";
 
-/** The last packet of a UDP socket, or the last message of a WebSocket or list of a device. */
+/** The last packet of a UDP socket or list of a device, or the last message of a WebSocket. */
 export type Message = NewExpression | "message";
 
 /**
@@ -158,10 +158,11 @@ export function receivesMessage(analysis: Analysis, node: Node): boolean {
   return analysis.project.facts.receives.has(node) || packetSocket(analysis, node) !== undefined;
 }
 
-/** What `node` gets that is only there until the same task replaces it. */
+/** What `node` gets that is only there until the next one replaces it. */
 export function borrowedMessage(analysis: Analysis, node: Node): Message | undefined {
-  const isMessage = analysis.project.facts.receives.has(node) || readsList(analysis, node);
-  return isMessage ? "message" : packetSocket(analysis, node);
+  return analysis.project.facts.receives.has(node)
+    ? "message"
+    : (packetSocket(analysis, node) ?? listDevice(analysis, node));
 }
 
 function borrowedMessages(analysis: Analysis, nodes: readonly Node[]): ReadonlySet<Message> {

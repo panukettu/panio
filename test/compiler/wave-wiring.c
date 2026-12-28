@@ -3,6 +3,7 @@
  * REGS       the registers of the I2C chips, or their memory with ADDRESS_BYTES of 2
  * MISO       the bytes of each SPI answer
  * FIFO       the packets that an FUSB302 received
+ * I2C_ERROR  why no I2C transfer can start
  * FREES_ALL  for a program that has nothing on its heap in the end */
 #include "panio_heap.h"
 #include "stash.h"
@@ -65,6 +66,9 @@ panio_err_t spy_i2c_write_read_async(uint8_t bus, uint8_t addr, const uint8_t *t
                                      uint8_t *rx, uint16_t rx_len, uint8_t task_id,
                                      panio_err_t *out_err) {
   CHECK(bus == 0);
+#ifdef I2C_ERROR
+  return I2C_ERROR;
+#endif
   return begin(&i2c, (transfer_t){.tx = tx, .rx = rx, .tx_len = tx_len, .rx_len = rx_len,
                                   .chip = addr, .task = task_id, .out_err = out_err});
 }

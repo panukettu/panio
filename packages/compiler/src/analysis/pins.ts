@@ -87,10 +87,29 @@ function checkOutput({ reporter }: Analysis, { device, claim }: OwnedClaim): voi
   }
 }
 
+/** The input whose pull-up the driver always turns on. */
+function pulledUpPin(device: Device): number | undefined {
+  switch (device.kind) {
+    case "HX711": {
+      return device.dout;
+    }
+    case "XPT2046": {
+      return device.irq;
+    }
+    default: {
+      return undefined;
+    }
+  }
+}
+
 function checkPull({ reporter }: Analysis, { device, claim: { pin, node } }: OwnedClaim): void {
-  if (pin.noPull === true && "pull" in device && device.pull !== "none") {
-    const message = `${pin.name} has no pull resistors; give \`${device.name}\` \`pull: "none"\` and add a resistor to the circuit`;
-    reporter.error(node, "PIN_CAPABILITY", message);
+  const isFixed = pulledUpPin(device) === pin.id;
+  const isChosen = "pull" in device && device.pull !== "none";
+  if (pin.noPull === true && (isFixed || isChosen)) {
+    const advice = isFixed
+      ? `\`${device.name}\` needs its pull-up, so use another pin`
+      : `give \`${device.name}\` \`pull: "none"\` and add a resistor to the circuit`;
+    reporter.error(node, "PIN_CAPABILITY", `${pin.name} has no pull resistors; ${advice}`);
   }
 }
 
@@ -192,16 +211,31 @@ function checkSerial({ reporter }: Analysis, first: Device, second: Device): voi
 /** The SPI hardware of an ATmega328P keeps D10 high and stops its PWM, whichever pin is the `cs`. */
 const ATMEGA328P_SS = 10;
 
-function checkHardwareSelect(analysis: Analysis, claims: readonly OwnedClaim[]): void {
+/** It also makes D12 an input, even if no device has a `miso`. */
+const ATMEGA328P_MISO = 12;
+
+/** What the SPI hardware does to a pin that `device` needs for something else. */
+function spiOverride({ device, claim }: OwnedClaim): string | undefined {
+  const { id, name } = claim.pin;
+  if (id === ATMEGA328P_SS && !(isSpiDevice(device) && device.wiring.cs === id)) {
+    return `keeps ${name} high; it can only be a \`cs\``;
+  }
+  return id === ATMEGA328P_MISO && isDriven(device, claim)
+    ? `makes ${name} an input; it cannot be an output`
+    : undefined;
+}
+
+function checkSpiOverrides(analysis: Analysis, claims: readonly OwnedClaim[]): void {
   const { project, reporter } = analysis;
   const user = claims.find(({ device }) => isSpiDevice(device))?.device;
   if (user === undefined || project.board.mcu !== "atmega328p") {
     return;
   }
-  for (const { device, claim } of claims.filter((owned) => owned.claim.pin.id === ATMEGA328P_SS)) {
-    if (!isSpiDevice(device) || device.wiring.cs !== ATMEGA328P_SS) {
-      const message = `\`${user.name}\` uses SPI, which keeps ${claim.pin.name} high; it can only be a \`cs\``;
-      reporter.error(claim.node, "PIN_CONFLICT", message);
+  for (const owned of claims) {
+    const override = spiOverride(owned);
+    if (override !== undefined) {
+      const message = `\`${user.name}\` uses SPI, which ${override}`;
+      reporter.error(owned.claim.node, "PIN_CONFLICT", message);
     }
   }
 }
@@ -241,6 +275,6 @@ export function checkPins(analysis: Analysis, devices: readonly Device[]): void 
     checkChipSelect(analysis, first, second);
     checkSerial(analysis, first, second);
   }
-  checkHardwareSelect(analysis, claims);
+  checkSpiOverrides(analysis, claims);
   checkLogPort(analysis, devices);
 }

@@ -35,7 +35,7 @@ import { checkReturns } from "./analysis/results.ts";
 import { ringArrays } from "./analysis/rings.ts";
 import { checkSubset } from "./analysis/subset.ts";
 import { buildsText, checkTexts, isReadLine } from "./analysis/texts.ts";
-import { readsList } from "./analysis/transfers.ts";
+import { listDevice } from "./analysis/transfers.ts";
 import { analyzeUsage, bindArrays } from "./analysis/usage.ts";
 import { SLICE, TEXT, VIEW } from "./ctypes.ts";
 import { generate } from "./generate.ts";
@@ -147,7 +147,7 @@ function emptyAnalysis(project: Project, reporter: DiagnosticLog, heap?: HeapPla
 /** Before anything is known about the arrays of the program but whether devices give it any. */
 function baseAnalysis(project: Project, reporter: DiagnosticLog, heap?: HeapPlan): Analysis {
   const empty = emptyAnalysis(project, reporter, heap);
-  const readsLists = projectNodes(empty).some((node) => readsList(empty, node));
+  const readsLists = projectNodes(empty).some((node) => listDevice(empty, node) !== undefined);
   return { ...emptyAnalysis(project, reporter, heap), readsLists };
 }
 
