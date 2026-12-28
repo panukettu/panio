@@ -6,7 +6,7 @@ import { Canvas, type PixelFormat } from "@0xp/panio/std/gfx";
 import { decodeJpegToCanvas } from "@0xp/panio/std/jpeg";
 import { DHT11, DS18B20, DShot, IrNec, Ook433 } from "@0xp/panio/std/pulse";
 
-import { type App, type HarnessedApp, execute } from "./c11.ts";
+import { type HarnessedApp, execute } from "./c11.ts";
 import {
   BYTES,
   CAMERA_PINS,
@@ -18,7 +18,7 @@ import {
   testFirmwares,
 } from "./track-b.ts";
 
-type Runnable = App & Pick<HarnessedApp, "defines">;
+type Runnable = Omit<HarnessedApp, "harness">;
 
 async function run(app: Runnable): Promise<readonly string[]> {
   const stdout = await execute({ ...app, harness: "test/compiler/track-b-part2.c" });
@@ -241,6 +241,24 @@ test.concurrent.each(Object.entries(EXCHANGES))(
   },
 );
 
+test.concurrent.each(["return await", "return"])(
+  "preserves the DS18B20 temperature through an async helper with %s",
+  async (statement) => {
+    const output = await run({
+      board: "pico",
+      defines: { ANSWERS: answersOf(scratchpad(COLD)) },
+      source: program({
+        devices: "water: new DS18B20(board.pins.GP4)",
+        before: `async function read() { ${statement} p.devices.water.readTempC(); }`,
+        task: `const result = await read();
+          if (result.ok) log(\`\${result.value}\`);
+          else log(result.error);`,
+      }),
+    });
+    expect(output.at(-1)).toBe("-10.125");
+  },
+);
+
 /* ---- Raw pulses ---- */
 
 const LINE = `line: new PulsePin(board.pins.GP2, { tickHz: 2_000_000, carrierHz: 38_000, idleLevel: true })`;
@@ -288,6 +306,31 @@ test.concurrent.each(HEAPS)("sends and captures raw pulses %s", async (_, heap) 
     "txrx 2 2000000 0 1 200 5: 32775 9",
     "2;got 32868 60 0 got 1 2 3 overrun;timeout;invalid invalid",
   ]);
+});
+
+test.concurrent("rejects an empty heap txRx without consuming the next frame", async () => {
+  const output = await run({
+    board: "pico",
+    heapBytes: 4096,
+    // The mock shares TX/RX with RX. Both hardware HALs reject a null TX argument.
+    spies: ["pulse_tx_rx_async"],
+    defines: {
+      ANSWERS: "1,50",
+      "spy_pulse_tx_rx_async(pin, hz, idle, tx, count, ...)":
+        "((tx) == NULL && (count) == 0 ? PANIO_ERR_INVALID : PANIO_ERR_BUS)",
+    },
+    source: program({
+      devices: LINE,
+      state: "tx: new Uint16Array(0), rx: new Uint16Array(2)",
+      before: "p.every(ms(10), () => { p.state.tx = new Uint16Array(1); });",
+      task: `const { line } = p.devices;
+        const sent = await line.txRx(p.state.tx, { idleTicks: 200, timeoutMs: 5 }, p.state.rx);
+        if (!sent.ok) log(sent.error);
+        const got = await line.rx({ idleTicks: 200, timeoutMs: 5 }, p.state.rx);
+        if (got.ok) log(\` \${p.state.rx[0] ?? 0}\`);`,
+    }),
+  });
+  expect(output).toEqual(["rx 2 2000000 0 1 200 5", "invalid 50"]);
 });
 
 test.concurrent("keeps the pulses of an array that a timer replaces meanwhile", async () => {
@@ -416,6 +459,47 @@ test.concurrent("refuses a second scan until the first is over", async () => {
     }),
   });
   expect(output.at(-1)).toBe("busy;2;2;");
+});
+
+test.concurrent("keeps the borrowed list length when a scan is busy", async () => {
+  const output = await run({
+    board: "picow",
+    // TypeScript cannot retain a borrowed list across scans. Observe it when the task logs.
+    spies: ["uart_log"],
+    defines: {
+      "spy_uart_log(msg)": '__builtin_printf("%s %u\\n", msg, (unsigned)dev_ble.list.length)',
+    },
+    source: program({
+      devices: CENTRAL,
+      before: "p.spawn(async () => { await sleep(ms(50)); await p.devices.ble.scan(ms(100)); });",
+      task: `const first = await p.devices.ble.scan(ms(5));
+        if (!first.ok) return;
+        await sleep(ms(60));
+        const second = await p.devices.ble.scan(ms(100));
+        if (!second.ok) log(second.error);`,
+    }),
+  });
+  expect(output[0]).toBe("busy 2");
+});
+
+test.concurrent("rejects runtime addresses of the wrong length before connecting", async () => {
+  const output = await run({
+    board: "picow",
+    source: program({
+      devices: CENTRAL,
+      before: `import type { BleAddress } from "@0xp/panio/hal";
+        async function connect(addr: readonly u8[]) {
+          const result = await p.devices.ble.connect(addr as BleAddress);
+          if (!result.ok) log(\`\${result.error};\`);
+        }`,
+      task: `await connect([1, 2, 3, 4, 5]);
+        await connect([1, 2, 3, 4, 5, 6, 7]);`,
+    }),
+  });
+  expect(output).toEqual([
+    "central 0 0 0 0 0 0 type 0 timeout 0 / response 0 connected 0 sent",
+    "io_error;io_error;",
+  ]);
 });
 
 test.concurrent.each([

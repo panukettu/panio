@@ -137,9 +137,6 @@ function packageRoot(): string {
 const PACKAGE_ROOT = packageRoot();
 const HTTP_SOURCES = ["/packages/hal/src/types.ts", "/packages/std/src/http.ts"];
 
-/** Readings here have plain numbers with fractions, unlike those of the program. */
-const READING_SOURCES = ["/packages/std/src/pulse.ts"];
-
 function isPanioSource(file: string, sources: readonly string[]): boolean {
   return sources.some(
     (suffix) =>
@@ -305,13 +302,9 @@ function isOmittable({ flags }: TsSymbol): boolean {
   return (flags & SymbolFlags.Optional) !== 0;
 }
 
-function isReading({ declarations }: TsSymbol): boolean {
-  return declarations.some((declaration) => isPanioSource(declaration.path, READING_SOURCES));
-}
-
 async function convertField(conversion: Conversion, symbol: TsSymbol): Promise<Field | undefined> {
   const fact = await convert(conversion, await conversion.checker.getTypeOfSymbol(symbol));
-  const type = fact.kind === "number" && isReading(symbol) ? F32 : sizedType(fact);
+  const type = sizedType(fact);
   if (type === undefined || type.kind === "void") {
     return undefined;
   }

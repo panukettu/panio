@@ -65,13 +65,15 @@ function borrowList(
   const text = `.name = ${deviceText(scope, call, "raw->name")}`;
   const fields = [`.addr = &${cName}.addrs[i]`, ...PLAIN_FIELDS, text];
   scope.lines.push(
-    `for (uint8_t i = 0; ${op}.result.ok && i < ${op}.count; i++) {`,
+    `if (${op}.result.ok) {`,
+    `for (uint8_t i = 0; i < ${op}.count; i++) {`,
     `panio_ble_scan_result_t *raw = &${cName}.found[i];`,
     `${cName}.addrs[i] = (panio_array_u8_t)${header};`,
     `${cName}.list.data[i] = (${name}){${fields.join(", ")}};`,
     "}",
     `${cName}.list.length = ${op}.count;`,
     `${op}.result.value = &${cName}.list;`,
+    "}",
   );
 }
 
@@ -131,11 +133,17 @@ function awaitScan(scope: FunctionScope, call: CallExpression, device: BleCentra
 
 /* ---- Connections ---- */
 
-/** An address that is missing when the program runs has no bytes to copy. */
 function copyAddress(scope: FunctionScope, view: ArrayView, op: string): void {
   const copy = `memcpy(${op}.addr, ${dataOf(view)}, ${ADDRESS_BYTES});`;
-  const isSized = lengthOf(view) === String(ADDRESS_BYTES);
-  scope.lines.push(isSized ? copy : `if (${lengthOf(view)} == ${ADDRESS_BYTES}) ${copy}`);
+  const length = lengthOf(view);
+  if (length === String(ADDRESS_BYTES)) {
+    scope.lines.push(copy);
+    return;
+  }
+  scope.lines.push(
+    `if (${length} == ${ADDRESS_BYTES}) ${copy}`,
+    `else ${op}.call = (panio_ble_call_t){.started = true, .err = PANIO_BLE_IO_ERROR};`,
+  );
 }
 
 function connectTo(

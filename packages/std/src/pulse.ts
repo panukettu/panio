@@ -6,6 +6,7 @@ import {
   type PulseHal,
   type PulseRxConfig,
   type Result,
+  type f32,
   type u16,
   type u32,
   type u8,
@@ -279,8 +280,8 @@ export class IrNec extends Protocol {
 }
 
 export interface DhtReading {
-  readonly humidity: number;
-  readonly tempC: number;
+  readonly humidity: f32;
+  readonly tempC: f32;
 }
 
 function responseStart(words: Uint16Array, count = words.length): number {
@@ -375,7 +376,7 @@ function dallasCrc(bytes: Uint8Array): number {
   return crc;
 }
 
-function scratchpadTemperature(bytes: Uint8Array): Result<number, HalError> {
+function scratchpadTemperature(bytes: Uint8Array): Result<f32, HalError> {
   const [lo = 0, hi = 0] = bytes;
   const config = bytes[4] ?? 0;
   if ((config & 0x9f) !== 0x1f || dallasCrc(bytes) !== 0) {
@@ -432,7 +433,7 @@ export class DS18B20 extends Protocol {
     return this.line.tx(skipRom(command));
   }
 
-  async #scratchpad(): Transfer<number> {
+  async #scratchpad(): Transfer<f32> {
     const bytes = new Uint8Array(9);
     const slot = Uint16Array.of(5);
     const capture = new Uint16Array(5);
@@ -448,7 +449,7 @@ export class DS18B20 extends Protocol {
     return scratchpadTemperature(bytes);
   }
 
-  async readTempC(): Transfer<number> {
+  async readTempC(): Transfer<f32> {
     const convert = await this.#command(0x44);
     if (!convert.ok) {
       return convert;

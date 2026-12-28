@@ -87,7 +87,8 @@ function awaitCaptured(
   const type = pulseRxOp(scope.codegen.analysis.project.structs);
   const op = childFrame(scope, "pulse_rx", type);
   const data = [`.data = ${receivingData(scope, call, filled)}`, `.cap = ${lengthOf(filled)}`];
-  const fields = [...(sent ? sentFields(scope, call, sent) : []), ...data, ...settings];
+  const tx = sent === undefined ? [] : sentFields(scope, call, sent);
+  const fields = [`.has_tx = ${sent !== undefined}`, ...tx, ...data, ...settings];
   scope.lines.push(`${op} = (${type.name}){${fields.join(", ")}};`);
   awaitDriver(scope, call, "panio_pulse_rx", [`&${cName}`, `&${op}`]);
   finishReceiving(scope, filled, receivedBy(op, "value"));

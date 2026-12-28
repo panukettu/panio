@@ -28,7 +28,7 @@ static panio_poll_t panio_pulse_tx(const panio_pulse_pin_t *dev, panio_pulse_tx_
 /* @snippet panio_pulse_rx */
 static panio_err_t panio_pulse_listen(const panio_pulse_pin_t *dev, panio_pulse_rx_op_t *op,
                                       uint8_t task_id) {
-  if (op->tx == NULL) {
+  if (!op->has_tx) {
     return panio_hal_pulse_rx_async(dev->pin, dev->tick_hz, op->idle_level, op->idle_ticks,
                                     op->timeout_ms, op->data, op->cap, &op->len, task_id,
                                     &op->call.err);

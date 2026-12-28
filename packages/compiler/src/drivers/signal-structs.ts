@@ -50,7 +50,6 @@ export function pulseTxOp(structs: StructRegistry): StructType {
   return pulseOperation(structs, "pulse_tx_op", VOID, { tx: CONST_PULSES, tx_len: U16 });
 }
 
-/** Without `tx`, the line only listens. */
 export function pulseRxOp(structs: StructRegistry): StructType {
   return pulseOperation(structs, "pulse_rx_op", U16, {
     tx: CONST_PULSES,
@@ -61,6 +60,7 @@ export function pulseRxOp(structs: StructRegistry): StructType {
     len: U16,
     idle_ticks: U16,
     idle_level: BOOL,
+    has_tx: BOOL,
   });
 }
 

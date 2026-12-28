@@ -38,6 +38,7 @@ test("PulsePin preserves odd halves, queued frames and the caller's receive capa
   line.attachHal(hal);
   pulse.loopback(pin);
   pulse.inject(pin, Uint16Array.of(50));
+  expect(await line.txRx(new Uint16Array(0), config, into)).toEqual(err("invalid"));
   expect(await line.tx(words)).toEqual(ok(undefined));
   words.fill(0);
   expect(await line.rx(config, into)).toEqual(ok(1));
