@@ -24,6 +24,7 @@ import {
   listPorts,
   loadConfig,
   monitor,
+  supportsTemplate,
 } from "@0xp/panio";
 import { startSimProject } from "@0xp/panio/hal-sim";
 import { Canvas } from "@0xp/panio/std/gfx";
@@ -43,6 +44,7 @@ type EventOf<T extends PanioEvent["type"]> = Extract<PanioEvent, { readonly type
 
 const { boards: readiness, cacheDir } = await doctor({ projectRoot: ROOT, boards: BOARD_IDS });
 const readyBoards = new Set(readiness.filter(({ ready }) => ready).map(({ board }) => board));
+const WIFI_BOARDS = BOARD_IDS.filter((id) => describeBoard(id).wireless.includes("wifi"));
 const testOn = (...boards: BoardId[]) => test.skipIf(boards.some((id) => !readyBoards.has(id)));
 
 let workDir: string;
@@ -342,11 +344,23 @@ describe("initProject", () => {
     "template %s typechecks, checks, and passes its generated test",
     async (template) => {
       const root = await createProject();
-      const board = template === "web-server" ? "picow" : "pico";
+      const board = supportsTemplate(template, describeBoard("pico")) ? "pico" : "picow";
       await initProject({ projectRoot: root, board, template });
       await expectStarterPasses(root, board);
     },
   );
+
+  test.each(WIFI_BOARDS)("api starter has one route and no diagnostics on %s", async (board) => {
+    const root = await createProject();
+    await initProject({ projectRoot: root, board, template: "api" });
+    expect(typecheck(root)).toEqual({ exitCode: 0, stdout: "" });
+    expect(await check({ projectRoot: root })).toMatchObject({
+      ok: true,
+      diagnostics: [],
+      memory: { fits: true },
+      report: { http: { routes: 1, assets: 0 } },
+    });
+  });
 
   test.each(["picow", "esp32-c6"] as const)("web-server starter serves on %s", async (board) => {
     const root = await createProject({ "src/public/index.html": "mine" });
@@ -366,7 +380,10 @@ describe("initProject", () => {
     expect(report?.http).toMatchObject({ routes: 1, assets: 2 });
   });
 
-  test("web-server starter follows the configured entry, route directory, assets and prefix", async () => {
+  test.each<[TemplateId, string, string]>([
+    ["api", "hello", "src/app/index.ts"],
+    ["web-server", "status", "src/web/index.html"],
+  ])("%s starter follows the configured layout", async (template, route, linkingFile) => {
     const root = await createProject({
       "panio.config.ts": configFor(
         "picow",
@@ -374,11 +391,11 @@ describe("initProject", () => {
         api: { path: "src/routes", static: "src/web", prefix: "/v1" }`,
       ),
     });
-    await initProject({ projectRoot: root, template: "web-server" });
-    expect(await Bun.file(path.join(root, "src/routes/status/route.ts")).exists()).toBe(true);
-    const page = await Bun.file(path.join(root, "src/web/index.html")).text();
-    expect(page).toContain("/v1/status");
-    expect(page).not.toContain("/api/status");
+    await initProject({ projectRoot: root, template });
+    expect(await Bun.file(path.join(root, `src/routes/${route}/route.ts`)).exists()).toBe(true);
+    const text = await Bun.file(path.join(root, linkingFile)).text();
+    expect(text).toContain(`/v1/${route}`);
+    expect(text).not.toContain(`/api/${route}`);
     await expectStarterPasses(root, "picow");
   });
 
@@ -397,11 +414,12 @@ describe("initProject", () => {
     }
   });
 
-  test.each<[string, Files]>([
-    ["requested", {}],
-    ["configured", { "panio.config.json": `{ "board": "pico" }` }],
-    ["hoisted", { "panio.config.ts": configFor("pico") }],
-  ])("web-server starter leaves no files behind without Wi-Fi: %s board", async (kind, files) => {
+  test.each<[TemplateId, string, Files]>([
+    ["api", "requested", {}],
+    ["web-server", "requested", {}],
+    ["web-server", "configured", { "panio.config.json": `{ "board": "pico" }` }],
+    ["web-server", "hoisted", { "panio.config.ts": configFor("pico") }],
+  ])("%s starter leaves no files behind without Wi-Fi: %s board", async (template, kind, files) => {
     const root = await mkdtemp(path.join(await createProject(), "app-"));
     await write(root, files);
     const { events, onEvent } = recorder();
@@ -411,7 +429,7 @@ describe("initProject", () => {
       {
         projectRoot: root,
         board,
-        template: "web-server",
+        template,
         installPackages: async (request) => void installs.push(request),
       },
       onEvent,

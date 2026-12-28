@@ -11,6 +11,7 @@ export const TEMPLATE_IDS = [
   "button",
   "ssd1306",
   "st7789",
+  "api",
   "web-server",
 ] as const;
 
@@ -70,17 +71,20 @@ export const TEMPLATES: readonly TemplateInfo[] = [
   { id: "button", label: "button blinker" },
   { id: "ssd1306", label: "hello world ssd1306" },
   { id: "st7789", label: "hello world st7789" },
+  { id: "api", label: "hello world api" },
   { id: "web-server", label: "web server" },
 ];
 
 export const DEFAULT_TEMPLATE: TemplateId = "blinker";
+
+const WIFI_TEMPLATES: ReadonlySet<TemplateId> = new Set(["api", "web-server"]);
 
 export function isTemplateId(value: string): value is TemplateId {
   return (TEMPLATE_IDS as readonly string[]).includes(value);
 }
 
 export function supportsTemplate(template: TemplateId, { wireless }: BoardManifest): boolean {
-  return template !== "web-server" || wireless.includes("wifi");
+  return !WIFI_TEMPLATES.has(template) || wireless.includes("wifi");
 }
 
 function pinName(board: BoardManifest, id: number): string {
@@ -366,7 +370,46 @@ function st7789Source(board: BoardManifest): string {
   ].join("\n");
 }
 
-function webServerSource({ name }: BoardManifest): string {
+/** Starts the access point and the server, then logs the URL of `urlPath`. */
+function serveTask({ name }: BoardManifest, urlPath: string): string {
+  return `program.spawn(async () => {
+  const { wifi, server } = program.devices;
+  const ap = await wifi.startAp("panio-web", "panio1234");
+  if (!ap.ok) {
+    log(ap.error);
+    return;
+  }
+  const started = await server.start();
+  if (started.ok) log(\`Hello from ${name}: http://\${wifi.apIp()}${urlPath}\`);
+  else log(started.error);
+});
+`;
+}
+
+function apiSource(board: BoardManifest, { api }: TemplateLayout): string {
+  return `import { board } from "@0xp/panio/board";
+import { Program, log } from "@0xp/panio/std/core";
+import { HttpServer } from "@0xp/panio/std/http";
+import { Wifi } from "@0xp/panio/std/wifi";
+
+export const program = new Program(board, {
+  devices: {
+    wifi: new Wifi(board.wifi),
+    server: new HttpServer(board.wifi),
+  },
+});
+
+${serveTask(board, `${api.prefix}/hello`)}`;
+}
+
+const HELLO_ROUTE = `import { Response } from "@0xp/panio/std/http";
+
+export function GET() {
+  return Response.json({ message: "Hello world!" });
+}
+`;
+
+function webServerSource(board: BoardManifest): string {
   return `import { board } from "@0xp/panio/board";
 import { Program, log } from "@0xp/panio/std/core";
 import { HttpServer } from "@0xp/panio/std/http";
@@ -387,18 +430,7 @@ program.watch("ledOn", (ledOn) => {
   else program.devices.led.off();
 });
 
-program.spawn(async () => {
-  const { wifi, server } = program.devices;
-  const ap = await wifi.startAp("panio-web", "panio1234");
-  if (!ap.ok) {
-    log(ap.error);
-    return;
-  }
-  const started = await server.start();
-  if (started.ok) log(\`Hello from ${name}: http://\${wifi.apIp()}\`);
-  else log(started.error);
-});
-`;
+${serveTask(board, "")}`;
 }
 
 function statusRoute(routePath: string, entry: string): string {
@@ -555,7 +587,8 @@ function displayTest(label: string, { name }: BoardManifest): string {
   ].join("\n");
 }
 
-function webServerTest(prefix: string): string {
+/** A test against the live server at `url`. */
+function httpTest(title: string, steps: string): string {
   return `import { expect, test } from "bun:test";
 import { type SimRunner, startSimProject } from "@0xp/panio/hal-sim";
 
@@ -567,11 +600,31 @@ async function serverUrl(sim: SimRunner): Promise<string> {
   }
 }
 
-test("serves the page and toggles the LED", async () => {
+test("${title}", async () => {
   const sim = await startSimProject({ projectRoot: import.meta.dir + "/..", httpPort: 0, watch: false });
   try {
     const url = await serverUrl(sim);
-    const page = await fetch(url);
+${steps}
+  } finally {
+    await sim.stop();
+  }
+});
+`;
+}
+
+function apiTest({ prefix }: TemplateLayout["api"]): string {
+  return httpTest(
+    "greets the client with JSON",
+    `    const hello = await fetch(url + "${prefix}/hello");
+    expect(hello.status).toBe(200);
+    expect(await hello.json()).toEqual({ message: "Hello world!" });`,
+  );
+}
+
+function webServerTest({ prefix }: TemplateLayout["api"]): string {
+  return httpTest(
+    "serves the page and toggles the LED",
+    `    const page = await fetch(url);
     expect(page.status).toBe(200);
     expect(await page.text()).toContain("<button>");
 
@@ -581,36 +634,43 @@ test("serves the page and toggles the LED", async () => {
 
     const toggled = await fetch(url + "${prefix}/status", { method: "POST" });
     expect(toggled.status).toBe(200);
-    expect(await toggled.json()).toEqual({ ledOn: true });
-  } finally {
-    await sim.stop();
-  }
-});
-`;
+    expect(await toggled.json()).toEqual({ ledOn: true });`,
+  );
 }
 
-const GENERATORS: Readonly<Record<TemplateId, (board: BoardManifest) => string>> = {
+type TemplateGenerator<T> = (board: BoardManifest, layout: TemplateLayout) => T;
+
+const GENERATORS: Readonly<Record<TemplateId, TemplateGenerator<string>>> = {
   empty: emptySource,
   blinker: blinkerSource,
   button: buttonSource,
   ssd1306: ssd1306Source,
   st7789: st7789Source,
+  api: apiSource,
   "web-server": webServerSource,
 };
 
-const TEST_GENERATORS: Readonly<
-  Record<TemplateId, (board: BoardManifest, layout: TemplateLayout) => string>
-> = {
+const TEST_GENERATORS: Readonly<Record<TemplateId, TemplateGenerator<string>>> = {
   empty: emptyTest,
   blinker: blinkerTest,
   button: buttonTest,
   ssd1306: (board) => displayTest("SSD1306", board),
   st7789: (board) => displayTest("ST7789", board),
-  "web-server": (_, { api }) => webServerTest(api.prefix),
+  api: (_, { api }) => apiTest(api),
+  "web-server": (_, { api }) => webServerTest(api),
 };
 
-export function templateSource(template: TemplateId, board: BoardManifest): string {
-  return GENERATORS[template](board);
+const FILE_GENERATORS: Partial<Record<TemplateId, TemplateGenerator<readonly TemplateFile[]>>> = {
+  api: (_, { api }) => [{ path: `${api.path}/hello/route.ts`, content: HELLO_ROUTE }],
+  "web-server": webServerFiles,
+};
+
+export function templateSource(
+  template: TemplateId,
+  board: BoardManifest,
+  layout = DEFAULT_LAYOUT,
+): string {
+  return GENERATORS[template](board, layout);
 }
 
 export function templateTestSource(
@@ -627,5 +687,5 @@ export function templateFiles(
   board: BoardManifest,
   layout = DEFAULT_LAYOUT,
 ): readonly TemplateFile[] {
-  return template === "web-server" ? webServerFiles(board, layout) : [];
+  return FILE_GENERATORS[template]?.(board, layout) ?? [];
 }

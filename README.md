@@ -81,6 +81,8 @@ bun run sim --http-port 0
 
 Open the HTTP server URL printed by the simulator. The app runs on a separate port from the workbench. On hardware, the starter creates a `panio-web` access point with password `panio1234` and logs the URL.
 
+For a JSON API without a page, use `--template api`. Its only route answers `GET /api/hello` with `{"message":"Hello world!"}`.
+
 Add handlers under `src/api/` and static files under `src/public/`. The [web server reference](specs/spec-v0.md#file-based-web-server) covers typed JSON, streaming, server-sent events and WebSockets.
 
 ## Library

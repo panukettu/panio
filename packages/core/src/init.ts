@@ -215,7 +215,7 @@ function projectFiles(
   return [
     { path: path.basename(configFile), content: configSource(board, targets) },
     { path: "tsconfig.json", content: TSCONFIG },
-    { path: layout.entry, content: templateSource(template, board) },
+    { path: layout.entry, content: templateSource(template, board, layout) },
     { path: DEFAULT_TEST, content: templateTestSource(template, board, layout) },
     ...templateFiles(template, board, layout),
   ];

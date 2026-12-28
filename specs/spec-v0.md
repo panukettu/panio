@@ -58,6 +58,7 @@ my-project/
 │   └── board.d.ts         # auto-generated from active board in panio.config
 ├── src/
 │   ├── main.ts
+│   ├── api/hello/route.ts   # api
 │   ├── api/status/route.ts  # web-server
 │   └── public/index.html    # web-server
 └── test/
@@ -83,6 +84,8 @@ The heap is off by default. Set `memory.heap` to a positive integer in bytes to 
 ### File-based web server
 
 Create a project with `panio init my-web --board picow --template web-server`. The starter exports `program` from `src/main.ts`, starts a SoftAP and serves `src/public/index.html` at `/`. In `src/api/status/route.ts`, `GET` returns the LED state and `POST` toggles it. `test/main.test.ts` fetches the page and exercises both handlers against the live simulator.
+
+The `api` template starts the same SoftAP without an LED or static files. `GET` in `src/api/hello/route.ts` returns `{"message":"Hello world!"}`, the starter logs the URL of that route and the test fetches it.
 
 The optional `api` object controls discovery. Both directories must be under `src/` and cannot overlap.
 
@@ -196,7 +199,7 @@ On RP2 and dual-core Xtensa boards, `.panio/board.d.ts` also exposes `program.sp
 | `panio dev [--board <id>] [--port <p>]`                  | Watches `src/` and config, rebuilds, flashes and monitors.                                                            |
 | `panio doctor [--board <id>] [--install]`                | Checks GCC, SDKs and the flasher for configured boards, or all boards outside a project.                              |
 
-`init` prompts for missing choices when interactive. Defaults are `pico` and `blinker`. Templates are `empty`, `blinker`, `button`, `ssd1306`, `st7789` and `web-server` (Wi-Fi only). The `ssd1306` template uses `OLED_SDA` and `OLED_SCL` for the 72×40 panel on `esp32-c3-oled`.
+`init` prompts for missing choices when interactive. Defaults are `pico` and `blinker`. Templates are `empty`, `blinker`, `button`, `ssd1306`, `st7789`, `api` and `web-server` (the last two need Wi-Fi). The `ssd1306` template uses `OLED_SDA` and `OLED_SCL` for the 72×40 panel on `esp32-c3-oled`.
 
 `doctor --install` requires a project or `--board`. It downloads missing toolchains and SDKs. The flasher installs separately.
 

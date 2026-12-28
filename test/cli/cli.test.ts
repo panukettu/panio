@@ -421,30 +421,26 @@ describe("init and check", () => {
     expect(installed).toEqual([["bun", "install"]]);
   });
 
-  test.each([
-    ["picow", true],
-    ["pico", false],
-  ] as const)(
-    "offers the web-server template interactively on %s: %p",
-    async (board, isOffered) => {
-      const cwd = await createDir();
-      const offered: string[] = [];
-      await run(["init"], {
-        cwd,
-        prompt: {
-          text: async () => ".",
-          multiSelect: async (_, choices) =>
-            choices.filter(({ value }) => value === board).map(({ value }) => value),
-          select: async (_, choices) => {
-            offered.push(...choices.map(({ value }) => value));
-            return undefined;
-          },
+  test.each<[BoardId, readonly string[]]>([
+    ["picow", ["api", "web-server"]],
+    ["pico", []],
+  ])("offers the Wi-Fi templates interactively on %s: %p", async (board, wifiTemplates) => {
+    const cwd = await createDir();
+    const offered: string[] = [];
+    await run(["init"], {
+      cwd,
+      prompt: {
+        text: async () => ".",
+        multiSelect: async (_, choices) =>
+          choices.filter(({ value }) => value === board).map(({ value }) => value),
+        select: async (_, choices) => {
+          offered.push(...choices.map(({ value }) => value));
+          return undefined;
         },
-      });
-      expect(offered).toContain("blinker");
-      expect(offered.includes("web-server")).toBe(isOffered);
-    },
-  );
+      },
+    });
+    expect(offered).toEqual(["empty", "blinker", "button", "ssd1306", "st7789", ...wifiTemplates]);
+  });
 
   test.each([{ args: ["init"] }, { args: ["init", "--board", "pico"] }])(
     "offers web-server for an existing Wi-Fi config with %p",
@@ -464,12 +460,12 @@ describe("init and check", () => {
     },
   );
 
-  test("init --template web-server offers only Wi-Fi boards and selects the first", async () => {
+  test.each(["api", "web-server"])("--template %s offers only Wi-Fi boards", async (template) => {
     const cwd = await createDir();
     const wifi = listProjectBoards().filter(({ wireless }) => wireless.includes("wifi"));
     const offered: string[] = [];
     const selected: string[] = [];
-    const result = await run(["init", "--template", "web-server"], {
+    const result = await run(["init", "--template", template], {
       cwd,
       prompt: {
         text: async () => ".",
