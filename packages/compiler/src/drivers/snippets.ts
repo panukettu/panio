@@ -2,21 +2,30 @@ import type { CSnippet } from "../types.ts";
 import ads1115 from "./ads1115.c" with { type: "text" };
 import analog from "./analog.c" with { type: "text" };
 import array from "./array.c" with { type: "text" };
+import as5600 from "./as5600.c" with { type: "text" };
 import ble from "./ble.c" with { type: "text" };
 import bme280 from "./bme280.c" with { type: "text" };
+import bus from "./bus.c" with { type: "text" };
 import button from "./button.c" with { type: "text" };
 import buzzer from "./buzzer.c" with { type: "text" };
 import canvas from "./canvas.c" with { type: "text" };
 import ds3231 from "./ds3231.c" with { type: "text" };
 import encoder from "./encoder.c" with { type: "text" };
+import gc9a01 from "./gc9a01.c" with { type: "text" };
+import gpio from "./gpio.c" with { type: "text" };
 import heapStrings from "./heap-strings.c" with { type: "text" };
 import http from "./http.c" with { type: "text" };
+import hx711 from "./hx711.c" with { type: "text" };
 import i2c from "./i2c.c" with { type: "text" };
 import ina219 from "./ina219.c" with { type: "text" };
+import ina226 from "./ina226.c" with { type: "text" };
+import ina3221 from "./ina3221.c" with { type: "text" };
+import ld2410c from "./ld2410c.c" with { type: "text" };
 import led from "./led.c" with { type: "text" };
 import math from "./math.c" with { type: "text" };
 import motor from "./motor.c" with { type: "text" };
 import mpu6050 from "./mpu6050.c" with { type: "text" };
+import mt6701 from "./mt6701.c" with { type: "text" };
 import neopixel from "./neopixel.c" with { type: "text" };
 import pca9685 from "./pca9685.c" with { type: "text" };
 import slices from "./slices.c" with { type: "text" };
@@ -46,6 +55,7 @@ const SNIPPETS: readonly CSnippet[] = [
   slices,
   array,
   canvas,
+  gpio,
   led,
   button,
   neopixel,
@@ -56,12 +66,20 @@ const SNIPPETS: readonly CSnippet[] = [
   encoder,
   ultrasonic,
   i2c,
+  bus,
   ssd1306,
   st7789,
+  gc9a01,
   bme280,
   mpu6050,
   ds3231,
   ina219,
+  ina226,
+  ina3221,
+  mt6701,
+  as5600,
+  hx711,
+  ld2410c,
   ads1115,
   pca9685,
   wifi,

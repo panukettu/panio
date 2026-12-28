@@ -15,16 +15,27 @@ import {
   NEOPIXEL_OP,
   TIME_FIELDS,
   ads1115Op,
+  as5600Op,
+  as5600Reading,
   bleStartOp,
   bme280Op,
   bme280Reading,
   ds3231Op,
   ds3231Time,
+  gc9a01Op,
   httpResponse,
+  hx711Op,
+  i2cRegOp,
   ina219Op,
   ina219Reading,
+  ina226Op,
+  ina3221Op,
+  ld2410Reading,
+  ld2410cOp,
   mpu6050Op,
   mpu6050Reading,
+  mt6701Op,
+  mt6701Reading,
   pca9685Op,
   ssd1306Op,
   st7789Op,
@@ -57,6 +68,18 @@ const RGBW: readonly ParamSpec[] = [
   ...params({ r: U8, g: U8, b: U8 }),
   { name: "w", type: U8, fallback: "0" },
 ];
+
+const DIGITAL_OUT_METHODS: Methods = {
+  write: method("panio_digital_out_write", { high: BOOL }),
+  high: method("panio_digital_out_high"),
+  low: method("panio_digital_out_low"),
+  toggle: method("panio_digital_out_toggle"),
+  value: method("panio_digital_out_value", {}, BOOL),
+};
+
+const DIGITAL_IN_METHODS: Methods = {
+  read: method("panio_digital_in_read", {}, BOOL),
+};
 
 const LED_METHODS: Methods = {
   on: method("panio_led_on"),
@@ -107,6 +130,27 @@ function st7789Methods(structs: StructRegistry): Methods {
     init: operation(structs, op, "panio_st7789_init"),
     flush: operation(structs, op, "panio_st7789_flush"),
     setBacklight: method("panio_st7789_set_backlight", { on: BOOL }),
+  };
+}
+
+function gc9a01Methods(structs: StructRegistry): Methods {
+  const op = gc9a01Op(structs);
+  return {
+    init: operation(structs, op, "panio_gc9a01_init"),
+    flush: operation(structs, op, "panio_gc9a01_flush"),
+  };
+}
+
+/** The transfers of whole arrays are lowered separately. */
+function i2cDevMethods(structs: StructRegistry): Methods {
+  const op = i2cRegOp(structs);
+  return {
+    readReg: {
+      ...method("panio_i2c_dev_read_reg", { reg: U8 }, resultOf(structs, U8)),
+      op,
+      resultField: "byte",
+    },
+    writeReg: operation(structs, op, "panio_i2c_dev_write_reg", { reg: U8, value: U8 }),
   };
 }
 
@@ -202,6 +246,54 @@ function ds3231Methods(structs: StructRegistry): Methods {
 function ina219Methods(structs: StructRegistry): Methods {
   const reading = resultOf(structs, ina219Reading(structs));
   return { read: { ...method("panio_ina219_read", {}, reading), op: ina219Op(structs) } };
+}
+
+function ina226Methods(structs: StructRegistry): Methods {
+  const reading = resultOf(structs, ina219Reading(structs));
+  return { read: { ...method("panio_ina226_read", {}, reading), op: ina226Op(structs) } };
+}
+
+function ina3221Methods(structs: StructRegistry): Methods {
+  const reading = resultOf(structs, ina219Reading(structs));
+  const op = ina3221Op(structs);
+  return { read: { ...method("panio_ina3221_read", { channel: U8 }, reading), op } };
+}
+
+function mt6701Methods(structs: StructRegistry): Methods {
+  const reading = resultOf(structs, mt6701Reading(structs));
+  return { read: { ...method("panio_mt6701_read", {}, reading), op: mt6701Op(structs) } };
+}
+
+function as5600Methods(structs: StructRegistry): Methods {
+  const reading = resultOf(structs, as5600Reading(structs));
+  return { read: { ...method("panio_as5600_read", {}, reading), op: as5600Op(structs) } };
+}
+
+function ld2410cMethods(structs: StructRegistry): Methods {
+  const reading = resultOf(structs, ld2410Reading(structs));
+  return { read: { ...method("panio_ld2410c_read", {}, reading), op: ld2410cOp(structs) } };
+}
+
+function hx711Methods(structs: StructRegistry): Methods {
+  const op = hx711Op(structs);
+  return {
+    read: {
+      ...method("panio_hx711_read", {}, resultOf(structs, F32)),
+      op,
+      resultField: "weight",
+    },
+    readRaw: {
+      ...method("panio_hx711_read_raw", {}, resultOf(structs, I32)),
+      op,
+      resultField: "raw",
+    },
+    tare: {
+      ...operation(structs, op, "panio_hx711_tare"),
+      params: [{ name: "samples", type: U8, fallback: "10" }],
+    },
+    setScale: method("panio_hx711_set_scale", { scale: F32 }),
+    setOffset: method("panio_hx711_set_offset", { offset: I32 }),
+  };
 }
 
 function ads1115Methods(structs: StructRegistry): Methods {
@@ -306,11 +398,16 @@ function serverMethods(structs: StructRegistry): Methods {
 const DEVICE_METHODS: Readonly<
   Record<ProgramDevice["kind"], (structs: StructRegistry) => Methods>
 > = {
+  DigitalOut: () => DIGITAL_OUT_METHODS,
+  DigitalIn: () => DIGITAL_IN_METHODS,
+  I2cDevice: i2cDevMethods,
+  SpiDevice: () => ({}),
   Led: () => LED_METHODS,
   Button: () => BUTTON_METHODS,
   NeoPixel: () => NEOPIXEL_METHODS,
   SSD1306: ssd1306Methods,
   ST7789: st7789Methods,
+  GC9A01: gc9a01Methods,
   BME280: bme280Methods,
   AnalogInput: () => ANALOG_METHODS,
   Uart: uartMethods,
@@ -322,6 +419,12 @@ const DEVICE_METHODS: Readonly<
   MPU6050: mpu6050Methods,
   DS3231: ds3231Methods,
   INA219: ina219Methods,
+  INA226: ina226Methods,
+  INA3221: ina3221Methods,
+  HX711: hx711Methods,
+  MT6701: mt6701Methods,
+  AS5600: as5600Methods,
+  LD2410C: ld2410cMethods,
   ADS1115: ads1115Methods,
   PCA9685: pca9685Methods,
   Wifi: wifiMethods,
@@ -346,15 +449,19 @@ export function deviceMethod(
   return own(DEVICE_METHODS[device.kind](structs), name);
 }
 
+/** Displays of any kind have one. */
 export function canvasOf(device: Device): CanvasInfo | undefined {
-  return "width" in device
-    ? { width: device.width, height: device.height, mono1: device.kind === "SSD1306" }
-    : undefined;
+  return "canvas" in device ? device.canvas : undefined;
+}
+
+/** What a canvas draws with when the program names no color. */
+export function defaultInk({ format }: CanvasInfo): string {
+  return format === "mono1" ? "1" : "0xFFFFu";
 }
 
 /** `text` and `blit` take non-scalar arguments and are lowered separately. */
-export function canvasMethod({ mono1 }: CanvasInfo, name: string): MethodSpec | undefined {
-  const ink: ParamSpec = { name: "color", type: U16, fallback: mono1 ? "1" : "0xFFFFu" };
+export function canvasMethod(canvas: CanvasInfo, name: string): MethodSpec | undefined {
+  const ink: ParamSpec = { name: "color", type: U16, fallback: defaultInk(canvas) };
   const box = params({ x: I32, y: I32, w: I32, h: I32 });
   const methods: Methods = {
     clear: {

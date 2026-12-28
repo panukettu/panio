@@ -8,6 +8,7 @@ import {
 import { resolveRef } from "../analysis/refs.ts";
 import { isSocketWait } from "../analysis/sockets.ts";
 import { isWrite } from "../analysis/streams.ts";
+import { transferAt } from "../analysis/transfers.ts";
 import { unwrap } from "../ast.ts";
 import { DURATION, VOID, resultOf, valueType } from "../ctypes.ts";
 import { uartTextFrame } from "../drivers/structs.ts";
@@ -32,6 +33,7 @@ import { isPromiseCall } from "./promises.ts";
 import { awaitSocket } from "./sockets.ts";
 import { awaitWrite } from "./streams.ts";
 import { lowerTextInto } from "./text.ts";
+import { awaitTransfer } from "./transfers.ts";
 import { INVALID, fail, temporary, use } from "./values.ts";
 
 const DONE: Expr = { code: "", type: VOID };
@@ -205,10 +207,16 @@ function awaitInstance(
   if (owner.className === "Channel") {
     return awaitChannel(scope, call, owner, name);
   }
-  const device = scope.codegen.model.devices.get(owner.node);
-  return device?.kind === "Uart" && name === "write"
-    ? awaitSerial(scope, call, device)
-    : awaitDevice(scope, call, owner, name);
+  const { analysis, model } = scope.codegen;
+  const device = model.devices.get(owner.node);
+  if (device?.kind === "Uart" && name === "write") {
+    return awaitSerial(scope, call, device);
+  }
+  const transfer = transferAt(analysis, call);
+  if (transfer !== undefined && device !== undefined && "bufferBytes" in device) {
+    return awaitTransfer(scope, transfer, device);
+  }
+  return awaitDevice(scope, call, owner, name);
 }
 
 function awaitMember(scope: FunctionScope, call: CallExpression, { owner, name }: MemberRef): Expr {

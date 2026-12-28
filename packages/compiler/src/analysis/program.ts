@@ -21,6 +21,7 @@ import type {
   ButtonEvent,
   Constant,
   Device,
+  EdgeEvent,
   EventOrigin,
   FunctionNode,
   LinkEvent,
@@ -59,6 +60,7 @@ type Registrar = (
 
 const MAX_MS = 2_147_483_647;
 const BUTTON_EVENTS: readonly ButtonEvent[] = ["press", "release", "change", "longPress"];
+const EDGE_EVENTS: readonly EdgeEvent[] = ["change", "rise", "fall"];
 const LINK_EVENTS: readonly LinkEvent[] = ["connected", "disconnected"];
 
 /** Statements that only declare things and produce no init code. */
@@ -188,16 +190,28 @@ function buildDevices(analysis: Analysis, node: NewExpression): Pick<Draft, "dev
 
 /* ---- Registrations ---- */
 
-function deviceEvent(device: Device, name: string): EventOrigin | undefined {
-  if (device.kind === "Button") {
-    const event = BUTTON_EVENTS.find((candidate) => candidate === name);
-    return event && { kind: "button", device, event };
-  }
-  if (device.kind === "RotaryEncoder") {
-    return name === "turn" ? { kind: "turn", device, event: name } : undefined;
-  }
+function linkOrigin(device: Device, name: string): EventOrigin | undefined {
   const event = LINK_EVENTS.find((candidate) => candidate === name);
   return isRadioDevice(device) ? event && { kind: "link", device, event } : undefined;
+}
+
+function deviceEvent(device: Device, name: string): EventOrigin | undefined {
+  switch (device.kind) {
+    case "Button": {
+      const event = BUTTON_EVENTS.find((candidate) => candidate === name);
+      return event && { kind: "button", device, event };
+    }
+    case "DigitalIn": {
+      const event = EDGE_EVENTS.find((candidate) => candidate === name);
+      return event && { kind: "edge", device, event };
+    }
+    case "RotaryEncoder": {
+      return name === "turn" ? { kind: "turn", device, event: name } : undefined;
+    }
+    default: {
+      return linkOrigin(device, name);
+    }
+  }
 }
 
 function eventOrigin({ devices }: Draft, ref: Ref | undefined): EventOrigin | undefined {

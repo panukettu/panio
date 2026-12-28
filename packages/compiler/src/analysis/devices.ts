@@ -1,16 +1,22 @@
-import type { NeoPixelOrder, PinDefinition } from "@0xp/panio/hal";
+import type { NeoPixelOrder } from "@0xp/panio/hal";
 import type { NewExpression, Node } from "typescript/ast";
 
-import type {
-  Analysis,
-  BusRef,
-  Device,
-  I2cSettings,
-  PinClaim,
-  PinPull,
-  PinRole,
-  ProgramDevice,
-} from "../types.ts";
+import type { Analysis, Device, PinPull, ProgramDevice } from "../types.ts";
+import {
+  buildAds1115,
+  buildGc9a01,
+  buildIna3221,
+  buildLd2410c,
+  buildMpu6050,
+  buildPca9685,
+  buildRawI2c,
+  buildRawSpi,
+  buildSsd1306,
+  buildSt7789,
+  buildUart,
+  plainChip,
+  powerMonitor,
+} from "./bus-devices.ts";
 import {
   type DeviceContext,
   argument,
@@ -26,49 +32,41 @@ import {
   option,
 } from "./options.ts";
 import { buildBle, buildHttpServer, buildWifi } from "./radios.ts";
-import { resolveRef } from "./refs.ts";
+import { claim } from "./wiring.ts";
 
 type DeviceBuilder = (context: DeviceContext) => ProgramDevice | undefined;
 
 const MAX_U16 = 0xff_ff;
-const MAX_BAUD = 5_000_000;
+const MAX_I32 = 0x7f_ff_ff_ff;
 const SERVO_PERIOD_US = 20_000;
 /** An echo takes 58 us per cm and is timed with 16 bits. */
 const MAX_DISTANCE_CM = Math.floor(MAX_U16 / 58);
 const PULLS: readonly PinPull[] = ["none", "up", "down"];
+/** Clock pulses after a sample that select each gain. */
+const HX711_PULSES: Readonly<Record<number, number>> = { 128: 1, 32: 2, 64: 3 };
 
-/** In the order of their register values. */
-const ACCEL_RANGES_G = [2, 4, 8, 16];
-const GYRO_RANGES_DPS = [250, 500, 1000, 2000];
-const ADC_RANGES_MV = [256, 512, 1024, 2048, 4096, 6144];
-
-function pinAt({ analysis }: DeviceContext, node: Node | undefined): PinDefinition | undefined {
-  const ref = node && resolveRef(analysis, node);
-  if (node !== undefined && ref?.kind !== "pin") {
-    const message = "pins must be written as `board.pins.<name>` so they can be checked";
-    analysis.reporter.error(node, "NOT_CONSTANT", message);
-  }
-  return ref?.kind === "pin" ? ref.pin : undefined;
+function buildDigitalOut(context: DeviceContext): Device | undefined {
+  const pin = claim(context, argument(context, 0), "output");
+  return (
+    pin && {
+      ...deviceBase(context, [pin]),
+      kind: "DigitalOut",
+      pin: pin.pin.id,
+      initial: boolOption(context, "initial", false),
+    }
+  );
 }
 
-function busAt(context: DeviceContext): BusRef | undefined {
-  const node = argument(context, 0);
-  const ref = node && resolveRef(context.analysis, node);
-  if (node !== undefined && ref?.kind !== "bus") {
-    const message = "the bus must be written as `board.<bus>`, e.g. `board.i2c0`";
-    context.analysis.reporter.error(node, "NOT_CONSTANT", message);
-  }
-  return ref?.kind === "bus" ? ref : undefined;
-}
-
-function claim(
-  context: DeviceContext,
-  node: Node | undefined,
-  role: PinRole,
-  bus?: BusRef,
-): PinClaim | undefined {
-  const pin = pinAt(context, node);
-  return node && pin && { pin, role, node, ...(bus && { bus }) };
+function buildDigitalIn(context: DeviceContext): Device | undefined {
+  const pin = claim(context, argument(context, 0), "input");
+  return (
+    pin && {
+      ...deviceBase(context, [pin]),
+      kind: "DigitalIn",
+      pin: pin.pin.id,
+      pull: choice(context, "pull", PULLS) ?? "none",
+    }
+  );
 }
 
 function buildLed(context: DeviceContext): Device | undefined {
@@ -124,46 +122,6 @@ function buildNeoPixel(context: DeviceContext): Device | undefined {
   );
 }
 
-interface I2cWiring {
-  readonly i2c: I2cSettings;
-  readonly pins: readonly PinClaim[];
-}
-
-function i2cWiring(context: DeviceContext, defaultAddress: number): I2cWiring | undefined {
-  const bus = busAt(context);
-  const sda = claim(context, option(context, "sda"), "i2c_sda", bus);
-  const scl = claim(context, option(context, "scl"), "i2c_scl", bus);
-  if (!bus || !sda || !scl) {
-    return undefined;
-  }
-  const i2c = {
-    bus,
-    sda: sda.pin.id,
-    scl: scl.pin.id,
-    address: intOption(context, { key: "address", fallback: defaultAddress, min: 0, max: 0x7f }),
-    frequencyHz: hzOption(context, "frequency", 400_000),
-  };
-  return { i2c, pins: [sda, scl] };
-}
-
-function buildSsd1306(context: DeviceContext): Device | undefined {
-  const wiring = i2cWiring(context, 0x3c);
-  return (
-    wiring && {
-      ...deviceBase(context, wiring.pins),
-      kind: "SSD1306",
-      i2c: wiring.i2c,
-      width: intOption(context, { key: "width", min: 1, max: 128 }),
-      height: intOption(context, { key: "height", min: 1, max: 64 }),
-    }
-  );
-}
-
-function buildBme280(context: DeviceContext): Device | undefined {
-  const wiring = i2cWiring(context, 0x76);
-  return wiring && { ...deviceBase(context, wiring.pins), kind: "BME280", i2c: wiring.i2c };
-}
-
 function buildAnalog(context: DeviceContext): Device | undefined {
   const pin = claim(context, argument(context, 0), "adc");
   return (
@@ -174,26 +132,6 @@ function buildAnalog(context: DeviceContext): Device | undefined {
       samples: intOption(context, { key: "samples", min: 1, max: 64 }),
     }
   );
-}
-
-function buildUart(context: DeviceContext): Device | undefined {
-  const bus = busAt(context);
-  const tx = claim(context, option(context, "tx"), "uart_tx", bus);
-  const rx = claim(context, option(context, "rx"), "uart_rx", bus);
-  const buffer = { min: 1, max: MAX_U16 - 1 };
-  if (!bus || !tx || !rx) {
-    return undefined;
-  }
-  return {
-    ...deviceBase(context, [tx, rx]),
-    kind: "Uart",
-    bus,
-    tx: tx.pin.id,
-    rx: rx.pin.id,
-    baud: intOption(context, { key: "baud", fallback: 9600, min: 1, max: MAX_BAUD }),
-    rxBytes: intOption(context, { ...buffer, key: "rxBufferSize", fallback: 64 }),
-    txBytes: intOption(context, { ...buffer, key: "txBufferSize", fallback: 32 }),
-  };
 }
 
 function buildServo(context: DeviceContext): Device | undefined {
@@ -211,17 +149,24 @@ function buildServo(context: DeviceContext): Device | undefined {
   );
 }
 
+/** Only the options: `in1` and `in2` carry the duty instead of a pin of its own. */
+function isTwoPinMotor(className: string, node: NewExpression): boolean {
+  return className === "Motor" && node.arguments?.length === 1;
+}
+
 function buildMotor(context: DeviceContext): Device | undefined {
-  const pwm = claim(context, argument(context, 0), "pwm");
-  const in1 = claim(context, option(context, "in1"), "output");
-  const in2 = claim(context, option(context, "in2"), "output");
-  if (!pwm || !in1 || !in2) {
+  const isTwoPin = isTwoPinMotor("Motor", context.node);
+  const pwm = isTwoPin ? undefined : claim(context, argument(context, 0), "pwm");
+  const role = isTwoPin ? "pwm" : "output";
+  const in1 = claim(context, option(context, "in1"), role);
+  const in2 = claim(context, option(context, "in2"), role);
+  if (!in1 || !in2 || !(pwm || isTwoPin)) {
     return undefined;
   }
   return {
     ...deviceBase(context, [pwm, in1, in2]),
     kind: "Motor",
-    pwm: pwm.pin.id,
+    ...(pwm && { pwm: pwm.pin.id }),
     in1: in1.pin.id,
     in2: in2.pin.id,
     pwmHz: hzOption(context, "pwmFrequency", 1000),
@@ -280,116 +225,42 @@ function buildUltrasonic(context: DeviceContext): Device | undefined {
   );
 }
 
-function buildMpu6050(context: DeviceContext): Device | undefined {
-  const wiring = i2cWiring(context, 0x68);
-  const accel = { key: "accelRangeG", values: ACCEL_RANGES_G, fallback: 2 };
-  const gyro = { key: "gyroRangeDps", values: GYRO_RANGES_DPS, fallback: 250 };
-  return (
-    wiring && {
-      ...deviceBase(context, wiring.pins),
-      kind: "MPU6050",
-      i2c: wiring.i2c,
-      accelSelect: ACCEL_RANGES_G.indexOf(numberChoice(context, accel)),
-      gyroSelect: GYRO_RANGES_DPS.indexOf(numberChoice(context, gyro)),
-    }
-  );
-}
-
-function buildDs3231(context: DeviceContext): Device | undefined {
-  const wiring = i2cWiring(context, 0x68);
-  return wiring && { ...deviceBase(context, wiring.pins), kind: "DS3231", i2c: wiring.i2c };
-}
-
-function buildIna219(context: DeviceContext): Device | undefined {
-  const wiring = i2cWiring(context, 0x40);
-  const shunt = {
-    key: "shuntOhms",
-    fallback: 0.1,
-    range: "a finite number above 0",
-    isValid: (value: number) => value > 0 && Number.isFinite(value),
+function buildHx711(context: DeviceContext): Device | undefined {
+  const dout = claim(context, argument(context, 0), "input");
+  const sck = claim(context, argument(context, 1), "output");
+  const gain = numberChoice(context, { key: "gain", values: [128, 64, 32], fallback: 128 });
+  const scale = {
+    key: "scale",
+    fallback: 1,
+    range: "a finite number other than 0",
+    isValid: (value: number) => value !== 0 && Number.isFinite(value),
   };
   return (
-    wiring && {
-      ...deviceBase(context, wiring.pins),
-      kind: "INA219",
-      i2c: wiring.i2c,
-      shuntOhms: floatOption(context, shunt),
+    dout &&
+    sck && {
+      ...deviceBase(context, [dout, sck]),
+      kind: "HX711",
+      dout: dout.pin.id,
+      sck: sck.pin.id,
+      gainPulses: HX711_PULSES[gain] ?? 1,
+      scale: floatOption(context, scale),
+      offset: intOption(context, { key: "offset", fallback: 0, min: -MAX_I32 - 1, max: MAX_I32 }),
     }
   );
-}
-
-function buildAds1115(context: DeviceContext): Device | undefined {
-  const wiring = i2cWiring(context, 0x48);
-  return (
-    wiring && {
-      ...deviceBase(context, wiring.pins),
-      kind: "ADS1115",
-      i2c: wiring.i2c,
-      rangeMv: numberChoice(context, { key: "rangeMv", values: ADC_RANGES_MV, fallback: 4096 }),
-    }
-  );
-}
-
-function buildPca9685(context: DeviceContext): Device | undefined {
-  const wiring = i2cWiring(context, 0x40);
-  return (
-    wiring && {
-      ...deviceBase(context, wiring.pins),
-      kind: "PCA9685",
-      i2c: wiring.i2c,
-      pwmHz: hzOption(context, "pwmFrequency", 50),
-    }
-  );
-}
-
-function wired(
-  key: "cs" | "rst" | "bl",
-  pin: PinClaim | undefined,
-): Readonly<Record<string, number>> {
-  return pin === undefined ? {} : { [key]: pin.pin.id };
-}
-
-function buildSt7789(context: DeviceContext): Device | undefined {
-  const bus = busAt(context);
-  const sck = claim(context, option(context, "sck"), "spi_sck", bus);
-  const mosi = claim(context, option(context, "mosi"), "spi_mosi", bus);
-  const dc = claim(context, option(context, "dc"), "output");
-  const cs = claim(context, option(context, "cs"), "spi_cs", bus);
-  const rst = claim(context, option(context, "rst"), "output");
-  const bl = claim(context, option(context, "bl"), "output");
-  if (!bus || !sck || !mosi || !dc) {
-    return undefined;
-  }
-  const required = { sck: sck.pin.id, mosi: mosi.pin.id, dc: dc.pin.id };
-  const wiring = { ...required, ...wired("cs", cs), ...wired("rst", rst), ...wired("bl", bl) };
-  return {
-    ...deviceBase(context, [sck, mosi, dc, cs, rst, bl]),
-    ...panelOptions(context),
-    kind: "ST7789",
-    bus,
-    wiring,
-  };
-}
-
-function panelOptions(context: DeviceContext) {
-  const offset = { min: 0, max: MAX_U16 };
-  return {
-    width: intOption(context, { key: "width", min: 1, max: 0x7f_ff }),
-    height: intOption(context, { key: "height", min: 1, max: 0x7f_ff }),
-    frequencyHz: hzOption(context, "frequency", 40_000_000),
-    mode: intOption(context, { key: "mode", fallback: 3, min: 0, max: 3 }),
-    xOffset: intOption(context, { ...offset, key: "xOffset" }),
-    yOffset: intOption(context, { ...offset, key: "yOffset" }),
-  };
 }
 
 const BUILDERS: Readonly<Record<string, DeviceBuilder>> = {
+  DigitalOut: buildDigitalOut,
+  DigitalIn: buildDigitalIn,
+  I2cDevice: buildRawI2c,
+  SpiDevice: buildRawSpi,
   Led: buildLed,
   Button: buildButton,
   NeoPixel: buildNeoPixel,
   SSD1306: buildSsd1306,
   ST7789: buildSt7789,
-  BME280: buildBme280,
+  GC9A01: buildGc9a01,
+  BME280: plainChip("BME280", 0x76),
   AnalogInput: buildAnalog,
   Uart: buildUart,
   Servo: buildServo,
@@ -398,8 +269,14 @@ const BUILDERS: Readonly<Record<string, DeviceBuilder>> = {
   RotaryEncoder: buildEncoder,
   Ultrasonic: buildUltrasonic,
   MPU6050: buildMpu6050,
-  DS3231: buildDs3231,
-  INA219: buildIna219,
+  DS3231: plainChip("DS3231", 0x68),
+  INA219: powerMonitor("INA219"),
+  INA226: powerMonitor("INA226"),
+  INA3221: buildIna3221,
+  HX711: buildHx711,
+  MT6701: plainChip("MT6701", 0x06),
+  AS5600: plainChip("AS5600", 0x36),
+  LD2410C: buildLd2410c,
   ADS1115: buildAds1115,
   PCA9685: buildPca9685,
   Wifi: buildWifi,
@@ -408,9 +285,17 @@ const BUILDERS: Readonly<Record<string, DeviceBuilder>> = {
 };
 
 /** Classes that take a second pin or a count before their options. */
-const OPTIONS_THIRD: ReadonlySet<string> = new Set(["NeoPixel", "RotaryEncoder", "Ultrasonic"]);
+const OPTIONS_THIRD: ReadonlySet<string> = new Set([
+  "NeoPixel",
+  "RotaryEncoder",
+  "Ultrasonic",
+  "HX711",
+]);
 
 function optionsArgument(className: string, node: NewExpression): Node | undefined {
+  if (isTwoPinMotor(className, node)) {
+    return node.arguments?.[0];
+  }
   return node.arguments?.[OPTIONS_THIRD.has(className) ? 2 : 1];
 }
 

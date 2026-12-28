@@ -52,6 +52,7 @@ import { arrayName, recordProperty, replacedArray, resolveRef } from "./refs.ts"
 import { projectNodes } from "./resizes.ts";
 import { routeHandlers } from "./routes.ts";
 import { isInvocation, isLiveCallback, liveBody } from "./streams.ts";
+import { transferAt } from "./transfers.ts";
 import { arraysFor, callsAt } from "./usage.ts";
 
 /** The array of a state field, or the last message of a WebSocket. */
@@ -133,7 +134,7 @@ function replacedBy(
 /** What `node` itself replaces, after everything in it was evaluated. */
 function replacedAt(replacements: Replacements, node: Node): ReadonlySet<Replaced> {
   const { analysis, byHandlers } = replacements;
-  if (isAwaitExpression(node)) {
+  if (isAwaitExpression(node) || transferAt(analysis, node) !== undefined) {
     return byHandlers;
   }
   if (isInvocation(node)) {
@@ -188,6 +189,12 @@ interface Hold {
   readonly during: readonly Node[];
 }
 
+/** A transfer needs its arrays until the bus is done, while other handlers run. */
+function transferHolds(analysis: Analysis, node: CallExpression): readonly Hold[] {
+  const arrays = transferAt(analysis, node)?.call.arguments ?? [];
+  return arrays.map((array) => ({ array, during: [node] }));
+}
+
 /** A call needs its receiver after all arguments, and each argument after those that follow. */
 function callHolds(analysis: Analysis, node: CallExpression): readonly Hold[] {
   const values = [...node.arguments, ...omittedDefaults(analysis, node)];
@@ -195,6 +202,7 @@ function callHolds(analysis: Analysis, node: CallExpression): readonly Hold[] {
   return [
     ...(receiver ? [{ array: receiver, during: values }] : []),
     ...values.map((array, index) => ({ array, during: values.slice(index + 1) })),
+    ...transferHolds(analysis, node),
   ];
 }
 

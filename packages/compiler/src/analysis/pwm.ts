@@ -53,13 +53,17 @@ function pwmUser(
   return output && { device, pin, node, output, timing: needs };
 }
 
+/** An LED claims its pin as an output, and only a dimmed one has a `timing`. */
+function carriesPwm({ kind }: Device, { role }: PinClaim): boolean {
+  return role === "pwm" || kind === "Led";
+}
+
 function pwmUsers(analysis: Analysis, devices: readonly Device[]): readonly PwmUser[] {
   const dimmed = dimmedLeds(analysis);
   return devices.flatMap((device) => {
     const needs = timing(device, dimmed);
-    const [claim] = device.pins;
-    const user = needs && claim && pwmUser(analysis, device, claim, needs);
-    return user === undefined ? [] : [user];
+    const claims = needs ? device.pins.filter((claim) => carriesPwm(device, claim)) : [];
+    return claims.flatMap((claim) => (needs && pwmUser(analysis, device, claim, needs)) ?? []);
   });
 }
 

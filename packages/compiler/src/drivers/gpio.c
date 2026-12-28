@@ -1,28 +1,32 @@
 /* @snippet panio_digital_out_write */
-static void panio_digital_out_write(const panio_digital_out_t *dev, bool level) {
+static void panio_digital_out_write(panio_digital_out_t *dev, bool level) {
+  dev->level = level;
   panio_hal_gpio_write(dev->pin, level);
 }
 
 /* @snippet panio_digital_out_init */
-static void panio_digital_out_init(const panio_digital_out_t *dev, bool level) {
+static void panio_digital_out_init(panio_digital_out_t *dev, bool level) {
   panio_hal_gpio_configure(dev->pin, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
   panio_digital_out_write(dev, level);
 }
 
 /* @snippet panio_digital_out_high */
-static void panio_digital_out_high(const panio_digital_out_t *dev) {
+static void panio_digital_out_high(panio_digital_out_t *dev) {
   panio_digital_out_write(dev, true);
 }
 
 /* @snippet panio_digital_out_low */
-static void panio_digital_out_low(const panio_digital_out_t *dev) {
+static void panio_digital_out_low(panio_digital_out_t *dev) {
   panio_digital_out_write(dev, false);
 }
 
 /* @snippet panio_digital_out_toggle */
-static void panio_digital_out_toggle(const panio_digital_out_t *dev) {
-  panio_hal_gpio_toggle(dev->pin);
+static void panio_digital_out_toggle(panio_digital_out_t *dev) {
+  panio_digital_out_write(dev, !dev->level);
 }
+
+/* @snippet panio_digital_out_value */
+static bool panio_digital_out_value(const panio_digital_out_t *dev) { return dev->level; }
 
 /* @snippet panio_digital_in_init */
 static void panio_digital_in_edge(const panio_isr_event_t *event, void *user_ctx) {

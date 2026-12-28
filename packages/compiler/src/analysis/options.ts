@@ -37,7 +37,7 @@ export interface NumberChoice {
   readonly fallback: number;
 }
 
-const MAX_HZ = 0x7f_ff_ff_ff;
+export const MAX_HZ = 0x7f_ff_ff_ff;
 
 /** The object literal that `node` refers to. Spreads would hide properties from `option`. */
 export function literalAt(

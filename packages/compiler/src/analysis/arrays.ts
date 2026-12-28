@@ -49,6 +49,7 @@ import { evaluate } from "./constants.ts";
 import { registrationMethod } from "./program.ts";
 import { entryOf, isImmutable, isOptionalArray, replacedArray, resolveRef } from "./refs.ts";
 import { isElided } from "./results.ts";
+import { transferAt } from "./transfers.ts";
 
 const REPEATED_SCOPES = new Set([
   SyntaxKind.ArrowFunction,
@@ -218,10 +219,18 @@ function changeByMethod({ call, method, receiver }: ArrayCall): ArrayChange | un
   return resizes || IN_PLACE_METHODS.has(method) ? { receiver, resizes } : undefined;
 }
 
-export function changeAt(analysis: Analysis, node: Node): ArrayChange | undefined {
+/** The array that an expression stores elements in, or that a device fills. */
+function filledArray(analysis: Analysis, node: Node): Expression | undefined {
   const target = writtenTarget(node);
-  if (target !== undefined && isElementAccessExpression(target)) {
-    return { receiver: target.expression, resizes: false };
+  return target !== undefined && isElementAccessExpression(target)
+    ? target.expression
+    : transferAt(analysis, node)?.rx;
+}
+
+export function changeAt(analysis: Analysis, node: Node): ArrayChange | undefined {
+  const filled = filledArray(analysis, node);
+  if (filled !== undefined) {
+    return { receiver: filled, resizes: false };
   }
   const receiver =
     assignedLength(analysis, node) ??

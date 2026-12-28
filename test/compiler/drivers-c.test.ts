@@ -299,7 +299,7 @@ typedef struct {
   status_t result;
 } panio_spi_dev_op_t;
 
-typedef struct { uint8_t pin; } panio_digital_out_t;
+typedef struct { uint8_t pin; bool level; } panio_digital_out_t;
 typedef struct { panio_rt_t *rt; void (*emit)(bool level); uint8_t pin; } panio_digital_in_t;
 `;
 
@@ -1435,11 +1435,11 @@ static void check_gpio(void) {
   reset();
   panio_digital_out_t relay = {.pin = 6};
   panio_digital_out_init(&relay, true);
-  assert(mock.levels[6]);
+  assert(mock.levels[6] && panio_digital_out_value(&relay));
   panio_digital_out_low(&relay);
-  assert(!mock.levels[6]);
+  assert(!mock.levels[6] && !panio_digital_out_value(&relay));
   panio_digital_out_toggle(&relay);
-  assert(mock.levels[6]);
+  assert(mock.levels[6] && panio_digital_out_value(&relay));
   panio_digital_out_write(&relay, false);
   assert(!mock.levels[6]);
   panio_digital_out_high(&relay);

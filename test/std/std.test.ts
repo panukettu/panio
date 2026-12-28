@@ -1138,8 +1138,8 @@ describe("HttpServer", () => {
   test.each([
     ["port", 0, 65_535],
     ["maxConnections", 1, 8],
-    ["rxBufferSize", 256, 65_535],
-    ["txBufferSize", 256, 65_534],
+    ["rxBufferSize", 256, 65_519],
+    ["txBufferSize", 256, 65_525],
   ] as const)("requires %s to be an integer from %i to %i", (field, min, max) => {
     const { board } = boot();
     for (const value of [min - 1, min + 0.5, max + 1, Number.NaN]) {

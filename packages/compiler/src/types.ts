@@ -786,6 +786,7 @@ export type PinRole =
   | "i2c_scl"
   | "spi_sck"
   | "spi_mosi"
+  | "spi_miso"
   | "spi_cs";
 
 export interface PinClaim {
@@ -815,6 +816,18 @@ export interface PwmUser {
   readonly node: Node;
   readonly output: PwmPin;
   readonly timing: PwmTiming;
+}
+
+export interface DigitalOutDevice extends DeviceBase {
+  readonly kind: "DigitalOut";
+  readonly pin: number;
+  readonly initial: boolean;
+}
+
+export interface DigitalInDevice extends DeviceBase {
+  readonly kind: "DigitalIn";
+  readonly pin: number;
+  readonly pull: PinPull;
 }
 
 export interface LedDevice extends DeviceBase {
@@ -850,11 +863,25 @@ export interface I2cSettings {
   readonly frequencyHz: number;
 }
 
+/** A chip that the program talks to itself; the buffers hold `bufferBytes` per direction. */
+export interface RawI2cDevice extends DeviceBase {
+  readonly kind: "I2cDevice";
+  readonly i2c: I2cSettings;
+  readonly bufferBytes: number;
+}
+
+export type PixelFormat = "mono1" | "rgb565";
+
+export interface CanvasInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly format: PixelFormat;
+}
+
 export interface Ssd1306Device extends DeviceBase {
   readonly kind: "SSD1306";
   readonly i2c: I2cSettings;
-  readonly width: number;
-  readonly height: number;
+  readonly canvas: CanvasInfo;
 }
 
 export interface Bme280Device extends DeviceBase {
@@ -889,7 +916,8 @@ export interface ServoDevice extends DeviceBase {
 
 export interface MotorDevice extends DeviceBase {
   readonly kind: "Motor";
-  readonly pwm: number;
+  /** Absent when `in1` and `in2` carry the duty themselves. */
+  readonly pwm?: number;
   readonly in1: number;
   readonly in2: number;
   readonly pwmHz: number;
@@ -937,6 +965,46 @@ export interface Ina219Device extends DeviceBase {
   readonly shuntOhms: number;
 }
 
+export interface Ina226Device extends DeviceBase {
+  readonly kind: "INA226";
+  readonly i2c: I2cSettings;
+  readonly shuntOhms: number;
+}
+
+export interface Ina3221Device extends DeviceBase {
+  readonly kind: "INA3221";
+  readonly i2c: I2cSettings;
+  /** By channel. */
+  readonly shuntOhms: readonly number[];
+}
+
+export interface Hx711Device extends DeviceBase {
+  readonly kind: "HX711";
+  readonly dout: number;
+  readonly sck: number;
+  readonly gainPulses: number;
+  readonly scale: number;
+  readonly offset: number;
+}
+
+export interface Mt6701Device extends DeviceBase {
+  readonly kind: "MT6701";
+  readonly i2c: I2cSettings;
+}
+
+export interface As5600Device extends DeviceBase {
+  readonly kind: "AS5600";
+  readonly i2c: I2cSettings;
+}
+
+export interface Ld2410cDevice extends DeviceBase {
+  readonly kind: "LD2410C";
+  readonly bus: BusRef;
+  readonly tx: number;
+  readonly rx: number;
+  readonly baud: number;
+}
+
 export interface Ads1115Device extends DeviceBase {
   readonly kind: "ADS1115";
   readonly i2c: I2cSettings;
@@ -950,21 +1018,41 @@ export interface Pca9685Device extends DeviceBase {
 }
 
 /** Pin ids; optional pins are absent when not wired. */
-export interface St7789Pins {
+export interface SpiPins {
   readonly sck: number;
   readonly mosi: number;
-  readonly dc: number;
+  readonly miso?: number;
   readonly cs?: number;
+}
+
+export interface PanelPins extends SpiPins {
+  readonly dc: number;
   readonly rst?: number;
   readonly bl?: number;
+}
+
+export interface RawSpiDevice extends DeviceBase {
+  readonly kind: "SpiDevice";
+  readonly bus: BusRef;
+  readonly wiring: SpiPins;
+  readonly frequencyHz: number;
+  readonly mode: number;
+  readonly bufferBytes: number;
+}
+
+export interface Gc9a01Device extends DeviceBase {
+  readonly kind: "GC9A01";
+  readonly bus: BusRef;
+  readonly wiring: PanelPins;
+  readonly canvas: CanvasInfo;
+  readonly frequencyHz: number;
 }
 
 export interface St7789Device extends DeviceBase {
   readonly kind: "ST7789";
   readonly bus: BusRef;
-  readonly wiring: St7789Pins;
-  readonly width: number;
-  readonly height: number;
+  readonly wiring: PanelPins;
+  readonly canvas: CanvasInfo;
   readonly frequencyHz: number;
   readonly mode: number;
   readonly xOffset: number;
@@ -997,11 +1085,16 @@ export interface BleDevice extends DeviceBase {
 export type RadioDevice = WifiDevice | BleDevice;
 
 export type Device =
+  | DigitalOutDevice
+  | DigitalInDevice
+  | RawI2cDevice
+  | RawSpiDevice
   | LedDevice
   | ButtonDevice
   | NeoPixelDevice
   | Ssd1306Device
   | St7789Device
+  | Gc9a01Device
   | Bme280Device
   | AnalogDevice
   | UartDevice
@@ -1013,11 +1106,19 @@ export type Device =
   | Mpu6050Device
   | Ds3231Device
   | Ina219Device
+  | Ina226Device
+  | Ina3221Device
+  | Hx711Device
+  | Mt6701Device
+  | As5600Device
+  | Ld2410cDevice
   | Ads1115Device
   | Pca9685Device
   | RadioDevice;
 
 export type DeviceKind = Device["kind"];
+
+export type SpiUser = Extract<Device, { readonly wiring: SpiPins }>;
 
 /** The HTTP server uses the shared Wi-Fi radio and has its own route table. */
 export type ProgramDevice = Device | HttpServerDevice;
@@ -1044,6 +1145,14 @@ export interface TurnOrigin {
   readonly event: "turn";
 }
 
+export type EdgeEvent = "change" | "rise" | "fall";
+
+export interface EdgeOrigin {
+  readonly kind: "edge";
+  readonly device: DigitalInDevice;
+  readonly event: EdgeEvent;
+}
+
 /** One characteristic of a `Ble` device. */
 export interface BoundChar {
   readonly device: BleDevice;
@@ -1055,7 +1164,7 @@ export interface WriteOrigin extends BoundChar {
   readonly kind: "write";
 }
 
-export type EventOrigin = ButtonOrigin | LinkOrigin | TurnOrigin | WriteOrigin;
+export type EventOrigin = ButtonOrigin | EdgeOrigin | LinkOrigin | TurnOrigin | WriteOrigin;
 
 export interface RegistrationBase {
   readonly handler: FunctionNode;
@@ -1597,13 +1706,6 @@ export interface TextSink {
 }
 
 /* ---- Device drivers ---- */
-
-export interface CanvasInfo {
-  readonly width: number;
-  readonly height: number;
-  /** `mono1` pixels instead of `rgb565`. */
-  readonly mono1: boolean;
-}
 
 export interface ParamSpec {
   readonly name: string;

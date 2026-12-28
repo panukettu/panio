@@ -1,7 +1,15 @@
 import type { PinDefinition } from "@0xp/panio/hal";
 import { isCallExpression } from "typescript/ast";
 
-import type { Analysis, BusRef, Device, I2cSettings, PinClaim, PinRole } from "../types.ts";
+import type {
+  Analysis,
+  BusRef,
+  Device,
+  I2cSettings,
+  PinClaim,
+  PinRole,
+  SpiUser,
+} from "../types.ts";
 import { resolveRef } from "./refs.ts";
 import { projectNodes } from "./resizes.ts";
 
@@ -16,7 +24,7 @@ interface OwnedClaim {
 }
 
 /** Bus lines several devices may sit on; every other role needs the pin for itself. */
-const SHARED_ROLES = new Set<PinRole>(["i2c_sda", "i2c_scl", "spi_sck", "spi_mosi"]);
+const SHARED_ROLES = new Set<PinRole>(["i2c_sda", "i2c_scl", "spi_sck", "spi_mosi", "spi_miso"]);
 
 /** Wired to the radio chip, which offers no input or edge interrupts. */
 const RADIO_LED = "WL_LED";
@@ -99,18 +107,30 @@ function checkAddress({ reporter }: Analysis, first: Device, second: Device): vo
   }
 }
 
+/** All devices on an SPI bus, whatever their kind. */
+export function isSpiDevice(device: Device): device is SpiUser {
+  return "wiring" in device;
+}
+
 function checkChipSelect({ reporter }: Analysis, first: Device, second: Device): void {
-  const isSharedSpi =
-    first.kind === "ST7789" && second.kind === "ST7789" && isSameBus(first.bus, second.bus);
-  if (isSharedSpi && (first.wiring.cs === undefined || second.wiring.cs === undefined)) {
+  if (!isSpiDevice(first) || !isSpiDevice(second) || !isSameBus(first.bus, second.bus)) {
+    return;
+  }
+  if (first.wiring.cs === undefined || second.wiring.cs === undefined) {
     const message = `\`${first.name}\` and \`${second.name}\` share ${busName(first.bus)}, so each needs its own \`cs\``;
     reporter.error(second.node, "PIN_CONFLICT", message);
   }
 }
 
+function serialBus(device: Device): BusRef | undefined {
+  return "bus" in device && device.bus.bus === "uart" ? device.bus : undefined;
+}
+
+/** A UART connects two chips, so it has one device. */
 function checkSerial({ reporter }: Analysis, first: Device, second: Device): void {
-  if (first.kind === "Uart" && second.kind === "Uart" && isSameBus(first.bus, second.bus)) {
-    const message = `\`${first.name}\` already uses ${busName(first.bus)}`;
+  const bus = serialBus(first);
+  if (bus !== undefined && isSameBus(bus, serialBus(second))) {
+    const message = `\`${first.name}\` already uses ${busName(bus)}`;
     reporter.error(second.node, "PIN_CONFLICT", message);
   }
 }
@@ -119,7 +139,7 @@ function checkSerial({ reporter }: Analysis, first: Device, second: Device): voi
 function checkLogPort(analysis: Analysis, devices: readonly Device[]): void {
   const { project, reporter } = analysis;
   const { hal, mcu } = project.board;
-  const serial = devices.find((device) => device.kind === "Uart" && device.bus.id === 0);
+  const serial = devices.find((device) => serialBus(device)?.id === 0);
   if (serial === undefined || hal !== "avr" || mcu === "atmega4809") {
     return;
   }

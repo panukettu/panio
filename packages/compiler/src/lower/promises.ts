@@ -8,9 +8,12 @@ import { containsAwait, ownDescendants, unwrap } from "../ast.ts";
 import type { Analysis, FunctionNode, MemberRef, Ref } from "../types.ts";
 
 const DEVICE_OPERATIONS: Readonly<Record<string, ReadonlySet<string>>> = {
+  I2cDevice: new Set(["write", "read", "writeRead", "readReg", "writeReg"]),
+  SpiDevice: new Set(["write", "transfer"]),
   NeoPixel: new Set(["show"]),
   SSD1306: new Set(["init", "flush", "setContrast", "setDisplayOn"]),
   ST7789: new Set(["init", "flush"]),
+  GC9A01: new Set(["init", "flush"]),
   BME280: new Set(["init", "read"]),
   AnalogInput: new Set(["read", "readRatio"]),
   Uart: new Set(["write", "writeByte", "readByte", "readLine"]),
@@ -19,6 +22,12 @@ const DEVICE_OPERATIONS: Readonly<Record<string, ReadonlySet<string>>> = {
   MPU6050: new Set(["init", "read"]),
   DS3231: new Set(["read", "set"]),
   INA219: new Set(["read"]),
+  INA226: new Set(["read"]),
+  INA3221: new Set(["read"]),
+  HX711: new Set(["read", "readRaw", "tare"]),
+  MT6701: new Set(["read"]),
+  AS5600: new Set(["read"]),
+  LD2410C: new Set(["read"]),
   ADS1115: new Set(["read"]),
   PCA9685: new Set(["init", "setDuty", "setPulseUs"]),
   Wifi: new Set(["connect", "disconnect", "startAp", "stopAp", "httpGet", "httpPost"]),

@@ -10,7 +10,7 @@ import { namedOption } from "../analysis/radios.ts";
 import { entryOf, resolveRef } from "../analysis/refs.ts";
 import { unwrap } from "../ast.ts";
 import { I32, U16, VOID } from "../ctypes.ts";
-import { canvasMethod, canvasOf, deviceMethod } from "../drivers/methods.ts";
+import { canvasMethod, canvasOf, defaultInk, deviceMethod } from "../drivers/methods.ts";
 import type {
   CanvasInfo,
   Device,
@@ -153,14 +153,13 @@ function lowerCanvasText(
   scope: FunctionScope,
   call: CallExpression,
   canvas: string,
-  { mono1 }: CanvasInfo,
+  info: CanvasInfo,
 ): Expr {
   const [x = call, y = call, content = call, color] = call.arguments;
   checkOperandOrder(scope, call, [...call.arguments]);
   const left = lowerAs(scope, x, I32);
   const top = lowerAs(scope, y, I32);
-  const fallback = mono1 ? "1" : "0xFFFFu";
-  const ink = color === undefined ? fallback : lowerAs(scope, color, U16);
+  const ink = color === undefined ? defaultInk(info) : lowerAs(scope, color, U16);
   const draw =
     (fn: string) =>
     (chars: string): string =>

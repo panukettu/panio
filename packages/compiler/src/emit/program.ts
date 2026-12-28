@@ -1,3 +1,4 @@
+import { isSpiDevice } from "../analysis/pins.ts";
 import {
   declare,
   headerOf,
@@ -8,6 +9,7 @@ import {
   TEXT_FIELDS,
   defineStruct,
 } from "../ctypes.ts";
+import { canvasOf } from "../drivers/methods.ts";
 import { selectSnippets } from "../drivers/snippets.ts";
 import { SSD1306_MIN_TX } from "../drivers/structs.ts";
 import { inputsOf } from "../lower/functions.ts";
@@ -27,6 +29,7 @@ import type {
   Handler,
   LoweredFunction,
   RouteHandler,
+  SpiUser,
   StaticObject,
   CType,
 } from "../types.ts";
@@ -179,20 +182,29 @@ function emitEntry(
 
 /* ---- Driver configuration ---- */
 
-function sharesSpiBus(devices: readonly Device[]): boolean {
-  const buses = devices.flatMap((device) => (device.kind === "ST7789" ? [device.bus.id] : []));
-  return new Set(buses).size < buses.length;
+/** Drivers that set the bus up again before each transfer if they share it with another device. */
+const SHARED_BUS_SWITCHES: Readonly<Record<SpiUser["kind"], string>> = {
+  ST7789: "PANIO_ST7789_SHARED_BUS",
+  GC9A01: "PANIO_GC9A01_SHARED_BUS",
+  SpiDevice: "PANIO_SPI_DEV_SHARED_BUS",
+};
+
+function sharedBusSwitches(devices: readonly Device[]): readonly string[] {
+  const buses = Map.groupBy(devices.filter(isSpiDevice), ({ bus }) => bus.id);
+  const sharing = [...buses.values()].filter((group) => group.length > 1).flat();
+  return [...new Set(sharing.map(({ kind }) => SHARED_BUS_SWITCHES[kind]))];
 }
 
 function driverSwitches(codegen: Codegen): readonly string[] {
   const { model, snippets } = codegen;
   const devices = [...model.devices.values()];
   const kinds = new Set(devices.map(({ kind }) => kind));
+  const formats = new Set(devices.map((device) => canvasOf(device)?.format));
   const switches: readonly (readonly [string, boolean])[] = [
     ["PANIO_LED_PWM", snippets.has("panio_led_set_brightness")],
-    ["PANIO_CANVAS_MONO1", kinds.has("SSD1306")],
-    ["PANIO_CANVAS_RGB565", kinds.has("ST7789")],
-    ["PANIO_ST7789_SHARED_BUS", sharesSpiBus(devices)],
+    ["PANIO_CANVAS_MONO1", formats.has("mono1")],
+    ["PANIO_CANVAS_RGB565", formats.has("rgb565")],
+    ...sharedBusSwitches(devices).map((name) => [name, true] as const),
     [`PANIO_SSD1306_MIN_TX ${SSD1306_MIN_TX}`, kinds.has("SSD1306")],
     [`PANIO_HTTP_PARAMS ${paramCount(model.http)}`, paramCount(model.http) > 0],
     ["PANIO_HTTP_SOCKETS", featuresOf(codegen).ws],

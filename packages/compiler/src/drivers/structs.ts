@@ -64,6 +64,14 @@ const RT = pointer("panio_rt_t *$");
 
 export const CANVAS = struct("canvas", { data: DATA, width: I16, height: I16, mono1: BOOL });
 
+export const DIGITAL_OUT = struct("digital_out", { pin: U8, level: BOOL });
+
+export const DIGITAL_IN = struct("digital_in", {
+  rt: RT,
+  emit: pointer("void (*$)(bool level)"),
+  pin: U8,
+});
+
 export const LED = struct("led", { pin: U8, active_low: BOOL, on: BOOL, pwm_active: BOOL });
 
 export const BUTTON = struct("button", {
@@ -107,6 +115,20 @@ export const ST7789 = struct("st7789", {
   bl: U8,
 });
 
+export const GC9A01 = struct("gc9a01", {
+  canvas: CANVAS,
+  freq_hz: U32,
+  args: bytes(4),
+  command: U8,
+  bus: U8,
+  sck: U8,
+  mosi: U8,
+  cs: U8,
+  dc: U8,
+  rst: U8,
+  busy: BOOL,
+});
+
 export const BME280 = struct("bme280", {
   t1: U16,
   t2: I16,
@@ -142,6 +164,22 @@ export function st7789Op(structs: StructRegistry): StructType {
     step: U8,
     phase: U8,
     settle_ms: U8,
+    retries: U8,
+  });
+}
+
+export function gc9a01Op(structs: StructRegistry): StructType {
+  return struct("gc9a01_op", {
+    data: BYTES,
+    len: U16,
+    cursor: U16,
+    err: ERROR,
+    result: resultOf(structs, VOID),
+    step: U8,
+    phase: U8,
+    settle_ms: U8,
+    retries: U8,
+    left: U8,
   });
 }
 
@@ -531,6 +569,37 @@ export function uartReadOp(structs: StructRegistry): StructType {
   });
 }
 
+export const LD2410C = struct("ld2410c", {
+  baud: U32,
+  bus: U8,
+  tx: U8,
+  rx: U8,
+  frame: bytes(48),
+  len: U8,
+  busy: BOOL,
+});
+
+export function ld2410Reading(structs: StructRegistry): StructType {
+  const fields = {
+    targetState: U8,
+    movingDistanceCm: U16,
+    movingEnergy: U8,
+    stationaryDistanceCm: U16,
+    stationaryEnergy: U8,
+    detectionDistanceCm: U16,
+  };
+  return internStruct(structs, "record", "Ld2410Reading", fieldsOf(fields));
+}
+
+export function ld2410cOp(structs: StructRegistry): StructType {
+  return struct("ld2410c_op", {
+    err: ERROR,
+    received: U16,
+    started: BOOL,
+    result: resultOf(structs, ld2410Reading(structs)),
+  });
+}
+
 export const SERVO = struct("servo", {
   min_us: U16,
   max_us: U16,
@@ -586,9 +655,92 @@ export function ultrasonicOp(structs: StructRegistry): StructType {
   return struct("ultrasonic_op", { result: resultOf(structs, F32) });
 }
 
-/* ---- I2C chips ---- */
+/* ---- Load cells ---- */
+
+export const HX711 = struct("hx711", {
+  scale: F32,
+  offset: I32,
+  dout: U8,
+  sck: U8,
+  gain_pulses: U8,
+  gain_set: BOOL,
+});
+
+export function hx711Op(structs: StructRegistry): StructType {
+  return struct("hx711_op", {
+    raw: resultOf(structs, I32),
+    weight: resultOf(structs, F32),
+    result: resultOf(structs, VOID),
+    sum: I32,
+    err: ERROR,
+    polls: U8,
+    taken: U8,
+    samples: U8,
+  });
+}
+
+/* ---- Raw buses ---- */
 
 const TRANSFER = { err: ERROR, step: U8, retries: U8 };
+
+const DEVICE_BUFFERS = { tx_buf: DATA, rx_buf: DATA };
+
+export const I2C_DEV = struct("i2c_dev", {
+  ...DEVICE_BUFFERS,
+  buf_cap: U16,
+  bus: U8,
+  address: U8,
+  busy: BOOL,
+});
+
+export function i2cDevOp(structs: StructRegistry): StructType {
+  return struct("i2c_dev_op", {
+    tx: BYTES,
+    rx: DATA,
+    tx_len: U16,
+    rx_len: U16,
+    ...TRANSFER,
+    result: resultOf(structs, VOID),
+    tx_flash: BOOL,
+  });
+}
+
+export function i2cRegOp(structs: StructRegistry): StructType {
+  return struct("i2c_reg_op", {
+    ...TRANSFER,
+    reg: U8,
+    value: U8,
+    tx: bytes(2),
+    byte: resultOf(structs, U8),
+    result: resultOf(structs, VOID),
+  });
+}
+
+export const SPI_DEV = struct("spi_dev", {
+  ...DEVICE_BUFFERS,
+  freq_hz: U32,
+  buf_cap: U16,
+  bus: U8,
+  mosi: U8,
+  miso: U8,
+  sck: U8,
+  cs: U8,
+  mode: U8,
+  busy: BOOL,
+});
+
+export function spiDevOp(structs: StructRegistry): StructType {
+  return struct("spi_dev_op", {
+    tx: BYTES,
+    rx: DATA,
+    len: U16,
+    ...TRANSFER,
+    result: resultOf(structs, VOID),
+    tx_flash: BOOL,
+  });
+}
+
+/* ---- I2C chips ---- */
 
 export const MPU6050 = struct("mpu6050", {
   bus: U8,
@@ -648,6 +800,53 @@ export function ina219Op(structs: StructRegistry): StructType {
     rx: bytes(2),
     result: resultOf(structs, ina219Reading(structs)),
   });
+}
+
+/** Both chips read the shunt and the bus voltage in the same steps. */
+const POWER_TRANSFER = { ...TRANSFER, tx: bytes(3), rx: bytes(2) };
+
+export const INA226 = struct("ina226", { shunt_ohms: F32, bus: U8, address: U8, state: U8 });
+
+export function ina226Op(structs: StructRegistry): StructType {
+  const result = resultOf(structs, ina219Reading(structs));
+  return struct("ina226_op", { ...POWER_TRANSFER, result });
+}
+
+export const INA3221 = struct("ina3221", {
+  shunt_ohms: bytes(3, F32),
+  bus: U8,
+  address: U8,
+  state: U8,
+});
+
+export function ina3221Op(structs: StructRegistry): StructType {
+  const result = resultOf(structs, ina219Reading(structs));
+  return struct("ina3221_op", { ...POWER_TRANSFER, channel: U8, result });
+}
+
+export const MT6701 = struct("mt6701", { bus: U8, address: U8 });
+
+export function mt6701Reading(structs: StructRegistry): StructType {
+  const fields = fieldsOf({ raw: U16, degrees: F32 });
+  return internStruct(structs, "record", "Mt6701Reading", fields);
+}
+
+export function mt6701Op(structs: StructRegistry): StructType {
+  const result = resultOf(structs, mt6701Reading(structs));
+  return struct("mt6701_op", { ...TRANSFER, tx: bytes(1), rx: bytes(2), result });
+}
+
+export const AS5600 = struct("as5600", { bus: U8, address: U8 });
+
+export function as5600Reading(structs: StructRegistry): StructType {
+  const magnet = { magnetDetected: BOOL, magnetTooWeak: BOOL, magnetTooStrong: BOOL };
+  const fields = fieldsOf({ raw: U16, degrees: F32, ...magnet });
+  return internStruct(structs, "record", "As5600Reading", fields);
+}
+
+export function as5600Op(structs: StructRegistry): StructType {
+  const result = resultOf(structs, as5600Reading(structs));
+  return struct("as5600_op", { ...TRANSFER, tx: bytes(1), rx: bytes(3), result });
 }
 
 export const ADS1115 = struct("ads1115", { range_mv: U16, bus: U8, address: U8, busy: BOOL });

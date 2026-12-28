@@ -37,6 +37,7 @@ import type {
   Codegen,
   CoreId,
   Device,
+  DigitalInDevice,
   EncoderDevice,
   EventOrigin,
   EveryRegistration,
@@ -207,14 +208,18 @@ function writtenText({ name }: Handler): string {
   return `written_${name}`;
 }
 
-function latestTurn({ name }: EncoderDevice): string {
-  return `turned_${cIdentifier(name)}`;
+/** The last value that an input passed on, for async handlers. */
+function latestInput({ name }: Device): string {
+  return `latest_${cIdentifier(name)}`;
 }
 
 function latestPayload(codegen: Codegen, handler: Handler, origin: EventOrigin): readonly Expr[] {
   switch (origin.kind) {
     case "turn": {
-      return [{ code: latestTurn(origin.device), type: I32 }];
+      return [{ code: latestInput(origin.device), type: I32 }];
+    }
+    case "edge": {
+      return [{ code: latestInput(origin.device), type: BOOL }];
     }
     case "button": {
       return [{ code: `${origin.device.cName}.pressed`, type: BOOL }];
@@ -462,23 +467,42 @@ function button(
   };
 }
 
+/** An input that passes one value on with each of its events. */
+interface InputEvents {
+  readonly value: Expr;
+  /** What each event asks of the value, in the order in which their handlers run. */
+  readonly guards: Readonly<Record<string, string>>;
+}
+
+const TURN_EVENTS: InputEvents = { value: { code: "delta", type: I32 }, guards: { turn: "" } };
+
+const EDGE_EVENTS: InputEvents = {
+  value: { code: "level", type: BOOL },
+  guards: { change: "", rise: "if (level) ", fall: "if (!level) " },
+};
+
 /** An async handler can start later, when the argument of the emitter is gone. */
-function encoder(
+function input(
   codegen: Codegen,
-  device: EncoderDevice,
+  device: DigitalInDevice | EncoderDevice,
+  { value, guards }: InputEvents,
   subscribers: readonly Subscriber[],
 ): readonly CodeUnit[] {
-  const own = subscribers
-    .filter(({ origin }) => origin.kind === "turn" && origin.device === device)
-    .map(({ handler }) => handler);
-  const isKept = own.some(({ unit }) => unit.suspends && unit.params.length > 0);
-  const latest = latestTurn(device);
-  const signature = `static void ${emitterOf(device)}(int32_t delta)`;
-  const calls = own.map((handler) => call(codegen, handler, [{ code: "delta", type: I32 }]));
-  const store = isKept ? `${latest} = delta;` : "(void)delta;";
-  const label = `last turn of ${device.name}`;
+  const own = subscribers.flatMap(({ handler, origin }) =>
+    origin.kind !== "write" && origin.device === device ? [{ handler, event: origin.event }] : [],
+  );
+  const calls = Object.entries(guards).flatMap(([event, guard]) =>
+    own
+      .filter((subscriber) => subscriber.event === event)
+      .map(({ handler }) => `${guard}${call(codegen, handler, [value])}`),
+  );
+  const isKept = own.some(({ handler: { unit } }) => unit.suspends && unit.params.length > 0);
+  const latest = latestInput(device);
+  const signature = `static void ${emitterOf(device)}(${declare(value.type, value.code)})`;
+  const store = isKept ? `${latest} = ${value.code};` : `(void)${value.code};`;
+  const label = `last event of ${device.name}`;
   const unit: CodeUnit = {
-    statics: isKept ? [{ name: latest, category: "tasks", type: I32, label }] : [],
+    statics: isKept ? [{ name: latest, category: "tasks", type: value.type, label }] : [],
     prototypes: [`${signature};`],
     functions: defineFunction(signature, [store, ...calls]),
     init: NO_INIT,
@@ -541,7 +565,10 @@ function eventUnits(
       return [button(codegen, device, subscribers)];
     }
     case "RotaryEncoder": {
-      return encoder(codegen, device, subscribers);
+      return input(codegen, device, TURN_EVENTS, subscribers);
+    }
+    case "DigitalIn": {
+      return input(codegen, device, EDGE_EVENTS, subscribers);
     }
     case "Wifi": {
       return link(codegen, device, subscribers);

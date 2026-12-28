@@ -4,6 +4,7 @@ import type {
   BleChar,
   Codegen,
   CoreId,
+  Device,
   DeviceKind,
   DiagnosticCode,
   ExecutorSizing,
@@ -11,7 +12,7 @@ import type {
   RadioDevice,
   Registration,
 } from "../types.ts";
-import { coreOf } from "./devices.ts";
+import { coreOf, handledEvents } from "./devices.ts";
 
 const SMALL: ExecutorSizing = { tasks: 8, watchers: 8, events: 8, timers: 4 };
 const LARGE: ExecutorSizing = { tasks: 16, watchers: 16, events: 16, timers: 8 };
@@ -27,7 +28,7 @@ const TABLES = {
   tasks: "tasks (including async handlers, buttons and HTTP connections)",
   watchers: "watched state fields",
   events:
-    "event sources (buttons, encoders, distance sensors, radio links and written characteristics)",
+    "event sources (buttons, encoders, digital inputs, distance sensors, radio links and written characteristics)",
   timers: "`every` timers",
 };
 
@@ -65,16 +66,23 @@ function isCore0Task({ registration, unit }: Handler): boolean {
   return registration.kind === "spawn" || (registration.kind !== "spawn1" && unit.suspends);
 }
 
+/** A `DigitalIn` that is only read needs no slot. */
+function listenedPins(codegen: Codegen, device: Device): number {
+  return device.kind === "DigitalIn"
+    ? Math.min(1, handledEvents(codegen, device).size)
+    : (LISTENED_PINS[device.kind] ?? 0);
+}
+
 /** What the devices of one core need at most; each button runs one task while it settles. */
 function deviceUsage(codegen: Codegen, core: CoreId): Pick<ExecutorSizing, "tasks" | "events"> {
-  const kinds = [...codegen.model.devices.values()]
-    .filter((device) => coreOf(codegen, device) === core)
-    .map(({ kind }) => kind);
+  const devices = [...codegen.model.devices.values()].filter(
+    (device) => coreOf(codegen, device) === core,
+  );
   let events = 0;
-  for (const kind of kinds) {
-    events += LISTENED_PINS[kind] ?? 0;
+  for (const device of devices) {
+    events += listenedPins(codegen, device);
   }
-  return { tasks: kinds.filter((kind) => kind === "Button").length, events };
+  return { tasks: devices.filter(({ kind }) => kind === "Button").length, events };
 }
 
 /** Timers, watchers and handlers run on core 0. */

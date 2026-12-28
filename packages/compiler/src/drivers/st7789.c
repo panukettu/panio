@@ -41,20 +41,16 @@ static panio_err_t panio_st7789_write(panio_st7789_t *dev, panio_st7789_op_t *op
 /* Advances the loaded command. Returns true while the task has to wait. */
 static bool panio_st7789_advance(panio_st7789_t *dev, panio_st7789_op_t *op,
                                  const panio_ctx_t *ctx) {
-  while (op->phase != PANIO_ST7789_NEXT && op->err == PANIO_OK) {
-    uint8_t phase = op->phase;
-    op->phase += 1;
-    if (phase == PANIO_ST7789_SETTLE && op->settle_ms > 0) {
-      panio_rt_sleep_ms(ctx->rt, ctx->task_id, op->settle_ms);
-      return true;
-    }
-    bool is_data = phase == PANIO_ST7789_DATA;
-    if (phase == PANIO_ST7789_SETTLE || (is_data && op->len == 0)) continue;
-    panio_err_t err = panio_st7789_write(dev, op, ctx, is_data);
-    if (err == PANIO_OK) return true;
-    op->err = err;
+  if (op->err != PANIO_OK) return false;
+  if (op->phase == PANIO_ST7789_DATA && op->len == 0) op->phase = PANIO_ST7789_SETTLE;
+  if (op->phase < PANIO_ST7789_SETTLE) {
+    panio_err_t status = panio_st7789_write(dev, op, ctx, op->phase == PANIO_ST7789_DATA);
+    return panio_i2c_retry(status, &op->phase, &op->retries, &op->err, ctx);
   }
-  return false;
+  bool settles = op->phase == PANIO_ST7789_SETTLE && op->settle_ms != 0;
+  op->phase = PANIO_ST7789_NEXT;
+  if (settles) panio_rt_sleep_ms(ctx->rt, ctx->task_id, op->settle_ms);
+  return settles;
 }
 
 static void panio_st7789_load(panio_st7789_t *dev, panio_st7789_op_t *op, uint8_t command,
