@@ -3,29 +3,10 @@ static uint16_t panio_charger_word(const uint8_t *rx) {
   return (uint16_t)rx[0] | ((uint16_t)rx[1] << 8);
 }
 
-/* @snippet panio_ip236x_op_t */
-enum { PANIO_IP2368, PANIO_IP2366, PANIO_IP2363, PANIO_IP2369 };
-typedef struct {
-  uint8_t bus, address, int_pin, chip;
-  bool busy;
-} panio_ip236x_t;
-
-typedef struct {
-  uint16_t batteryMv, busMv, batteryMa, busMa;
-  bool charging, discharging, fastCharge;
-} panio_ip236x_reading_t;
-
-typedef struct {
-  panio_err_t err;
-  uint8_t step, retries, rx[10];
-  struct {
-    bool ok;
-    uint8_t error;
-    panio_ip236x_reading_t value;
-  } result;
-} panio_ip236x_op_t;
-
 /* @snippet panio_ip236x_read */
+/* In the order that the compiler numbers them. */
+enum { PANIO_IP2368, PANIO_IP2366, PANIO_IP2363, PANIO_IP2369 };
+
 static bool panio_ip236x_wake(const panio_ip236x_t *dev, const panio_ctx_t *ctx) {
   if (dev->chip == PANIO_IP2363 || dev->int_pin == PANIO_PIN_NONE) return false;
   panio_hal_gpio_configure(dev->int_pin, PANIO_GPIO_INPUT, PANIO_GPIO_PULL_NONE);
@@ -37,15 +18,14 @@ static bool panio_ip236x_wake(const panio_ip236x_t *dev, const panio_ctx_t *ctx)
 }
 
 static void panio_ip236x_decode(uint8_t chip, panio_ip236x_op_t *op) {
-  panio_ip236x_reading_t *value = &op->result.value;
   uint8_t mode = chip == PANIO_IP2369 ? op->rx[0] : op->rx[1];
-  value->charging = (op->rx[0] & 0x20) != 0;
-  value->discharging = chip != PANIO_IP2363 && (op->rx[0] & 8) != 0;
-  value->fastCharge = (mode & 0xc0) == 0x40;
-  value->batteryMv = panio_charger_word(op->rx + 2);
-  value->busMv = panio_charger_word(op->rx + 4);
-  value->batteryMa = panio_charger_word(op->rx + 6);
-  value->busMa = panio_charger_word(op->rx + 8);
+  op->result.value.charging = (op->rx[0] & 0x20) != 0;
+  op->result.value.discharging = chip != PANIO_IP2363 && (op->rx[0] & 8) != 0;
+  op->result.value.fastCharge = (mode & 0xc0) == 0x40;
+  op->result.value.batteryMv = panio_charger_word(op->rx + 2);
+  op->result.value.busMv = panio_charger_word(op->rx + 4);
+  op->result.value.batteryMa = panio_charger_word(op->rx + 6);
+  op->result.value.busMa = panio_charger_word(op->rx + 8);
 }
 
 static panio_poll_t panio_ip236x_read(panio_ip236x_t *dev, panio_ip236x_op_t *op,
@@ -77,26 +57,6 @@ static panio_poll_t panio_ip236x_read(panio_ip236x_t *dev, panio_ip236x_op_t *op
   return PANIO_POLL_READY;
 }
 
-/* @snippet panio_sw2303_op_t */
-typedef struct {
-  uint8_t bus, address;
-  bool busy;
-} panio_sw2303_t;
-typedef struct {
-  uint16_t busMv, busMa;
-  uint8_t protocol;
-  bool online;
-} panio_sw2303_reading_t;
-typedef struct {
-  panio_err_t err;
-  uint8_t rx[4], step, retries;
-  struct {
-    bool ok;
-    uint8_t error;
-    panio_sw2303_reading_t value;
-  } result;
-} panio_sw2303_op_t;
-
 /* @snippet panio_sw2303_read */
 static panio_poll_t panio_sw2303_read(panio_sw2303_t *dev, panio_sw2303_op_t *op,
                                       const panio_ctx_t *ctx) {
@@ -116,11 +76,10 @@ static panio_poll_t panio_sw2303_read(panio_sw2303_t *dev, panio_sw2303_op_t *op
   if (!op->result.ok) {
     op->result.error = panio_i2c_error(op->err);
   } else {
-    panio_sw2303_reading_t *value = &op->result.value;
-    value->online = op->rx[0] != 0;
-    value->protocol = op->rx[1] & 15;
-    value->busMv = op->rx[2] * 120u;
-    value->busMa = op->rx[3] * 50u;
+    op->result.value.online = op->rx[0] != 0;
+    op->result.value.protocol = op->rx[1] & 15;
+    op->result.value.busMv = op->rx[2] * 120u;
+    op->result.value.busMa = op->rx[3] * 50u;
   }
   return PANIO_POLL_READY;
 }

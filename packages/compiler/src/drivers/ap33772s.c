@@ -1,30 +1,3 @@
-/* @snippet panio_ap33772s_op_t */
-typedef struct {
-  uint8_t bus, address;
-  bool busy;
-} panio_ap33772s_t;
-
-typedef struct {
-  uint16_t voltageMv, currentMa;
-  uint8_t tempC;
-  bool ready, newPdo;
-} panio_ap33772s_status_t;
-
-typedef struct {
-  panio_err_t err;
-  uint8_t step, retries, polls, pdo_index, current_index;
-  uint16_t voltage_mv;
-  uint8_t tx[3], rx[26];
-  struct {
-    bool ok;
-    uint8_t error;
-    union {
-      panio_ap33772s_status_t status;
-      uint8_t count;
-    } value;
-  } result;
-} panio_ap33772s_op_t;
-
 /* @snippet panio_ap33772s_finish */
 static panio_poll_t panio_ap33772s_finish(panio_ap33772s_t *dev, panio_ap33772s_op_t *op,
                                           uint8_t error) {
@@ -55,37 +28,45 @@ static panio_poll_t panio_ap33772s_transfer(panio_ap33772s_t *dev, panio_ap33772
 }
 
 /* @snippet panio_ap33772s_read_status */
-static panio_poll_t panio_ap33772s_read_status(panio_ap33772s_t *dev, panio_ap33772s_op_t *op,
-                                               const panio_ctx_t *ctx) {
-  panio_ap33772s_status_t *value = &op->result.value.status;
+static panio_poll_t panio_ap33772s_status(panio_ap33772s_t *dev, panio_ap33772s_op_t *op,
+                                          const panio_ctx_t *ctx) {
   if (op->err != PANIO_OK) return panio_ap33772s_finish(dev, op, 0);
   switch (op->step) {
     case 0: return panio_ap33772s_transfer(dev, op, 0x01, 1, ctx);
     case 1:
-      value->ready = (op->rx[0] & 2) != 0;
-      value->newPdo = (op->rx[0] & 4) != 0;
+      op->status.value.ready = (op->rx[0] & 2) != 0;
+      op->status.value.newPdo = (op->rx[0] & 4) != 0;
       return panio_ap33772s_transfer(dev, op, 0x11, 2, ctx);
     case 2:
-      value->voltageMv = (op->rx[0] | ((uint16_t)op->rx[1] << 8)) * 80u;
+      op->status.value.voltageMv = (op->rx[0] | ((uint16_t)op->rx[1] << 8)) * 80u;
       return panio_ap33772s_transfer(dev, op, 0x12, 1, ctx);
     case 3:
-      value->currentMa = op->rx[0] * 24u;
+      op->status.value.currentMa = op->rx[0] * 24u;
       return panio_ap33772s_transfer(dev, op, 0x13, 1, ctx);
     default:
-      value->tempC = op->rx[0];
+      op->status.value.tempC = op->rx[0];
       return panio_ap33772s_finish(dev, op, 0);
   }
+}
+
+static panio_poll_t panio_ap33772s_read_status(panio_ap33772s_t *dev, panio_ap33772s_op_t *op,
+                                               const panio_ctx_t *ctx) {
+  panio_poll_t poll = panio_ap33772s_status(dev, op, ctx);
+  op->status.ok = op->result.ok;
+  op->status.error = op->result.error;
+  return poll;
 }
 
 /* @snippet panio_ap33772s_read_pdo_count */
 static panio_poll_t panio_ap33772s_read_pdo_count(panio_ap33772s_t *dev, panio_ap33772s_op_t *op,
                                                   const panio_ctx_t *ctx) {
   if (!op->step) return panio_ap33772s_transfer(dev, op, 0x20, 26, ctx);
-  if (op->err == PANIO_OK) {
-    op->result.value.count = 0;
-    for (uint8_t i = 1; i < 26; i += 2) op->result.value.count += op->rx[i] >> 7;
-  }
-  return panio_ap33772s_finish(dev, op, 0);
+  op->count.value = 0;
+  for (uint8_t i = 1; i < 26; i += 2) op->count.value += op->rx[i] >> 7;
+  panio_poll_t poll = panio_ap33772s_finish(dev, op, 0);
+  op->count.ok = op->result.ok;
+  op->count.error = op->result.error;
+  return poll;
 }
 
 /* @snippet panio_ap33772s_request */

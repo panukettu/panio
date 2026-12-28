@@ -293,10 +293,10 @@ function namedRef(
   return isPointer ? pointerTo(node) : ref;
 }
 
-/** Whether `node` can read an array out of a value; without a heap, only messages hold one. */
-function canReadHeld({ project, heap }: Analysis, node: Node): boolean {
+/** Whether `node` can read an array out of a value; without a heap, only what arrives holds one. */
+function canReadHeld({ project, heap, readsLists }: Analysis, node: Node): boolean {
   const isField = isPropertyAccessExpression(node) || isBindingElement(node);
-  return heap !== undefined || (isField && project.facts.receives.size > 0);
+  return heap !== undefined || (isField && (readsLists || project.facts.receives.size > 0));
 }
 
 /** A name for an array that comes out of another value, such as the variable of a `for` loop. */

@@ -77,8 +77,7 @@ typedef struct { uint8_t bus, address; bool busy; } panio_ds1307_t;
 typedef struct {
   TRANSFER;
   uint8_t tx[9], rx[7];
-  uint16_t year;
-  uint8_t month, day, hours, minutes, seconds;
+  struct { uint16_t year; uint8_t month, day, hours, minutes, seconds; } time;
   status_t result;
   struct {
     bool ok;
@@ -100,8 +99,7 @@ typedef struct { uint8_t bus, address; } panio_bm8563_t;
 typedef struct {
   TRANSFER;
   uint8_t tx[8], rx[7];
-  uint16_t year;
-  uint8_t month, day, hour, minute, second;
+  struct { uint16_t year; uint8_t month, day, hour, minute, second; } time;
   status_t result;
   struct {
     bool ok;
@@ -712,8 +710,7 @@ static void check_rtc(void) {
   run(1);
   assert(noon.reading.ok && !noon.reading.value.halted && noon.reading.value.hours == 12);
   mock.i2c_tx.len = 0;
-  panio_ds1307_op_t set = {.year = 2026, .month = 12, .day = 28,
-                           .hours = 13, .minutes = 45, .seconds = 9};
+  panio_ds1307_op_t set = {.time = {2026, 12, 28, 13, 45, 9}};
   start(ds1307_set, &set);
   run(1);
   SENT(0x00, 0x09, 0x45, 0x13, 0x02, 0x28, 0x12, 0x26, 0x00);
@@ -727,11 +724,11 @@ static void check_rtc(void) {
 static void check_rtc_dates(void) {
   reset();
   panio_ds1307_op_t bad[] = {
-      {.year = 2100, .month = 1, .day = 1}, {.year = 1999, .month = 1, .day = 1},
-      {.year = 2025, .month = 2, .day = 29}, {.year = 2025, .month = 13, .day = 1},
-      {.year = 2025, .month = 4, .day = 31}, {.year = 2025, .month = 1, .day = 0},
-      {.year = 2025, .month = 1, .day = 1, .hours = 24},
-      {.year = 2025, .month = 1, .day = 1, .seconds = 60},
+      {.time = {.year = 2100, .month = 1, .day = 1}}, {.time = {.year = 1999, .month = 1, .day = 1}},
+      {.time = {.year = 2025, .month = 2, .day = 29}}, {.time = {.year = 2025, .month = 13, .day = 1}},
+      {.time = {.year = 2025, .month = 4, .day = 31}}, {.time = {.year = 2025, .month = 1, .day = 0}},
+      {.time = {.year = 2025, .month = 1, .day = 1, .hours = 24}},
+      {.time = {.year = 2025, .month = 1, .day = 1, .seconds = 60}},
   };
   for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
     start(ds1307_set, &bad[i]);
@@ -822,12 +819,11 @@ static void check_stick_rtc(void) {
   assert(read.reading.value.day == 31 && read.reading.value.dayOfWeek == 3);
   assert(read.reading.value.hour == 23 && read.reading.value.minute == 58);
   assert(read.reading.value.second == 59);
-  panio_bm8563_op_t set = {.year = 2026, .month = 12, .day = 27,
-                           .hour = 13, .minute = 45, .second = 9};
+  panio_bm8563_op_t set = {.time = {2026, 12, 27, 13, 45, 9}};
   start(bm8563_set, &set);
   run(1);
   SENT(0x02, 0x09, 0x45, 0x13, 0x27, 0x00, 0x12, 0x26);
-  panio_bm8563_op_t past = {.year = 1999, .month = 12, .day = 31};
+  panio_bm8563_op_t past = {.time = {.year = 1999, .month = 12, .day = 31}};
   start(bm8563_set, &past);
   run(1);
   SENT(0x02, 0x00, 0x00, 0x00, 0x31, 0x05, 0x92, 0x99);
@@ -835,8 +831,8 @@ static void check_stick_rtc(void) {
   run(1);
   assert(set.result.ok && past.result.ok && old.reading.value.year == 1999);
   assert(!old.reading.value.voltageLow);
-  panio_bm8563_op_t bad = {.year = 2100, .month = 1, .day = 1};
-  panio_bm8563_op_t leap = {.year = 1900, .month = 2, .day = 29};
+  panio_bm8563_op_t bad = {.time = {.year = 2100, .month = 1, .day = 1}};
+  panio_bm8563_op_t leap = {.time = {.year = 1900, .month = 2, .day = 29}};
   start(bm8563_set, &bad);
   start(bm8563_set, &leap);
   assert(bad.result.error == PANIO_SYM_invalid_time && leap.result.error == PANIO_SYM_invalid_time);

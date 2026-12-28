@@ -1,7 +1,7 @@
 import type { NeoPixelOrder } from "@0xp/panio/hal";
 
 import { isSpiDevice } from "../analysis/pins.ts";
-import { CHAR, U8, cIdentifier } from "../ctypes.ts";
+import { CHAR, cIdentifier } from "../ctypes.ts";
 import {
   ADS1115,
   ANALOG,
@@ -37,6 +37,7 @@ import {
   ULTRASONIC,
   wifiStruct,
 } from "../drivers/structs.ts";
+import { type WaveDevice, isWaveDevice } from "../drivers/wave-methods.ts";
 import { textBuffer } from "../lower/radios.ts";
 import { floatLiteral, stringLiteral, use } from "../lower/values.ts";
 import type {
@@ -63,7 +64,6 @@ import type {
   RadioDevice,
   RawI2cDevice,
   RawSpiDevice,
-  ScalarType,
   ServoDevice,
   Ssd1306Device,
   StaticObject,
@@ -73,18 +73,24 @@ import type {
   UltrasonicDevice,
   WifiDevice,
 } from "../types.ts";
+import {
+  type DeviceState,
+  NO_PIN,
+  type Values,
+  buffer,
+  canvasValue,
+  deviceObject,
+  framebuffer,
+  i2cValues,
+} from "./device-objects.ts";
 import { initializer } from "./format.ts";
+import { waveObjects } from "./wave-devices.ts";
 
-type Values = Readonly<Record<string, string | number | boolean>>;
-
-/** The struct of a device, and the fields that are not zero at the start. */
-type DeviceState = readonly [StructType, Values];
-
-type DisplayDevice = Extract<Device, { readonly canvas: CanvasInfo }>;
+type DisplayDevice = Exclude<Extract<Device, { readonly canvas: CanvasInfo }>, WaveDevice>;
 type PanelDevice = Exclude<DisplayDevice, Ssd1306Device>;
 type ChipDevice = Exclude<
   Extract<Device, { readonly i2c: I2cSettings }>,
-  RawI2cDevice | Ssd1306Device
+  RawI2cDevice | Ssd1306Device | WaveDevice
 >;
 type PinDevice =
   | AnalogDevice
@@ -94,8 +100,6 @@ type PinDevice =
   | LedDevice
   | MotorDevice
   | ServoDevice;
-
-const NO_PIN = "PANIO_PIN_NONE";
 
 /** Sound travels 1 cm there and back in this time. */
 const US_PER_CM = 58;
@@ -118,30 +122,6 @@ function runtimeOf(codegen: Codegen, device: Device): string {
 /** Name of the function that passes the events of an input on to its handlers. */
 export function emitterOf({ name }: Device): string {
   return `emit_${cIdentifier(name)}`;
-}
-
-function deviceObject(
-  { name, cName, kind }: Device,
-  type: StructType,
-  values: Values,
-): StaticObject {
-  const label = `${name} (${kind})`;
-  return { name: cName, category: "devices", type, initializer: initializer(values), label };
-}
-
-function buffer(
-  { name }: Device,
-  prefix: string,
-  length: number,
-  purpose: string,
-  element: ScalarType = U8,
-): StaticObject {
-  return {
-    name: `${prefix}_${cIdentifier(name)}`,
-    category: "devices",
-    type: { kind: "array", element, length },
-    label: `${name} ${purpose}`,
-  };
 }
 
 /** The events of a device that the program has handlers for. */
@@ -196,14 +176,6 @@ function neoPixelObjects(device: NeoPixelDevice): readonly StaticObject[] {
   return [pixels, deviceObject(device, NEOPIXEL, values)];
 }
 
-function framebufferBytes({ width, height, format }: CanvasInfo): number {
-  return format === "mono1" ? width * Math.ceil(height / 8) : width * height * 2;
-}
-
-function canvasValue({ width, height, format }: CanvasInfo, pixels: StaticObject): string {
-  return initializer({ data: pixels.name, width, height, mono1: format === "mono1" });
-}
-
 function panelState(device: PanelDevice): DeviceState {
   const { bus, frequencyHz, wiring } = device;
   const { sck, mosi, dc, cs = NO_PIN, rst = NO_PIN, bl = NO_PIN } = wiring;
@@ -216,7 +188,7 @@ function panelState(device: PanelDevice): DeviceState {
 }
 
 function displayObjects(device: DisplayDevice): readonly StaticObject[] {
-  const pixels = buffer(device, "pixels", framebufferBytes(device.canvas), "framebuffer");
+  const pixels = framebuffer(device, device.canvas);
   const canvas = canvasValue(device.canvas, pixels);
   if (device.kind !== "SSD1306") {
     const [type, values] = panelState(device);
@@ -224,8 +196,7 @@ function displayObjects(device: DisplayDevice): readonly StaticObject[] {
   }
   const txBytes = Math.max(SSD1306_MIN_TX, device.canvas.width + 1);
   const tx = buffer(device, "tx", txBytes, "transmit buffer");
-  const { bus, address } = device.i2c;
-  const values = { canvas, tx: tx.name, bus: bus.id, address };
+  const values = { canvas, tx: tx.name, ...i2cValues(device.i2c) };
   return [pixels, tx, deviceObject(device, SSD1306, values)];
 }
 
@@ -244,8 +215,7 @@ const RAW_BUFFERS = {
 function rawState(device: RawI2cDevice | RawSpiDevice): DeviceState {
   const values = { buf_cap: device.bufferBytes };
   if (device.kind === "I2cDevice") {
-    const { bus, address } = device.i2c;
-    return [I2C_DEV, { ...values, bus: bus.id, address }];
+    return [I2C_DEV, { ...values, ...i2cValues(device.i2c) }];
   }
   const { bus, frequencyHz, mode, wiring } = device;
   const { sck, mosi, miso = NO_PIN, cs = NO_PIN } = wiring;
@@ -369,8 +339,7 @@ type PlainDevice =
 
 function stateOf(codegen: Codegen, device: PlainDevice): DeviceState {
   if ("i2c" in device) {
-    const { bus, address } = device.i2c;
-    return [CHIPS[device.kind], { ...chipValues(device), bus: bus.id, address }];
+    return [CHIPS[device.kind], { ...chipValues(device), ...i2cValues(device.i2c) }];
   }
   switch (device.kind) {
     case "DigitalIn": {
@@ -495,6 +464,9 @@ function networkObjects(device: NetworkDevice, codegen: Codegen): readonly Stati
 }
 
 function objectsOf(codegen: Codegen, device: Device): readonly StaticObject[] {
+  if (isWaveDevice(device)) {
+    return waveObjects(device, codegen);
+  }
   if ("canvas" in device) {
     return displayObjects(device);
   }
@@ -539,6 +511,15 @@ const ATTACH: Readonly<Partial<Record<DeviceKind, string>>> = {
   Motor: "panio_motor_coast",
   RotaryEncoder: "panio_encoder_init",
   Ultrasonic: "panio_ultrasonic_init",
+  ST7735S: "panio_st7735s_attach",
+  MAX7219: "panio_max7219_attach",
+  XPT2046: "panio_xpt2046_attach",
+  ShiftOut: "panio_shift_out_init",
+  ShiftIn: "panio_shift_in_init",
+  ILI9341: "panio_ili9341_attach",
+  ILI9486: "panio_ili9486_attach",
+  SSD1680: "panio_ssd1680_attach",
+  RC522: "panio_rc522_attach",
 };
 
 function attachOption(device: Device): readonly string[] {

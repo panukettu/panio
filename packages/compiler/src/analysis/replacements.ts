@@ -45,17 +45,17 @@ import { keyOf } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { Analysis, ArrayNode, FunctionNode, ProgramModel, TypeFact } from "../types.ts";
 import { arraySource } from "./arrays.ts";
-import { holdsBorrowed, isBorrowable, messageReads } from "./borrowed.ts";
+import { holdsBorrowed, isBorrowable, messageReads, receivesBorrowed } from "./borrowed.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback, ownerFunction } from "./callbacks.ts";
 import { addAll } from "./length-steps.ts";
 import { arrayName, recordProperty, replacedArray, resolveRef } from "./refs.ts";
 import { projectNodes } from "./resizes.ts";
 import { routeHandlers } from "./routes.ts";
 import { isInvocation, isLiveCallback, liveBody } from "./streams.ts";
-import { receivesPacket, transferAt } from "./transfers.ts";
+import { transferAt } from "./transfers.ts";
 import { arraysFor, callsAt } from "./usage.ts";
 
-/** The array of a state field, or the last message of a WebSocket or a UDP socket. */
+/** The array of a state field, or the last message of a socket or list of a device. */
 type Replaced = ArrayNode | "message";
 
 /**
@@ -76,9 +76,7 @@ interface Replacements {
 const NONE: ReadonlySet<Replaced> = new Set();
 
 function replacedBySelf(analysis: Analysis, node: Node): readonly Replaced[] {
-  const { project, heap } = analysis;
-  const isReceived =
-    heap === undefined && (project.facts.receives.has(node) || receivesPacket(analysis, node));
+  const isReceived = analysis.heap === undefined && receivesBorrowed(analysis, node);
   const replaced = isReceived ? "message" : replacedArray(analysis, node);
   return replaced === undefined ? [] : [replaced];
 }
@@ -135,7 +133,7 @@ function replacedBy(
 /** What `node` itself replaces, after everything in it was evaluated. */
 function replacedAt(replacements: Replacements, node: Node): ReadonlySet<Replaced> {
   const { analysis, byHandlers } = replacements;
-  if (isAwaitExpression(node) || transferAt(analysis, node) !== undefined) {
+  if (isAwaitExpression(node) || transferAt(analysis, node)?.waits === true) {
     return new Set([...byHandlers, ...replacedBySelf(analysis, node)]);
   }
   if (isInvocation(node)) {
@@ -192,8 +190,8 @@ interface Hold {
 
 /** A transfer needs its arrays until it is done, while other handlers run. */
 function transferHolds(analysis: Analysis, node: CallExpression): readonly Hold[] {
-  const { tx, rx } = transferAt(analysis, node) ?? {};
-  return [tx, rx].flatMap((array) => (array ? [{ array, during: [node] }] : []));
+  const { tx, rx, waits } = transferAt(analysis, node) ?? { waits: false };
+  return waits ? [tx, rx].flatMap((array) => (array ? [{ array, during: [node] }] : [])) : [];
 }
 
 /** A call needs its receiver after all arguments, and each argument after those that follow. */

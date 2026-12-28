@@ -32,6 +32,7 @@ import {
   option,
 } from "./options.ts";
 import { buildBle, buildHttpServer, buildUdpSocket, buildWifi } from "./radios.ts";
+import { WAVE_BUILDERS } from "./wave-devices.ts";
 import { claim } from "./wiring.ts";
 
 type DeviceBuilder = (context: DeviceContext) => ProgramDevice | undefined;
@@ -279,25 +280,26 @@ const BUILDERS: Readonly<Record<string, DeviceBuilder>> = {
   LD2410C: buildLd2410c,
   ADS1115: buildAds1115,
   PCA9685: buildPca9685,
+  ...WAVE_BUILDERS,
   Wifi: buildWifi,
   HttpServer: buildHttpServer,
   UdpSocket: buildUdpSocket,
   Ble: buildBle,
 };
 
-/** Classes that take a second pin or a count before their options. */
-const OPTIONS_THIRD: ReadonlySet<string> = new Set([
-  "NeoPixel",
-  "RotaryEncoder",
-  "Ultrasonic",
-  "HX711",
-]);
+/** Where the options are for classes that take more than one argument before them. */
+const OPTIONS_INDEX: Readonly<Record<string, number>> = {
+  NeoPixel: 2,
+  RotaryEncoder: 2,
+  Ultrasonic: 2,
+  HX711: 2,
+  ShiftOut: 2,
+  ShiftIn: 3,
+};
 
 function optionsArgument(className: string, node: NewExpression): Node | undefined {
-  if (isTwoPinMotor(className, node)) {
-    return node.arguments?.[0];
-  }
-  return node.arguments?.[OPTIONS_THIRD.has(className) ? 2 : 1];
+  const index = isTwoPinMotor(className, node) ? 0 : (OPTIONS_INDEX[className] ?? 1);
+  return node.arguments?.[index];
 }
 
 export function buildDevice(

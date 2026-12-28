@@ -187,6 +187,13 @@ const SHARED_BUS_SWITCHES: Readonly<Record<SpiUser["kind"], string>> = {
   ST7789: "PANIO_ST7789_SHARED_BUS",
   GC9A01: "PANIO_GC9A01_SHARED_BUS",
   SpiDevice: "PANIO_SPI_DEV_SHARED_BUS",
+  ST7735S: "PANIO_ST7735S_SHARED_BUS",
+  MAX7219: "PANIO_MAX7219_SHARED_BUS",
+  XPT2046: "PANIO_XPT2046_SHARED_BUS",
+  ILI9341: "PANIO_ILI9341_SHARED_BUS",
+  ILI9486: "PANIO_ILI9486_SHARED_BUS",
+  SSD1680: "PANIO_SSD1680_SHARED_BUS",
+  RC522: "PANIO_RC522_SHARED_BUS",
 };
 
 function sharedBusSwitches(devices: readonly Device[]): readonly string[] {
@@ -272,6 +279,7 @@ function hasHeaders({ ownership, analysis, counted }: Codegen): boolean {
     resized.size > 0 ||
     counted.size > 0 ||
     analysis.getsPayloads ||
+    analysis.readsLists ||
     isReceived
   );
 }

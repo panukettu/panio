@@ -7,6 +7,8 @@ import { type BoardId, getBoard } from "#boards";
 import { doctor } from "#builder";
 import { type CompileResult, compileProject } from "#compiler";
 
+import { spy } from "./c11.ts";
+
 const ROOT = join(import.meta.dir, "../..");
 const WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror"];
 const INCLUDES = ["runtime/include", "runtime/rt", "test/runtime"].map((path) => `-I${path}`);
@@ -519,11 +521,6 @@ test("lets an SPI device of an arduino-nano have the SS pin as its cs", async ()
 });
 
 /* ---- Generated C ---- */
-
-/** Sends the calls of a HAL function to `spy_<name>` of the harness, which has the same type. */
-function spy(name: string): string {
-  return `__typeof__(panio_hal_${name}) spy_${name};\n#define panio_hal_${name} spy_${name}`;
-}
 
 const READ_FLASH_SPY = `void spy_read_flash(void *to, const void *from, size_t size);
 #undef PANIO_READ_FLASH

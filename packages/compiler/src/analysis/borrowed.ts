@@ -51,7 +51,7 @@ import { arrayHome, arraySource, changeAt } from "./arrays.ts";
 import { type ArrayCall, arrayCallAt } from "./callbacks.ts";
 import { entryOf, propertyKey, resolveRef } from "./refs.ts";
 import { isRouteInput } from "./sockets.ts";
-import { receivesPacket } from "./transfers.ts";
+import { readsList, receivesPacket } from "./transfers.ts";
 import { arraysFor } from "./usage.ts";
 
 /**
@@ -151,6 +151,11 @@ export function isTextJson({ project: { facts } }: Analysis, node: Node): boolea
 /** Whether `node` gets a message of a WebSocket or a UDP socket. */
 export function receivesMessage(analysis: Analysis, node: Node): boolean {
   return analysis.project.facts.receives.has(node) || receivesPacket(analysis, node);
+}
+
+/** Whether `node` gets something that is only there until the next call replaces it. */
+export function receivesBorrowed(analysis: Analysis, node: Node): boolean {
+  return receivesMessage(analysis, node) || readsList(analysis, node);
 }
 
 /** Whether `node` reads a text of the request. */
@@ -269,7 +274,7 @@ function sourcesOf(analysis: Analysis, node: Node): readonly Place[] {
     return ["request"];
   }
   const { facts } = analysis.project;
-  if (receivesMessage(analysis, target)) {
+  if (receivesBorrowed(analysis, target)) {
     return ["message"];
   }
   const fact = facts.ofNode.get(target);
@@ -507,7 +512,7 @@ export function readsRequest(analysis: Analysis, nodes: readonly Node[]): boolea
   return nodes.some(
     (node) =>
       isRequestText(analysis, node) ||
-      receivesMessage(analysis, node) ||
+      receivesBorrowed(analysis, node) ||
       [...bindingFlows(analysis, node), ...parameterFlows(analysis, node)].some(({ from }) =>
         from.includes("request"),
       ),
@@ -552,7 +557,8 @@ export function checkBorrowed(analysis: Analysis, nodes: readonly Node[]): boole
   const { heap, project } = analysis;
   const canBorrow =
     isSlice(project.facts.text) ||
-    (heap === undefined && nodes.some((node) => receivesPacket(analysis, node)));
+    (heap === undefined &&
+      nodes.some((node) => receivesPacket(analysis, node) || readsList(analysis, node)));
   const escaping = canBorrow ? escapingTexts(analysis, nodes) : [];
   for (const node of new Set(escaping)) {
     reportEscape(analysis, node, isCallExpression(node.parent) && isSend(analysis, node.parent));

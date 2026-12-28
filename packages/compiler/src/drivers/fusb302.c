@@ -1,33 +1,3 @@
-/* @snippet panio_fusb302_op_t */
-typedef struct {
-  uint8_t bus, address, message_id;
-  bool busy;
-} panio_fusb302_t;
-typedef struct {
-  uint8_t index;
-  uint16_t voltageMv, currentMa;
-} panio_fixed_pdo_t;
-
-typedef struct {
-  panio_err_t err;
-  uint8_t step, retries, polls, index, cc1, type, objects, expected;
-  uint16_t max_current_ma;
-  uint8_t tx[16], rx[32];
-  struct {
-    bool ok;
-    uint8_t error;
-    union {
-      uint8_t cc;
-      struct {
-        uint8_t count;
-        panio_fixed_pdo_t pdos[7];
-      } capabilities;
-    } value;
-  } result;
-} panio_fusb302_op_t;
-
-enum { PANIO_PD_SOURCE_CAPS = 1, PANIO_PD_ACCEPT = 3, PANIO_PD_PS_RDY = 6 };
-
 /* @snippet panio_fusb302_finish */
 static panio_poll_t panio_fusb302_finish(panio_fusb302_t *dev, panio_fusb302_op_t *op,
                                          uint8_t error) {
@@ -93,8 +63,8 @@ static uint8_t panio_fusb302_orientation(uint8_t cc1, uint8_t cc2) {
   return cc1 > cc2 ? 1 : 2;
 }
 
-static panio_poll_t panio_fusb302_detect_cc(panio_fusb302_t *dev, panio_fusb302_op_t *op,
-                                            const panio_ctx_t *ctx) {
+static panio_poll_t panio_fusb302_orient(panio_fusb302_t *dev, panio_fusb302_op_t *op,
+                                         const panio_ctx_t *ctx) {
   if (op->err != PANIO_OK) return panio_fusb302_finish(dev, op, 0);
   switch (op->step) {
     case 0: return panio_fusb302_set(dev, op, ctx, 2, 7);
@@ -107,15 +77,25 @@ static panio_poll_t panio_fusb302_detect_cc(panio_fusb302_t *dev, panio_fusb302_
     case 5: return panio_fusb302_transfer(dev, op, ctx, 0x40, 1, 1);
     case 3: op->cc1 = op->rx[0] & 3; return panio_fusb302_set(dev, op, ctx, 2, 11);
     case 6:
-      op->result.value.cc = panio_fusb302_orientation(op->cc1, op->rx[0] & 3);
-      return panio_fusb302_set(dev, op, ctx, 2, 3 | (op->result.value.cc << 2));
+      op->cc.value = panio_fusb302_orientation(op->cc1, op->rx[0] & 3);
+      return panio_fusb302_set(dev, op, ctx, 2, (uint8_t)(3 | (op->cc.value << 2)));
     case 7: return panio_fusb302_set(dev, op, ctx, 0x07, 0x04);
-    case 8: return panio_fusb302_set(dev, op, ctx, 3, 0x24 | op->result.value.cc);
+    case 8: return panio_fusb302_set(dev, op, ctx, 3, (uint8_t)(0x24 | op->cc.value));
     default: return panio_fusb302_finish(dev, op, 0);
   }
 }
 
+static panio_poll_t panio_fusb302_detect_cc(panio_fusb302_t *dev, panio_fusb302_op_t *op,
+                                            const panio_ctx_t *ctx) {
+  panio_poll_t poll = panio_fusb302_orient(dev, op, ctx);
+  op->cc.ok = op->result.ok;
+  op->cc.error = op->result.error;
+  return poll;
+}
+
 /* @snippet panio_fusb302_receive */
+enum { PANIO_PD_SOURCE_CAPS = 1, PANIO_PD_ACCEPT = 3, PANIO_PD_PS_RDY = 6 };
+
 static panio_poll_t panio_fusb302_next(panio_fusb302_t *dev, panio_fusb302_op_t *op,
                                        const panio_ctx_t *ctx, bool empty) {
   if (++op->polls >= 120) return panio_fusb302_finish(dev, op, PANIO_SYM_timeout);
@@ -166,17 +146,16 @@ static panio_poll_t panio_fusb302_receive(panio_fusb302_t *dev, panio_fusb302_op
 }
 
 /* @snippet panio_fusb302_read_capabilities */
-static void panio_fusb302_capabilities(panio_fusb302_op_t *op) {
-  op->result.value.capabilities.count = 0;
+/* The two highest bits of an object are zero for a fixed supply. */
+static void panio_fusb302_keep(panio_fusb302_t *dev, const panio_fusb302_op_t *op) {
+  dev->pdos.length = 0;
   for (uint8_t i = 0; i < op->objects; i++) {
     const uint8_t *p = op->rx + 4 * i;
-    if (!(p[3] & 0xc0)) {
-      uint8_t slot = op->result.value.capabilities.count++;
-      panio_fixed_pdo_t *pdo = &op->result.value.capabilities.pdos[slot];
-      pdo->index = i + 1;
-      pdo->voltageMv = ((p[1] >> 2) | ((uint16_t)(p[2] & 15) << 6)) * 50u;
-      pdo->currentMa = (p[0] | ((uint16_t)(p[1] & 3) << 8)) * 10u;
-    }
+    if (p[3] & 0xc0) continue;
+    uint16_t slot = dev->pdos.length++;
+    dev->pdos.data[slot].index = i + 1;
+    dev->pdos.data[slot].voltageMv = ((p[1] >> 2) | ((uint16_t)(p[2] & 15) << 6)) * 50u;
+    dev->pdos.data[slot].currentMa = (p[0] | ((uint16_t)(p[1] & 3) << 8)) * 10u;
   }
 }
 
@@ -188,9 +167,13 @@ static panio_poll_t panio_fusb302_read_capabilities(panio_fusb302_t *dev, panio_
     if (op->step == 1) op->step = 2;
     return poll;
   }
-  panio_poll_t poll = panio_fusb302_receive(dev, op, ctx);
-  if (poll == PANIO_POLL_READY && op->result.ok) panio_fusb302_capabilities(op);
-  return poll;
+  if (panio_fusb302_receive(dev, op, ctx) == PANIO_POLL_PENDING) return PANIO_POLL_PENDING;
+  op->capabilities.ok = op->result.ok;
+  op->capabilities.error = op->result.error;
+  if (!op->result.ok) return PANIO_POLL_READY;
+  panio_fusb302_keep(dev, op);
+  op->capabilities.value = &dev->pdos;
+  return PANIO_POLL_READY;
 }
 
 /* @snippet panio_fusb302_request_pdo */

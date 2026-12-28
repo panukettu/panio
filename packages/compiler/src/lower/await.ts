@@ -8,7 +8,7 @@ import {
 import { resolveRef } from "../analysis/refs.ts";
 import { isSocketWait } from "../analysis/sockets.ts";
 import { isWrite } from "../analysis/streams.ts";
-import { transferAt } from "../analysis/transfers.ts";
+import { readsList, transferAt } from "../analysis/transfers.ts";
 import { unwrap } from "../ast.ts";
 import { DURATION, VOID, resultOf, valueType } from "../ctypes.ts";
 import { uartTextFrame } from "../drivers/structs.ts";
@@ -21,6 +21,7 @@ import type {
   InstanceRef,
   MemberRef,
   MethodSpec,
+  ParamSpec,
   StructType,
   UartDevice,
 } from "../types.ts";
@@ -29,6 +30,7 @@ import { channelOf } from "./channels.ts";
 import { deviceArgument, deviceSpec, lowerDeviceCall, methodArguments } from "./devices.ts";
 import { lowerAs } from "./expressions.ts";
 import { inputsOf } from "./functions.ts";
+import { keepList } from "./lists.ts";
 import { isAwaitFirst } from "./order.ts";
 import { isPromiseCall } from "./promises.ts";
 import { awaitSocket } from "./sockets.ts";
@@ -106,6 +108,16 @@ export function awaitUnit(scope: FunctionScope, node: Node, prepared: PreparedCa
     : calledValue(scope, awaitFrame(scope, node, prepared, frame));
 }
 
+/** avr-gcc misses the other fields of an operation that has a struct literal as one of them. */
+function operationField(scope: FunctionScope, { name, type }: ParamSpec, value: string): string {
+  if (type.kind !== "struct") {
+    return `.${name} = ${value}`;
+  }
+  const copy = temporary(scope, name, type);
+  scope.lines.push(`${copy} = ${value};`);
+  return `.${name} = ${copy}`;
+}
+
 function awaitOperation(
   scope: FunctionScope,
   call: CallExpression,
@@ -117,7 +129,7 @@ function awaitOperation(
     return fail(scope, call, "this method does not return a promise");
   }
   const args = methodArguments(scope, call, dev, spec);
-  const fields = params.map(({ name }, index) => `.${name} = ${args[index] ?? "0"}`);
+  const fields = params.map((param, index) => operationField(scope, param, args[index] ?? "0"));
   const child = childFrame(scope, op.name.replace(/^panio_(?<name>\w+)_t$/u, "$<name>"), op);
   scope.lines.push(`${child} = (${op.name}){${fields.join(", ") || "0"}};`);
   const pollArgs = [...deviceArgument(dev, spec), `&${child}`, "ctx"];
@@ -192,9 +204,11 @@ function awaitDevice(
   if (device === undefined || spec === undefined) {
     return undefined;
   }
-  const isImmediate = spec.op === undefined && isPromiseCall(scope.codegen.analysis, call);
+  const { analysis } = scope.codegen;
+  const isImmediate = spec.op === undefined && isPromiseCall(analysis, call);
   if (!isImmediate) {
-    return awaitOperation(scope, call, device.cName, spec);
+    const result = awaitOperation(scope, call, device.cName, spec);
+    return readsList(analysis, call) ? keepList(scope, call, result) : result;
   }
   scope.lines.push(`${lowerDeviceCall(scope, call, owner, name).code};`);
   return DONE;
@@ -214,9 +228,7 @@ function awaitCopied(
     return awaitUdp(scope, call, device, name);
   }
   const transfer = transferAt(scope.codegen.analysis, call);
-  return transfer !== undefined && "bufferBytes" in device
-    ? awaitTransfer(scope, transfer, device)
-    : undefined;
+  return transfer && awaitTransfer(scope, transfer, device);
 }
 
 function awaitInstance(

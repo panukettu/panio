@@ -57,21 +57,22 @@ static panio_poll_t panio_ds1307_read(const panio_ds1307_t *dev, panio_ds1307_op
 
 /* @snippet panio_ds1307_set */
 static bool panio_ds1307_valid(const panio_ds1307_op_t *op) {
-  return op->year >= 2000 && op->year <= 2099 && panio_rtc_is_date(op->year, op->month, op->day) &&
-         op->hours < 24 && op->minutes < 60 && op->seconds < 60;
+  return op->time.year >= 2000 && op->time.year <= 2099 &&
+         panio_rtc_is_date(op->time.year, op->time.month, op->time.day) && op->time.hours < 24 &&
+         op->time.minutes < 60 && op->time.seconds < 60;
 }
 
 /* Starts the oscillator, whose halt bit is above the seconds, and turns the square wave off. */
 static panio_err_t panio_ds1307_store(const panio_ds1307_t *dev, panio_ds1307_op_t *op,
                                       const panio_ctx_t *ctx) {
   op->tx[0] = 0x00;
-  op->tx[1] = panio_rtc_bcd(op->seconds);
-  op->tx[2] = panio_rtc_bcd(op->minutes);
-  op->tx[3] = panio_rtc_bcd(op->hours);
-  op->tx[4] = panio_rtc_weekday(op->year, op->month, op->day) + 1;
-  op->tx[5] = panio_rtc_bcd(op->day);
-  op->tx[6] = panio_rtc_bcd(op->month);
-  op->tx[7] = panio_rtc_bcd((uint8_t)(op->year - 2000));
+  op->tx[1] = panio_rtc_bcd(op->time.seconds);
+  op->tx[2] = panio_rtc_bcd(op->time.minutes);
+  op->tx[3] = panio_rtc_bcd(op->time.hours);
+  op->tx[4] = panio_rtc_weekday(op->time.year, op->time.month, op->time.day) + 1;
+  op->tx[5] = panio_rtc_bcd(op->time.day);
+  op->tx[6] = panio_rtc_bcd(op->time.month);
+  op->tx[7] = panio_rtc_bcd((uint8_t)(op->time.year - 2000));
   op->tx[8] = 0x00;
   return panio_hal_i2c_write_async(dev->bus, dev->address, op->tx, 9, ctx->task_id, &op->err);
 }

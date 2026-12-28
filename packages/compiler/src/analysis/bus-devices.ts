@@ -1,4 +1,4 @@
-import type { Device, PinClaim } from "../types.ts";
+import type { Device, PinClaim, PlainChipDevice } from "../types.ts";
 import {
   type DeviceContext,
   type FloatRule,
@@ -78,7 +78,7 @@ export function buildSsd1306(context: DeviceContext): Device | undefined {
 }
 
 /** The bus and the control pins of a panel. */
-function panelWiring(context: DeviceContext, hasBacklight: boolean) {
+export function panelWiring(context: DeviceContext, hasBacklight: boolean) {
   const spi = spiWiring(context, "spi_cs");
   const dc = claim(context, option(context, "dc"), "output");
   const rst = claim(context, option(context, "rst"), "output");
@@ -162,12 +162,12 @@ export function buildLd2410c(context: DeviceContext): Device | undefined {
 
 /* ---- I2C chips ---- */
 
-type PlainChip = "BME280" | "DS3231" | "MT6701" | "AS5600";
+type PlainChip = "BME280" | "DS3231" | "MT6701" | "AS5600" | PlainChipDevice["kind"];
 
 /** A chip without options of its own. */
-export function plainChip(kind: PlainChip, address: number) {
+export function plainChip(kind: PlainChip, address: number, frequencyHz = 400_000) {
   return (context: DeviceContext): Device | undefined => {
-    const wiring = i2cWiring(context, address);
+    const wiring = i2cWiring(context, address, hzOption(context, "frequency", frequencyHz));
     return wiring && { ...deviceBase(context, wiring.pins), kind, i2c: wiring.i2c };
   };
 }

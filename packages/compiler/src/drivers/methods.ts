@@ -7,8 +7,8 @@ import type {
   ProgramDevice,
   ScalarType,
   StructRegistry,
-  StructType,
 } from "../types.ts";
+import { type Methods, method, operation, params } from "./specs.ts";
 import {
   ANALOG_OP,
   BUZZER_OP,
@@ -49,20 +49,7 @@ import {
   accessPoint,
   httpStartOp,
 } from "./structs.ts";
-
-type Methods = Readonly<Record<string, MethodSpec>>;
-
-function params(types: Readonly<Record<string, ScalarType>>): readonly ParamSpec[] {
-  return Object.entries(types).map(([name, type]) => ({ name, type }));
-}
-
-function method(
-  fn: string,
-  types: Readonly<Record<string, ScalarType>> = {},
-  returns: MethodSpec["returns"] = VOID,
-): MethodSpec {
-  return { fn, params: params(types), returns };
-}
+import { WAVE_METHODS } from "./wave-methods.ts";
 
 const RGBW: readonly ParamSpec[] = [
   ...params({ r: U8, g: U8, b: U8 }),
@@ -104,15 +91,6 @@ const NEOPIXEL_METHODS: Methods = {
   clear: method("panio_neopixel_clear"),
   show: { fn: "panio_neopixel_show", params: [], returns: VOID, op: NEOPIXEL_OP },
 };
-
-function operation(
-  structs: StructRegistry,
-  op: StructType,
-  fn: string,
-  types: Readonly<Record<string, ScalarType>> = {},
-): MethodSpec {
-  return { ...method(fn, types, resultOf(structs, VOID)), op };
-}
 
 function ssd1306Methods(structs: StructRegistry): Methods {
   const op = ssd1306Op(structs);
@@ -439,6 +417,7 @@ const DEVICE_METHODS: Readonly<
   LD2410C: ld2410cMethods,
   ADS1115: ads1115Methods,
   PCA9685: pca9685Methods,
+  ...WAVE_METHODS,
   Wifi: wifiMethods,
   Ble: bleMethods,
   HttpServer: serverMethods,

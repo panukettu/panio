@@ -6,10 +6,14 @@ import { type BoardId, getBoard } from "#boards";
 import { type CompileResult, compileProject } from "#compiler";
 
 const ROOT = join(import.meta.dir, "../..");
-const FLAGS = [
-  ...["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Os", "-g"],
-  ...["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-DPANIO_HOST_TEST"],
-  ...["runtime/include", "runtime/rt", "test/runtime", "test/compiler"].map((path) => `-I${path}`),
+const INCLUDES = ["runtime/include", "runtime/rt", "test/runtime", "test/compiler"];
+const STRICT = [
+  ...["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Os"],
+  ...INCLUDES.map((path) => `-I${path}`),
+];
+const HOST = [
+  ...["cc", ...STRICT, "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"],
+  "-DPANIO_HOST_TEST",
 ];
 
 export interface App {
@@ -21,6 +25,21 @@ export interface App {
 export interface HarnessedApp extends App {
   /** The C harness, from the root of the repository. */
   readonly harness: string;
+  /** The HAL functions that the program calls as `spy_<name>` of the harness. */
+  readonly spies?: readonly string[];
+  readonly defines?: Readonly<Record<string, string>>;
+}
+
+/** The folder with the C of a program, and what the runtime has to have for it. */
+interface Emitted {
+  readonly dir: string;
+  readonly source: string;
+  readonly features: readonly string[];
+}
+
+/** Sends the calls of a HAL function to `spy_<name>` of the harness, which has the same type. */
+export function spy(name: string): string {
+  return `__typeof__(panio_hal_${name}) spy_${name};\n#define panio_hal_${name} spy_${name}`;
 }
 
 export function compile({ board, source, heapBytes }: App): Promise<CompileResult> {
@@ -46,21 +65,47 @@ async function run(command: readonly string[]): Promise<string> {
   return stdout;
 }
 
-/** Runs the C of a program against the mock HAL, where a freed array is gone for good. */
-export async function execute({ harness, ...app }: HarnessedApp): Promise<string> {
+/** The spies come behind the headers that declare what they replace. */
+async function emit(app: App, spies: readonly string[] = []): Promise<Emitted> {
   const { diagnostics, output } = await compile(app);
   if (output === undefined) {
     throw new Error(JSON.stringify(diagnostics, undefined, 2));
   }
-  const features = Object.entries(output.features).filter(([, isOn]) => isOn);
+  const { header, source, features } = output;
+  const include = '#include "panio_gen.h"';
+  const spied = source.replace(include, [include, ...spies.map(spy)].join("\n"));
   const dir = await mkdtemp(join(tmpdir(), "panio-c11-"));
+  await Bun.write(join(dir, "panio_gen.h"), header);
+  await Bun.write(join(dir, "app.c"), spied);
+  const used = Object.entries(features).filter(([, isOn]) => isOn);
+  return { dir, source, features: used.map(([name]) => `-DPANIO_USE_${name.toUpperCase()}=1`) };
+}
+
+/** The C of a program, which a compiler takes without a warning. */
+export async function compiledC(app: App, avrRoot?: string): Promise<string> {
+  const { dir, source, features } = await emit(app);
+  const avr = [join(avrRoot ?? "", "bin/avr-gcc"), "-mmcu=atmega328p", ...STRICT];
+  const compiler = avrRoot === undefined ? HOST : avr;
+  try {
+    await run([
+      ...[...compiler, ...features, `-I${dir}`, "-c", join(dir, "app.c")],
+      ...["-o", join(dir, "app.o")],
+    ]);
+    return source;
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+}
+
+/** Runs the C of a program against the mock HAL, where a freed array is gone for good. */
+export async function execute(harnessed: HarnessedApp): Promise<string> {
+  const { harness, spies, defines = {}, ...app } = harnessed;
+  const { dir, features } = await emit(app, spies);
   const binary = join(dir, "app");
   try {
-    await Bun.write(join(dir, "panio_gen.h"), output.header);
-    await Bun.write(join(dir, "app.c"), output.source);
     await run([
-      ...["cc", ...FLAGS, `-I${dir}`],
-      ...features.map(([name]) => `-DPANIO_USE_${name.toUpperCase()}=1`),
+      ...[...HOST, `-I${dir}`, ...features],
+      ...Object.entries(defines).map(([name, value]) => `-D${name}=${value}`),
       ...["runtime/rt/panio_rt.c", "test/compiler/malloc-heap.c", "test/runtime/mock_hal.c"],
       ...[harness, join(dir, "app.c"), "-o", binary, "-lm"],
     ]);

@@ -8,6 +8,7 @@ import {
 import { evaluate } from "../analysis/constants.ts";
 import { namedOption } from "../analysis/radios.ts";
 import { entryOf, resolveRef } from "../analysis/refs.ts";
+import { transferAt } from "../analysis/transfers.ts";
 import { unwrap } from "../ast.ts";
 import { I32, U16, VOID } from "../ctypes.ts";
 import { canvasMethod, canvasOf, defaultInk, deviceMethod } from "../drivers/methods.ts";
@@ -26,6 +27,7 @@ import { lowerAs } from "./expressions.ts";
 import { checkOperandOrder } from "./order.ts";
 import { isUndefined } from "./presence.ts";
 import { lowerText, lowerTextInto } from "./text.ts";
+import { lowerShift } from "./transfers.ts";
 import { lowerBind } from "./udp.ts";
 import { fail, use } from "./values.ts";
 
@@ -142,6 +144,10 @@ export function lowerDeviceCall(
   const device = deviceAt(scope, owner);
   if (device?.kind === "UdpSocket" && name === "bind") {
     return lowerBind(scope, device);
+  }
+  const transfer = transferAt(scope.codegen.analysis, call);
+  if (device !== undefined && transfer?.waits === false) {
+    return lowerShift(scope, transfer, device);
   }
   const found = deviceSpec(scope, owner, name);
   if (found === undefined) {

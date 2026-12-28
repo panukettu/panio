@@ -2,23 +2,45 @@ import type { Node } from "typescript/ast";
 
 import type { BusTransfer } from "../analysis/transfers.ts";
 import { unwrap } from "../ast.ts";
-import { U8, VOID, arrayPointer, resultOf } from "../ctypes.ts";
+import { U16, U8, VOID, arrayPointer, resultOf } from "../ctypes.ts";
 import { i2cDevOp, spiDevOp } from "../drivers/structs.ts";
-import type { ArrayView, Expr, FunctionScope, RawI2cDevice, RawSpiDevice } from "../types.ts";
+import { at24c32Op, ds1307RamOp } from "../drivers/wave-structs.ts";
+import type {
+  ArrayView,
+  Device,
+  Expr,
+  FunctionScope,
+  ParamSpec,
+  StructRegistry,
+  StructType,
+} from "../types.ts";
 import { awaitWhile, childFrame } from "./await.ts";
 import { arrayView, isWritable, lengthOf, markChange } from "./elements.ts";
+import { lowerAs } from "./expressions.ts";
 import { checkOperandOrder } from "./order.ts";
 import { matchTypes } from "./sizes.ts";
 import { INVALID, fail, use } from "./values.ts";
 
-type RawDevice = RawI2cDevice | RawSpiDevice;
+interface TransferSpec {
+  readonly fn: string;
+  readonly op: (structs: StructRegistry) => StructType;
+  /** Where the bytes are in the memory of a chip, which moves them in several transfers. */
+  readonly at?: ParamSpec;
+}
 
-const FUNCTIONS: Readonly<Record<string, string>> = {
-  "I2cDevice.write": "panio_i2c_dev_write",
-  "I2cDevice.read": "panio_i2c_dev_read",
-  "I2cDevice.writeRead": "panio_i2c_dev_write_read",
-  "SpiDevice.write": "panio_spi_dev_write",
-  "SpiDevice.transfer": "panio_spi_dev_transfer",
+const EEPROM_ADDRESS: ParamSpec = { name: "address", type: U16 };
+const RAM_OFFSET: ParamSpec = { name: "offset", type: U8 };
+
+const TRANSFERS: Readonly<Record<string, TransferSpec>> = {
+  "I2cDevice.write": { fn: "panio_i2c_dev_write", op: i2cDevOp },
+  "I2cDevice.read": { fn: "panio_i2c_dev_read", op: i2cDevOp },
+  "I2cDevice.writeRead": { fn: "panio_i2c_dev_write_read", op: i2cDevOp },
+  "SpiDevice.write": { fn: "panio_spi_dev_write", op: spiDevOp },
+  "SpiDevice.transfer": { fn: "panio_spi_dev_transfer", op: spiDevOp },
+  "AT24C32.write": { fn: "panio_at24c32_write", op: at24c32Op, at: EEPROM_ADDRESS },
+  "AT24C32.read": { fn: "panio_at24c32_read", op: at24c32Op, at: EEPROM_ADDRESS },
+  "DS1307.writeRam": { fn: "panio_ds1307_write_ram", op: ds1307RamOp, at: RAM_OFFSET },
+  "DS1307.readRam": { fn: "panio_ds1307_read_ram", op: ds1307RamOp, at: RAM_OFFSET },
 };
 
 /* ---- Arrays ---- */
@@ -62,11 +84,13 @@ function isInFlash(view: ArrayView): string {
 /** The arrays of a transfer by the field of the operation that points to their bytes. */
 type TransferViews = Readonly<Partial<Record<"tx" | "rx", ArrayView>>>;
 
-function lowerViews(scope: FunctionScope, { call, tx, rx }: BusTransfer): TransferViews {
-  checkOperandOrder(scope, call, [...call.arguments]);
+/** `undefined` if one of the arrays cannot be used. */
+function lowerViews(scope: FunctionScope, { tx, rx }: BusTransfer): TransferViews | undefined {
   const sent = tx && bytesOf(scope, tx);
   const filled = rx && filledBytes(scope, rx);
-  return { ...(sent && { tx: sent }), ...(filled && { rx: filled }) };
+  const views = { ...(sent && { tx: sent }), ...(filled && { rx: filled }) };
+  const arrays = [tx, rx].filter((array) => array !== undefined);
+  return Object.keys(views).length === arrays.length ? views : undefined;
 }
 
 function i2cLengths({ tx, rx }: TransferViews): readonly string[] {
@@ -76,28 +100,32 @@ function i2cLengths({ tx, rx }: TransferViews): readonly string[] {
   ];
 }
 
-/** An SPI bus receives a byte for each one that it sends. */
-function spiLength({ tx, rx }: TransferViews): readonly string[] {
+/** An SPI bus receives a byte for each one that it sends; other devices only use one array. */
+function commonLength({ tx, rx }: TransferViews): readonly string[] {
   const [length = "0", other = length] = [tx, rx].flatMap((view) => (view ? [lengthOf(view)] : []));
   const shorter = `${length} < ${other} ? ${length} : ${other}`;
   return [`.len = ${length === other ? length : shorter}`];
 }
 
-function startOperation(scope: FunctionScope, { kind }: RawDevice, views: TransferViews): string {
-  const { structs } = scope.codegen.analysis.project;
+/** `position` is the field with the place in the memory of a chip. */
+function startOperation(
+  scope: FunctionScope,
+  op: StructType,
+  views: TransferViews,
+  position: readonly string[],
+): string {
+  const { name } = op;
   const { tx, rx } = views;
-  const { name, ...type } = kind === "I2cDevice" ? i2cDevOp(structs) : spiDevOp(structs);
-  const op = childFrame(scope, name.replace(/^panio_(?<stem>\w+)_t$/u, "$<stem>"), {
-    name,
-    ...type,
-  });
+  const child = childFrame(scope, name.replace(/^panio_(?<stem>\w+)_t$/u, "$<stem>"), op);
+  const isI2c = op.fields.some((field) => field.name === "tx_len");
   const fields = [
+    ...position,
     ...(tx ? [`.tx = ${dataOf(tx)}`, `.tx_flash = ${isInFlash(tx)}`] : []),
     ...(rx ? [`.rx = ${dataOf(rx)}`] : []),
-    ...(kind === "I2cDevice" ? i2cLengths(views) : spiLength(views)),
+    ...(isI2c ? i2cLengths(views) : commonLength(views)),
   ];
-  scope.lines.push(`${op} = (${name}){${fields.join(", ")}};`);
-  return op;
+  scope.lines.push(`${child} = (${name}){${fields.join(", ")}};`);
+  return child;
 }
 
 /** An array on the heap moves when another handler adds to it, so each poll looks again. */
@@ -108,35 +136,73 @@ function pollCode(op: string, views: TransferViews, call: string): string {
   return moved.length === 0 ? call : `(${[...moved, call].join(", ")})`;
 }
 
-/** A transfer without bytes or with an error leaves the array as it is. */
-function markFilled(
-  scope: FunctionScope,
-  { kind }: RawDevice,
-  op: string,
-  { rx }: TransferViews,
-): void {
+/** The condition for an array that got bytes, which it also can before an error. */
+function filledTest({ fields }: StructType, op: string): string {
+  if (fields.some(({ name }) => name === "done")) {
+    return `${op}.done != 0`;
+  }
+  const length = fields.some(({ name }) => name === "rx_len") ? "rx_len" : "len";
+  return `${op}.result.ok && ${op}.${length} != 0`;
+}
+
+function markFilled(scope: FunctionScope, { rx }: TransferViews, test: string): void {
   const mark = rx ? markChange(scope, rx) : "";
   if (mark !== "") {
-    const length = kind === "I2cDevice" ? "rx_len" : "len";
-    scope.lines.push(`if (${op}.result.ok && ${op}.${length} != 0) ${mark};`);
+    scope.lines.push(`if (${test}) ${mark};`);
   }
+}
+
+function lowerPosition(
+  scope: FunctionScope,
+  { call, at: node = call }: BusTransfer,
+  { at }: TransferSpec,
+): readonly string[] {
+  return at === undefined ? [] : [`.${at.name} = ${lowerAs(scope, node, at.type)}`];
+}
+
+function runTransfer(
+  scope: FunctionScope,
+  transfer: BusTransfer,
+  { cName }: Device,
+  spec: TransferSpec,
+): Expr {
+  const { structs } = scope.codegen.analysis.project;
+  checkOperandOrder(scope, transfer.call, [...transfer.call.arguments]);
+  const position = lowerPosition(scope, transfer, spec);
+  const views = lowerViews(scope, transfer);
+  if (views === undefined) {
+    return INVALID;
+  }
+  const type = spec.op(structs);
+  const op = startOperation(scope, type, views, position);
+  const poll = pollCode(op, views, `${use(scope.codegen, spec.fn)}(&${cName}, &${op}, ctx)`);
+  awaitWhile(scope, transfer.call, `${poll} == PANIO_POLL_PENDING`);
+  markFilled(scope, views, filledTest(type, op));
+  return { code: `${op}.result`, type: resultOf(structs, VOID) };
 }
 
 /** The driver copies the bytes, so that the arrays can change while the bus is busy. */
 export function awaitTransfer(
   scope: FunctionScope,
   transfer: BusTransfer,
-  device: RawDevice,
-): Expr {
-  const { codegen } = scope;
+  device: Device,
+): Expr | undefined {
+  const spec = TRANSFERS[`${device.kind}.${transfer.method}`];
+  return spec && runTransfer(scope, transfer, device, spec);
+}
+
+/** A shift register moves its bytes right away, so nothing has to wait for them. */
+export function lowerShift(scope: FunctionScope, transfer: BusTransfer, { cName }: Device): Expr {
+  const { codegen, lines } = scope;
   const views = lowerViews(scope, transfer);
-  if (Object.keys(views).length !== transfer.call.arguments.length) {
+  const { tx, rx } = views ?? {};
+  const view = tx ?? rx;
+  if (view === undefined) {
     return INVALID;
   }
-  const op = startOperation(scope, device, views);
-  const fn = use(codegen, FUNCTIONS[`${device.kind}.${transfer.method}`] ?? "");
-  const poll = pollCode(op, views, `${fn}(&${device.cName}, &${op}, ctx)`);
-  awaitWhile(scope, transfer.call, `${poll} == PANIO_POLL_PENDING`);
-  markFilled(scope, device, op, views);
-  return { code: `${op}.result`, type: resultOf(codegen.analysis.project.structs, VOID) };
+  const fn = use(codegen, tx ? "panio_shift_out_write" : "panio_shift_in_read");
+  const args = [`&${cName}`, dataOf(view), lengthOf(view), ...(tx ? [isInFlash(tx)] : [])];
+  lines.push(`${fn}(${args.join(", ")});`);
+  markFilled(scope, { ...views }, `${lengthOf(view)} != 0`);
+  return { code: "", type: VOID };
 }

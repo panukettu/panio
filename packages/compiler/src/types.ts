@@ -755,6 +755,8 @@ export interface Analysis {
   readonly observed: ReadonlySet<ArraySource>;
   /** Whether handlers get the bytes that a central writes, which are on the heap if there is one. */
   readonly getsPayloads: boolean;
+  /** Whether a device results in a list, which is on the heap if there is one. */
+  readonly readsLists: boolean;
 }
 
 /* ---- Program model ---- */
@@ -1021,6 +1023,45 @@ export interface Pca9685Device extends DeviceBase {
   readonly pwmHz: number;
 }
 
+/** A chip on an I2C bus without options of its own. */
+export interface PlainChipDevice extends DeviceBase {
+  readonly kind:
+    | "DS1307"
+    | "BM8563"
+    | "MMC5603"
+    | "MLX90393"
+    | "MPU6500"
+    | "MPU6886"
+    | "MPU9250"
+    | "MPU9255"
+    | "FT6336U"
+    | "ADXL345"
+    | "QMC5883L"
+    | "ITG3205"
+    | "BMP085"
+    | "AP33772S"
+    | "SW2303";
+  readonly i2c: I2cSettings;
+}
+
+/** The buffer holds `bufferBytes` besides the address in front of them. */
+export interface At24c32Device extends DeviceBase {
+  readonly kind: "AT24C32";
+  readonly i2c: I2cSettings;
+  readonly bufferBytes: number;
+}
+
+export interface Fusb302Device extends DeviceBase {
+  readonly kind: "FUSB302";
+  readonly i2c: I2cSettings;
+}
+
+export interface Ip236xDevice extends DeviceBase {
+  readonly kind: "IP2368" | "IP2366" | "IP2363" | "IP2369";
+  readonly i2c: I2cSettings;
+  readonly intPin?: number;
+}
+
 /** Pin ids; optional pins are absent when not wired. */
 export interface SpiPins {
   readonly sck: number;
@@ -1061,6 +1102,90 @@ export interface St7789Device extends DeviceBase {
   readonly mode: number;
   readonly xOffset: number;
   readonly yOffset: number;
+}
+
+export interface St7735sDevice extends DeviceBase {
+  readonly kind: "ST7735S";
+  readonly bus: BusRef;
+  readonly wiring: PanelPins;
+  readonly canvas: CanvasInfo;
+  readonly frequencyHz: number;
+  readonly xOffset: number;
+  readonly yOffset: number;
+  readonly bgr: boolean;
+}
+
+export interface Ili9341Device extends DeviceBase {
+  readonly kind: "ILI9341";
+  readonly bus: BusRef;
+  readonly wiring: PanelPins;
+  readonly canvas: CanvasInfo;
+  readonly frequencyHz: number;
+}
+
+/** `shift16` is for boards that turn the serial data into 16 parallel lines. */
+export type Ili9486BusMode = "shift16" | "spi8";
+
+export interface Ili9486Device extends DeviceBase {
+  readonly kind: "ILI9486";
+  readonly bus: BusRef;
+  readonly wiring: PanelPins;
+  readonly canvas: CanvasInfo;
+  readonly frequencyHz: number;
+  readonly busMode: Ili9486BusMode;
+}
+
+export interface Ssd1680Device extends DeviceBase {
+  readonly kind: "SSD1680";
+  readonly bus: BusRef;
+  readonly wiring: PanelPins;
+  readonly busyPin: number;
+  readonly canvas: CanvasInfo;
+  readonly frequencyHz: number;
+}
+
+export interface Max7219Device extends DeviceBase {
+  readonly kind: "MAX7219";
+  readonly bus: BusRef;
+  readonly wiring: SpiPins;
+  readonly frequencyHz: number;
+  readonly cascaded: number;
+  readonly intensity: number;
+}
+
+export interface Xpt2046Device extends DeviceBase {
+  readonly kind: "XPT2046";
+  readonly bus: BusRef;
+  readonly wiring: SpiPins;
+  readonly irq?: number;
+  readonly frequencyHz: number;
+  readonly pressureThreshold: number;
+}
+
+export interface Rc522Device extends DeviceBase {
+  readonly kind: "RC522";
+  readonly bus: BusRef;
+  readonly wiring: SpiPins;
+  readonly rst?: number;
+  readonly frequencyHz: number;
+}
+
+export type BitOrder = "msb" | "lsb";
+
+export interface ShiftOutDevice extends DeviceBase {
+  readonly kind: "ShiftOut";
+  readonly data: number;
+  readonly clock: number;
+  readonly latch?: number;
+  readonly bitOrder: BitOrder;
+}
+
+export interface ShiftInDevice extends DeviceBase {
+  readonly kind: "ShiftIn";
+  readonly data: number;
+  readonly clock: number;
+  readonly load: number;
+  readonly bitOrder: BitOrder;
 }
 
 /** Buffer capacities are in UTF-8 bytes. */
@@ -1122,6 +1247,19 @@ export type Device =
   | Ld2410cDevice
   | Ads1115Device
   | Pca9685Device
+  | PlainChipDevice
+  | At24c32Device
+  | Fusb302Device
+  | Ip236xDevice
+  | St7735sDevice
+  | Ili9341Device
+  | Ili9486Device
+  | Ssd1680Device
+  | Max7219Device
+  | Xpt2046Device
+  | Rc522Device
+  | ShiftOutDevice
+  | ShiftInDevice
   | RadioDevice
   | UdpSocketDevice;
 
@@ -1718,7 +1856,7 @@ export interface TextSink {
 
 export interface ParamSpec {
   readonly name: string;
-  readonly type: ScalarType;
+  readonly type: ScalarType | StructType;
   /** C expression used when the argument is omitted. */
   readonly fallback?: string;
   /** Member of the device that holds a copy of the text while the operation runs. */

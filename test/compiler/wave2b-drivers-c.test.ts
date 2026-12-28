@@ -34,6 +34,64 @@ enum {
   PANIO_SYM_framing
 };
 ${i2c.split("/* @snippet panio_i2c_word */")[0]}
+#define TRANSFER panio_err_t err; uint8_t step, retries
+#define RESULT(type) struct { bool ok; uint8_t error; type value; }
+typedef struct { bool ok; uint8_t error; } status_t;
+
+typedef struct { uint8_t bus, address; bool busy; } panio_ap33772s_t;
+typedef struct {
+  uint16_t voltageMv, currentMa;
+  uint8_t tempC;
+  bool ready, newPdo;
+} ap33772s_status_t;
+typedef struct {
+  TRANSFER;
+  uint8_t polls, pdo_index, current_index;
+  uint16_t voltage_mv;
+  uint8_t tx[3], rx[26];
+  status_t result;
+  RESULT(ap33772s_status_t) status;
+  RESULT(uint8_t) count;
+} panio_ap33772s_op_t;
+
+typedef struct { uint8_t index; uint16_t voltageMv, currentMa; } fixed_pdo_t;
+typedef struct { fixed_pdo_t *data; uint16_t length, capacity; uint8_t flags, watch; } pdos_t;
+typedef struct { pdos_t pdos; uint8_t bus, address, message_id; bool busy; } panio_fusb302_t;
+typedef struct {
+  TRANSFER;
+  uint8_t polls, index, cc1, type, objects, expected;
+  uint16_t max_current_ma;
+  uint8_t tx[16], rx[32];
+  status_t result;
+  RESULT(int32_t) cc;
+  RESULT(pdos_t *) capabilities;
+} panio_fusb302_op_t;
+
+typedef struct { uint8_t bus, address, int_pin, chip; bool busy; } panio_ip236x_t;
+typedef struct {
+  TRANSFER;
+  uint8_t rx[10];
+  struct {
+    bool ok;
+    uint8_t error;
+    struct {
+      uint16_t batteryMv, busMv, batteryMa, busMa;
+      bool charging, discharging, fastCharge;
+    } value;
+  } result;
+} panio_ip236x_op_t;
+
+typedef struct { uint8_t bus, address; bool busy; } panio_sw2303_t;
+typedef struct {
+  TRANSFER;
+  uint8_t rx[4];
+  struct {
+    bool ok;
+    uint8_t error;
+    struct { uint16_t busMv, busMa; uint8_t protocol; bool online; } value;
+  } result;
+} panio_sw2303_op_t;
+
 #include "ap33772s.c"
 #include "fusb302.c"
 #include "chargers.c"
@@ -162,15 +220,15 @@ static void ap_test(void) {
   reg[0x13] = 38;
   busy = 2;
   RUN(ap33772s_read_status);
-  assert(op.result.ok && op.result.value.status.voltageMv == 28000 &&
-         op.result.value.status.currentMa == 2400);
-  assert(op.result.value.status.ready && op.result.value.status.newPdo &&
-         op.result.value.status.tempC == 38);
+  assert(op.result.ok && op.status.value.voltageMv == 28000 &&
+         op.status.value.currentMa == 2400);
+  assert(op.status.value.ready && op.status.value.newPdo &&
+         op.status.value.tempC == 38);
   reg[0x21] = 0x80;
   reg[0x39] = 0xc0;
   op = (panio_ap33772s_op_t){0};
   CONTEND(ap33772s, ap33772s_read_pdo_count);
-  assert(op.result.ok && op.result.value.count == 2);
+  assert(op.result.ok && op.count.value == 2);
 }
 
 static void ap_requests(void) {
@@ -209,9 +267,11 @@ static void receive(const uint8_t *data, uint8_t len) {
   cursor = 0;
 }
 
+static fixed_pdo_t pdos[7];
+
 static void phy_test(void) {
   address = 0x22;
-  panio_fusb302_t dev = {.address = 0x22};
+  panio_fusb302_t dev = {.address = 0x22, .pdos = {.data = pdos, .capacity = 7}};
   panio_fusb302_op_t op = {0};
   reg[1] = 0x89;
   RUN(fusb302_init);
@@ -225,13 +285,13 @@ static void phy_test(void) {
   length = 1;
   op = (panio_fusb302_op_t){0};
   RUN(fusb302_detect_cc);
-  assert(op.result.ok && op.result.value.cc == 2 && reg[2] == 0x0b && (reg[3] & 7) == 6);
+  assert(op.result.ok && op.cc.value == 2 && reg[2] == 0x0b && (reg[3] & 7) == 6);
   assert(cursor == length && reg[7] == 4);
 }
 
 static void phy_negotiate(void) {
   address = 0x22;
-  panio_fusb302_t dev = {.address = 0x22};
+  panio_fusb302_t dev = {.address = 0x22, .pdos = {.data = pdos, .capacity = 7}};
   panio_fusb302_op_t op = {0};
   reg[0x40] = 0x10;
   elapsed = 0;
@@ -239,11 +299,11 @@ static void phy_negotiate(void) {
                           0,    0,    0,    0, 0xc0, 0xc8, 0xd0, 2,    0,    1,    2,    3,    4};
   receive(caps, sizeof caps);
   RUN(fusb302_read_capabilities);
-  assert(op.result.ok && op.result.value.capabilities.count == 2 && cursor == length && !elapsed);
-  assert(op.result.value.capabilities.pdos[0].voltageMv == 5000 &&
-         op.result.value.capabilities.pdos[0].currentMa == 3000);
-  assert(op.result.value.capabilities.pdos[1].index == 3 &&
-         op.result.value.capabilities.pdos[1].voltageMv == 9000);
+  assert(op.result.ok && op.capabilities.value->length == 2 && cursor == length && !elapsed);
+  assert(op.capabilities.value->data[0].voltageMv == 5000 &&
+         op.capabilities.value->data[0].currentMa == 3000);
+  assert(op.capabilities.value->data[1].index == 3 &&
+         op.capabilities.value->data[1].voltageMv == 9000);
   const uint8_t accept[] = {0xe0, 0x61, 1, 1, 2, 3, 4, 0xe0, 0x63, 1, 1, 2, 3, 4,
                             0xe0, 0x66, 3, 1, 2, 3, 4};
   receive(accept, sizeof accept);
@@ -262,7 +322,7 @@ static void phy_negotiate(void) {
 static void phy_frames(void) {
   address = 0x22;
   reg[0x40] = 0x10;
-  panio_fusb302_t dev = {.address = 0x22};
+  panio_fusb302_t dev = {.address = 0x22, .pdos = {.data = pdos, .capacity = 7}};
   panio_fusb302_op_t op = {0};
   uint8_t caps[35] = {0xe0, 0x61, 0x71};
   for (unsigned i = 3; i < 31; i += 4) {
@@ -272,8 +332,8 @@ static void phy_frames(void) {
   }
   receive(caps, sizeof caps);
   RUN(fusb302_read_capabilities);
-  assert(op.result.ok && op.result.value.capabilities.count == 7 && cursor == 35);
-  assert(op.result.value.capabilities.pdos[6].currentMa == 3000);
+  assert(op.result.ok && op.capabilities.value->length == 7 && cursor == 35);
+  assert(op.capabilities.value->data[6].currentMa == 3000);
   reg[7] = 0;
   reg[0x40] = 0;
   receive(caps, sizeof caps);
@@ -297,7 +357,7 @@ static void phy_frames(void) {
 static void phy_unrelated_frames(void) {
   address = 0x22;
   reg[0x40] = 0x10;
-  panio_fusb302_t dev = {.address = 0x22};
+  panio_fusb302_t dev = {.address = 0x22, .pdos = {.data = pdos, .capacity = 7}};
   panio_fusb302_op_t op = {0};
   const uint8_t good_crc[] = {0xe0, 0x61, 1, 0, 0, 0, 0};
   receive(good_crc, sizeof good_crc);

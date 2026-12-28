@@ -35,6 +35,7 @@ import { checkReturns } from "./analysis/results.ts";
 import { ringArrays } from "./analysis/rings.ts";
 import { checkSubset } from "./analysis/subset.ts";
 import { buildsText, checkTexts, isReadLine } from "./analysis/texts.ts";
+import { readsList } from "./analysis/transfers.ts";
 import { analyzeUsage, bindArrays } from "./analysis/usage.ts";
 import { SLICE, TEXT, VIEW } from "./ctypes.ts";
 import { generate } from "./generate.ts";
@@ -127,8 +128,8 @@ function measure(analysis: Analysis, model: ProgramModel, generated: GeneratedPr
   };
 }
 
-function createAnalysis(project: Project, reporter: DiagnosticLog, heap?: HeapPlan): Analysis {
-  const base: Analysis = {
+function emptyAnalysis(project: Project, reporter: DiagnosticLog, heap?: HeapPlan): Analysis {
+  return {
     project,
     reporter,
     ...(heap && { heap }),
@@ -139,7 +140,19 @@ function createAnalysis(project: Project, reporter: DiagnosticLog, heap?: HeapPl
     bindings: new Map(),
     observed: new Set(),
     getsPayloads: false,
+    readsLists: false,
   };
+}
+
+/** Before anything is known about the arrays of the program but whether devices give it any. */
+function baseAnalysis(project: Project, reporter: DiagnosticLog, heap?: HeapPlan): Analysis {
+  const empty = emptyAnalysis(project, reporter, heap);
+  const readsLists = projectNodes(empty).some((node) => readsList(empty, node));
+  return { ...emptyAnalysis(project, reporter, heap), readsLists };
+}
+
+function createAnalysis(project: Project, reporter: DiagnosticLog, heap?: HeapPlan): Analysis {
+  const base = baseAnalysis(project, reporter, heap);
   const nodes = projectNodes(base);
   const getsPayloads = nodes.filter(isCallExpression).some((node) => passesPayload(base, node));
   const flows = pointerFlows(base, nodes);

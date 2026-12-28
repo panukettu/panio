@@ -44,11 +44,11 @@ import type {
 /** `init` is copied into the transmit buffer, which must hold it even for narrow panels. */
 export const SSD1306_MIN_TX = 27;
 
-function fieldsOf(types: Readonly<Record<string, CType>>): readonly Field[] {
+export function fieldsOf(types: Readonly<Record<string, CType>>): readonly Field[] {
   return Object.entries(types).map(([name, type]) => ({ name, type }));
 }
 
-function struct(name: string, types: Readonly<Record<string, CType>>): StructType {
+export function struct(name: string, types: Readonly<Record<string, CType>>): StructType {
   return { kind: "struct", role: "record", name: `panio_${name}_t`, fields: fieldsOf(types) };
 }
 
@@ -56,15 +56,15 @@ function pointer(declaration: string): PointerType {
   return { kind: "pointer", declaration };
 }
 
-function bytes(length: number, element: CType = U8): ArrayType {
+export function bytes(length: number, element: CType = U8): ArrayType {
   return { kind: "array", element, length };
 }
 
-const DATA = pointer("uint8_t *$");
-const BYTES = pointer("const uint8_t *$");
+export const DATA = pointer("uint8_t *$");
+export const BYTES = pointer("const uint8_t *$");
 const RT = pointer("panio_rt_t *$");
 
-const TRANSFER = { err: ERROR, step: U8, retries: U8 };
+export const TRANSFER = { err: ERROR, step: U8, retries: U8 };
 
 export const CANVAS = struct("canvas", { data: DATA, width: I16, height: I16, mono1: BOOL });
 
