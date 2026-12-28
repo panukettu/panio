@@ -385,21 +385,20 @@ export type BleError =
   | "buffer_overflow"
   | "io_error";
 
-export type BleValueType = "bool" | "u32" | "i32" | "f32" | "text";
+interface BleValues {
+  bool: bool;
+  u32: u32;
+  i32: i32;
+  f32: f32;
+  text: string;
+  bytes: readonly u8[];
+}
 
-export type BleValueOf<T extends BleValueType> = T extends "bool"
-  ? bool
-  : T extends "u32"
-    ? u32
-    : T extends "i32"
-      ? i32
-      : T extends "f32"
-        ? f32
-        : string;
-
+export type BleValueType = keyof BleValues;
+export type BleValueOf<T extends BleValueType> = BleValues[T];
 export type BleValue = BleValueOf<BleValueType>;
 
-/** On the wire `bool` is one byte, numbers are 4 bytes little-endian and `text` is bare UTF-8. */
+/** Wire values are one byte for `bool`, 4 little-endian bytes for numbers, UTF-8 for `text` or raw `bytes`. */
 export interface BleCharSpec {
   /** Index in `BleConfig.characteristics`. */
   readonly id: u8;
@@ -428,12 +427,12 @@ export interface BleHal {
   readonly startAdvertising: () => Promise<Result<void, BleError>>;
   readonly stopAdvertising: () => void;
   readonly isConnected: () => bool;
-  /** Cuts text at `maxLength`. `notify` reaches a central only once it has subscribed. */
+  /** Cuts text and bytes at `maxLength`. Only subscribed centrals receive notifications. */
   readonly setCharValue: (id: u8, value: BleValue, notify: bool) => void;
   readonly getCharValue: (id: u8) => BleValue;
   readonly connected: EventSource;
   readonly disconnected: EventSource;
-  /** Writes by the central; `getCharValue` already returns the new value. */
+  /** Each central write has its own payload. `getCharValue` returns the latest value. */
   readonly charWrite: EventSource<BleWriteEvent>;
 }
 

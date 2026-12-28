@@ -267,8 +267,11 @@ function methodField(fields: Fields, name: string): HttpMethod {
 
 function bleValueField(fields: Fields, name: string): BleValue {
   const value = fields[name];
+  if (Array.isArray(value)) {
+    return bytesField(fields, name);
+  }
   if (typeof value !== "boolean" && typeof value !== "number" && typeof value !== "string") {
-    throw new TypeError(`"${name}" must be a boolean, a number or a string`);
+    throw new TypeError(`"${name}" must be a boolean, a number, a string or an array of bytes`);
   }
   return value;
 }

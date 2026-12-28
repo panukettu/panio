@@ -659,6 +659,66 @@ describe("Wi-Fi", () => {
   });
 });
 
+async function connectByteRadio() {
+  const { board, sim } = createSimBoard("picow");
+  const radio = board.hal.ble;
+  if (!radio) throw new Error("missing BLE");
+  const ble = new Ble(board.ble, {
+    name: "panio",
+    service: "181a",
+    characteristics: { packet: { uuid: "ff01", type: "bytes", write: true, maxLength: 2 } },
+  });
+  ble.attachHal(board.hal);
+  await ble.startAdvertising();
+  sim.bleConnect();
+  return { radio, sim };
+}
+
+test("BLE byte reads, snapshots and events cannot mutate the radio or each other", async () => {
+  const { radio, sim } = await connectByteRadio();
+  const writes = record(sim, "ble_char");
+  radio.charWrite.subscribe(({ value }) => {
+    if (Array.isArray(value)) value.fill(42);
+  });
+  const input = [256, -1, 123];
+  sim.bleWrite(0, input);
+  input.fill(1);
+  expect(writes[0]?.value).toEqual([0, 255]);
+  for (const value of [
+    writes[0]?.value,
+    sim.snapshot().ble?.characteristics[0]?.value,
+    radio.getCharValue(0),
+  ]) {
+    if (Array.isArray(value)) value.fill(2);
+  }
+  expect(radio.getCharValue(0)).toEqual([0, 255]);
+});
+
+test("BLE bytes reject strings and typed arrays", async () => {
+  const { sim } = await connectByteRadio();
+  expect(() => sim.bleWrite(0, "bad")).toThrow("is bytes");
+  // @ts-expect-error Only ordinary arrays represent BLE bytes.
+  expect(() => sim.bleWrite(0, new Uint8Array(2))).toThrow("is bytes");
+});
+
+test("the virtual BLE HAL refuses oversized byte characteristics before advertising", async () => {
+  const { board } = createSimBoard("picow");
+  const radio = board.hal.ble;
+  if (!radio) throw new Error("missing BLE");
+  const packet = {
+    id: 0,
+    serviceUuid: "181a",
+    uuid: "ff01",
+    type: "bytes",
+    read: true,
+    write: true,
+    notify: false,
+    maxLength: 245,
+  } as const;
+  radio.configure({ name: "panio", characteristics: [packet] });
+  expect(await radio.startAdvertising()).toEqual(err("buffer_overflow"));
+});
+
 describe("BLE", () => {
   function advertise(service: string) {
     const { board, sim } = createSimBoard("pico2w");

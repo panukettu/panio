@@ -26,10 +26,25 @@ const ZERO: Readonly<Record<BleValueType, BleValue>> = {
   i32: 0,
   f32: 0,
   text: "",
+  bytes: [],
 };
 
 function isUuid(uuid: string): boolean {
   return UUID_16.test(uuid) || UUID_128.test(uuid);
+}
+
+function configError(chars: readonly BleCharSpec[]): BleError | undefined {
+  let total = 0;
+  for (const { serviceUuid, uuid, maxLength } of chars) {
+    if (!isUuid(serviceUuid) || !isUuid(uuid)) {
+      return "invalid_uuid";
+    }
+    if (!Number.isInteger(maxLength) || maxLength < 1 || maxLength > 244) {
+      return "buffer_overflow";
+    }
+    total += maxLength;
+  }
+  return total > 1024 ? "buffer_overflow" : undefined;
 }
 
 /** Never splits a character. */
@@ -45,9 +60,16 @@ function cutNumber(type: BleValueType, value: number): number {
   return type === "u32" ? asU32(value) : asI32(value);
 }
 
+function copyValue(value: BleValue): BleValue {
+  return Array.isArray(value) ? [...value] : value;
+}
+
 /** The value as its bytes on the wire can hold it. */
 function toWire({ type, uuid, maxLength }: BleCharSpec, value: BleValue): BleValue {
-  if (typeof value !== typeof ZERO[type]) {
+  if (type === "bytes" && Array.isArray(value)) {
+    return value.slice(0, maxLength).map((byte: number) => byte & 0xff);
+  }
+  if (type === "bytes" || typeof value !== typeof ZERO[type]) {
     throw new TypeError(`characteristic ${uuid} is ${type}, got ${JSON.stringify(value)}`);
   }
   if (typeof value === "string") {
@@ -65,7 +87,7 @@ export class VirtualBle {
   readonly #charWrite = createEventSource<BleWriteEvent>("ble.charWrite");
   #name = "";
   #chars: readonly BleCharSnapshot[] = [];
-  #hasValidUuids = true;
+  #configError: BleError | undefined;
   #isLinked = false;
   /** Outlasts connections, which only pause advertising. */
   #advWanted = false;
@@ -77,11 +99,19 @@ export class VirtualBle {
       startAdvertising: async () => this.#startAdvertising(),
       stopAdvertising: () => this.#setAdvWanted(false),
       isConnected: () => this.#isLinked,
-      setCharValue: (id, value, notify) => this.#store(this.#char(id), value, notify),
-      getCharValue: (id) => this.#char(id).value,
+      setCharValue: (id, value, notify) => {
+        this.#store(this.#char(id), value, notify);
+      },
+      getCharValue: (id) => copyValue(this.#char(id).value),
       connected: this.#connected.source,
       disconnected: this.#disconnected.source,
-      charWrite: this.#charWrite.source,
+      charWrite: {
+        ...this.#charWrite.source,
+        subscribe: (handler) =>
+          this.#charWrite.source.subscribe(async ({ id, value }) =>
+            handler({ id, value: copyValue(value) }),
+          ),
+      },
     };
   }
 
@@ -112,9 +142,8 @@ export class VirtualBle {
     if (!this.#isLinked) {
       throw new Error("no central is connected");
     }
-    this.#store(char, value, false);
-    const { id } = char;
-    void this.#charWrite.emit({ id, value: this.#char(id).value });
+    const stored = this.#store(char, value, false);
+    void this.#charWrite.emit({ id: char.id, value: stored });
   }
 
   snapshot(): BleSnapshot {
@@ -122,7 +151,7 @@ export class VirtualBle {
       name: this.#name,
       advertising: this.#isAdvertising(),
       connected: this.#isLinked,
-      characteristics: this.#chars,
+      characteristics: this.#chars.map((char) => ({ ...char, value: copyValue(char.value) })),
     };
   }
 
@@ -141,15 +170,13 @@ export class VirtualBle {
       value: ZERO[spec.type],
       notifyCount: 0,
     }));
-    this.#hasValidUuids = characteristics.every(
-      ({ serviceUuid, uuid }) => isUuid(serviceUuid) && isUuid(uuid),
-    );
+    this.#configError = configError(characteristics);
     this.#report();
   }
 
   #startAdvertising(): Result<void, BleError> {
-    if (!this.#hasValidUuids) {
-      return err("invalid_uuid");
+    if (this.#configError !== undefined) {
+      return err(this.#configError);
     }
     this.#setAdvWanted(true);
     return ok(undefined);
@@ -170,7 +197,7 @@ export class VirtualBle {
     return char;
   }
 
-  #store(char: BleCharSnapshot, value: BleValue, notify: boolean): void {
+  #store(char: BleCharSnapshot, value: BleValue, notify: boolean): BleValue {
     const notified = notify && this.#isLinked;
     const { id, uuid } = char;
     const next = {
@@ -180,6 +207,14 @@ export class VirtualBle {
     };
     this.#chars = this.#chars.map((other) => (other.id === id ? next : other));
     const { value: stored, notifyCount } = next;
-    this.#emit({ type: "ble_char", charId: id, uuid, value: stored, notified, notifyCount });
+    this.#emit({
+      type: "ble_char",
+      charId: id,
+      uuid,
+      value: copyValue(stored),
+      notified,
+      notifyCount,
+    });
+    return stored;
   }
 }

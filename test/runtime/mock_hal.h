@@ -60,10 +60,9 @@ typedef struct {
 
 #if defined(PANIO_USE_BLE) && PANIO_USE_BLE
 #define MOCK_BLE_CHARS 16
-#define MOCK_BLE_VALUE 256
 
 typedef struct {
-  uint8_t bytes[MOCK_BLE_VALUE];
+  uint8_t bytes[PANIO_BLE_MAX_LENGTH];
   uint16_t len;
   uint16_t notified; /* notifications sent while a central was connected */
 } mock_ble_char_t;

@@ -17,6 +17,90 @@ const SOURCES = ["runtime/rt/panio_rt.c", "test/runtime/mock_hal.c", "test/runti
 const INCLUDES = ["-Iruntime/include", "-Iruntime/rt", "-Itest/runtime"];
 const FLAGS = ["-std=c11", "-Os", "-Wall", "-Wextra", "-Werror", "-Wpedantic"];
 
+const BLE_FIFO = `
+#include "mock_hal.h"
+#include <assert.h>
+#include <string.h>
+
+static panio_rt_t rt;
+static unsigned events;
+static unsigned event_bytes;
+
+static void count_write(const panio_isr_event_t *event, void *ctx) {
+  (void)ctx;
+  event_bytes += event->arg0;
+  events++;
+}
+
+static void full_fifo(void) {
+  uint8_t input[244], out[244];
+  assert(panio_rt_on_event(&rt, PANIO_EVENT_BLE_WRITE, 0, count_write, NULL));
+  for (int i = 1; i <= 5; i++) {
+    memset(input, i, sizeof input);
+    mock_ble_write(0, input, sizeof input);
+  }
+  panio_rt_step(&rt);
+  assert(events == 4 && event_bytes == 4 * sizeof input);
+  assert(panio_hal_ble_char_read(0, out, sizeof out) == sizeof out && out[0] == 5);
+  for (int i = 1; i <= 4; i++) {
+    memset(input, i, sizeof input);
+    assert(panio_hal_ble_char_take_write(0, out, sizeof out) == sizeof out);
+    assert(memcmp(out, input, sizeof out) == 0);
+  }
+}
+
+static void interleaved(void) {
+  uint8_t out[32] = {0};
+  mock_ble_write(1, "0123456789abcdef0123456789abcdef", 32);
+  mock_ble_write(0, "abcd", 4);
+  mock_ble_write(1, "z", 1);
+  mock_ble_write(0, NULL, 0);
+  panio_hal_ble_char_write(0, (const uint8_t *)"new", 3, false);
+  assert(panio_hal_ble_char_take_write(0, out, 2) == 2 && memcmp(out, "ab", 3) == 0);
+  assert(panio_hal_ble_char_take_write(0, out, sizeof out) == 0);
+  assert(panio_hal_ble_char_take_write(0, out, sizeof out) == 3 && memcmp(out, "new", 3) == 0);
+  panio_hal_ble_char_write(1, (const uint8_t *)"local", 5, false);
+  assert(panio_hal_ble_char_take_write(1, out, 3) == 3 && memcmp(out, "012", 3) == 0);
+  assert(panio_hal_ble_char_take_write(1, out, sizeof out) == 1 && out[0] == 'z');
+}
+
+static void discard_write(void) {
+  uint8_t out = 42;
+  mock_ble_write(1, "a", 1);
+  mock_ble_write(1, "b", 1);
+  mock_ble_write(1, "c", 1);
+  assert(panio_hal_ble_char_take_write(1, NULL, 1) == 0);
+  assert(panio_hal_ble_char_take_write(1, &out, 0) == 0 && out == 42);
+  assert(panio_hal_ble_char_take_write(1, &out, 1) == 1 && out == 'c');
+}
+
+static void full_event_ring(void) {
+  while (panio_rt_isr_push((panio_isr_event_t){.type = PANIO_EVENT_GPIO_EDGE})) {}
+  mock_ble_write(1, "lost", 4);
+  uint8_t out[4];
+  assert(panio_hal_ble_char_read(1, out, 4) == 4 && memcmp(out, "lost", 4) == 0);
+  panio_rt_step(&rt);
+  mock_ble_write(1, "next", 4);
+  assert(panio_hal_ble_char_take_write(1, out, 4) == 4 && memcmp(out, "next", 4) == 0);
+}
+
+int main(void) {
+  static const panio_ble_char_def_t chars[] = {
+    {.props = PANIO_BLE_PROP_WRITE, .max_len = 244},
+    {.props = PANIO_BLE_PROP_WRITE, .max_len = 32},
+  };
+  mock_reset(0);
+  panio_rt_init(&rt);
+  panio_hal_ble_configure("test", chars, 2);
+  mock_ble_link(true);
+  full_fifo();
+  interleaved();
+  discard_write();
+  full_event_ring();
+  return 0;
+}
+`;
+
 const SINGLE_CORE_TESTS = [
   "concurrent_tasks",
   "task_slots_are_reused",
@@ -90,6 +174,24 @@ function run(cmd: string[]) {
   const { exitCode, stdout, stderr } = Bun.spawnSync(cmd, { cwd: ROOT, timeout: 10_000 });
   return { exitCode, stdout: stdout.toString(), stderr: stderr.toString() };
 }
+
+test("BLE write FIFO preserves payloads across wrap, interleaving and dropped events", async () => {
+  const source = join(outDir, "ble_fifo.c");
+  const binary = join(outDir, "ble_fifo");
+  await Bun.write(source, BLE_FIFO);
+  const sources = ["runtime/rt/panio_rt.c", "test/runtime/mock_hal.c", source];
+  const compiled = run([
+    "cc",
+    ...FLAGS,
+    "-DPANIO_USE_BLE=1",
+    ...INCLUDES,
+    ...sources,
+    "-o",
+    binary,
+  ]);
+  expect(compiled).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+  expect(run([binary])).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+});
 
 test.each(BUILDS)(
   "panio-rt smoke: $name",

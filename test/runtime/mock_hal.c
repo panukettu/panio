@@ -1,3 +1,4 @@
+#define PANIO_BLE_RX_IMPLEMENTATION
 #include "mock_hal.h"
 
 #include <stdio.h>
@@ -272,6 +273,7 @@ void mock_reset(uint32_t now_ms) {
 #endif
 #if defined(PANIO_USE_BLE) && PANIO_USE_BLE
   start_adv_out_err = NULL;
+  ble_rx_reset();
 #endif
 }
 
@@ -764,21 +766,21 @@ static uint16_t store_ble_value(uint8_t char_id, const void *data, uint16_t len)
 
 void mock_ble_write(uint8_t char_id, const void *data, uint16_t len) {
   require(mock.ble.connected, "BLE write without a central");
+  uint32_t irq = panio_hal_irq_save();
   require(store_ble_value(char_id, data, len) == len, "BLE write longer than max_len");
   require((mock.ble.defs[char_id].props & PANIO_BLE_PROP_WRITE) != 0, "BLE write not allowed");
-  panio_rt_isr_push(
-      (panio_isr_event_t){.type = PANIO_EVENT_BLE_WRITE, .id = char_id, .arg0 = len});
+  ble_rx_push(char_id, data, len);
+  panio_hal_irq_restore(irq);
 }
 
 void panio_hal_ble_configure(const char *name, const panio_ble_char_def_t *chars,
                              uint8_t char_count) {
   require(char_count <= MOCK_BLE_CHARS, "more than MOCK_BLE_CHARS characteristics");
-  for (uint8_t i = 0; i < char_count; i++) {
-    require(chars[i].max_len <= MOCK_BLE_VALUE, "max_len above MOCK_BLE_VALUE");
-  }
+  require(ble_values_fit(chars, char_count), "invalid BLE value capacity");
   mock.ble.name = name;
   mock.ble.defs = chars;
   mock.ble.char_count = char_count;
+  ble_rx_reset();
   memset(mock.ble.chars, 0, sizeof mock.ble.chars);
 }
 
@@ -801,15 +803,19 @@ void panio_hal_ble_stop_adv(void) { mock.ble.advertising = false; }
 bool panio_hal_ble_is_connected(void) { return mock.ble.connected; }
 
 void panio_hal_ble_char_write(uint8_t char_id, const uint8_t *data, uint16_t len, bool notify) {
+  uint32_t irq = panio_hal_irq_save();
   store_ble_value(char_id, data, len);
   if (notify && mock.ble.connected) mock.ble.chars[char_id].notified++;
+  panio_hal_irq_restore(irq);
 }
 
 uint16_t panio_hal_ble_char_read(uint8_t char_id, uint8_t *out, uint16_t cap) {
   require(char_id < mock.ble.char_count, "unknown BLE characteristic");
+  uint32_t irq = panio_hal_irq_save();
   const mock_ble_char_t *stored = &mock.ble.chars[char_id];
   uint16_t len = stored->len < cap ? stored->len : cap;
   if (len > 0) memcpy(out, stored->bytes, len);
+  panio_hal_irq_restore(irq);
   return len;
 }
 #endif

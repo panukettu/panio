@@ -237,7 +237,7 @@ export interface BleCharConfig<T extends BleValueType = BleValueType> {
   readonly read?: bool;
   readonly write?: bool;
   readonly notify?: bool;
-  /** UTF-8 bytes of a `text`, 20 by default: what one notification carries at the default MTU. */
+  /** Capacity of `text` (UTF-8) or `bytes`, 1..244 bytes. Defaults to 20. */
   readonly maxLength?: number;
 }
 
@@ -264,6 +264,7 @@ export type BleChars<C extends BleCharConfigs> = {
 /** Shared by a `Ble` and its characteristics; `hal` is set while a radio is attached. */
 export interface BleLink {
   hal: BleHal | undefined;
+  pendingBytes: number;
 }
 
 export interface BoundBleChar<T extends BleValueType> {

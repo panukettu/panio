@@ -3,12 +3,16 @@
  * The NimBLE host task answers the central; the executor shares the characteristic values with it
  * under the HAL lock. */
 
+#define PANIO_BLE_RX_IMPLEMENTATION
 #include "hal_esp32_internal.h"
 
 #if defined(PANIO_USE_BLE) && PANIO_USE_BLE
 
 #include <string.h>
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "host/ble_att.h"
 #include "host/ble_hs.h"
 #include "host/util/util.h"
 #include "nimble/nimble_port.h"
@@ -17,9 +21,7 @@
 #include "services/gatt/ble_svc_gatt.h"
 
 #define MAX_CHARS 16
-#define VALUE_BYTES 1024    /* for all characteristics together */
-#define MAX_VALUE_BYTES 512 /* the longest attribute that ATT allows */
-#define NAME_BYTES 30       /* 29 characters fill a scan response */
+#define NAME_BYTES 30 /* 29 characters fill a scan response */
 
 /* ---- Characteristic values ---- */
 
@@ -30,15 +32,22 @@ typedef struct {
   uint16_t handle;
 } char_value_t;
 
-static uint8_t storage[VALUE_BYTES];
+static uint8_t storage[PANIO_BLE_VALUE_BYTES];
 static char_value_t values[MAX_CHARS];
 static uint8_t value_count; /* 0 when the configuration was rejected */
+static TaskHandle_t executor;
 
-static void store(char_value_t *value, const uint8_t *data, uint16_t len) {
+/* NimBLE runs on the radio core. Push directly to check acceptance before waking its executor. */
+_Static_assert(CONFIG_BT_NIMBLE_PINNED_TO_CORE == 0, "NimBLE must run on core 0");
+
+static void store(uint8_t char_id, const uint8_t *data, uint16_t len, bool central) {
+  char_value_t *value = &values[char_id];
   uint32_t irq = panio_hal_irq_save();
-  memcpy(value->bytes, data, len);
+  if (len > 0) memcpy(value->bytes, data, len);
   value->len = len;
+  bool queued = central && ble_rx_push(char_id, data, len);
   panio_hal_irq_restore(irq);
+  if (queued) xTaskNotifyGive(executor);
 }
 
 static uint16_t load(const char_value_t *value, uint8_t *out, uint16_t cap) {
@@ -56,19 +65,17 @@ uint16_t panio_hal_ble_char_read(uint8_t char_id, uint8_t *out, uint16_t cap) {
 /* ---- GATT access by the central, in the NimBLE host task ---- */
 
 static int answer_read(const char_value_t *value, struct os_mbuf *reply) {
-  uint8_t copy[MAX_VALUE_BYTES];
+  uint8_t copy[PANIO_BLE_MAX_LENGTH];
   uint16_t len = load(value, copy, sizeof copy);
   return os_mbuf_append(reply, copy, len) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
 static int accept_write(uint8_t char_id, const struct os_mbuf *data) {
-  uint8_t copy[MAX_VALUE_BYTES];
+  uint8_t copy[PANIO_BLE_MAX_LENGTH];
   uint16_t len;
   if (OS_MBUF_PKTLEN(data) > values[char_id].max_len) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
   if (ble_hs_mbuf_to_flat(data, copy, sizeof copy, &len) != 0) return BLE_ATT_ERR_UNLIKELY;
-  store(&values[char_id], copy, len);
-  panio_esp32_push(
-      0, (panio_isr_event_t){.type = PANIO_EVENT_BLE_WRITE, .id = char_id, .arg0 = len});
+  store(char_id, copy, len, true);
   return 0;
 }
 
@@ -114,12 +121,10 @@ static bool parse_uuid(const char *text, ble_uuid_any_t *uuid) {
 
 static panio_ble_err_t read_config(const panio_ble_char_def_t *chars, uint8_t char_count) {
   size_t used = 0;
-  if (char_count > MAX_CHARS) return PANIO_BLE_BUFFER_OVERFLOW;
+  if (char_count > MAX_CHARS || !ble_values_fit(chars, char_count)) return PANIO_BLE_BUFFER_OVERFLOW;
   for (uint8_t i = 0; i < char_count; i++) {
     if (!parse_uuid(chars[i].service_uuid, &service_uuids[i])) return PANIO_BLE_INVALID_UUID;
     if (!parse_uuid(chars[i].uuid, &char_uuids[i])) return PANIO_BLE_INVALID_UUID;
-    if (chars[i].max_len > MAX_VALUE_BYTES || chars[i].max_len > VALUE_BYTES - used)
-      return PANIO_BLE_BUFFER_OVERFLOW;
     values[i] = (char_value_t){.bytes = &storage[used], .max_len = chars[i].max_len};
     used += chars[i].max_len;
   }
@@ -169,6 +174,7 @@ static void build_table(const panio_ble_char_def_t *chars) {
 
 void panio_hal_ble_configure(const char *name, const panio_ble_char_def_t *chars,
                              uint8_t char_count) {
+  ble_rx_reset();
   strlcpy(device_name, name, sizeof device_name);
   config_error = read_config(chars, char_count);
   value_count = config_error == PANIO_BLE_OK ? char_count : 0;
@@ -272,10 +278,14 @@ void panio_hal_ble_char_write(uint8_t char_id, const uint8_t *data, uint16_t len
   if (char_id >= value_count) return;
   char_value_t *value = &values[char_id];
   if (len > value->max_len) len = value->max_len;
-  store(value, data, len);
+  store(char_id, data, len, false);
   if (!notify || (subscribed >> char_id & 1) == 0) return;
+  uint16_t link = link_handle;
+  uint16_t mtu = ble_att_mtu(link);
+  uint16_t limit = mtu > 3 ? mtu - 3 : 20;
+  if (len > limit) len = limit;
   struct os_mbuf *packet = ble_hs_mbuf_from_flat(data, len);
-  if (packet != NULL) ble_gatts_notify_custom(link_handle, value->handle, packet);
+  if (packet != NULL) ble_gatts_notify_custom(link, value->handle, packet);
 }
 
 /* ---- Host ---- */
@@ -294,6 +304,7 @@ static void host_task(void *context) {
 }
 
 static bool init_host(void) {
+  executor = xTaskGetCurrentTaskHandle();
   if (panio_esp32_nvs_init() != ESP_OK || nimble_port_init() != ESP_OK) return false;
   ble_hs_cfg.sync_cb = on_sync;
   ble_svc_gap_init();

@@ -3,6 +3,7 @@
  * BTstack runs in the SDK's background context: a low-priority interrupt on core 0. Calls from the
  * executor hold its lock; the characteristic values are shared with IRQs masked. */
 
+#define PANIO_BLE_RX_IMPLEMENTATION
 #include "hal_rp2_internal.h"
 
 #if defined(PANIO_USE_BLE) && PANIO_USE_BLE
@@ -29,11 +30,9 @@
 #include "pico/cyw43_arch.h"
 
 #define MAX_CHARS 16
-#define VALUE_BYTES 1024    /* for all characteristics together */
-#define MAX_VALUE_BYTES 512 /* the longest attribute that ATT allows */
-#define NAME_BYTES 30       /* 29 characters fill a scan response */
-#define PACKET_BYTES 31     /* of advertising data */
-#define ADV_INTERVAL 160    /* 100 ms */
+#define NAME_BYTES 30   /* 29 characters fill a scan response */
+#define PACKET_BYTES 31 /* of advertising data */
+#define ADV_INTERVAL 160 /* 100 ms */
 #define NO_CHAR 0xFF
 
 /* ---- SDK hook: cyw43_arch_init calls these in place of the SDK's own, which use flash ---- */
@@ -63,14 +62,16 @@ typedef struct {
   uint16_t handle;
 } char_value_t;
 
-static uint8_t storage[VALUE_BYTES];
+static uint8_t storage[PANIO_BLE_VALUE_BYTES];
 static char_value_t values[MAX_CHARS];
 static uint8_t value_count; /* 0 when the configuration was rejected */
 
-static void store(char_value_t *value, const uint8_t *data, uint16_t len) {
+static void store(uint8_t char_id, const uint8_t *data, uint16_t len, bool central) {
+  char_value_t *value = &values[char_id];
   uint32_t irq = panio_hal_irq_save();
-  memcpy(value->bytes, data, len);
+  if (len > 0) memcpy(value->bytes, data, len);
   value->len = len;
+  if (central) ble_rx_push(char_id, data, len);
   panio_hal_irq_restore(irq);
 }
 
@@ -93,7 +94,7 @@ static uint32_t notifications; /* waiting to be sent */
 static struct {
   uint8_t char_id;
   uint16_t len;
-  uint8_t bytes[MAX_VALUE_BYTES];
+  uint8_t bytes[PANIO_BLE_MAX_LENGTH];
 } long_write = {.char_id = NO_CHAR};
 
 static struct {
@@ -123,15 +124,19 @@ static void send_notification(void) {
   if (notifications == 0) return;
   while ((notifications >> char_id & 1) == 0) char_id++;
   notifications &= notifications - 1;
-  const char_value_t *value = &values[char_id];
-  att_server_notify(link_handle, value->handle, value->bytes, value->len);
+  uint8_t copy[PANIO_BLE_MAX_LENGTH];
+  hci_con_handle_t link = link_handle;
+  uint16_t mtu = att_server_get_mtu(link);
+  uint16_t limit = mtu > 3 ? mtu - 3 : 20;
+  uint16_t len = panio_hal_ble_char_read(char_id, copy, limit < sizeof copy ? limit : sizeof copy);
+  att_server_notify(link, values[char_id].handle, copy, len);
   if (notifications != 0) att_server_request_can_send_now_event(link_handle);
 }
 
 void panio_hal_ble_char_write(uint8_t char_id, const uint8_t *data, uint16_t len, bool notify) {
   if (char_id >= value_count) return;
   char_value_t *value = &values[char_id];
-  store(value, data, len < value->max_len ? len : value->max_len);
+  store(char_id, data, len < value->max_len ? len : value->max_len, false);
   if (!notify || link_handle == HCI_CON_HANDLE_INVALID) return;
   cyw43_thread_enter();
   notifications |= subscribed & 1u << char_id;
@@ -167,16 +172,14 @@ static uint16_t on_read(hci_con_handle_t link, uint16_t handle, uint16_t offset,
 
 static int accept_write(uint8_t char_id, const uint8_t *data, uint16_t len) {
   if (len > values[char_id].max_len) return ATT_ERROR_INVALID_ATTRIBUTE_VALUE_LENGTH;
-  store(&values[char_id], data, len);
-  panio_rt_isr_push(
-      (panio_isr_event_t){.type = PANIO_EVENT_BLE_WRITE, .id = char_id, .arg0 = len});
+  store(char_id, data, len, true);
   return 0;
 }
 
 static int accept_part(uint8_t char_id, uint16_t offset, const uint8_t *data, uint16_t len) {
   if (long_write.char_id != char_id) long_write.len = 0;
   if (offset != long_write.len) return ATT_ERROR_INVALID_OFFSET;
-  if (offset + len > MAX_VALUE_BYTES) return ATT_ERROR_INVALID_ATTRIBUTE_VALUE_LENGTH;
+  if (offset + len > sizeof long_write.bytes) return ATT_ERROR_INVALID_ATTRIBUTE_VALUE_LENGTH;
   memcpy(&long_write.bytes[offset], data, len);
   long_write.char_id = char_id;
   long_write.len = (uint16_t)(offset + len);
@@ -253,12 +256,10 @@ static uint16_t short_uuid(const uuid_t *uuid) {
 
 static panio_ble_err_t read_config(const panio_ble_char_def_t *chars, uint8_t char_count) {
   size_t used = 0;
-  if (char_count > MAX_CHARS) return PANIO_BLE_BUFFER_OVERFLOW;
+  if (char_count > MAX_CHARS || !ble_values_fit(chars, char_count)) return PANIO_BLE_BUFFER_OVERFLOW;
   for (uint8_t i = 0; i < char_count; i++) {
     if (!parse_uuid(chars[i].service_uuid, &service_uuids[i])) return PANIO_BLE_INVALID_UUID;
     if (!parse_uuid(chars[i].uuid, &char_uuids[i])) return PANIO_BLE_INVALID_UUID;
-    if (chars[i].max_len > MAX_VALUE_BYTES || chars[i].max_len > VALUE_BYTES - used)
-      return PANIO_BLE_BUFFER_OVERFLOW;
     values[i] = (char_value_t){.bytes = &storage[used], .max_len = chars[i].max_len};
     used += chars[i].max_len;
   }
@@ -331,6 +332,7 @@ static void build_packets(void) {
 
 void panio_hal_ble_configure(const char *name, const panio_ble_char_def_t *chars,
                              uint8_t char_count) {
+  ble_rx_reset();
   device_name[0] = '\0';
   strncat(device_name, name, sizeof device_name - 1);
   config_error = read_config(chars, char_count);

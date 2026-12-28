@@ -268,9 +268,14 @@ bool panio_hal_tcp_is_open(uint8_t slot);
 
 /* ---- BLE GATT server ----
  * The HAL owns the characteristic values, initially empty. Every link change pushes one
- * PANIO_EVENT_BLE; a write by the central stores the value, then pushes PANIO_EVENT_BLE_WRITE. */
+ * PANIO_EVENT_BLE. A central write always updates the value. A full RX or ISR ring drops the
+ * newest write event and its payload together. */
 
 #if defined(PANIO_USE_BLE) && PANIO_USE_BLE
+#define PANIO_BLE_MAX_LENGTH 244
+#define PANIO_BLE_VALUE_BYTES 1024
+#define PANIO_BLE_RX_RING_BYTES 1024
+
 typedef enum {
   PANIO_BLE_OK = 0,
   PANIO_BLE_INIT_FAILED,
@@ -306,6 +311,87 @@ bool panio_hal_ble_is_connected(void);
  * central. read returns the number of bytes stored in out, at most cap, without a NUL. */
 void panio_hal_ble_char_write(uint8_t char_id, const uint8_t *data, uint16_t len, bool notify);
 uint16_t panio_hal_ble_char_read(uint8_t char_id, uint8_t *out, uint16_t cap);
+/* Pops the oldest central write for char_id, returning the number of bytes copied up to cap.
+ * Falls back to panio_hal_ble_char_read when no write is queued for this characteristic. */
+uint16_t panio_hal_ble_char_take_write(uint8_t char_id, uint8_t *out, uint16_t cap);
+
+#ifdef PANIO_BLE_RX_IMPLEMENTATION
+#define BLE_RX_HEADER 3
+
+static bool ble_values_fit(const panio_ble_char_def_t *chars, uint8_t count) {
+  size_t total = 0;
+  for (uint8_t i = 0; i < count; i++) {
+    if (chars[i].max_len == 0 || chars[i].max_len > PANIO_BLE_MAX_LENGTH) return false;
+    total += chars[i].max_len;
+  }
+  return total <= PANIO_BLE_VALUE_BYTES;
+}
+
+static struct {
+  uint8_t bytes[PANIO_BLE_RX_RING_BYTES];
+  uint16_t head;
+  uint16_t used;
+} ble_rx;
+
+static void ble_rx_reset(void) {
+  uint32_t irq = panio_hal_irq_save();
+  ble_rx.head = 0;
+  ble_rx.used = 0;
+  panio_hal_irq_restore(irq);
+}
+
+static uint8_t *ble_rx_at(uint16_t offset) {
+  return &ble_rx.bytes[(ble_rx.head + offset) % PANIO_BLE_RX_RING_BYTES];
+}
+
+/* The caller holds the same IRQ lock as the GATT update. */
+static bool ble_rx_push(uint8_t char_id, const uint8_t *data, uint16_t len) {
+  uint16_t tail = ble_rx.used;
+  if (tail + BLE_RX_HEADER + len > PANIO_BLE_RX_RING_BYTES) return false;
+  *ble_rx_at(tail) = char_id;
+  *ble_rx_at(tail + 1) = (uint8_t)len;
+  *ble_rx_at(tail + 2) = (uint8_t)(len >> 8);
+  for (uint16_t i = 0; i < len; i++) *ble_rx_at(tail + BLE_RX_HEADER + i) = data[i];
+  ble_rx.used += BLE_RX_HEADER + len;
+  panio_isr_event_t event = {.type = PANIO_EVENT_BLE_WRITE, .id = char_id, .arg0 = len};
+  if (panio_rt_isr_push(event)) return true;
+  ble_rx.used = tail;
+  return false;
+}
+
+/* Usually offset is zero. For out-of-order takes move only the skipped frames. */
+static void ble_rx_remove(uint16_t offset, uint16_t size) {
+  while (offset > 0) {
+    offset--;
+    *ble_rx_at(offset + size) = *ble_rx_at(offset);
+  }
+  ble_rx.head = (ble_rx.head + size) % PANIO_BLE_RX_RING_BYTES;
+  ble_rx.used -= size;
+}
+
+static uint16_t ble_rx_take(uint8_t char_id, uint8_t *out, uint16_t cap) {
+  uint16_t offset = 0;
+  while (offset < ble_rx.used) {
+    uint16_t len = *ble_rx_at(offset + 1) | (uint16_t)*ble_rx_at(offset + 2) << 8;
+    if (*ble_rx_at(offset) != char_id) {
+      offset += BLE_RX_HEADER + len;
+      continue;
+    }
+    uint16_t copied = len < cap ? len : cap;
+    for (uint16_t i = 0; i < copied; i++) out[i] = *ble_rx_at(offset + BLE_RX_HEADER + i);
+    ble_rx_remove(offset, BLE_RX_HEADER + len);
+    return copied;
+  }
+  return cap > 0 ? panio_hal_ble_char_read(char_id, out, cap) : 0;
+}
+
+uint16_t panio_hal_ble_char_take_write(uint8_t char_id, uint8_t *out, uint16_t cap) {
+  uint32_t irq = panio_hal_irq_save();
+  uint16_t copied = ble_rx_take(char_id, out, out != NULL ? cap : 0);
+  panio_hal_irq_restore(irq);
+  return copied;
+}
+#endif
 #endif
 
 /* ---- Dual-core ---- */
