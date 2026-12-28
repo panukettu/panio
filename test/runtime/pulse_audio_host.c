@@ -539,6 +539,25 @@ static void nec_accepts_only_idle_after_a_frame(void) {
 
 /* ---- 1-Wire and DHT11 ---- */
 
+bool panio_ds18b20_presence(const panio_pulse_t *pulses, size_t count, uint32_t tick_hz);
+bool panio_ds18b20_read_bit(const panio_pulse_t *pulses, size_t count, uint32_t tick_hz);
+
+static void ds18b20_slow_release(void) {
+  panio_pulse_t p[] = {14, PANIO_PULSE(1, 24), 120, PANIO_PULSE(1, 480)};
+  assert(panio_ds18b20_presence(p, COUNT(p), US));
+  panio_pulse_t split[] = {28, PANIO_PULSE(1, 10), PANIO_PULSE(1, 38), 240, 0};
+  assert(panio_ds18b20_presence(split, COUNT(split), 2 * US));
+  assert(!panio_ds18b20_presence(p, 2, US));
+  assert(panio_ds18b20_read_bit(p, 2, US));
+  p[0] = 4;
+  p[2] = 45;
+  assert(!panio_ds18b20_read_bit(p, COUNT(p), US));
+  assert(!panio_ds18b20_read_bit(p + 2, 2, US));
+  p[0] = 15;
+  p[2] = 120;
+  assert(!panio_ds18b20_presence(p, COUNT(p), US));
+}
+
 static void onewire_crc8_vectors(void) {
   static const uint8_t rom[] = {0x02, 0x1c, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xa2};
   assert(panio_onewire_crc8(rom, 7) == 0xa2);
@@ -605,6 +624,18 @@ static bool dht_reads(const panio_pulse_t *pulses, size_t count, uint16_t humidi
 }
 
 static const uint8_t DHT_WARM[5] = {0x35, 0x00, 0x18, 0x04, 0x51};
+
+static void dht11_slow_release(void) {
+  panio_pulse_t p[86] = {14, PANIO_PULSE(1, 25), 83, PANIO_PULSE(1, 87)};
+  size_t count = 4 + dht_pulses(DHT_WARM, DHT_TYPICAL, p + 4);
+  p[count++] = 50;
+  p[count++] = PANIO_PULSE(1, 0);
+  assert(dht_reads(p, count, 530, 244));
+  p[0] = 15;
+  assert(!dht_reads(p, count, 530, 244));
+  p[2] = 9;
+  assert(dht_reads(p + 2, count - 2, 530, 244));
+}
 
 static void dht11_reads_the_datasheet_frames(void) {
   static const uint8_t frost[5] = {0x0b, 0x03, 0x0a, 0x81, 0x99};
@@ -894,6 +925,8 @@ int main(void) {
   RUN(onewire_crc8_vectors);
   RUN(ds18b20_temperatures);
   RUN(ds18b20_rejects_bad_scratchpads);
+  RUN(ds18b20_slow_release);
+  RUN(dht11_slow_release);
   RUN(dht11_reads_the_datasheet_frames);
   RUN(dht11_accepts_the_response_and_idle);
   RUN(dht11_rejects_damaged_frames);

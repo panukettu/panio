@@ -198,6 +198,32 @@ uint8_t panio_onewire_crc8(const uint8_t *data, size_t len) {
 #define DHT_MAX_US 100u
 #define DHT_BIT_PULSES 80u
 
+static size_t response_start(const panio_pulse_t *pulses, size_t count, uint32_t tick_hz) {
+  size_t start = 0;
+  if (count >= 2 && !PANIO_PULSE_LEVEL(pulses[0]) && PANIO_PULSE_LEVEL(pulses[1])) {
+    uint64_t low = (uint64_t)PANIO_PULSE_TICKS(pulses[0]) * 1000000u;
+    if (low < (uint64_t)tick_hz * DHT_MIN_US) start = 2;
+  }
+  if (start < count && PANIO_PULSE_LEVEL(pulses[start])) start++;
+  return start;
+}
+
+static uint32_t onewire_low_us(const panio_pulse_t *pulses, size_t count, uint32_t tick_hz) {
+  size_t start = response_start(pulses, count, tick_hz);
+  if (start >= count || PANIO_PULSE_LEVEL(pulses[start])) return 0;
+  return pulse_us(pulses[start], tick_hz);
+}
+
+bool panio_ds18b20_presence(const panio_pulse_t *pulses, size_t count, uint32_t tick_hz) {
+  if (!pulses) return false;
+  uint32_t low = onewire_low_us(pulses, count, tick_hz);
+  return low >= 60 && low <= 240;
+}
+
+bool panio_ds18b20_read_bit(const panio_pulse_t *pulses, size_t count, uint32_t tick_hz) {
+  return pulses && tick_hz && onewire_low_us(pulses, count, tick_hz) < 10;
+}
+
 static bool is_dht_low(panio_pulse_t pulse, uint32_t tick_hz) {
   uint32_t us = pulse_us(pulse, tick_hz);
   return !PANIO_PULSE_LEVEL(pulse) && us >= DHT_MIN_US && us <= DHT_RESPONSE_US;
@@ -224,7 +250,7 @@ static bool dht_bytes(const panio_pulse_t *pulses, uint32_t tick_hz, uint8_t byt
 bool panio_dht11_decode(const panio_pulse_t *pulses, size_t count, uint32_t tick_hz,
                         panio_dht11_t *out) {
   if (pulses == NULL || out == NULL) return false;
-  size_t start = count > 0 && PANIO_PULSE_LEVEL(pulses[0]) ? 1 : 0;
+  size_t start = response_start(pulses, count, tick_hz);
   if (count < start + DHT_BIT_PULSES) return false;
   if (pulse_us(pulses[start], tick_hz) > DHT_RESPONSE_US) {
     if (!is_pulse(pulses[start], false, tick_hz, 83)) return false;

@@ -164,14 +164,28 @@ test("DHT11 reads signed tenths and rejects a bad checksum or truncated response
   expect(await sensor.read()).toEqual(err("framing"));
 });
 
-function oneWire(crc: number) {
+test("DHT11 ignores a slow release before the response or the first data bit", async () => {
+  const sensor = new DHT11(pin);
+  sensor.attachHal(hal);
+  const frame = dht([61, 2, 4, 0x85, 200]);
+  for (const start of [0, 1, 3]) {
+    pulse.inject(pin, Uint16Array.of(14, high | 25, ...frame.subarray(start)));
+    expect(await sensor.read()).toEqual(ok({ humidity: 61.2, tempC: -4.5 }));
+  }
+  pulse.inject(pin, Uint16Array.of(15, ...frame));
+  expect(await sensor.read()).toEqual(err("framing"));
+});
+
+function oneWire(crc: number, slow = false) {
   const scratch = [0x5e, 0xff, 0x4b, 0x46, 0x7f, 0xff, 0x0c, 0x10, crc];
   let bit = 0;
   pulse.respond(pin, ({ pulses }) => {
-    if (pulses[0] === 480) return Uint16Array.of(high | 30, 120, 0);
+    if (pulses[0] === 480) return Uint16Array.of(...(slow ? [12] : []), high | 30, 120, 0);
     expect(pulses).toEqual(Uint16Array.of(5));
     const one = (scratch[bit >> 3]! >> (bit % 8)) & 1;
     bit++;
+    if (slow)
+      return one ? Uint16Array.of(12, high | 58) : Uint16Array.of(4, high | 3, 45, high | 18);
     return one ? Uint16Array.of(high | 70) : Uint16Array.of(45, high | 25);
   });
 }
@@ -199,6 +213,15 @@ test("DS18B20 resets, skips ROM, waits for conversion, reads LSB first and check
   expect(await corrupt).toEqual(err("framing"));
   pulse.respond(pin, () => Uint16Array.of(12, high | 480));
   expect(await sensor.readTempC()).toEqual(err("nack"));
+});
+
+test("DS18B20 skips a slow release on reset and on both kinds of read slot", async () => {
+  const sensor = new DS18B20(pin);
+  sensor.attachHal(hal);
+  oneWire(0x6a, true);
+  const read = sensor.readTempC();
+  await sim.advance(760);
+  expect(await read).toEqual(ok(-10.125));
 });
 
 test("OOK433 sends MSB first with trailing sync, accepts leading sync and unsigned 32-bit codes", async () => {
@@ -237,6 +260,34 @@ for (const mode of ["i2s_rx", "pdm_rx"] as const) {
     expect(await input.read(buf)).toEqual(err("invalid"));
   });
 }
+
+async function timeReads(timed: VirtualAudio, times: number[]) {
+  for (const size of [1, 32, 32]) {
+    expect(await timed.hal.read(0, new Int16Array(size))).toEqual(ok(undefined));
+    times.push(hal.clock.nowMs());
+  }
+}
+
+async function timeWrite(timed: VirtualAudio) {
+  expect(await timed.hal.write(1, new Int16Array(128))).toEqual(ok(undefined));
+  return hal.clock.nowMs();
+}
+
+test("clocked audio yields between buffers and times stereo frames and short reads", async () => {
+  const timed = new VirtualAudio(hal.clock);
+  expect(timed.hal.open(0, { ...pcm, mode: "pdm_rx", channels: 1 }).ok).toBe(true);
+  expect(timed.hal.open(1, { ...pcm, mode: "i2s_tx" }).ok).toBe(true);
+  const times: number[] = [];
+  const loop = timeReads(timed, times);
+  const write = timeWrite(timed);
+  await sim.advance(3);
+  expect(times).toEqual([1, 3]);
+  await sim.advance(1);
+  expect(await write).toBe(4);
+  await sim.advance(1);
+  await loop;
+  expect(times).toEqual([1, 3, 5]);
+});
 
 test("only I2S needs word select, and invalid formats leave the slot free", () => {
   const config = { clkPin: pin, dataPin, sampleRateHz: 16_000, channels: 1 };

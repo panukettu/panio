@@ -1,9 +1,11 @@
 import {
   type AudioConfig,
   type AudioHal,
+  type ClockHal,
   type HalError,
   type Result,
   err,
+  ms,
   ok,
 } from "@0xp/panio/hal";
 
@@ -37,9 +39,14 @@ function validBuffer(samples: Int16Array, channels: number): boolean {
 }
 
 export class VirtualAudio {
+  readonly #clock: ClockHal | undefined;
   readonly #streams = new Map<number, Stream>();
   readonly #inputs = new Map<number, PcmSource>();
   readonly #recordings = new Map<number, number[]>();
+
+  constructor(clock?: ClockHal) {
+    this.#clock = clock;
+  }
 
   readonly hal: AudioHal = {
     open: (slot, config) => this.#open(slot, config),
@@ -72,7 +79,18 @@ export class VirtualAudio {
     return ok(undefined);
   }
 
-  #read(slot: number, samples: Int16Array): Result<void, HalError> {
+  async #pace(stream: Stream, count: number): Promise<Result<void, HalError>> {
+    const frames = count / stream.config.channels;
+    stream.frame += frames;
+    if (this.#clock) {
+      await this.#clock.sleep(
+        ms(Math.max(1, Math.round((frames * 1000) / stream.config.sampleRateHz))),
+      );
+    }
+    return ok(undefined);
+  }
+
+  async #read(slot: number, samples: Int16Array): Promise<Result<void, HalError>> {
     const stream = this.#streams.get(slot);
     if (
       !stream ||
@@ -87,11 +105,10 @@ export class VirtualAudio {
       const frame = stream.frame + Math.floor(i / config.channels);
       samples[i] = source?.(frame, i % config.channels, config) ?? 0;
     }
-    stream.frame += samples.length / config.channels;
-    return ok(undefined);
+    return this.#pace(stream, samples.length);
   }
 
-  #write(slot: number, samples: Int16Array): Result<void, HalError> {
+  async #write(slot: number, samples: Int16Array): Promise<Result<void, HalError>> {
     const stream = this.#streams.get(slot);
     if (stream?.config.mode !== "i2s_tx" || !validBuffer(samples, stream.config.channels)) {
       return err("invalid");
@@ -100,6 +117,6 @@ export class VirtualAudio {
     for (const sample of samples) {
       recording?.push(sample);
     }
-    return ok(undefined);
+    return this.#pace(stream, samples.length);
   }
 }

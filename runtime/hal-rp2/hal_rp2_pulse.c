@@ -112,6 +112,7 @@ static void configure(pulse_t *p, float divider, uint32_t length) {
   pio_sm_exec(p->pio, p->sm, pio_encode_set(pio_pindirs, r->tx != NULL));
   if (r->rx) preload(p, r->tx ? pio_isr : pio_y, r->idle_ticks - 1);
   if (r->tx) preload(p, pio_y, length - 1);
+  if (r->rx) gpio_set_pulls(r->pin, r->idle, !r->idle);
   pio_gpio_init(p->pio, r->pin);
 }
 

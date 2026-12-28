@@ -283,6 +283,17 @@ export interface DhtReading {
   readonly tempC: number;
 }
 
+function responseStart(words: Uint16Array, count = words.length): number {
+  const slow = count >= 2 && !high(words, 0) && ticks(words, 0) < 15 && high(words, 1);
+  const start = slow ? 2 : 0;
+  return start < count && high(words, start) ? start + 1 : start;
+}
+
+function oneWireLow(words: Uint16Array, count: number): number {
+  const start = responseStart(words, count);
+  return start < count && !high(words, start) ? ticks(words, start) : 0;
+}
+
 function dhtLow(words: Uint16Array, i: number): boolean {
   const us = ticks(words, i);
   return !high(words, i) && us >= 15 && us <= 68;
@@ -312,7 +323,7 @@ function dhtByte(words: Uint16Array, start: number): number {
 }
 
 function decodeDht(words: Uint16Array): Result<DhtReading, HalError> {
-  let start = Number(high(words, 0));
+  let start = responseStart(words);
   if (ticks(words, start) > 68) {
     if (!matches(words, start, false, 83) || !matches(words, start + 1, true, 87)) {
       return err("framing");
@@ -343,7 +354,7 @@ export class DHT11 extends Protocol {
   }
 
   async read(): Transfer<DhtReading> {
-    const words = new Uint16Array(85);
+    const words = new Uint16Array(87);
     const result = await this.line.txRx(
       Uint16Array.of(18_000),
       { idleTicks: 150, timeoutMs: 10 },
@@ -405,7 +416,7 @@ export class DS18B20 extends Protocol {
   }
 
   async #command(command: number): Transfer<void> {
-    const presence = new Uint16Array(4);
+    const presence = new Uint16Array(5);
     const result = await this.line.txRx(
       Uint16Array.of(480),
       { idleTicks: 480, timeoutMs: 2 },
@@ -414,9 +425,8 @@ export class DS18B20 extends Protocol {
     if (!result.ok) {
       return result;
     }
-    const index = Number(high(presence, 0));
-    const low = ticks(presence, index);
-    if (index >= result.value || high(presence, index) || low < 60 || low > 240) {
+    const low = oneWireLow(presence, result.value);
+    if (low < 60 || low > 240) {
       return err("nack");
     }
     return this.line.tx(skipRom(command));
@@ -425,13 +435,13 @@ export class DS18B20 extends Protocol {
   async #scratchpad(): Transfer<number> {
     const bytes = new Uint8Array(9);
     const slot = Uint16Array.of(5);
-    const capture = new Uint16Array(4);
+    const capture = new Uint16Array(5);
     for (let bit = 0; bit < 72; bit += 1) {
       const result = await this.line.txRx(slot, { idleTicks: 70, timeoutMs: 1 }, capture);
       if (!result.ok && result.error !== "timeout") {
         return result;
       }
-      if (!result.ok || high(capture, 0) || ticks(capture, 0) < 10) {
+      if (!result.ok || oneWireLow(capture, result.value) < 10) {
         bytes[bit >> 3] = (bytes[bit >> 3] ?? 0) | (1 << (bit % 8));
       }
     }

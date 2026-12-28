@@ -11,17 +11,20 @@
 
 #define AUDIO_SLOTS 2
 #define IO_TIMEOUT_MS 1000
+#define PCM_CHUNK 128
 
 typedef struct {
   i2s_chan_handle_t channel;
+  i2s_port_t port;
   TaskHandle_t worker;
   panio_audio_mode_t mode;
+  uint32_t sample_rate_hz;
   uint8_t channels, task, core;
   uint16_t count;
   int16_t *input;
   const int16_t *output;
   panio_err_t *error;
-  bool reserved, busy, closing;
+  bool reserved, busy, closing, played;
 #if !SOC_I2S_SUPPORTS_PDM2PCM
   panio_pdm_cic_t cic;
 #endif
@@ -68,7 +71,7 @@ static esp_err_t init_pdm(audio_t *s, const panio_audio_cfg_t *cfg) {
       .gpio_cfg = {.clk = cfg->clk_pin, .din = cfg->data_pin},
   };
 #if !SOC_I2S_SUPPORTS_PDM2PCM
-  panio_pdm_cic_init(&s->cic, false, true);
+  panio_pdm_cic_init(&s->cic, true, true);
 #endif
   return i2s_channel_init_pdm_rx_mode(s->channel, &pdm);
 #else
@@ -78,11 +81,25 @@ static esp_err_t init_pdm(audio_t *s, const panio_audio_cfg_t *cfg) {
 #endif
 }
 
+static bool reserve(uint8_t slot, const panio_audio_cfg_t *cfg) {
+  audio_t *s = &slots[slot];
+  if (s->reserved) return false;
+  i2s_port_t port = cfg->mode == PANIO_AUDIO_PDM_RX ? I2S_NUM_0 : I2S_NUM_AUTO;
+#if SOC_I2S_HW_VERSION_1
+  const audio_t *other = &slots[slot ^ 1];
+  if (port == I2S_NUM_AUTO)
+    port = other->reserved && other->port == I2S_NUM_1 ? I2S_NUM_0 : I2S_NUM_1;
+  if (other->reserved && other->port == port) return false;
+#endif
+  *s = (audio_t){.reserved = true, .port = port, .mode = cfg->mode, .channels = cfg->channels,
+                 .sample_rate_hz = cfg->sample_rate_hz};
+  return true;
+}
+
 static esp_err_t open_channel(audio_t *s, const panio_audio_cfg_t *cfg) {
   bool tx = cfg->mode == PANIO_AUDIO_I2S_TX;
   bool pdm = cfg->mode == PANIO_AUDIO_PDM_RX;
-  i2s_port_t port = pdm ? I2S_NUM_0 : I2S_NUM_AUTO;
-  i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(port, I2S_ROLE_MASTER);
+  i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(s->port, I2S_ROLE_MASTER);
   channel.auto_clear_after_cb = tx;
   esp_err_t status = i2s_new_channel(&channel, tx ? &s->channel : NULL, tx ? NULL : &s->channel);
   if (status != ESP_OK) return status;
@@ -97,36 +114,89 @@ static panio_err_t io_result(esp_err_t status, size_t transferred, size_t bytes)
   return status == ESP_OK && transferred == bytes ? PANIO_OK : PANIO_ERR_BUS;
 }
 
+static bool cancelled(audio_t *s) {
+  uint32_t irq = panio_hal_irq_save();
+  bool closing = s->closing;
+  panio_hal_irq_restore(irq);
+  return closing;
+}
+
 #if !SOC_I2S_SUPPORTS_PDM2PCM
 static panio_err_t read_pdm(audio_t *s) {
   enum { BYTES_PER_SAMPLE = PANIO_PDM_CIC_OSR / 8, CHUNK = 64 };
   uint8_t raw[CHUNK * BYTES_PER_SAMPLE];
   size_t offset = 0;
   while (offset < s->count) {
+    if (cancelled(s)) return PANIO_ERR_BUS;
     size_t n = s->count - offset;
     if (n > CHUNK) n = CHUNK;
     size_t bytes = n * BYTES_PER_SAMPLE, received = 0;
     esp_err_t status = i2s_channel_read(s->channel, raw, bytes, &received, IO_TIMEOUT_MS);
     if (status != ESP_OK || received != bytes) return io_result(status, received, bytes);
+    if (cancelled(s)) return PANIO_ERR_BUS;
+    for (size_t i = 0; i < bytes; i += 2) {
+      uint8_t low = raw[i];
+      raw[i] = raw[i + 1];
+      raw[i + 1] = low;
+    }
     offset += panio_pdm_cic_process(&s->cic, raw, bytes, s->input + offset, n);
   }
   return PANIO_OK;
 }
 #endif
 
+static bool paired(const audio_t *s) {
+#if SOC_I2S_HW_VERSION_1
+  return s->channels == 1 && s->mode != PANIO_AUDIO_PDM_RX;
+#else
+  (void)s;
+  return false;
+#endif
+}
+
+static void swap_pairs(int16_t *dst, const int16_t *src, size_t count) {
+  for (size_t i = 0; i < count; i += 2) {
+    int16_t first = src[i];
+    dst[i] = src[i + 1];
+    dst[i + 1] = first;
+  }
+}
+
+static panio_err_t transfer_pcm(audio_t *s, size_t offset, size_t count) {
+  size_t bytes = count * sizeof(int16_t), done = 0;
+  esp_err_t status;
+  if (s->output) {
+    const int16_t *src = s->output + offset;
+    int16_t bounce[PCM_CHUNK];
+    if (paired(s)) {
+      swap_pairs(bounce, src, count);
+      src = bounce;
+    }
+    status = i2s_channel_write(s->channel, src, bytes, &done, IO_TIMEOUT_MS);
+    if (done) s->played = true;
+  } else {
+    int16_t *dst = s->input + offset;
+    status = i2s_channel_read(s->channel, dst, bytes, &done, IO_TIMEOUT_MS);
+    if (paired(s) && status == ESP_OK && done == bytes && !cancelled(s))
+      swap_pairs(dst, dst, count);
+  }
+  return io_result(status, done, bytes);
+}
+
 static panio_err_t transfer(audio_t *s) {
 #if !SOC_I2S_SUPPORTS_PDM2PCM
   if (s->mode == PANIO_AUDIO_PDM_RX) return read_pdm(s);
 #endif
-  size_t bytes = s->count * sizeof(int16_t), done = 0;
-  esp_err_t status;
-  if (s->output) status = i2s_channel_write(s->channel, s->output, bytes, &done, IO_TIMEOUT_MS);
-  else status = i2s_channel_read(s->channel, s->input, bytes, &done, IO_TIMEOUT_MS);
-  return io_result(status, done, bytes);
+  for (size_t offset = 0; offset < s->count; offset += PCM_CHUNK) {
+    if (cancelled(s)) return PANIO_ERR_BUS;
+    size_t n = s->count - offset;
+    panio_err_t result = transfer_pcm(s, offset, n < PCM_CHUNK ? n : PCM_CHUNK);
+    if (result != PANIO_OK) return result;
+  }
+  return PANIO_OK;
 }
 
 static void release_slot(audio_t *s) {
-  i2s_channel_disable(s->channel);
   i2s_del_channel(s->channel);
   uint32_t irq = panio_hal_irq_save();
   *s = (audio_t){0};
@@ -136,19 +206,25 @@ static void release_slot(audio_t *s) {
 static void audio_worker(void *arg) {
   audio_t *s = arg;
   for (;;) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
     if (!s->busy) {
+      if (s->played) vTaskDelay(pdMS_TO_TICKS(1440u * 1000u / s->sample_rate_hz) + 1);
+      i2s_channel_disable(s->channel);
       release_slot(s);
       break;
     }
     panio_err_t status = transfer(s);
     uint32_t irq = panio_hal_irq_save();
     uint8_t task = s->task, core = s->core;
-    if (s->error) *s->error = status;
-    s->busy = false;
     bool closing = s->closing;
+    if (s->error) *s->error = closing ? PANIO_ERR_BUS : status;
+    s->busy = false;
     panio_hal_irq_restore(irq);
-    if (closing) release_slot(s);
+    if (closing) {
+      /* close posts a second notification once disable has returned on the calling core. */
+      ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
+      release_slot(s);
+    }
     panio_esp32_push(core, (panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = task});
     if (closing) break;
   }
@@ -159,10 +235,9 @@ panio_err_t panio_hal_audio_open(uint8_t slot, const panio_audio_cfg_t *cfg) {
   if (slot >= AUDIO_SLOTS || !valid_config(cfg)) return PANIO_ERR_INVALID;
   audio_t *s = &slots[slot];
   uint32_t irq = panio_hal_irq_save();
-  bool taken = s->reserved;
-  s->reserved = true;
+  bool acquired = reserve(slot, cfg);
   panio_hal_irq_restore(irq);
-  if (taken) return PANIO_ERR_BUSY;
+  if (!acquired) return PANIO_ERR_BUSY;
   esp_err_t status = open_channel(s, cfg);
   if (status != ESP_OK) {
     irq = panio_hal_irq_save();
@@ -170,11 +245,10 @@ panio_err_t panio_hal_audio_open(uint8_t slot, const panio_audio_cfg_t *cfg) {
     panio_hal_irq_restore(irq);
     return status == ESP_ERR_INVALID_ARG ? PANIO_ERR_INVALID : PANIO_ERR_BUSY;
   }
-  s->mode = cfg->mode;
-  s->channels = cfg->channels;
   TaskHandle_t worker;
   if (xTaskCreatePinnedToCore(audio_worker, "panio_i2s", 4096, s, 10, &worker,
                               xPortGetCoreID()) != pdPASS) {
+    i2s_channel_disable(s->channel);
     release_slot(s);
     return PANIO_ERR_BUSY;
   }
@@ -188,11 +262,13 @@ void panio_hal_audio_close(uint8_t slot) {
   if (slot >= AUDIO_SLOTS) return;
   audio_t *s = &slots[slot];
   uint32_t irq = panio_hal_irq_save();
-  bool close = s->worker && !s->closing;
-  if (close) s->closing = true;
-  bool idle = !s->busy;
+  TaskHandle_t worker = s->closing ? NULL : s->worker;
+  if (worker) s->closing = true;
+  bool busy = s->busy;
   panio_hal_irq_restore(irq);
-  if (close && idle) xTaskNotifyGive(s->worker);
+  if (!worker) return;
+  if (busy) i2s_channel_disable(s->channel);
+  xTaskNotifyGive(worker);
 }
 
 static panio_err_t submit(uint8_t slot, int16_t *in, const int16_t *out, uint16_t count,
@@ -202,7 +278,7 @@ static panio_err_t submit(uint8_t slot, int16_t *in, const int16_t *out, uint16_
   uint32_t irq = panio_hal_irq_save();
   panio_err_t result = PANIO_OK;
   if (!s->worker || s->closing || (out != NULL) != (s->mode == PANIO_AUDIO_I2S_TX) ||
-      count % s->channels) result = PANIO_ERR_INVALID;
+      count % s->channels || (paired(s) && count % 2)) result = PANIO_ERR_INVALID;
   else if (s->busy) result = PANIO_ERR_BUSY;
   else {
     s->busy = true;

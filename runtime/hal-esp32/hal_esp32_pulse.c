@@ -72,7 +72,7 @@ static bool sent(rmt_channel_handle_t ch, const rmt_tx_done_event_data_t *event,
 }
 
 static void append(pulse_t *p, bool level, uint16_t ticks) {
-  if (!ticks || p->overrun) return;
+  if (p->overrun) return;
   if (!p->used && level == p->job.idle) return;
   if (!p->used && p->skip) {
     ticks = ticks > p->skip ? ticks - p->skip : 0;
@@ -86,11 +86,18 @@ static bool received(rmt_channel_handle_t ch, const rmt_rx_done_event_data_t *ev
   (void)ch;
   for (size_t i = 0; i < event->num_symbols; i++) {
     rmt_symbol_word_t word = event->received_symbols[i];
+    if (!word.duration0) break;
     append(p, word.level0, word.duration0);
+    if (!word.duration1) break;
     append(p, word.level1, word.duration1);
   }
 #if SOC_RMT_SUPPORT_RX_PINGPONG
   if (!event->flags.is_last) return false;
+#else
+  if (event->num_symbols == SOC_RMT_MEM_WORDS_PER_CHANNEL) {
+    rmt_symbol_word_t last = event->received_symbols[event->num_symbols - 1];
+    if (last.duration0 && last.duration1) p->overrun = true;
+  }
 #endif
   BaseType_t wake = pdFALSE;
   xTaskNotifyFromISR(p->worker, RECEIVED, eSetBits, &wake);
@@ -99,6 +106,10 @@ static bool received(rmt_channel_handle_t ch, const rmt_rx_done_event_data_t *ev
 
 static esp_err_t setup_rx(pulse_t *p) {
   const request_t *r = &p->job;
+  if (!r->tx) {
+    esp_err_t status = gpio_set_direction(r->pin, GPIO_MODE_INPUT);
+    if (status != ESP_OK) return status;
+  }
   rmt_rx_channel_config_t cfg = {
       .gpio_num = r->pin, .clk_src = RMT_CLK_SRC_DEFAULT, .resolution_hz = r->hz,
       .mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL,
