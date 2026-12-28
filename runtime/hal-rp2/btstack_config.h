@@ -30,4 +30,15 @@
 #define MAX_NR_CONTROLLER_ACL_BUFFERS 3
 #define MAX_NR_CONTROLLER_SCO_PACKETS 0
 
+#if defined(PANIO_USE_BLE_CENTRAL) && PANIO_USE_BLE_CENTRAL
+#ifndef ENABLE_LE_CENTRAL
+#define ENABLE_LE_CENTRAL
+#endif
+#ifndef MAX_NR_GATT_CLIENTS
+#define MAX_NR_GATT_CLIENTS 1
+#endif
+/* gatt_client.c writes its event headers in front of a received value. */
+#define HCI_INCOMING_PRE_BUFFER_SIZE 6
+#endif
+
 #endif
