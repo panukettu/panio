@@ -18,9 +18,18 @@ import type {
   SourceGroup,
 } from "./types.ts";
 
-/** Directory of the SDK build whose flash mode matches the image headers written by esp-image. */
-const FLASH_VARIANT = "dio_qspi";
+/** SDK builds whose flash mode matches the image headers written by esp-image, by PSRAM bus. */
+type SdkVariant = "dio_qspi" | "dio_opi";
+/** Serves both variants, because it leaves the PSRAM to the application. */
 const BOOTLOADER = "bootloader_dio_80m.elf";
+/** ESP32-S3 modules connect this much PSRAM over eight data lines, smaller chips over four. */
+const OCTAL_PSRAM_BYTES = 8_388_608;
+
+/** Early ESP32 revisions corrupt PSRAM data unless every access is compiled with a workaround. */
+const LX6_PSRAM_CPU = [
+  "-mfix-esp32-psram-cache-issue",
+  "-mfix-esp32-psram-cache-strategy=memw",
+] as const;
 
 /** ESP-IDF headers use GNU keywords, which -std=c11 reserves for the user. */
 const HAL_DEFINES = [
@@ -91,6 +100,9 @@ const STEPPER: ComponentSet = {
   headers: /^esp_driver_gptimer\//u,
   libraries: ["esp_driver_gptimer"],
 };
+
+/** `WIRED` has the library, which the start-up code needs. */
+const PSRAM: ComponentSet = { headers: /^esp_psram\//u, libraries: [] };
 
 const CAMERA: ComponentSet = {
   headers: /^(?:espressif__esp32-camera|esp32-camera|espressif__esp_jpeg)\//u,
@@ -175,6 +187,7 @@ interface Esp32Context {
   readonly flashBytes: number;
   /** `<sdk>/<chip>` */
   readonly chipDir: string;
+  readonly variant: SdkVariant;
   readonly cpu: readonly string[];
   readonly defines: readonly string[];
   readonly components: readonly ComponentSet[];
@@ -195,16 +208,23 @@ function componentSets(mcu: string, features: BuildFeatures): readonly Component
 
 function peripheralComponents({
   stepper,
+  psram,
   camera,
   sd,
   audio,
 }: BuildFeatures): readonly ComponentSet[] {
   return [
     ...(stepper ? [STEPPER] : []),
+    ...(psram ? [PSRAM] : []),
     ...(camera ? [CAMERA] : []),
     ...(sd ? [SD] : []),
     ...(audio ? [AUDIO] : []),
   ];
+}
+
+function sdkVariant({ mcu, psramBytes = 0 }: BoardManifest, { psram }: BuildFeatures): SdkVariant {
+  const isOctal = mcu === "esp32s3" && psramBytes >= OCTAL_PSRAM_BYTES;
+  return psram && isOctal ? "dio_opi" : "dio_qspi";
 }
 
 function isEsp32Board(
@@ -229,7 +249,7 @@ async function halSources(
   const headers = includes
     .filter((directory) => context.components.some(({ headers }) => headers.test(directory)))
     .map((directory) => path.join(context.chipDir, "include", directory));
-  const system = [path.join(context.chipDir, FLASH_VARIANT, "include"), ...headers];
+  const system = [path.join(context.chipDir, context.variant, "include"), ...headers];
   return [
     {
       files: sources,
@@ -266,7 +286,7 @@ async function linkEsp32(
   context: Esp32Context,
   { appObject, archive, output }: LinkInput,
 ): Promise<readonly string[]> {
-  const { chipDir, components, cpu } = context;
+  const { chipDir, components, cpu, variant } = context;
   const libraries = components.flatMap(({ libraries }) => libraries.map((name) => `-l${name}`));
   const [flags, scripts, available] = await Promise.all([
     readFlags(context, "ld_flags"),
@@ -277,7 +297,7 @@ async function linkEsp32(
     ...cpu,
     "-nostartfiles",
     ...linkOptions(flags, components),
-    `-L${path.join(chipDir, FLASH_VARIANT)}`,
+    `-L${path.join(chipDir, variant)}`,
     `-L${path.join(chipDir, "ld")}`,
     `-L${path.join(chipDir, "lib")}`,
     ...scripts,
@@ -318,8 +338,16 @@ function createContext(
   }
   const { cpu, defines } = boardFlags(manifest, features);
   const { id: board, flashBytes, mcu } = manifest;
-  const components = componentSets(mcu, features);
-  return { board, flashBytes, chipDir: path.join(sdk, mcu), cpu, defines, components, features };
+  return {
+    board,
+    flashBytes,
+    chipDir: path.join(sdk, mcu),
+    variant: sdkVariant(manifest, features),
+    cpu: features.psram && mcu === "esp32" ? [...cpu, ...LX6_PSRAM_CPU] : cpu,
+    defines,
+    components: componentSets(mcu, features),
+    features,
+  };
 }
 
 export async function planEsp32({
@@ -338,12 +366,13 @@ export async function planEsp32({
   ]);
   const context = createContext(manifest, sdk, features);
   const shared = [...COMMON_FLAGS, ...context.cpu, ...context.defines];
+  const versions = [version, toolchain, SDKS["esp-idf"].version, sdk, context.variant];
   return {
     compiler: path.join(toolchain, "bin", `${toolPrefix}gcc`),
     archiver: path.join(toolchain, "bin", `${toolPrefix}gcc-ar`),
     appFlags: [...shared, ...runtimeIncludes(runtimeDir, features)],
     hashedFiles: inputs,
-    hashedText: [version, toolchain, SDKS["esp-idf"].version, sdk, ...shared, ...HAL_DEFINES],
+    hashedText: [...versions, ...shared, ...HAL_DEFINES],
     halSources: async () => halSources(context, runtimeDir, sources),
     linkArguments: async (input) => linkEsp32(context, input),
     artifactFormat: "bin",
