@@ -181,8 +181,18 @@ typedef struct {
 
 typedef struct { uint8_t *data; int16_t width, height; bool mono1; } panio_canvas_t;
 #define PANIO_SSD1306_MIN_TX 27
-typedef struct { panio_canvas_t canvas; uint8_t *tx; uint8_t bus, address; } panio_ssd1306_t;
-typedef struct { panio_err_t err; status_t result; uint8_t step, value; bool on; } panio_ssd1306_op_t;
+typedef struct {
+  panio_canvas_t canvas;
+  uint8_t *tx;
+  uint8_t bus, address;
+  bool busy;
+} panio_ssd1306_t;
+typedef struct {
+  TRANSFER;
+  status_t result;
+  uint8_t value;
+  bool on;
+} panio_ssd1306_op_t;
 typedef struct {
   panio_canvas_t canvas;
   uint32_t freq_hz;
@@ -1247,6 +1257,38 @@ static void check_oled(void) {
   SENT(0, 0x81, 9, 0, 0xAF);
 }
 
+static void check_oled_on_busy_bus(void) {
+  reset();
+  panio_ssd1306_op_t init = {0}, flush = {0}, lost = {0};
+  i2c_busy = 2;
+  start(ssd1306_init, &init);
+  run(3);
+  assert(init.result.ok && mock.i2c_tx.len == 29);
+  mock.i2c_tx.len = 0;
+  start(ssd1306_flush, &flush);
+  i2c_busy = 2;
+  run(20);
+  assert(flush.result.ok && mock.i2c_tx.len == 7 + 5 * OLED_TX);
+  i2c_busy = 255;
+  start(ssd1306_flush, &lost);
+  run(100);
+  assert(lost.result.error == PANIO_SYM_timeout && !oled.busy);
+}
+
+/* The transmit buffer belongs to the flush until its last page is out. */
+static void check_oled_takes_turns(void) {
+  reset();
+  const uint8_t window[] = {0, 0x21, 28, 99, 0x22, 0, 4};
+  panio_ssd1306_op_t flush = {0}, contrast = {.value = 9};
+  start(ssd1306_flush, &flush);
+  start(ssd1306_set_contrast, &contrast);
+  assert(!memcmp(oled_tx, window, sizeof window));
+  run(20);
+  assert(flush.result.ok && contrast.result.ok);
+  assert(mock.i2c_tx.len == 7 + 5 * OLED_TX + 3);
+  assert(mock.i2c_tx.bytes[7 + 5 * OLED_TX + 1] == 0x81);
+}
+
 #ifdef PANIO_SPI_DEV_SHARED_BUS
 enum { RAW_BUS = 0 };
 #else
@@ -1426,6 +1468,45 @@ static void check_flash_transfers(void) {
   assert(write.result.ok && shift.result.ok);
   SENT(0xFE, 0x7D, 0x00);
   assert(raw_tx.len == 3 && !memcmp(raw_tx.bytes, inverted, sizeof inverted));
+}
+
+/* What a transfer sends is what the app passed to it, however long the bus stays busy. */
+static void check_queued_transfers(void) {
+  reset();
+  uint8_t out[] = {1, 2, 3};
+  panio_i2c_dev_op_t write = {.tx = out, .tx_len = 3};
+  panio_spi_dev_op_t shift = {.tx = out, .len = 3};
+  i2c_busy = 2;
+  spi[RAW_BUS].busy_until = 2;
+  start(i2c_dev_write, &write);
+  start(spi_dev_write, &shift);
+  memset(out, 0, sizeof out);
+  run(4);
+  assert(write.result.ok && shift.result.ok && !raw_i2c.busy && !raw_spi.busy);
+  SENT(1, 2, 3);
+  assert(raw_tx.len == 3 && raw_tx.bytes[0] == 1 && raw_tx.bytes[2] == 3);
+}
+
+static void check_refused_transfers(void) {
+  reset();
+  const uint8_t out[] = {1};
+  panio_i2c_dev_op_t lost = {.tx = out, .tx_len = 1}, queued = lost, next = lost;
+  panio_spi_dev_op_t stuck = {.tx = out, .len = 1};
+  i2c_busy = 255;
+  spi[RAW_BUS].busy_until = 200;
+  start(i2c_dev_write, &lost);
+  start(spi_dev_write, &stuck);
+  run(50);
+  start(i2c_dev_write, &queued);
+  run(50);
+  assert(lost.result.error == PANIO_SYM_timeout && stuck.result.error == PANIO_SYM_timeout);
+  assert(!raw_spi.busy);
+  i2c_busy = 0;
+  run(2);
+  assert(queued.result.ok && !raw_i2c.busy);
+  start(i2c_dev_write, &next);
+  run(1);
+  assert(next.result.ok);
 }
 
 static uint8_t edges[4], edge_count;
@@ -1663,12 +1744,16 @@ int main(void) {
   check_triple_start();
   check_angles();
   check_oled();
+  check_oled_on_busy_bus();
+  check_oled_takes_turns();
   check_lcd_init();
   check_lcd_settles();
   check_spi();
   check_raw_i2c();
   check_empty_transfers();
   check_flash_transfers();
+  check_queued_transfers();
+  check_refused_transfers();
   check_gpio();
   check_scale();
   check_invalid_scales();

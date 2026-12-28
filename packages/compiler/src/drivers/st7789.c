@@ -67,9 +67,17 @@ typedef bool (*panio_st7789_script_t)(panio_st7789_t *dev, panio_st7789_op_t *op
 /* script loads the command for op->step and returns false after the last one. */
 static panio_poll_t panio_st7789_run(panio_st7789_t *dev, panio_st7789_op_t *op,
                                      const panio_ctx_t *ctx, panio_st7789_script_t script) {
-  if (op->step == 0) op->phase = PANIO_ST7789_NEXT;
+  if (op->step == 0) {
+    if (dev->busy) {
+      panio_rt_sleep_ms(ctx->rt, ctx->task_id, 1);
+      return PANIO_POLL_PENDING;
+    }
+    dev->busy = true;
+    op->phase = PANIO_ST7789_NEXT;
+  }
   while (!panio_st7789_advance(dev, op, ctx)) {
     if (op->err != PANIO_OK || !script(dev, op)) {
+      dev->busy = false;
       op->result.ok = op->err == PANIO_OK;
       if (!op->result.ok) op->result.error = panio_spi_error(op->err);
       return PANIO_POLL_READY;
@@ -127,6 +135,13 @@ static panio_poll_t panio_st7789_init(panio_st7789_t *dev, panio_st7789_op_t *op
 }
 
 /* @snippet panio_st7789_flush */
+/* The others retry once per tick, which a wait of 1 ms can end on too. */
+#ifdef PANIO_ST7789_SHARED_BUS
+enum { PANIO_ST7789_TURN_MS = 2 };
+#else
+enum { PANIO_ST7789_TURN_MS = 0 };
+#endif
+
 static void panio_st7789_range(panio_st7789_t *dev, panio_st7789_op_t *op, uint8_t command,
                                uint16_t first, int16_t size) {
   uint16_t last = (uint16_t)(first + size - 1);
@@ -144,7 +159,8 @@ static bool panio_st7789_flush_script(panio_st7789_t *dev, panio_st7789_op_t *op
   } else if (op->step == 1) {
     panio_st7789_range(dev, op, 0x2B, dev->y_offset, c->height);
   } else if (op->step == 2) {
-    panio_st7789_load(dev, op, 0x2C, c->data, (size_t)c->width * (size_t)c->height * 2, 0);
+    panio_st7789_load(dev, op, 0x2C, c->data, (size_t)c->width * (size_t)c->height * 2,
+                      PANIO_ST7789_TURN_MS);
   }
   return op->step < 3;
 }

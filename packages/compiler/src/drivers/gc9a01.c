@@ -178,6 +178,13 @@ static panio_poll_t panio_gc9a01_init(panio_gc9a01_t *dev, panio_gc9a01_op_t *op
 /* Rows per transfer: other devices on the bus get their turn between two of them. */
 enum { PANIO_GC9A01_ROWS = 16 };
 
+/* The others retry once per tick, which a wait of 1 ms can end on too. */
+#ifdef PANIO_GC9A01_SHARED_BUS
+enum { PANIO_GC9A01_TURN_MS = 2 };
+#else
+enum { PANIO_GC9A01_TURN_MS = 0 };
+#endif
+
 static void panio_gc9a01_range(panio_gc9a01_t *dev, panio_gc9a01_op_t *op, uint8_t command,
                                int16_t size) {
   uint16_t last = (uint16_t)(size - 1);
@@ -196,7 +203,7 @@ static bool panio_gc9a01_rows(const panio_canvas_t *c, panio_gc9a01_op_t *op) {
   size_t stride = (size_t)c->width * 2;
   uint16_t rows = left < PANIO_GC9A01_ROWS ? (uint16_t)left : PANIO_GC9A01_ROWS;
   panio_gc9a01_load(op, PANIO_GC9A01_DATA, &c->data[(size_t)first * stride],
-                    (uint16_t)(rows * stride), 0);
+                    (uint16_t)(rows * stride), PANIO_GC9A01_TURN_MS);
   return true;
 }
 

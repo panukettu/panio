@@ -62,6 +62,8 @@ const DATA = pointer("uint8_t *$");
 const BYTES = pointer("const uint8_t *$");
 const RT = pointer("panio_rt_t *$");
 
+const TRANSFER = { err: ERROR, step: U8, retries: U8 };
+
 export const CANVAS = struct("canvas", { data: DATA, width: I16, height: I16, mono1: BOOL });
 
 export const DIGITAL_OUT = struct("digital_out", { pin: U8, level: BOOL });
@@ -96,7 +98,13 @@ export const NEOPIXEL = struct("neopixel", {
   channels: U8,
 });
 
-export const SSD1306 = struct("ssd1306", { canvas: CANVAS, tx: DATA, bus: U8, address: U8 });
+export const SSD1306 = struct("ssd1306", {
+  canvas: CANVAS,
+  tx: DATA,
+  bus: U8,
+  address: U8,
+  busy: BOOL,
+});
 
 export const ST7789 = struct("st7789", {
   canvas: CANVAS,
@@ -113,6 +121,7 @@ export const ST7789 = struct("st7789", {
   dc: U8,
   rst: U8,
   bl: U8,
+  busy: BOOL,
 });
 
 export const GC9A01 = struct("gc9a01", {
@@ -152,7 +161,7 @@ export const NEOPIXEL_OP = struct("neopixel_op", { started: BOOL });
 
 export function ssd1306Op(structs: StructRegistry): StructType {
   const result = resultOf(structs, VOID);
-  return struct("ssd1306_op", { err: ERROR, result, step: U8, value: U8, on: BOOL });
+  return struct("ssd1306_op", { ...TRANSFER, result, value: U8, on: BOOL });
 }
 
 export function st7789Op(structs: StructRegistry): StructType {
@@ -680,8 +689,6 @@ export function hx711Op(structs: StructRegistry): StructType {
 }
 
 /* ---- Raw buses ---- */
-
-const TRANSFER = { err: ERROR, step: U8, retries: U8 };
 
 const DEVICE_BUFFERS = { tx_buf: DATA, rx_buf: DATA };
 

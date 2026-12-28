@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm, symlink } from "node:fs/promises";
 import path from "node:path";
 
 import { type BoardId, getBoard } from "#boards";
@@ -92,6 +93,40 @@ test("ignore helpers that only export types, a default function or a non-handler
     },
   });
   expect(diagnostics).toEqual([]);
+});
+
+test.each([
+  ["project", { target: "real", link: "linked", projectRoot: "linked", file: "src/main.ts" }],
+  ["source", { target: "real/code", link: "real/src", projectRoot: "real", file: "code/main.ts" }],
+])("load the entry once in a linked %s directory", async (_, linked) => {
+  const { target, link, projectRoot, file } = linked;
+  const root = await mkdtemp(path.join(import.meta.dir, "linked-"));
+  const code = link === "linked" ? "real/src" : target;
+  const main = `import { board } from "@0xp/panio/board";
+    import { Program } from "@0xp/panio/std";
+    export const program = new Program(board, { state: { count: 0 } });`;
+  const route = `import { program } from "../main.ts"; program.spawn(async () => {}); ${GET}`;
+  const options = {
+    board: getBoard("picow"),
+    projectRoot: path.join(root, projectRoot),
+    entry: "src/main.ts",
+    http: { prefix: "/api", routeFiles: ["page.ts"], assets: [] },
+  };
+  const noServer = [expect.objectContaining({ code: "ROUTE_SHAPE", severity: "warning", file })];
+  try {
+    await Bun.write(path.join(root, code, "main.ts"), main);
+    await Bun.write(path.join(root, code, "api/page.ts"), route);
+    await symlink(path.join(root, target), path.join(root, link));
+    const saved = await compileProject(options);
+    expect(saved.diagnostics).toEqual(noServer);
+    expect(saved.report?.tasks).toBe(1);
+    const edited = `${main} program.spawn(async () => {});`;
+    const unsaved = await compileProject({ ...options, virtualFiles: { "src/main.ts": edited } });
+    expect(unsaved.diagnostics).toEqual(noServer);
+    expect(unsaved.report?.tasks).toBe(2);
+  } finally {
+    await rm(root, { recursive: true });
+  }
 });
 
 test("typecheck modules that the entry never imports", async () => {

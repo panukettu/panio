@@ -24,7 +24,7 @@ import {
 import type { Analysis, CType, Codegen, Expr, FunctionScope, Project, Region } from "../types.ts";
 import { heapPlace } from "./items.ts";
 import { callsNamed } from "./order.ts";
-import { canPause } from "./promises.ts";
+import { canPause, isPromiseCall } from "./promises.ts";
 import { localName, temporary, use } from "./values.ts";
 
 /* ---- Helpers ---- */
@@ -232,7 +232,12 @@ export function useOf({ project }: Analysis, node: Node): Node {
 
 export function runsUserCode(analysis: Analysis, node: Node): boolean {
   const callee = isCallExpression(node) ? resolveRef(analysis, node.expression) : undefined;
-  return isAwaitExpression(node) || callee?.kind === "function" || callsNamed(analysis, node);
+  return (
+    isAwaitExpression(node) ||
+    isPromiseCall(analysis, node) ||
+    callee?.kind === "function" ||
+    callsNamed(analysis, node)
+  );
 }
 
 const KEEPING_METHODS = new Set(["push", "unshift", "sort", "reverse"]);

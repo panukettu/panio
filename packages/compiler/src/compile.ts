@@ -1,3 +1,5 @@
+import path from "node:path";
+
 import { type Node, isNewExpression } from "typescript/ast";
 import type { Program } from "typescript/async";
 
@@ -30,7 +32,7 @@ import { analyzeUsage, bindArrays } from "./analysis/usage.ts";
 import { SLICE, TEXT, VIEW } from "./ctypes.ts";
 import { generate } from "./generate.ts";
 import { reportMemory } from "./memory.ts";
-import { loadProject, withTexts } from "./project.ts";
+import { canonical, loadProject, withTexts } from "./project.ts";
 import { reportProgram } from "./report.ts";
 import { type DiagnosticLog, createLog, fromTypeScript, hasErrors } from "./reporter.ts";
 import { withSession } from "./session.ts";
@@ -269,7 +271,8 @@ function build({ log, analyzed }: Settled): Build | undefined {
 const OVERFLOWS = new Set<Diagnostic["code"]>(["SRAM_OVERFLOW", "FLASH_OVERFLOW"]);
 
 /** Typechecks, validates and compiles a project to C11. */
-export async function compileProject(options: ProjectOptions): Promise<CompileResult> {
+export async function compileProject(given: ProjectOptions): Promise<CompileResult> {
+  const options = { ...given, projectRoot: canonical(path.resolve(given.projectRoot)) };
   return withSession(options, async (session) => {
     const log = createLog(options.projectRoot);
     const loaded = await loadProject(session, options, log);

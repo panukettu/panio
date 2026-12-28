@@ -99,8 +99,11 @@ function withStrings(): readonly CSnippet[] {
   return [...versions.values(), ...others];
 }
 
+/** Literals are matched too, because `//` inside of one starts no comment. */
+const TEXT = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\*[\s\S]*?\*\/|\/\/[^\n]*/gu;
+
 function identifiers(code: string): readonly string[] {
-  return code.match(/\w+/gu) ?? [];
+  return code.replaceAll(TEXT, " ").match(/\w+/gu) ?? [];
 }
 
 /** The requested snippets plus everything they reference, in definition order. */

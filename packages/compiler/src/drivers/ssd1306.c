@@ -1,18 +1,31 @@
 /* @snippet panio_ssd1306_send */
-/* Starts one transfer of dev->tx. Returns false when the bus refused it and nothing is in flight. */
-static bool panio_ssd1306_send(panio_ssd1306_t *dev, panio_ssd1306_op_t *op, const panio_ctx_t *ctx,
-                               uint16_t len) {
-  op->step += 1;
-  panio_err_t err =
-      panio_hal_i2c_write_async(dev->bus, dev->address, dev->tx, len, ctx->task_id, &op->err);
-  if (err != PANIO_OK) op->err = err;
-  return err == PANIO_OK;
+/* dev->tx belongs to one operation at a time, which goes on to step 1 when it gets it. */
+static bool panio_ssd1306_claim(panio_ssd1306_t *dev, panio_ssd1306_op_t *op,
+                                const panio_ctx_t *ctx) {
+  if (op->step != 0) return true;
+  if (dev->busy) {
+    panio_rt_sleep_ms(ctx->rt, ctx->task_id, 1);
+    return false;
+  }
+  dev->busy = true;
+  op->step = 1;
+  return true;
 }
 
-static panio_poll_t panio_ssd1306_finish(panio_ssd1306_op_t *op) {
+static panio_poll_t panio_ssd1306_finish(panio_ssd1306_t *dev, panio_ssd1306_op_t *op) {
+  dev->busy = false;
   op->result.ok = op->err == PANIO_OK;
   if (!op->result.ok) op->result.error = panio_i2c_error(op->err);
   return PANIO_POLL_READY;
+}
+
+/* Sends dev->tx and goes on to the next step, or stays at this one while the bus is busy. */
+static panio_poll_t panio_ssd1306_send(panio_ssd1306_t *dev, panio_ssd1306_op_t *op,
+                                       const panio_ctx_t *ctx, uint16_t len) {
+  panio_err_t status =
+      panio_hal_i2c_write_async(dev->bus, dev->address, dev->tx, len, ctx->task_id, &op->err);
+  bool waits = panio_i2c_retry(status, &op->step, &op->retries, &op->err, ctx);
+  return waits ? PANIO_POLL_PENDING : panio_ssd1306_finish(dev, op);
 }
 
 /* @snippet panio_ssd1306_init */
@@ -40,7 +53,8 @@ _Static_assert(sizeof PANIO_SSD1306_INIT <= PANIO_SSD1306_MIN_TX, "init must fit
 
 static panio_poll_t panio_ssd1306_init(panio_ssd1306_t *dev, panio_ssd1306_op_t *op,
                                        const panio_ctx_t *ctx) {
-  if (op->step > 0) return panio_ssd1306_finish(op);
+  if (!panio_ssd1306_claim(dev, op, ctx)) return PANIO_POLL_PENDING;
+  if (op->step > 1) return panio_ssd1306_finish(dev, op);
   for (uint8_t i = 0; i < sizeof PANIO_SSD1306_INIT; i++) {
     dev->tx[i] = PANIO_READ_U8(&PANIO_SSD1306_INIT[i]);
   }
@@ -53,8 +67,7 @@ static panio_poll_t panio_ssd1306_init(panio_ssd1306_t *dev, panio_ssd1306_op_t 
     dev->tx[len++] = 0x30;
     dev->tx[len++] = 0xAF;
   }
-  bool sent = panio_ssd1306_send(dev, op, ctx, len);
-  return sent ? PANIO_POLL_PENDING : panio_ssd1306_finish(op);
+  return panio_ssd1306_send(dev, op, ctx, len);
 }
 
 /* @snippet panio_ssd1306_flush */
@@ -77,27 +90,30 @@ static uint16_t panio_ssd1306_page(panio_ssd1306_t *dev, uint8_t page) {
 static panio_poll_t panio_ssd1306_flush(panio_ssd1306_t *dev, panio_ssd1306_op_t *op,
                                         const panio_ctx_t *ctx) {
   uint8_t pages = (uint8_t)((dev->canvas.height + 7) >> 3);
-  if (op->step > pages || op->err != PANIO_OK) return panio_ssd1306_finish(op);
-  uint16_t len = op->step == 0 ? panio_ssd1306_window(dev, pages)
-                               : panio_ssd1306_page(dev, (uint8_t)(op->step - 1));
-  return panio_ssd1306_send(dev, op, ctx, len) ? PANIO_POLL_PENDING : panio_ssd1306_finish(op);
+  if (!panio_ssd1306_claim(dev, op, ctx)) return PANIO_POLL_PENDING;
+  if (op->step > pages + 1 || op->err != PANIO_OK) return panio_ssd1306_finish(dev, op);
+  uint16_t len = op->step == 1 ? panio_ssd1306_window(dev, pages)
+                               : panio_ssd1306_page(dev, (uint8_t)(op->step - 2));
+  return panio_ssd1306_send(dev, op, ctx, len);
 }
 
 /* @snippet panio_ssd1306_set_contrast */
 static panio_poll_t panio_ssd1306_set_contrast(panio_ssd1306_t *dev, panio_ssd1306_op_t *op,
                                                const panio_ctx_t *ctx) {
-  if (op->step > 0) return panio_ssd1306_finish(op);
+  if (!panio_ssd1306_claim(dev, op, ctx)) return PANIO_POLL_PENDING;
+  if (op->step > 1) return panio_ssd1306_finish(dev, op);
   dev->tx[0] = 0x00;
   dev->tx[1] = 0x81;
   dev->tx[2] = op->value;
-  return panio_ssd1306_send(dev, op, ctx, 3) ? PANIO_POLL_PENDING : panio_ssd1306_finish(op);
+  return panio_ssd1306_send(dev, op, ctx, 3);
 }
 
 /* @snippet panio_ssd1306_set_display_on */
 static panio_poll_t panio_ssd1306_set_display_on(panio_ssd1306_t *dev, panio_ssd1306_op_t *op,
                                                  const panio_ctx_t *ctx) {
-  if (op->step > 0) return panio_ssd1306_finish(op);
+  if (!panio_ssd1306_claim(dev, op, ctx)) return PANIO_POLL_PENDING;
+  if (op->step > 1) return panio_ssd1306_finish(dev, op);
   dev->tx[0] = 0x00;
   dev->tx[1] = op->on ? 0xAF : 0xAE;
-  return panio_ssd1306_send(dev, op, ctx, 2) ? PANIO_POLL_PENDING : panio_ssd1306_finish(op);
+  return panio_ssd1306_send(dev, op, ctx, 2);
 }

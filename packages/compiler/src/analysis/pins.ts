@@ -62,6 +62,11 @@ function checkInput({ reporter }: Analysis, { pin, role, node }: PinClaim): void
   }
 }
 
+function checkClaim(analysis: Analysis, claim: PinClaim): void {
+  checkRouting(analysis, claim);
+  checkInput(analysis, claim);
+}
+
 function isShared(a: PinClaim, b: PinClaim): boolean {
   return a.role === b.role && SHARED_ROLES.has(a.role) && isSameBus(a.bus, b.bus);
 }
@@ -135,6 +140,23 @@ function checkSerial({ reporter }: Analysis, first: Device, second: Device): voi
   }
 }
 
+/** The SPI hardware of an ATmega328P keeps D10 high and stops its PWM, whichever pin is the `cs`. */
+const ATMEGA328P_SS = 10;
+
+function checkHardwareSelect(analysis: Analysis, claims: readonly OwnedClaim[]): void {
+  const { project, reporter } = analysis;
+  const user = claims.find(({ device }) => isSpiDevice(device))?.device;
+  if (user === undefined || project.board.mcu !== "atmega328p") {
+    return;
+  }
+  for (const { device, claim } of claims.filter((owned) => owned.claim.pin.id === ATMEGA328P_SS)) {
+    if (!isSpiDevice(device) || device.wiring.cs !== ATMEGA328P_SS) {
+      const message = `\`${user.name}\` uses SPI, which keeps ${claim.pin.name} high; it can only be a \`cs\``;
+      reporter.error(claim.node, "PIN_CONFLICT", message);
+    }
+  }
+}
+
 /** The classic AVRs log through the same USART; the ATmega4809 has one of its own for that. */
 function checkLogPort(analysis: Analysis, devices: readonly Device[]): void {
   const { project, reporter } = analysis;
@@ -159,8 +181,7 @@ function checkLogPort(analysis: Analysis, devices: readonly Device[]): void {
 export function checkPins(analysis: Analysis, devices: readonly Device[]): void {
   const claims = devices.flatMap((device) => device.pins.map((claim) => ({ device, claim })));
   for (const { claim } of claims) {
-    checkRouting(analysis, claim);
-    checkInput(analysis, claim);
+    checkClaim(analysis, claim);
   }
   for (const [first, second] of pairs(claims)) {
     checkCollision(analysis, first, second);
@@ -171,5 +192,6 @@ export function checkPins(analysis: Analysis, devices: readonly Device[]): void 
     checkChipSelect(analysis, first, second);
     checkSerial(analysis, first, second);
   }
+  checkHardwareSelect(analysis, claims);
   checkLogPort(analysis, devices);
 }

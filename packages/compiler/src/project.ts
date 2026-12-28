@@ -78,8 +78,18 @@ async function loadModule(loader: Loader, fileName: string): Promise<string | un
   return file.fileName;
 }
 
-function canonical(file: string): string {
-  return existsSync(file) ? realpathSync(file) : file;
+/** The real path, as far as it exists: unsaved files are only in memory. */
+export function canonical(file: string): string {
+  if (existsSync(file)) {
+    return realpathSync(file);
+  }
+  const parent = path.dirname(file);
+  return parent === file ? file : path.join(canonical(parent), path.basename(file));
+}
+
+/** Where relative imports find a module: in the real directory, under the name of a linked file. */
+export function modulePath(file: string): string {
+  return path.join(canonical(path.dirname(file)), path.basename(file));
 }
 
 function routeRoot({ projectRoot, api }: ProjectOptions): string {
@@ -138,7 +148,7 @@ export async function loadProject(
     visited: new Set(),
     modules: new Map(),
   };
-  const requested = path.resolve(projectRoot, entry);
+  const requested = modulePath(path.resolve(projectRoot, entry));
   const entryPath = (await loadModule(loader, requested)) ?? requested;
   const routes = await loadRoutes(loader);
   for (const { file } of loader.modules.values()) {

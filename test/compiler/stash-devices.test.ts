@@ -237,6 +237,69 @@ const HEAP_TRANSFERS = `
     program.state.frame = [9];
   });`;
 
+/** Functions that return the promise of a transfer, while another task replaces its array. */
+const RETURNED_TRANSFERS: readonly (readonly [name: string, source: string, log: string])[] = [
+  [
+    "a state field",
+    `const p = new Program(board, {
+      state: { frame: [1, 2, 3, 4] as u8[] },
+      devices: { eeprom: new I2cDevice(board.i2c0, { ${I2C}, address: 0x50 }) },
+    });
+    async function fill() { return p.devices.eeprom.read(p.state.frame); }
+    p.spawn(async () => { log(\`\${(await fill()).ok} \${p.state.frame.length}\`); });
+    p.spawn(async () => { p.state.frame = []; });`,
+    "true 0",
+  ],
+  [
+    "a field of a local object",
+    `const p = new Program(board, { devices: { radio: ${RAW_SPI} } });
+    const boxes = [{ buf: [0, 0] as u8[] }];
+    async function swap() {
+      const b = boxes[0]!;
+      return p.devices.radio.transfer([1, 2], b.buf);
+    }
+    p.spawn(async () => { log(\`\${(await swap()).ok} \${boxes[0]!.buf.join(" ")}\`); });
+    p.spawn(async () => { boxes[0] = { buf: [3] }; });`,
+    "true 3",
+  ],
+  [
+    "the array of an arrow function",
+    `const p = new Program(board, {
+      state: { frame: [5, 6] as u8[] },
+      devices: { eeprom: new I2cDevice(board.i2c0, { ${I2C}, address: 0x50 }) },
+    });
+    const fill = () => p.devices.eeprom.read(p.state.frame);
+    p.spawn(async () => { log(\`\${(await fill()).ok} \${p.state.frame.length}\`); });
+    p.spawn(async () => { p.state.frame = []; });`,
+    "true 0",
+  ],
+];
+
+const TWO_FLUSHES = `
+  const program = new Program(board, { devices: { lcd: ${ST7789_ON_SPI0} } });
+  const { lcd } = program.devices;
+  async function show(name: string): Promise<void> {
+    for (let i: u8 = 0; i < 3; i++) {
+      const shown = await lcd.flush();
+      log(shown.ok ? name : shown.error);
+    }
+  }
+  program.spawn(async () => show("a"));
+  program.spawn(async () => show("b"));`;
+
+function endlessFlush(lcd: string): string {
+  return `
+  const program = new Program(board, { devices: { lcd: ${lcd}, radio: ${RAW_SPI} } });
+  const { lcd, radio } = program.devices;
+  program.spawn(async () => { while (true) await lcd.flush(); });
+  program.spawn(async () => {
+    for (let i: u8 = 0; i < 20; i++) {
+      const sent = await radio.write([0xA5, i]);
+      log(sent.ok ? "+" : sent.error);
+    }
+  });`;
+}
+
 const NANO_I2C = "sda: board.pins.A4, scl: board.pins.A5";
 const NANO_SPI = "sck: board.pins.D13, mosi: board.pins.D11";
 
@@ -349,6 +412,14 @@ const REJECTIONS: Readonly<Record<string, Rejection>> = {
       "new LD2410C(board.uart0, { tx: board.pins.GP12, rx: board.pins.GP13 })",
     ),
   },
+  "a motor on the SS pin of an arduino-nano that uses SPI": {
+    code: "PIN_CONFLICT",
+    board: "arduino-nano",
+    source: devices(
+      `new SpiDevice(board.spi0, { ${NANO_SPI}, cs: board.pins.D7 })`,
+      TWO_PIN("D9", "D10"),
+    ),
+  },
   "in1 of a two-pin motor without PWM": {
     code: "PWM_CONFLICT",
     board: "arduino-nano",
@@ -437,6 +508,13 @@ test("warns when `log` and a radar share the USART of an arduino-nano", async ()
     p.spawn(async () => log("ready"));`;
   const { diagnostics, output } = await compile({ board: "arduino-nano", source });
   expect(diagnostics).toMatchObject([{ code: "PIN_CONFLICT", severity: "warning" }]);
+  expect(output).toBeDefined();
+});
+
+test("lets an SPI device of an arduino-nano have the SS pin as its cs", async () => {
+  const source = devices(`new SpiDevice(board.spi0, { ${NANO_SPI}, cs: board.pins.D10 })`);
+  const { diagnostics, output } = await compile({ board: "arduino-nano", source });
+  expect(diagnostics).toEqual([]);
   expect(output).toBeDefined();
 });
 
@@ -563,5 +641,42 @@ describe("generated C11", () => {
       harness: "stash-heap",
       allocator: "test/compiler/malloc-heap.c",
     });
+  });
+
+  test.each(RETURNED_TRANSFERS)("keeps %s for a returned transfer", async (_, source, log) => {
+    const { stdout } = await execute({
+      board: "pico",
+      source,
+      heapBytes: 1024,
+      harness: "stash-returned",
+      allocator: "test/compiler/malloc-heap.c",
+    });
+    expect(stdout).toBe(log);
+  });
+
+  const BUS_SPIES = ["spi_configure", "spi_write_async", "gpio_write"].map(spy);
+
+  test("finishes one flush of an ST7789 before the next one starts", async () => {
+    const app = { board: "pico", source: TWO_FLUSHES, harness: "stash-bus" } as const;
+    const { stdout } = await execute({ ...app, spies: BUS_SPIES });
+    expect([...stdout].toSorted().join("")).toBe("aaabbb");
+  });
+
+  test.each([
+    ["GC9A01", GC9A01_ON_SPI0],
+    ["ST7789", ST7789_ON_SPI0],
+  ])("sends for a raw device while a %s flushes without a break", async (_, lcd) => {
+    const app = { board: "pico", source: endlessFlush(lcd), harness: "stash-bus" } as const;
+    const { stdout } = await execute({ ...app, spies: BUS_SPIES });
+    expect(stdout).toBe("+".repeat(20));
+  });
+
+  test.each([
+    ["alone", []],
+    ["next to a display", [ST7789_ON_SPI0]],
+  ])("compiles a raw SPI device %s that nothing uses", async (_, others) => {
+    const { dir } = await emit({ board: "pico", source: devices(RAW_SPI, ...others) });
+    const flags = [...WARNINGS, "-DPANIO_HOST_TEST", ...INCLUDES, `-I${dir}`];
+    await run(["cc", ...flags, "-c", join(dir, "app.c"), "-o", join(dir, "app.o")]);
   });
 });

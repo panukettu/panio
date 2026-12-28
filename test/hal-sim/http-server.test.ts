@@ -606,7 +606,7 @@ export function GET() { log("plain was called"); return Response.text("plain"); 
   test("makes the app wait for a slow client, and says which messages were dropped", async () => {
     const size = 60_000;
     const { url, messages, untilIdle } = await run({
-      "src/main.ts": serverApp("{ txBufferSize: 65535 }"),
+      "src/main.ts": serverApp("{ txBufferSize: 65525 }"),
       "src/api/flood.ts": `${IMPORTS}import { log } from "@0xp/panio/std/core";
 export async function WS(socket: WsSocket) {
   const text = "x".repeat(${size});

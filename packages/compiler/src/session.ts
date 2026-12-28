@@ -11,7 +11,7 @@ import {
 import { createFileSystemLayer } from "typescript/fs";
 
 import { generateBoardDts } from "./board-dts.ts";
-import { routePaths } from "./project.ts";
+import { modulePath, routePaths } from "./project.ts";
 import { resolveTsserverPath } from "./tsgo.ts";
 import type { ProjectOptions, Session } from "./types.ts";
 
@@ -47,7 +47,7 @@ function virtualSources(
   const links = new Map<string, string>();
   for (const [name, text] of Object.entries(virtualFiles)) {
     const file = path.resolve(projectRoot, name);
-    const target = routes.get(file) ?? file;
+    const target = routes.get(file) ?? modulePath(file);
     if (!hasLiteralBackslash(target)) {
       files.set(target, text);
     }
@@ -79,7 +79,7 @@ async function analyzeSnapshot<T>(
   options: ProjectOptions,
   use: (session: Session) => Promise<T>,
 ): Promise<T> {
-  const entry = path.resolve(options.projectRoot, options.entry);
+  const entry = modulePath(path.resolve(options.projectRoot, options.entry));
   const boardDts = path.resolve(options.projectRoot, ".panio/board.d.ts");
   const routes = routePaths(options);
   const rootFiles = [entry, ...routes.values(), boardDts];
