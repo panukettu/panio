@@ -182,6 +182,7 @@ const CYW43_BASE = {
   halOverheadBytes: 12_288,
   wifiOverheadBytes: 49_152,
   bleOverheadBytes: 32_768,
+  httpOverheadBytes: 16_896,
   wireless: ["wifi", "ble"],
   pinAliases: { LED: WIRELESS_LED.id },
 } as const;

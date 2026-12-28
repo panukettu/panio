@@ -421,6 +421,31 @@ describe("init and check", () => {
     expect(installed).toEqual([["bun", "install"]]);
   });
 
+  test.each([
+    ["picow", true],
+    ["pico", false],
+  ] as const)(
+    "offers the web-server template interactively on %s: %p",
+    async (board, isOffered) => {
+      const cwd = await createDir();
+      const offered: string[] = [];
+      await run(["init"], {
+        cwd,
+        prompt: {
+          text: async () => ".",
+          multiSelect: async (_, choices) =>
+            choices.filter(({ value }) => value === board).map(({ value }) => value),
+          select: async (_, choices) => {
+            offered.push(...choices.map(({ value }) => value));
+            return undefined;
+          },
+        },
+      });
+      expect(offered).toContain("blinker");
+      expect(offered.includes("web-server")).toBe(isOffered);
+    },
+  );
+
   test("points at errors from the working directory", async () => {
     const cwd = await createProject("pico");
     await breakSource(cwd);

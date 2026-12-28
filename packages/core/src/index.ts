@@ -8,7 +8,13 @@ export { flash } from "./flash.ts";
 export { initProject } from "./init.ts";
 export { monitor } from "./monitor.ts";
 export { listPorts } from "./ports.ts";
-export { DEFAULT_TEMPLATE, TEMPLATES, TEMPLATE_IDS, isTemplateId } from "./templates.ts";
+export {
+  DEFAULT_TEMPLATE,
+  TEMPLATES,
+  TEMPLATE_IDS,
+  isTemplateId,
+  supportsTemplate,
+} from "./templates.ts";
 export type {
   ApiConfig,
   BuildOptions,

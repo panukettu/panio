@@ -3,10 +3,17 @@ import path from "node:path";
 
 import { type BoardId, type BoardManifest, getBoard } from "#boards";
 
-import { DEFAULT_ENTRY, findConfig, loadConfig } from "./config.ts";
+import { ConfigError, DEFAULT_ENTRY, findConfig, loadConfig } from "./config.ts";
 import { discardEvent } from "./events.ts";
 import { writeBoardDts } from "./project.ts";
-import { DEFAULT_TEMPLATE, templateSource, templateTestSource } from "./templates.ts";
+import {
+  DEFAULT_TEMPLATE,
+  type TemplateFile,
+  supportsTemplate,
+  templateFiles,
+  templateSource,
+  templateTestSource,
+} from "./templates.ts";
 import type {
   EventSink,
   InitFile,
@@ -27,7 +34,7 @@ const TSCONFIG = `{
 interface ProjectPlan {
   readonly configFile: string;
   readonly entry: string;
-  readonly board: BoardId;
+  readonly board: BoardManifest;
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
@@ -116,6 +123,10 @@ async function runBunInstall({ projectRoot, command }: PackageInstallRequest): P
   }
 }
 
+async function isInstalled(root: string): Promise<boolean> {
+  return Bun.file(path.join(root, "node_modules", PACKAGE_NAME, "package.json")).exists();
+}
+
 async function ensureInstalled(
   root: string,
   installer: PackageInstaller | false | undefined,
@@ -124,8 +135,7 @@ async function ensureInstalled(
   if (installer === false) {
     return;
   }
-  const installed = path.join(root, "node_modules", PACKAGE_NAME, "package.json");
-  if (installer === undefined && (await Bun.file(installed).exists())) {
+  if (installer === undefined && (await isInstalled(root))) {
     return;
   }
   const command = await installCommand(root);
@@ -142,13 +152,56 @@ async function scaffold(file: string, content: string, onEvent: EventSink): Prom
   return { path: file, created };
 }
 
-async function planProject(root: string, board: BoardId): Promise<ProjectPlan> {
+/** A `panio.config.ts` that imports `@0xp/panio` loads only once the package is installed. */
+async function canPlan(root: string): Promise<boolean> {
+  const configFile = await findConfig(root);
+  return configFile === undefined || configFile.endsWith(".json") || (await isInstalled(root));
+}
+
+async function locateProject(root: string, board: BoardId): Promise<ProjectPlan> {
   const configFile = await findConfig(root);
   if (configFile === undefined) {
-    return { configFile: path.join(root, "panio.config.ts"), entry: DEFAULT_ENTRY, board };
+    const newConfig = path.join(root, "panio.config.ts");
+    return { configFile: newConfig, entry: DEFAULT_ENTRY, board: getBoard(board) };
   }
   const { entry, board: configured } = await loadConfig(root);
-  return { configFile, entry, board: configured };
+  return { configFile, entry, board: getBoard(configured) };
+}
+
+async function planProject(
+  root: string,
+  { board = DEFAULT_BOARD, template = DEFAULT_TEMPLATE }: InitOptions,
+): Promise<ProjectPlan> {
+  const plan = await locateProject(root, board);
+  if (!supportsTemplate(template, plan.board)) {
+    const message = `template "${template}" needs a board with Wi-Fi, not "${plan.board.id}"`;
+    throw new ConfigError("CONFIG_INVALID", message);
+  }
+  return plan;
+}
+
+async function preparePackage(
+  root: string,
+  { name = path.basename(root), installPackages }: InitOptions,
+  onEvent: EventSink,
+): Promise<InitFile> {
+  await mkdir(root, { recursive: true });
+  const file = await scaffold(path.join(root, "package.json"), packageJsonSource(name), onEvent);
+  await ensureInstalled(root, installPackages, onEvent);
+  return file;
+}
+
+function projectFiles(
+  { configFile, entry, board }: ProjectPlan,
+  { targets = [], template = DEFAULT_TEMPLATE }: InitOptions,
+): readonly TemplateFile[] {
+  return [
+    { path: path.basename(configFile), content: configSource(board, targets) },
+    { path: "tsconfig.json", content: TSCONFIG },
+    { path: entry, content: templateSource(template, board) },
+    { path: DEFAULT_TEST, content: templateTestSource(template, board) },
+    ...templateFiles(template, board),
+  ];
 }
 
 /** Creates the files a project needs, installs `@0xp/panio`, and keeps existing files. */
@@ -157,24 +210,12 @@ export async function initProject(
   onEvent: EventSink = discardEvent,
 ): Promise<InitResult> {
   const root = path.resolve(options.projectRoot);
-  await mkdir(root, { recursive: true });
-  const pkgName = options.name ?? path.basename(root);
-  const pkgFile = await scaffold(
-    path.join(root, "package.json"),
-    packageJsonSource(pkgName),
-    onEvent,
-  );
-  await ensureInstalled(root, options.installPackages, onEvent);
-  const plan = await planProject(root, options.board ?? DEFAULT_BOARD);
-  const board = getBoard(plan.board);
-  const template = options.template ?? DEFAULT_TEMPLATE;
-  const files = [
-    pkgFile,
-    await scaffold(plan.configFile, configSource(board, options.targets ?? []), onEvent),
-    await scaffold(path.join(root, "tsconfig.json"), TSCONFIG, onEvent),
-    await scaffold(path.join(root, plan.entry), templateSource(template, board), onEvent),
-    await scaffold(path.join(root, DEFAULT_TEST), templateTestSource(template, board), onEvent),
-  ];
-  await writeBoardDts(root, board, onEvent);
-  return { board: board.id, files };
+  const early = (await canPlan(root)) ? await planProject(root, options) : undefined;
+  const files = [await preparePackage(root, options, onEvent)];
+  const plan = early ?? (await planProject(root, options));
+  for (const { path: name, content } of projectFiles(plan, options)) {
+    files.push(await scaffold(path.join(root, name), content, onEvent));
+  }
+  await writeBoardDts(root, plan.board, onEvent);
+  return { board: plan.board.id, files };
 }

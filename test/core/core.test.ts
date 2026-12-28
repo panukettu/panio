@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
-import { chmod, mkdtemp, readdir, rm, stat, utimes } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, realpath, rm, stat, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -49,7 +49,7 @@ let workDir: string;
 const savedCacheDir = process.env["PANIO_CACHE_DIR"];
 
 beforeAll(async () => {
-  workDir = await mkdtemp(path.join(tmpdir(), "panio-core-"));
+  workDir = await realpath(await mkdtemp(path.join(tmpdir(), "panio-core-")));
   process.env["PANIO_CACHE_DIR"] = path.join(workDir, "cache");
 });
 
@@ -317,21 +317,48 @@ describe("initProject", () => {
     "template %s typechecks, checks, and passes its generated test",
     async (template) => {
       const root = await createProject();
-      await initProject({ projectRoot: root, board: "pico", template });
+      const board = template === "web-server" ? "picow" : "pico";
+      await initProject({ projectRoot: root, board, template });
       expect(typecheck(root)).toEqual({ exitCode: 0, stdout: "" });
       const checked = await check({ projectRoot: root });
-      expect(checked).toMatchObject({
-        ok: true,
-        board: "pico",
-        diagnostics: [],
-        memory: { fits: true },
-      });
+      expect(checked).toMatchObject({ ok: true, board, diagnostics: [], memory: { fits: true } });
       const tested = Bun.spawnSync([process.execPath, "test"], { cwd: root });
       expect({ code: tested.exitCode, stderr: tested.stderr.toString() }).toMatchObject({
         code: 0,
       });
     },
   );
+
+  test.each(["picow", "esp32-c6"] as const)("web-server starter serves on %s", async (board) => {
+    const root = await createProject({ "src/public/index.html": "mine" });
+    const { files } = await initProject({ projectRoot: root, board, template: "web-server" });
+    expect(files.slice(3)).toEqual([
+      { path: path.join(root, "src/main.ts"), created: true },
+      { path: path.join(root, "test/main.test.ts"), created: true },
+      { path: path.join(root, "src/api/status/route.ts"), created: true },
+      { path: path.join(root, "src/public/index.html"), created: false },
+    ]);
+    expect(await Bun.file(path.join(root, "src/public/index.html")).text()).toBe("mine");
+    expect(typecheck(root)).toEqual({ exitCode: 0, stdout: "" });
+    const { diagnostics, memory, report } = await check({ projectRoot: root });
+    expect(diagnostics).toEqual([]);
+    expect(memory?.fits).toBe(true);
+    expect(memory?.items.map(({ name }) => name)).toContain("HTTP stack");
+    expect(report?.http).toMatchObject({ routes: 1, assets: 2 });
+  });
+
+  test.each<[string, Files]>([
+    ["requested", {}],
+    ["configured", { "panio.config.json": `{ "board": "pico" }` }],
+  ])("web-server starter leaves no files behind without Wi-Fi: %s board", async (kind, files) => {
+    const root = await createProject(files);
+    const { events, onEvent } = recorder();
+    const board = kind === "requested" ? "pico" : "picow";
+    const init = initProject({ projectRoot: root, board, template: "web-server" }, onEvent);
+    await expect(init).rejects.toMatchObject({ name: "ConfigError", code: "CONFIG_INVALID" });
+    expect(events).toEqual([]);
+    expect((await readdir(root)).toSorted()).toEqual(["node_modules", ...Object.keys(files)]);
+  });
 
   test.each([
     ["esp32-c3-oled", "i2c0", "OLED_SDA", "OLED_SCL", [72, 40], [0, 16]],

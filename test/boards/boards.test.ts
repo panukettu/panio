@@ -156,6 +156,13 @@ describe("hardware facts", () => {
     ]);
   });
 
+  test("only Wi-Fi boards reserve web server memory", () => {
+    const reserved = listBoards().filter((board) => board.httpOverheadBytes !== undefined);
+    const wifi = listBoards().filter(({ wireless }) => wireless.includes("wifi"));
+    expect(sortedIds(reserved)).toEqual(sortedIds(wifi));
+    expect(reserved.filter(({ httpOverheadBytes = 0 }) => httpOverheadBytes <= 0)).toEqual([]);
+  });
+
   test("arduino-nano", () => {
     expect(capabilitiesOf("arduino-nano", "D13")).toEqual(["gpio", "spi_sck", "led"]);
     expect(capabilitiesOf("arduino-nano", "A6")).toEqual(["adc"]);

@@ -6,8 +6,10 @@ import {
   type InitOptions,
   TEMPLATES,
   type TemplateId,
+  describeBoard,
   initProject,
   listProjectBoards,
+  supportsTemplate,
 } from "@0xp/panio";
 
 import { canPrompt, createTerminalPrompt } from "./prompt.ts";
@@ -42,8 +44,12 @@ function boardChoices(): readonly PromptChoice<BoardId>[] {
   return listProjectBoards().map(({ id, name }) => ({ value: id, label: id, hint: name }));
 }
 
-function templateChoices(): readonly PromptChoice<TemplateId>[] {
-  return TEMPLATES.map(({ id, label }) => ({ value: id, label }));
+function templateChoices(board: BoardId): readonly PromptChoice<TemplateId>[] {
+  const manifest = describeBoard(board);
+  return TEMPLATES.filter(({ id }) => supportsTemplate(id, manifest)).map(({ id, label }) => ({
+    value: id,
+    label,
+  }));
 }
 
 function resolveNamedTarget(baseDir: string, rawName: string, keepDir: boolean): TargetPlan {
@@ -104,6 +110,7 @@ async function resolveBoards(
 
 async function resolveTemplate(
   projectRoot: string,
+  { board = DEFAULT_BOARD }: BoardSelection,
   given: TemplateId | undefined,
   prompt: PromptUi | undefined,
 ): Promise<TemplateId | undefined | null> {
@@ -113,7 +120,7 @@ async function resolveTemplate(
   if (prompt === undefined || (await fileExists(path.join(projectRoot, "src/main.ts")))) {
     return undefined;
   }
-  const selected = await prompt.select("Template?", templateChoices());
+  const selected = await prompt.select("Template?", templateChoices(board));
   return selected ?? null;
 }
 
@@ -149,7 +156,12 @@ async function gatherInitOptions(context: CommandContext): Promise<InitOptions |
   if (boards === undefined) {
     return undefined;
   }
-  const template = await resolveTemplate(target.projectRoot, context.flags.template, prompt);
+  const template = await resolveTemplate(
+    target.projectRoot,
+    boards,
+    context.flags.template,
+    prompt,
+  );
   return template === null ? undefined : buildInitOptions(target, boards, template, context);
 }
 

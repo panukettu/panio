@@ -45,6 +45,7 @@ export const ESP32_BASE = {
   halOverheadBytes: 65_536,
   wifiOverheadBytes: 65_536,
   bleOverheadBytes: 49_152,
+  httpOverheadBytes: 8192,
   // USB-Serial-JTAG, CP210x UART bridge
   usb: [
     { vid: 0x30_3a, pid: 0x10_01 },

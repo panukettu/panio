@@ -1,12 +1,25 @@
 import type { BoardManifest } from "#boards";
 
-export const TEMPLATE_IDS = ["empty", "blinker", "button", "ssd1306", "st7789"] as const;
+export const TEMPLATE_IDS = [
+  "empty",
+  "blinker",
+  "button",
+  "ssd1306",
+  "st7789",
+  "web-server",
+] as const;
 
 export type TemplateId = (typeof TEMPLATE_IDS)[number];
 
 export interface TemplateInfo {
   readonly id: TemplateId;
   readonly label: string;
+}
+
+export interface TemplateFile {
+  /** From the project root. */
+  readonly path: string;
+  readonly content: string;
 }
 
 interface OledConfig {
@@ -30,12 +43,17 @@ export const TEMPLATES: readonly TemplateInfo[] = [
   { id: "button", label: "button blinker" },
   { id: "ssd1306", label: "hello world ssd1306" },
   { id: "st7789", label: "hello world st7789" },
+  { id: "web-server", label: "web server" },
 ];
 
 export const DEFAULT_TEMPLATE: TemplateId = "blinker";
 
 export function isTemplateId(value: string): value is TemplateId {
   return (TEMPLATE_IDS as readonly string[]).includes(value);
+}
+
+export function supportsTemplate(template: TemplateId, { wireless }: BoardManifest): boolean {
+  return template !== "web-server" || wireless.includes("wifi");
 }
 
 function pinName(board: BoardManifest, id: number): string {
@@ -281,6 +299,88 @@ function st7789Source(board: BoardManifest): string {
   ].join("\n");
 }
 
+function webServerSource({ name }: BoardManifest): string {
+  return `import { board } from "@0xp/panio/board";
+import { Program, log } from "@0xp/panio/std/core";
+import { HttpServer } from "@0xp/panio/std/http";
+import { Led } from "@0xp/panio/std/led";
+import { Wifi } from "@0xp/panio/std/wifi";
+
+export const program = new Program(board, {
+  state: { ledOn: false },
+  devices: {
+    led: new Led(board.pins.LED),
+    wifi: new Wifi(board.wifi),
+    server: new HttpServer(board.wifi),
+  },
+});
+
+program.watch("ledOn", (ledOn) => {
+  if (ledOn) program.devices.led.on();
+  else program.devices.led.off();
+});
+
+program.spawn(async () => {
+  const { wifi, server } = program.devices;
+  await wifi.startAp("panio-web", "panio1234");
+  const started = await server.start();
+  if (started.ok) log(\`Hello from ${name}: http://\${wifi.apIp()}\`);
+  else log(started.error);
+});
+`;
+}
+
+const STATUS_ROUTE = `import { Response } from "@0xp/panio/std/http";
+
+import { program } from "../../main.ts";
+
+export function GET() {
+  return Response.json({ ledOn: program.state.ledOn });
+}
+
+export function POST() {
+  program.state.ledOn = !program.state.ledOn;
+  return Response.json({ ledOn: program.state.ledOn });
+}
+`;
+
+function webServerPage({ name }: BoardManifest): string {
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <title>${name}</title>
+    <style>
+      body { font: 1.5rem system-ui; margin-top: 20vh; text-align: center; }
+      button { font: inherit; padding: 0.5em 1em; }
+    </style>
+  </head>
+  <body>
+    <h1>${name}</h1>
+    <p>LED: <output></output></p>
+    <button>Toggle</button>
+    <script type="module">
+      const show = async (response) => {
+        const { ledOn } = await (await response).json();
+        document.querySelector("output").textContent = ledOn ? "on" : "off";
+      };
+      document.querySelector("button").onclick = () =>
+        show(fetch("/api/status", { method: "POST" }));
+      show(fetch("/api/status"));
+    </script>
+  </body>
+</html>
+`;
+}
+
+function webServerFiles(board: BoardManifest): readonly TemplateFile[] {
+  return [
+    { path: "src/api/status/route.ts", content: STATUS_ROUTE },
+    { path: "src/public/index.html", content: webServerPage(board) },
+  ];
+}
+
 function emptyTest({ name }: BoardManifest): string {
   return [
     `import { expect, test } from "bun:test";`,
@@ -365,12 +465,45 @@ function displayTest(label: string, { name }: BoardManifest): string {
   ].join("\n");
 }
 
+const WEB_SERVER_TEST = `import { expect, test } from "bun:test";
+import { type SimRunner, startSimProject } from "@0xp/panio/hal-sim";
+
+async function serverUrl(sim: SimRunner): Promise<string> {
+  while (true) {
+    const url = (await sim.snapshot()).httpServer?.url;
+    if (url) return url;
+    await Bun.sleep(5);
+  }
+}
+
+test("serves the page and toggles the LED", async () => {
+  const sim = await startSimProject({ projectRoot: import.meta.dir + "/..", httpPort: 0, watch: false });
+  try {
+    const url = await serverUrl(sim);
+    const page = await fetch(url);
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain("<button>");
+
+    const status = await fetch(url + "/api/status");
+    expect(status.status).toBe(200);
+    expect(await status.json()).toEqual({ ledOn: false });
+
+    const toggled = await fetch(url + "/api/status", { method: "POST" });
+    expect(toggled.status).toBe(200);
+    expect(await toggled.json()).toEqual({ ledOn: true });
+  } finally {
+    await sim.stop();
+  }
+});
+`;
+
 const GENERATORS: Readonly<Record<TemplateId, (board: BoardManifest) => string>> = {
   empty: emptySource,
   blinker: blinkerSource,
   button: buttonSource,
   ssd1306: ssd1306Source,
   st7789: st7789Source,
+  "web-server": webServerSource,
 };
 
 const TEST_GENERATORS: Readonly<Record<TemplateId, (board: BoardManifest) => string>> = {
@@ -379,6 +512,7 @@ const TEST_GENERATORS: Readonly<Record<TemplateId, (board: BoardManifest) => str
   button: buttonTest,
   ssd1306: (board) => displayTest("SSD1306", board),
   st7789: (board) => displayTest("ST7789", board),
+  "web-server": () => WEB_SERVER_TEST,
 };
 
 export function templateSource(template: TemplateId, board: BoardManifest): string {
@@ -387,4 +521,9 @@ export function templateSource(template: TemplateId, board: BoardManifest): stri
 
 export function templateTestSource(template: TemplateId, board: BoardManifest): string {
   return TEST_GENERATORS[template](board);
+}
+
+/** What a template needs besides its entry and its test. */
+export function templateFiles(template: TemplateId, board: BoardManifest): readonly TemplateFile[] {
+  return template === "web-server" ? webServerFiles(board) : [];
 }
