@@ -182,9 +182,9 @@ async function edges(n: i32, at: i32): Promise<void> {
   );
   log(`${larger(counters[at]!, -1)} ${larger(-3, n)} ${scaled(n)} ${scaled(-n, 2)}\n`);
   const ratio: f32 = n / 2;
-  const unknown: f32 = 0 / 0;
+  const unknown: f32 = NaN;
   log(
-    `${ratio < 1 / 0} ${ratio > -1 / 0} ${ratio === unknown} ${ratio < Infinity} ${asU32(0 / 0)}\n`,
+    `${ratio < 1 / 0} ${ratio > -1 / 0} ${ratio === unknown} ${ratio < Infinity} ${asU32(NaN)}\n`,
   );
   const big = counters[at]!;
   log(`${Math.max(n, 9) + big} ${(n % 2) + big} ${Math.abs(n - big) + big} ${-n * big}\n`);

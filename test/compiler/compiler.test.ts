@@ -1845,9 +1845,10 @@ describe("Static Panio TS", () => {
       const main = `${PRELUDE}${program}${source}\n`;
       const line = main.split("\n").findIndex((text) => text.endsWith("//!")) + 1;
       const { diagnostics, output } = await compile(board, { "main.ts": main }, heapBytes);
-      const own = diagnostics.filter((entry) => !entry.code.startsWith("TS"));
+      const errors = diagnostics.filter(({ severity }) => severity === "error");
+      const own = errors.filter((entry) => !entry.code.startsWith("TS"));
       expect(new Set(own.map((entry) => entry.code as string))).toEqual(new Set([code]));
-      expect(own[0]).toMatchObject({ file: "main.ts", line, severity: "error" });
+      expect(own[0]).toMatchObject({ file: "main.ts", line });
       expect(output).toBeUndefined();
     },
   );
@@ -1868,7 +1869,7 @@ describe("Static Panio TS", () => {
         oled: ${oled},
         clock: new DS3231(board.i2c1, { sda: board.pins.GP6, scl: board.pins.GP7 }),
       } });
-      p.spawn1(async () => { await p.devices.oled.init(); });`;
+      p.spawn1(async () => { log((await p.devices.oled.init()).ok ? "up" : "down"); });`;
     const { diagnostics, output } = await compile("pico", { "main.ts": app });
     expect(diagnostics).toEqual([]);
     const cores = output?.source.split("void panio_app_core1_init(void)");
@@ -1946,7 +1947,7 @@ describe("Static Panio TS", () => {
       "inputs without pull resistors on an esp32, and GPIO4 of a board without a battery",
       "esp32",
       `new Program(board, { devices: {
-        btn: new Button(board.pins.GPIO34),
+        btn: new Button(board.pins.GPIO34, { pull: "none" }),
         knob: new RotaryEncoder(board.pins.GPIO35, board.pins.GPIO36, { pull: "none" }),
         level: new AnalogInput(board.pins.GPIO39),
         port: new Uart(board.uart1, { tx: board.pins.GPIO4, rx: board.pins.GPIO33 }),
@@ -2107,7 +2108,8 @@ describe("Static Panio TS", () => {
       });
       const { led } = program.devices.ble.chars;
       program.every(ms(5), () => led.set(program.state.led));
-      program.spawn1(async () => { program.state.led = true; });`;
+      program.spawn1(async () => { program.state.led = true; });
+      program.spawn(async () => { log((await program.devices.ble.startAdvertising()).ok ? "up" : "down"); });`;
     expect((await compile("picow", { "main.ts": source })).diagnostics).toEqual([]);
   });
 
@@ -2126,9 +2128,13 @@ describe("Static Panio TS", () => {
       sck: board.pins.GP18, mosi: board.pins.GP19, dc: board.pins.GP20, width: 240, height: 320,
     })`;
     const wifi = "wifi: new Wifi(board.wifi, { rxBufferSize: 24_000 })";
-    const build = async (devices: string[]) => {
+    const fetching = `const { wifi } = program.devices;
+      if (!(await wifi.connect("home")).ok) return;
+      await wifi.httpGet("http://a");`;
+    const advertising = `if (!(await program.devices.ble.startAdvertising()).ok) log("no radio");`;
+    const build = async (devices: string[], task = "") => {
       const main = `${PRELUDE}const program = new Program(board, { devices: { ${devices.join(", ")} } });
-        ${devices.includes(wifi) ? 'program.spawn(async () => { await program.devices.wifi.httpGet("http://a"); });' : ""}`;
+        program.spawn(async () => { ${task} });`;
       const { diagnostics, memory, output } = await compile("picow", { "main.ts": main });
       const codes = diagnostics.map(({ code }) => code);
       return { codes, hal: memory?.halOverheadBytes, features: output?.features };
@@ -2138,12 +2144,13 @@ describe("Static Panio TS", () => {
       hal: 12_288,
       features: { wifi: false, ble: false, http: false, ws: false, udp: false },
     });
-    expect(await build([tft, wifi])).toEqual({
+    expect(await build([tft, wifi], fetching)).toEqual({
       codes: [],
       hal: 12_288 + 49_152,
       features: { wifi: true, ble: false, http: false, ws: false, udp: false },
     });
-    expect(await build([tft, wifi, `ble: ${bleDevice(led)}`])).toEqual({
+    const ble = `ble: ${bleDevice(led)}`;
+    expect(await build([tft, wifi, ble], `${advertising} ${fetching}`)).toEqual({
       codes: ["SRAM_OVERFLOW"],
       hal: 12_288 + 49_152 + 32_768,
       features: undefined,
@@ -2216,7 +2223,7 @@ test("reports the devices, channels and executor slots of a program", async () =
     const program = new Program(board, {
       state: { level: 0 as u16 },
       devices: {
-        btn: new Button(board.pins.GP15),
+        btn: new Button(board.pins.GP15, { pull: "up" }),
         knob: new RotaryEncoder(board.pins.GP12, board.pins.GP13),
         port: new Uart(board.uart0, { tx: board.pins.GP0, rx: board.pins.GP1 }),
       },
@@ -2611,6 +2618,7 @@ describe("generated C11", () => {
   test("drives the display, sensor and strip", async () => {
     const app = `${PRELUDE}
       const program = new Program(board, {
+        state: { outside: 3 },
         devices: {
           tft: new ST7789(board.spi0, {
             sck: board.pins.GP18, mosi: board.pins.GP19, dc: board.pins.GP20,
@@ -2636,7 +2644,7 @@ describe("generated C11", () => {
         }
       });
       program.spawn(async () => {
-        await tft.init();
+        if (!(await tft.init()).ok) return;
         tft.canvas.fillRect(0, 0, tft.canvas.width, 4, rgb565(255, 0, 0));
         tft.canvas.pixel(1, 0, rgb565(0, 255, 0));
         await tft.flush();
@@ -2645,7 +2653,7 @@ describe("generated C11", () => {
         led.setBrightness(0.25);
         strip.setHsv(1, 120, 1, 1);
         strip.setPixel(2, 1, 2, 3);
-        strip.setPixel(3, 9, 9, 9);
+        strip.setPixel(program.state.outside, 9, 9, 9);
         await strip.show();
       });
     `;

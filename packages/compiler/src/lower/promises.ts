@@ -77,8 +77,12 @@ const DEVICE_OPERATIONS: Readonly<Record<string, ReadonlySet<string>>> = {
   Channel: new Set(["send", "recv"]),
 };
 
+export function isAsyncMethod(className: string, name: string): boolean {
+  return DEVICE_OPERATIONS[className]?.has(name) === true;
+}
+
 function isAsyncMember({ owner, name }: MemberRef): boolean {
-  return owner.kind === "instance" && DEVICE_OPERATIONS[owner.className]?.has(name) === true;
+  return owner.kind === "instance" && isAsyncMethod(owner.className, name);
 }
 
 function isPromiseFunction(analysis: Analysis, callee: Ref | undefined): boolean {

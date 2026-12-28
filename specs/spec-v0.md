@@ -156,7 +156,8 @@ program.watch("ledOn", (ledOn) => {
 
 program.spawn(async () => {
   const { oled } = program.devices;
-  await oled.init();
+  const ready = await oled.init();
+  if (!ready.ok) return;
   oled.canvas.clear();
   oled.canvas.text(8, 28, "Hello world!");
   await oled.flush();
@@ -212,6 +213,7 @@ On RP2 and dual-core Xtensa boards, `.panio/board.d.ts` also exposes `program.sp
 **Included in v0**
 
 - Typechecking & subset enforcement with source-mapped error diagnostics.
+- Warnings for programs that compile but are likely wrong on the device, such as an ignored `init()` result, an input without `pull` or a loop that blocks other tasks (`specs/architecture.md` §3).
 - Declarative `new Program(board, { state, devices })` lowers to flat state, one dirty bit per watched field and static devices. The compiler checks pin collisions, bus wiring, I2C addresses and cross-core peripheral ownership.
 - The compiler checks `Servo`, `Buzzer`, `Motor` and `Led.setBrightness` against `board.pwm`. Missing PWM outputs, incompatible frequencies, channel or prescaler conflicts and exhausted LEDC resources give `PWM_CONFLICT`.
 - Sized primitives (`u8`..`i32`, `f32`, `bool`), duration and frequency helpers (`us`, `ms`, `sec`, `hz`), structs with optional fields (`?:`), discriminated unions narrowed by `if` and `switch`, `Result<T, E>` and flash-resident string literals.

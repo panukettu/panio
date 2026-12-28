@@ -775,7 +775,8 @@ const FORWARD = `p.on(p.devices.ble.chars.command.write, async (data) => {
   if (sent.ok) log(\`sent \${data.length};\`);
 });`;
 const LISTEN = `const { wifi, udp, ble } = p.devices;
-  await ble.startAdvertising();
+  const visible = await ble.startAdvertising();
+  if (!visible.ok) return;
   const joined = await wifi.connect("home", "secret");
   if (joined.ok && udp.bind().ok) log("online;");
   while (true) {
@@ -839,7 +840,7 @@ function drawOn(name: string): string {
     for (let y = 0; y < ${height}; y++) for (let x = 0; x < ${width}; x++) {
       ${name}Sum = (${name}Sum * 31 + p.devices.${name}.canvas.getPixel(x, y)) % 65_521;
     }
-    await p.devices.${name}.init();
+    if (!(await p.devices.${name}.init()).ok) return;
     const ${name}Shown = await p.devices.${name}.flush();
     log(\`${name} \${${name}Sum} \${${name}Shown.ok};\`);`;
 }

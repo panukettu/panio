@@ -12,7 +12,6 @@ import {
   SyntaxKind,
   type VariableStatement,
   type WhileStatement,
-  isAwaitExpression,
   isBlock,
   isBreakStatement,
   isDoStatement,
@@ -27,9 +26,8 @@ import {
   isWhileStatement,
 } from "typescript/ast";
 
-import { evaluate } from "../analysis/constants.ts";
 import { returnsResponse } from "../analysis/streams.ts";
-import { type NodeHandlers, handle, ownDescendants, unwrap } from "../ast.ts";
+import { type NodeHandlers, handle, unwrap } from "../ast.ts";
 import { VOID, countsUsers, valueType } from "../ctypes.ts";
 import type { Captured, FunctionScope } from "../types.ts";
 import { lowerEffect } from "./assignments.ts";
@@ -188,22 +186,6 @@ function lowerContinue(scope: FunctionScope): void {
 
 /* ---- Loops ---- */
 
-const LOOP_EXITS = new Set([SyntaxKind.BreakStatement, SyntaxKind.ReturnStatement]);
-
-/** Tasks share one thread, so an endless loop has to pause somewhere. */
-function checkBlocking(scope: FunctionScope, loop: Node, condition: Expression | undefined): void {
-  const { analysis } = scope.codegen;
-  const isEndless = condition === undefined || evaluate(analysis, condition) === true;
-  const canLeave = ownDescendants(loop).some(
-    (node) => isAwaitExpression(node) || LOOP_EXITS.has(node.kind),
-  );
-  if (isEndless && !canLeave) {
-    const message =
-      "this loop never pauses, so no other task or handler can run; `await` inside it";
-    analysis.reporter.warn(loop, "BLOCKING_LOOP", message);
-  }
-}
-
 export function lowerLoopBody(scope: FunctionScope, body: Statement): void {
   scope.breakTargets.push({ kind: "loop", depth: scope.regions.length });
   lowerBody(scope, body);
@@ -229,7 +211,6 @@ function loopTest(scope: FunctionScope, condition: Expression | undefined): Capt
 }
 
 function lowerWhile(scope: FunctionScope, node: WhileStatement): void {
-  checkBlocking(scope, node, node.expression);
   const { setup, value } = loopTest(scope, node.expression);
   scope.lines.push(setup.length === 0 ? `while (${value}) {` : "for (;;) {", ...setup);
   lowerLoopBody(scope, node.statement);
@@ -237,7 +218,6 @@ function lowerWhile(scope: FunctionScope, node: WhileStatement): void {
 }
 
 function lowerDo(scope: FunctionScope, node: DoStatement): void {
-  checkBlocking(scope, node, node.expression);
   const { setup, value } = loopTest(scope, node.expression);
   scope.lines.push(setup.length === 0 ? "do {" : "for (;;) {");
   lowerRound(scope, node.statement, setup);
@@ -278,7 +258,6 @@ function lowerRounds(scope: FunctionScope, node: ForStatement): void {
 
 function lowerFor(scope: FunctionScope, node: ForStatement): void {
   const { initializer } = node;
-  checkBlocking(scope, node, node.condition);
   scope.lines.push("{");
   inRegion(scope, "block", node, () => {
     if (initializer !== undefined) {

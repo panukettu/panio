@@ -94,7 +94,11 @@ function withHandler(body: string): string {
       state: { last: [] as readonly u8[] },
       devices: { ble: ${last} },
     });
-    program.on(program.devices.ble.chars.last.write, (data) => { ${body} });`;
+    program.on(program.devices.ble.chars.last.write, (data) => { ${body} });
+    program.spawn(async () => {
+      const started = await program.devices.ble.startAdvertising();
+      if (!started.ok) log(started.error);
+    });`;
 }
 
 function chars(count: number, maxLength: number): string {
@@ -191,6 +195,9 @@ function udpApp(body: string, options = "", extra = ""): string {
     const HELLO: readonly u8[] = [104, 105];
     program.spawn(async () => { ${body} });`;
 }
+
+const ONLINE = `const joined = await wifi.connect("home");
+  if (!joined.ok || !a.bind().ok) return;`;
 
 /** Fills watched, shared and growing arrays while other tasks run. */
 const LISTENER = udpApp(
@@ -341,7 +348,7 @@ describe("UDP sockets", () => {
     ["a default", "await read();"],
     ["a missing option", "await a.recv(bytes, options.timeout ?? ms(0));"],
   ])("can look for a packet without waiting through %s", async (_, body) => {
-    const source = udpApp(`
+    const source = udpApp(`${ONLINE}
       const { bytes, count } = program.state;
       const options: { timeout?: Duration } = count > 0 ? { timeout: ms(5) } : {};
       async function read(timeout: Duration = ms(0)): Promise<void> {
@@ -364,7 +371,7 @@ describe("UDP sockets", () => {
   });
 
   test("allows a port of an earlier packet, and to replace an array that is being sent", async () => {
-    const source = `${udpApp(`${PACKET}
+    const source = `${udpApp(`${ONLINE} ${PACKET}
       await a.recv(program.state.bytes);
       log(\`\${got.value.port}\`);
       await a.send("10.0.0.1", got.value.port, program.state.bytes);`)}

@@ -907,11 +907,14 @@ await testFirmwares({
       state: "frame: new Uint8Array(30_000)",
       task: `const { cam, oled, sd } = p.devices;
         log(wakeReason());
-        cam.init();
-        await sd.mount();
+        const isReady = cam.init().ok;
+        const mounted = await sd.mount();
+        const lit = await oled.init();
+        if (!isReady || !mounted.ok || !lit.ok) return;
         const taken = await cam.capture(p.state.frame);
         if (taken.ok) await sd.write(\`/\${taken.value.length}.jpg\`, p.state.frame);
         decodeJpegToCanvas(p.state.frame, oled.canvas, { scaleShift: 2 });
+        await oled.flush();
         const note = await sd.readText("/note.txt");
         if (note.ok) log(note.value);
         deepSleep({ after: sec(60), pin: board.pins.GPIO0, level: "low" });`,
@@ -922,7 +925,8 @@ await testFirmwares({
     source: program({
       devices: `${SD}, x: ${AXIS}`,
       task: `const { sd, x } = p.devices;
-        await sd.mount();
+        const mounted = await sd.mount();
+        if (!mounted.ok) return;
         await x.move(200);
         await sd.append("/log.txt", \`\${x.position()}\\n\`);
         deepSleep({ after: sec(60), pin: board.pins.GP9 });`,

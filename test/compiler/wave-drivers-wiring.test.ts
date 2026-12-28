@@ -709,7 +709,7 @@ test.each(Object.entries(REJECTIONS))("rejects %s", async (_, rejection) => {
 test.each([
   [
     "an input beside SPI",
-    "new DigitalIn(board.pins.D12)",
+    'new DigitalIn(board.pins.D12, { pull: "none" })',
     `new MAX7219(board.spi0, { ${NANO_SPI}, cs: board.pins.D7 })`,
   ],
   ["an output without SPI", "new DigitalOut(board.pins.D12)", "new DigitalOut(board.pins.D11)"],

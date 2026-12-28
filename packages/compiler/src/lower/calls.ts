@@ -41,6 +41,7 @@ import type {
   IntName,
   MemberRef,
   Ref,
+  ScalarType,
   SizedIntName,
   StructType,
 } from "../types.ts";
@@ -173,6 +174,24 @@ function lowerRgb565(scope: FunctionScope, node: CallExpression, args: readonly 
   return { code: `${use(scope.codegen, "panio_rgb565")}(${channels.join(", ")})`, type: U16 };
 }
 
+/** Fractions such as `0.1 + 0.2` and `0.3` can be the same `f32`. */
+function checkLimits(
+  { codegen }: FunctionScope,
+  node: Node,
+  type: ScalarType,
+  [, low, high]: readonly Expr[],
+): void {
+  const [min, max] = [low?.constant, high?.constant];
+  if (typeof min !== "number" || typeof max !== "number") {
+    return;
+  }
+  const isSwapped = type.name === "f32" ? Math.fround(min) > Math.fround(max) : min > max;
+  if (isSwapped) {
+    const message = `\`clamp\` takes the minimum before the maximum, but ${min} is larger than ${max}`;
+    codegen.analysis.reporter.error(node, "NUMBER_RANGE", message);
+  }
+}
+
 function lowerClamp(scope: FunctionScope, node: CallExpression, args: readonly Node[]): Expr {
   checkOperandOrder(scope, node, args);
   const values = args.map((argument) => lowerExpression(scope, argument));
@@ -180,6 +199,7 @@ function lowerClamp(scope: FunctionScope, node: CallExpression, args: readonly N
     return fail(scope, node, "only numbers can be clamped");
   }
   const type = commonNumber(values);
+  checkLimits(scope, args[1] ?? node, type, values);
   const helper = use(scope.codegen, `panio_clamp_${type.name === "i33" ? "i64" : type.name}`);
   return { code: `${helper}(${values.map((value) => cast(value, type)).join(", ")})`, type };
 }

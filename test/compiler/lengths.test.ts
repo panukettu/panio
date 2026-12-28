@@ -511,7 +511,7 @@ const PUSHES: Record<string, (array: string) => string> = {
   "in a callback": (array) => `one.forEach((v) => { ${array}.push(v); });`,
 };
 
-/** The room for `xs`, or the code of the error and the line that it points to. */
+/** The room for `xs`, or the code of the first error and the line that it points to. */
 async function roomFor(source: string): Promise<number | string | undefined> {
   const { diagnostics, memory } = await checkProject({
     board: getBoard("pico"),
@@ -519,7 +519,7 @@ async function roomFor(source: string): Promise<number | string | undefined> {
     projectRoot: join(import.meta.dir, "virtual"),
     virtualFiles: { "main.ts": `${PRELUDE}${source}` },
   });
-  const [first] = diagnostics;
+  const first = diagnostics.find(({ severity }) => severity === "error");
   if (first !== undefined) {
     const line = `${PRELUDE}${source}`.split("\n")[first.line - 1] ?? "";
     return `${first.code} at ${line.slice(first.col - 1).split(";")[0]}`;

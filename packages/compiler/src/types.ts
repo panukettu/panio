@@ -94,10 +94,13 @@ export type DiagnosticCode =
   | "BORROWED_TEXT"
   | "BUS_PIN"
   | "CHANNEL_SPSC"
+  | "CLOCK_WRAP"
   | "CROSS_CORE_ARRAY"
   | "CROSS_CORE_CHANNEL"
   | "CROSS_CORE_DEVICE"
+  | "DEVICE_NOT_STARTED"
   | "DEVICE_OPTION"
+  | "DIVISION_BY_ZERO"
   | "DURATION_RANGE"
   | "DYNAMIC_ALLOC"
   | "DYNAMIC_CODE"
@@ -105,8 +108,10 @@ export type DiagnosticCode =
   | "EVALUATION_ORDER"
   | "EXCEPTION"
   | "FLASH_OVERFLOW"
+  | "FLOATING_INPUT"
   | "FLOATING_PROMISE"
   | "I2C_ADDRESS_CONFLICT"
+  | "IGNORED_RESULT"
   | "INPUT_UNSUPPORTED"
   | "LIMIT_EXCEEDED"
   | "LOSSY_NUMBER"
@@ -114,6 +119,7 @@ export type DiagnosticCode =
   | "MUTABLE_CAPTURE"
   | "NO_RADIO"
   | "NOT_CONSTANT"
+  | "NOT_SHOWN"
   | "NUMBER_RANGE"
   | "PIN_CAPABILITY"
   | "PIN_CONFLICT"
@@ -122,9 +128,11 @@ export type DiagnosticCode =
   | "ROUTE_CONFLICT"
   | "ROUTE_SHAPE"
   | "SINGLE_CORE"
+  | "SLOW_HANDLER"
   | "SRAM_OVERFLOW"
   | "STATE_TYPE"
-  | "UNSUPPORTED";
+  | "UNSUPPORTED"
+  | "WATCH_CYCLE";
 
 export interface Diagnostic {
   /** Path relative to `projectRoot`. */

@@ -24,6 +24,22 @@ interface App {
   readonly heapBytes?: number;
 }
 
+const STARTS: Readonly<Record<string, string>> = {
+  FUSB302: "await $.init()",
+  HttpServer: "await $.start()",
+  UdpSocket: "$.bind()",
+  Wifi: 'await $.connect("home")',
+};
+
+/** A task that starts every device that needs it. */
+function startTask(devices: string): string {
+  const steps = [...devices.matchAll(/(\w+): new (\w+)/gu)].flatMap(([, name, kind = ""]) => {
+    const start = STARTS[kind]?.replace("$", `program.devices.${name}`);
+    return start === undefined ? [] : [`if (!(${start}).ok) return;`];
+  });
+  return steps.length === 0 ? "" : `program.spawn(async () => { ${steps.join(" ")} });`;
+}
+
 async function compile({
   board = "picow",
   devices = SERVER,
@@ -39,7 +55,8 @@ async function compile({
     import type { u8 } from "@0xp/panio/hal";
     import { HttpServer } from "@0xp/panio/std/http";
     export const program = new Program(board, { devices: { ${devices} }, state: { ${state} } });
-    ${extra}`;
+    ${extra}
+    ${startTask(devices)}`;
   const routes = Object.entries(files).map(([name, text]) => [`src/api/${name}`, text]);
   return compileProject({
     board: getBoard(board),
@@ -71,7 +88,7 @@ test("load the entry once, support functions and const handlers, and ignore help
     },
   });
   expect(diagnostics).toEqual([]);
-  expect(report?.tasks).toBe(5);
+  expect(report?.tasks).toBe(6);
 });
 
 test("accept HAL requests and aliased responses with a parameterless context", async () => {
@@ -153,7 +170,7 @@ test("boot only the entry, active route modules and their dependencies", async (
     },
   });
   expect(diagnostics).toEqual([]);
-  expect(report?.tasks).toBe(7);
+  expect(report?.tasks).toBe(8);
 });
 
 test.each([
@@ -555,8 +572,8 @@ test.each([
     "ap.ts": `${HTTP} import { program } from "../main.ts";
       export async function POST(req: Request) {
         const wifi = program.devices.wifi;
-        await wifi.startAp(${args});
-        return new Response();
+        const ap = await wifi.startAp(${args});
+        return new Response(ap.ok ? "up" : ap.error);
       }`,
   };
   const { diagnostics } = await compile({
@@ -840,10 +857,10 @@ test("every connection takes a task", async () => {
   const devices = "server: new HttpServer(board.wifi, { maxConnections: 8 })";
   const spawns = (count: number) =>
     Array.from({ length: count }, () => "program.spawn(async () => { await sleep(ms(1)); });");
-  const fits = await compile({ devices, extra: spawns(8).join("\n") });
+  const fits = await compile({ devices, extra: spawns(7).join("\n") });
   expect(fits.diagnostics).toEqual([]);
   expect(fits.report?.tasks).toBe(16);
-  const { diagnostics } = await compile({ devices, extra: spawns(9).join("\n") });
+  const { diagnostics } = await compile({ devices, extra: spawns(8).join("\n") });
   expect(diagnostics.map(({ code }) => code)).toEqual(["LIMIT_EXCEEDED"]);
 });
 

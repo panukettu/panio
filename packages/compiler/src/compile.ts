@@ -11,6 +11,8 @@ import {
   receivesMessage,
 } from "./analysis/borrowed.ts";
 import { checkComparators } from "./analysis/comparators.ts";
+import { checkConstants } from "./analysis/constant-misuse.ts";
+import { checkDeviceUse } from "./analysis/device-use.ts";
 import { checkHalDevices } from "./analysis/hal-devices.ts";
 import { checkHeld } from "./analysis/held.ts";
 import { checkJson } from "./analysis/json.ts";
@@ -34,6 +36,7 @@ import { checkReplacements } from "./analysis/replacements.ts";
 import { passedArrays, projectNodes, resizedArrays } from "./analysis/resizes.ts";
 import { checkReturns } from "./analysis/results.ts";
 import { ringArrays } from "./analysis/rings.ts";
+import { checkScheduling } from "./analysis/scheduling.ts";
 import { checkSignalDevices } from "./analysis/signal-devices.ts";
 import { checkSubset } from "./analysis/subset.ts";
 import { constantTables } from "./analysis/tables.ts";
@@ -209,6 +212,7 @@ function checkWiring(analysis: Analysis, model: ProgramModel): void {
   checkPwm(analysis, devices);
   checkHalDevices(analysis, devices);
   checkSignalDevices(analysis, devices);
+  checkConstants(analysis);
 }
 
 /** The result is only valid if `isSettled` still holds at the end. */
@@ -225,6 +229,9 @@ function analyze(
   checkWiring(analysis, model);
   const ownership = analyzeUsage(analysis, model);
   checkReplacements(analysis, model);
+  if (!hasErrors(log.diagnostics)) {
+    checkScheduling(analysis, model);
+  }
   const sizes = isSettled() ? measureArrays(analysis, log, model) : undefined;
   const rings = ringArrays(analysis, ownership);
   return sizes && { analysis, model, ownership, rings, ...sizes };
@@ -300,9 +307,15 @@ async function loadTexts(
 
 /** Everything after loading is synchronous: the type facts are already collected. */
 function build({ log, analyzed }: Settled): Build | undefined {
-  return analyzed === undefined || hasErrors(log.diagnostics)
-    ? undefined
-    : measure(analyzed.analysis, analyzed.model, generate(analyzed));
+  if (analyzed === undefined || hasErrors(log.diagnostics)) {
+    return undefined;
+  }
+  const { analysis, model } = analyzed;
+  const built = measure(analysis, model, generate(analyzed));
+  if (!hasErrors(log.diagnostics)) {
+    checkDeviceUse(analysis, model);
+  }
+  return built;
 }
 
 /** Problems of a program that is complete, but too big for its board. */

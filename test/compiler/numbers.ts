@@ -10,17 +10,19 @@ const program = new Program(board, {
     low: -5 as i32,
     half: 0.5 as f32,
     none: NaN as f32,
+    top: 20,
+    bottom: 10,
   },
 });
 const queue = new Channel<u16, 3>(3);
 
 function clamps(): void {
-  const { byte, big, low, half, none } = program.state;
+  const { byte, big, low, half, none, top, bottom } = program.state;
   log(`${clamp(low, 0, 10)} ${clamp(low, -9, -7)} ${clamp(byte, 0, 100)} ${clamp(byte, 0, 255)}\n`);
   log(`${clamp(big, 0, 3_000_000_000)} ${clamp(big, low - 1, 7)} ${clamp(low - 1, 0, big)}\n`);
   log(`${clamp(half, 0.75, 1)} ${clamp(half, 0, 0.25)} ${clamp(half, 0, 1)}\n`);
   log(`${clamp(none, 0, 1)} ${clamp(half, none, 1)} ${clamp(half, 0, none)}\n`);
-  log(`${clamp(low, 20, 10)} ${clamp(byte, 20, 10)}\n`);
+  log(`${clamp(low, top, bottom)} ${clamp(byte, top, bottom)}\n`);
 }
 
 function ranges(): void {

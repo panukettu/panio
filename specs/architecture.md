@@ -186,6 +186,25 @@ Create a `T[]` with a literal (including spread) or `new Array<T>(length).fill(v
 - Registrations (`spawn`, `spawn1`, `on`, `every`, `watch`) and device construction outside module level.
 - Promises that are neither awaited nor spawned.
 - Expressions whose result depends on operand order, which C11 leaves unspecified, or that `await` after another operand was read.
+- Constants outside a fixed range (`NUMBER_RANGE`): a `NeoPixel` index past the strip, brightness, duty, speed or HSV ratios outside their range, and `clamp` with its limits swapped.
+
+### Warnings for Likely Mistakes
+
+These programs compile, but do not do what they say. When the compiler cannot tell, it stays silent.
+
+| Code                 | Reported                                                                                                  | Silent                                                                                                                                              |
+| -------------------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `IGNORED_RESULT`     | The `Result` of `init`, `start`, `connect` and other setup calls is discarded                             | `const _ready = await oled.init();`, or a call of `isConnected()` or the like anywhere                                                              |
+| `DEVICE_NOT_STARTED` | A device is used, or a radio or server created, and nothing calls its start method                        | Devices that need no start                                                                                                                          |
+| `NOT_SHOWN`          | A canvas or strip is drawn on and nothing calls `flush()` or `show()`                                     | A canvas that another display copies                                                                                                                |
+| `FLOATING_INPUT`     | `Button` or `DigitalIn` without `pull`                                                                    | Any explicit `pull`, also `"none"`, and buttons that the board itself wires                                                                         |
+| `BLOCKING_LOOP`      | A loop without `await` that never ends, or waits for the clock, a pin, or a value only other tasks change | Waits below 1 ms, pin waits with a `nowUs()` limit, values the other core writes, a lone `spawn1` task, and clock or pin waits in module-level code |
+| `CLOCK_WRAP`         | `now() < deadline` with `deadline = now() + n`, and `now() - since < n`                                   | `(now() - since) >>> 0 < n`                                                                                                                         |
+| `SLOW_HANDLER`       | An `every` handler whose certain, constant sleeps last at least as long as its interval                   | Sleeps that depend on a condition or a variable                                                                                                     |
+| `WATCH_CYCLE`        | A watcher that always steps, flips or rewrites its own field, or two that always step each other's        | Writes under a condition, after an `await`, or of a constant                                                                                        |
+| `DIVISION_BY_ZERO`   | `/` or `%` by a constant 0                                                                                | A constant dividend such as `1 / 0`, and divisors that a condition tests                                                                            |
+
+All of them except `DIVISION_BY_ZERO` need a program without errors.
 
 ---
 

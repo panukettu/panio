@@ -67,7 +67,7 @@ const SIGNS: Partial<Record<SyntaxKind, number>> = {
   [SyntaxKind.MinusToken]: -1,
 };
 
-function integerAt(analysis: Analysis, node: Node | undefined): number | undefined {
+export function integerAt(analysis: Analysis, node: Node | undefined): number | undefined {
   const value = node && evaluate(analysis, node);
   return typeof value === "number" && Number.isInteger(value) ? value : undefined;
 }
@@ -94,7 +94,7 @@ function comparisonIn(
 }
 
 /** Splits `i++`, `i -= 2` and `i = i + 1`. */
-function updateIn(node: Expression): Update | undefined {
+export function updateIn(node: Expression): Update | undefined {
   if (isPrefixUnaryExpression(node) || isPostfixUnaryExpression(node)) {
     return { variables: [node.operand], sign: STEPS[node.operator] };
   }
