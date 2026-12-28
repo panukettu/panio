@@ -82,6 +82,8 @@ static uint8_t next_target;
 static ble_addr_t peer;
 static volatile uint16_t link_handle = BLE_HS_CONN_HANDLE_NONE;
 static volatile bool closing;
+static bool waiting_disconnect; /* a connect resumes when the link has closed; host task only */
+static esp_timer_handle_t sync_timer;
 
 /* ---- Completion ---- */
 
@@ -115,9 +117,18 @@ static void finish_on_error(int status) {
   if (status != 0) finish(&procedure, error_of(status));
 }
 
+static bool connecting(void) { return procedure.owner != 0 && kind == CONNECT; }
+
+static void finish_connect(panio_ble_err_t err) {
+  if (connecting()) finish(&procedure, err);
+}
+
+/* NimBLE cuts a longer value without the error that it documents. */
 static panio_ble_err_t store(const sink_t *sink, const struct os_mbuf *value) {
+  uint16_t len = OS_MBUF_PKTLEN(value);
   int status = ble_hs_mbuf_to_flat(value, sink->bytes, sink->cap, sink->out_len);
-  return status == BLE_HS_EMSGSIZE ? PANIO_BLE_BUFFER_OVERFLOW : error_of(status);
+  if (status != 0) return error_of(status);
+  return len > sink->cap ? PANIO_BLE_BUFFER_OVERFLOW : PANIO_BLE_OK;
 }
 
 /* ---- Scan ---- */
@@ -224,23 +235,36 @@ static void on_notification(uint16_t handle, const struct os_mbuf *value) {
 static void start_connect(void);
 static void start_in_host(void);
 
+static void terminate(void) {
+  closing = true;
+  if (ble_gap_terminate(link_handle, BLE_ERR_REM_USER_CONN_TERM) != 0) closing = false;
+}
+
 /* Values beyond 20 bytes need the larger MTU, but a peripheral may refuse it. Without a link here,
  * NimBLE is already connecting again. */
 static int on_mtu(uint16_t link, const struct ble_gatt_error *error, uint16_t mtu, void *context) {
   (void)link, (void)mtu, (void)context;
   if (link_handle == BLE_HS_CONN_HANDLE_NONE) return 0;
-  finish(&procedure, error->status == BLE_HS_ENOTCONN ? PANIO_BLE_NOT_CONNECTED : PANIO_BLE_OK);
+  finish_connect(error->status == BLE_HS_ENOTCONN ? PANIO_BLE_NOT_CONNECTED : PANIO_BLE_OK);
   return 0;
 }
 
+/* NimBLE's own repetition may succeed when no connect waits for it any more. */
 static void on_connected(int status, uint16_t handle) {
   if (status != 0) {
-    finish(&procedure, PANIO_BLE_NOT_CONNECTED);
+    finish_connect(PANIO_BLE_NOT_CONNECTED);
     return;
   }
-  closing = false;
+  closing = !connecting();
   link_handle = handle;
-  if (ble_gattc_exchange_mtu(handle, on_mtu, NULL) != 0) finish(&procedure, PANIO_BLE_OK);
+  if (closing) terminate();
+  else if (ble_gattc_exchange_mtu(handle, on_mtu, NULL) != 0) finish_connect(PANIO_BLE_OK);
+}
+
+static void on_terminate_failed(void) {
+  closing = false;
+  waiting_disconnect = false;
+  finish_connect(PANIO_BLE_IO_ERROR);
 }
 
 /* NimBLE itself fails the GATT procedure of the link. */
@@ -259,11 +283,15 @@ static int on_link_event(struct ble_gap_event *event, void *context) {
       break;
     case BLE_GAP_EVENT_DISCONNECT:
       drop_link();
-      if (procedure.owner != 0 && kind == CONNECT) start_connect();
+      if (waiting_disconnect) start_connect();
+      break;
+    case BLE_GAP_EVENT_TERM_FAILURE:
+      on_terminate_failed();
       break;
     case BLE_GAP_EVENT_REATTEMPT_COUNT: /* instead of a disconnect, when no packet ever arrived */
       drop_link();
-      start_in_host();
+      waiting_disconnect = false;
+      if (connecting()) start_in_host();
       break;
     case BLE_GAP_EVENT_NOTIFY_RX:
       on_notification(event->notify_rx.attr_handle, event->notify_rx.om);
@@ -278,8 +306,10 @@ static int on_link_event(struct ble_gap_event *event, void *context) {
  * active is NimBLE's own repetition of this one. */
 static void start_connect(void) {
   uint8_t own_type;
+  waiting_disconnect = link_handle != BLE_HS_CONN_HANDLE_NONE && closing;
+  if (waiting_disconnect) return;
   if (link_handle != BLE_HS_CONN_HANDLE_NONE) {
-    if (!closing) finish(&procedure, PANIO_BLE_BUSY);
+    finish(&procedure, PANIO_BLE_BUSY);
     return;
   }
   if (ble_gap_conn_active()) return;
@@ -289,14 +319,20 @@ static void start_connect(void) {
   finish_on_error(status);
 }
 
-void panio_hal_ble_disconnect_central(void) {
-  if (link_handle == BLE_HS_CONN_HANDLE_NONE) {
+/* A cancelled attempt ends with its event. Before NimBLE has one, the connect ends here. */
+static void cancel_connect(void) {
+  if (ble_gap_conn_active()) {
     ble_gap_conn_cancel();
-    return;
+  } else if (link_handle == BLE_HS_CONN_HANDLE_NONE && connecting()) {
+    esp_timer_stop(sync_timer);
+    finish(&procedure, PANIO_BLE_NOT_CONNECTED);
   }
-  if (closing) return;
-  closing = true;
-  if (ble_gap_terminate(link_handle, BLE_ERR_REM_USER_CONN_TERM) != 0) closing = false;
+}
+
+/* The host task may complete the connection while it is being cancelled. */
+void panio_hal_ble_disconnect_central(void) {
+  if (link_handle == BLE_HS_CONN_HANDLE_NONE) cancel_connect();
+  if (link_handle != BLE_HS_CONN_HANDLE_NONE && !closing) terminate();
 }
 
 bool panio_hal_ble_central_is_connected(void) {
@@ -330,7 +366,10 @@ static int on_written(uint16_t link, const struct ble_gatt_error *error,
 /* NimBLE cuts a longer value without an error. */
 static void write_value(void) {
   uint16_t handle = gatt.target->handle;
-  if (gatt.len + ATT_WRITE_HEADER > ble_att_mtu(link_handle)) {
+  uint16_t mtu = ble_att_mtu(link_handle);
+  if (mtu < ATT_WRITE_HEADER) {
+    finish(&procedure, PANIO_BLE_NOT_CONNECTED);
+  } else if (gatt.len + ATT_WRITE_HEADER > mtu) {
     finish(&procedure, PANIO_BLE_BUFFER_OVERFLOW);
   } else if (gatt.with_response) {
     finish_on_error(
@@ -456,7 +495,6 @@ static void start_gatt(void) {
 
 static struct ble_npl_event start_event;
 static struct ble_npl_event expiry_event;
-static esp_timer_handle_t sync_timer;
 static uint16_t polls_left;
 
 static void on_start(struct ble_npl_event *event) {
@@ -518,9 +556,11 @@ static panio_err_t check_idle(const void *out_err) {
 }
 
 static void begin(kind_t new_kind, uint8_t task_id, panio_ble_err_t *out_err) {
+  uint32_t irq = panio_hal_irq_save();
   kind = new_kind;
   procedure.out_err = out_err;
   procedure.owner = (uint8_t)(task_id + 1);
+  panio_hal_irq_restore(irq);
 }
 
 static void start_procedure(void) {
@@ -569,6 +609,7 @@ static bool parse_uuid(const char *text, ble_uuid_any_t *uuid) {
   uint8_t digits[32];
   uint8_t bytes[16]; /* least significant first */
   size_t count = 0;
+  if (text == NULL) return false;
   for (; *text != '\0'; text++) {
     if (*text == '-') continue;
     int digit = hex_digit(*text);

@@ -18,6 +18,8 @@ const NAME_BYTES = 31;
 /** What fits one packet at the MTU of the firmware. */
 const MAX_WRITE_BYTES = 252;
 const NO_TIMEOUT = 0xff_ff_ff_ff;
+const ADDRESS_BYTES = 6;
+const MAX_ADDRESS_TYPE = 3;
 
 type GattBytes = readonly number[] | Uint8Array;
 type Received = Result<number, BleError>;
@@ -79,6 +81,22 @@ function requireUuid(uuid: string): string {
   return normalized;
 }
 
+function isWithin(value: number, max: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= max;
+}
+
+function copyAddress(addr: BleAddress): BleAddress {
+  return [...addr];
+}
+
+function requireAddress(addr: BleAddress, addrType: number): BleAddress {
+  const isAddress = addr.length === ADDRESS_BYTES && addr.every((byte) => isWithin(byte, 0xff));
+  if (!isAddress || !isWithin(addrType, MAX_ADDRESS_TYPE)) {
+    throw new RangeError(`${addressKey(addr, addrType)} is not a BLE address and its type`);
+  }
+  return copyAddress(addr);
+}
+
 function addressKey(addr: BleAddress, addrType: number): string {
   return `${addr.join(":")}/${addrType}`;
 }
@@ -100,7 +118,8 @@ function createEntries({ uuid, characteristics }: VirtualGattService): GattEntry
 }
 
 function createPeripheral(peripheral: VirtualGattPeripheral): Peripheral {
-  const { addr, addrType = 0, name = "", rssi = -60, services = [] } = peripheral;
+  const { addrType = 0, name = "", rssi = -60, services = [] } = peripheral;
+  const addr = requireAddress(peripheral.addr, addrType);
   return {
     key: addressKey(addr, addrType),
     advertisement: { addr, addrType: asU8(addrType), rssi: asI8(rssi), name: cutName(name) },
@@ -118,8 +137,10 @@ export class VirtualBleCentral implements BleCentralHal {
   readonly #host: Pick<DeviceHost, "schedule">;
   readonly #peripherals = new Map<string, Peripheral>();
   #linked: Peripheral | undefined;
-  /** An operation other than waiting for a notification is running. */
-  #busy = false;
+  /** The operation that runs, unless it only waits for a notification. */
+  #running: object | undefined;
+  /** Ends a connection attempt to a peripheral out of range. */
+  #endAttempt: (() => void) | undefined;
   #listener: Listener | undefined;
 
   constructor(host: Pick<DeviceHost, "schedule">) {
@@ -149,8 +170,13 @@ export class VirtualBleCentral implements BleCentralHal {
   async scan(durationMs: number, cap: number): Promise<Result<readonly BleScanResult[], BleError>> {
     return this.#exclusively(async () => {
       await this.#wait(durationMs);
-      const found = [...this.#peripherals.values()].slice(0, cap);
-      return ok(found.map(({ advertisement }) => advertisement));
+      const found = [...this.#peripherals.values()].slice(0, asU8(cap));
+      return ok(
+        found.map(({ advertisement }) => ({
+          ...advertisement,
+          addr: copyAddress(advertisement.addr),
+        })),
+      );
     });
   }
 
@@ -159,13 +185,16 @@ export class VirtualBleCentral implements BleCentralHal {
     addrType: number,
     timeoutMs: number,
   ): Promise<Result<void, BleError>> {
+    if (!isWithin(addrType, MAX_ADDRESS_TYPE)) {
+      return err("io_error");
+    }
     return this.#exclusively(async () => {
       if (this.#linked !== undefined) {
         return err("busy");
       }
       const peripheral = this.#peripherals.get(addressKey(addr, addrType));
       if (peripheral === undefined) {
-        await this.#wait(timeoutMs);
+        await this.#attempt(timeoutMs);
         return err("not_connected");
       }
       this.#linked = peripheral;
@@ -175,6 +204,7 @@ export class VirtualBleCentral implements BleCentralHal {
 
   /** Also stands for a peripheral that goes away. */
   disconnect(): void {
+    this.#endAttempt?.();
     this.#linked = undefined;
     this.#finish(err("not_connected"));
   }
@@ -273,15 +303,33 @@ export class VirtualBleCentral implements BleCentralHal {
   async #exclusively<T>(
     operation: () => Promise<Result<T, BleError>>,
   ): Promise<Result<T, BleError>> {
-    if (this.#busy) {
+    if (this.#running !== undefined) {
       return err("busy");
     }
-    this.#busy = true;
+    this.#running = operation;
     try {
       return await operation();
     } finally {
-      this.#busy = false;
+      if (this.#running === operation) {
+        this.#running = undefined;
+      }
     }
+  }
+
+  /** The next operation can start as soon as the attempt ends. */
+  async #attempt(timeoutMs: number): Promise<void> {
+    await new Promise<void>((resolve) => {
+      const end = (): void => {
+        if (this.#endAttempt !== end) {
+          return;
+        }
+        this.#endAttempt = undefined;
+        this.#running = undefined;
+        resolve();
+      };
+      this.#endAttempt = end;
+      this.#host.schedule(timeoutMs * 1000, end);
+    });
   }
 
   async #wait(durationMs: number): Promise<void> {

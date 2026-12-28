@@ -90,6 +90,7 @@ static bd_addr_t peer;
 static bd_addr_type_t peer_type;
 static volatile hci_con_handle_t link_handle = HCI_CON_HANDLE_INVALID;
 static volatile bool closing;
+static bool attempting; /* BTstack will report the end of a connection attempt */
 static btstack_timer_source_t procedure_timer;
 static btstack_timer_source_t notification_timer;
 
@@ -111,6 +112,7 @@ static panio_ble_err_t error_of(uint8_t status) {
     case ERROR_CODE_UNKNOWN_CONNECTION_IDENTIFIER:
       return PANIO_BLE_NOT_CONNECTED;
     case BTSTACK_MEMORY_ALLOC_FAILED:
+    case ERROR_CODE_MEMORY_CAPACITY_EXCEEDED:
     case ERROR_CODE_COMMAND_DISALLOWED:
     case GATT_CLIENT_BUSY:
     case GATT_CLIENT_IN_WRONG_STATE:
@@ -123,6 +125,8 @@ static panio_ble_err_t error_of(uint8_t status) {
 static void finish_on_error(uint8_t status) {
   if (status != ERROR_CODE_SUCCESS) finish(&procedure, error_of(status));
 }
+
+static bool connecting(void) { return procedure.owner != 0 && kind == CONNECT; }
 
 static panio_ble_err_t store(const sink_t *sink, const uint8_t *value, uint16_t len) {
   uint16_t copied = len < sink->cap ? len : sink->cap;
@@ -246,17 +250,19 @@ static void start_connect(void) {
     return;
   }
   uint8_t status = gap_connect(peer, peer_type);
-  if (status == ERROR_CODE_SUCCESS) start_timer(&procedure_timer, on_connect_timeout);
+  attempting = status == ERROR_CODE_SUCCESS;
+  if (attempting) start_timer(&procedure_timer, on_connect_timeout);
   finish_on_error(status);
 }
 
 static void connect_later(void *context) {
   (void)context;
-  if (procedure.owner != 0 && kind == CONNECT) start_connect();
+  if (connecting() && !attempting) start_connect();
 }
 
 static void on_connection(const uint8_t *event) {
   if (gap_subevent_le_connection_complete_get_role(event) != HCI_ROLE_MASTER) return;
+  attempting = false;
   btstack_run_loop_remove_timer(&procedure_timer);
   if (gap_subevent_le_connection_complete_get_status(event) != ERROR_CODE_SUCCESS) {
     finish(&procedure, PANIO_BLE_NOT_CONNECTED);
@@ -278,10 +284,26 @@ static void on_disconnected(void) {
   else if (kind != SCAN) finish(&procedure, PANIO_BLE_NOT_CONNECTED);
 }
 
+static void on_disconnection(const uint8_t *event) {
+  if (hci_event_disconnection_complete_get_connection_handle(event) != link_handle) return;
+  if (hci_event_disconnection_complete_get_status(event) == ERROR_CODE_SUCCESS) {
+    on_disconnected();
+    return;
+  }
+  closing = false;
+  if (connecting()) finish(&procedure, PANIO_BLE_IO_ERROR);
+}
+
+/* A cancelled attempt ends with its event. Before BTstack has one, the connect ends here. */
+static void cancel_connect(void) {
+  if (attempting) gap_connect_cancel();
+  else if (connecting()) finish(&procedure, PANIO_BLE_NOT_CONNECTED);
+}
+
 void panio_hal_ble_disconnect_central(void) {
   if (link_handle == HCI_CON_HANDLE_INVALID && procedure.owner == 0) return;
   cyw43_thread_enter();
-  if (link_handle == HCI_CON_HANDLE_INVALID) gap_connect_cancel();
+  if (link_handle == HCI_CON_HANDLE_INVALID) cancel_connect();
   else if (!closing) closing = gap_disconnect(link_handle) == ERROR_CODE_SUCCESS;
   cyw43_thread_exit();
 }
@@ -300,12 +322,15 @@ static void on_can_write(void *context) {
              (uint8_t *)gatt.data)));
 }
 
-/* BTstack copies a longer value past the end of its packet. */
+/* BTstack copies a longer value past the end of its packet. Until the MTU is exchanged, it returns
+ * GATT_CLIENT_IN_WRONG_STATE along with the default. */
 static void write_value(void) {
   static btstack_context_callback_registration_t can_write = {.callback = on_can_write};
   uint16_t mtu;
-  gatt_client_get_mtu(link_handle, &mtu);
-  if (gatt.len + ATT_WRITE_HEADER > mtu) {
+  uint8_t status = gatt_client_get_mtu(link_handle, &mtu);
+  if (status != ERROR_CODE_SUCCESS && status != GATT_CLIENT_IN_WRONG_STATE) {
+    finish(&procedure, error_of(status));
+  } else if (gatt.len + ATT_WRITE_HEADER > mtu) {
     finish(&procedure, PANIO_BLE_BUFFER_OVERFLOW);
   } else if (gatt.with_response) {
     finish_on_error(gatt_client_write_value_of_characteristic(
@@ -466,8 +491,7 @@ static void on_hci_event(uint8_t type, uint16_t channel, uint8_t *event, uint16_
         on_connection(event);
       break;
     case HCI_EVENT_DISCONNECTION_COMPLETE:
-      if (hci_event_disconnection_complete_get_connection_handle(event) == link_handle)
-        on_disconnected();
+      on_disconnection(event);
       break;
     default:
       break;
@@ -547,6 +571,7 @@ static int hex_digit(char character) {
 /* Accepts "180f" and 128 bits with or without dashes, like hal_rp2_ble.c. */
 static bool parse_uuid(const char *text, uuid_t *uuid) {
   size_t count = 0;
+  if (text == NULL) return false;
   for (; *text != '\0'; text++) {
     if (*text == '-') continue;
     int digit = hex_digit(*text);
@@ -558,6 +583,7 @@ static bool parse_uuid(const char *text, uuid_t *uuid) {
   return count == 4 || count == 2 * sizeof uuid->bytes;
 }
 
+/* A rejected call does not hold the lock, so it leaves alone what the callbacks share. */
 static panio_err_t begin_gatt(kind_t new_kind, const char *service_uuid, const char *char_uuid,
                               uint8_t task_id, panio_ble_err_t *out_err) {
   panio_ble_err_t rejected = PANIO_BLE_OK;
@@ -568,9 +594,8 @@ static panio_err_t begin_gatt(kind_t new_kind, const char *service_uuid, const c
     begin(new_kind, task_id, out_err);
     return PANIO_OK;
   }
-  procedure.out_err = out_err;
-  procedure.owner = (uint8_t)(task_id + 1);
-  finish(&procedure, rejected);
+  *out_err = rejected;
+  panio_rt_isr_push((panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = task_id});
   return PANIO_OK;
 }
 

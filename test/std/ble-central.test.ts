@@ -94,6 +94,9 @@ test("a scan lists every device once, up to its limit, when its time is over", a
   const limited = central.scan(ms(1), 1);
   await sim.advance(1);
   expect(await limited).toMatchObject({ ok: true, value: [{ addr: RADAR }] });
+  const none = central.scan(ms(1), -1);
+  await sim.advance(1);
+  expect(await none).toEqual({ ok: true, value: [] });
 });
 
 test("connects by address and type, and holds one link until it disconnects", async () => {
@@ -112,6 +115,76 @@ test("connects by address and type, and holds one link until it disconnects", as
     error: "not_connected",
   });
   expect(await central.connect(RADAR)).toMatchObject({ ok: true });
+});
+
+test("disconnecting ends a pending connection attempt at once", async () => {
+  const { central, sim } = setup(radar());
+  const absent = central.connect(WIDI);
+  await sim.advance(1);
+  central.disconnect();
+  const next = central.connect(RADAR);
+  expect(await absent).toEqual({ ok: false, error: "not_connected" });
+  expect(await next).toMatchObject({ ok: true });
+
+  const scan = central.scan(sec(20));
+  await sim.advance(10_000);
+  expect(await central.scan()).toEqual({ ok: false, error: "busy" });
+  central.disconnect();
+  expect(await central.scan()).toEqual({ ok: false, error: "busy" });
+  await sim.advance(10_000);
+  expect(await scan).toMatchObject({ ok: true });
+});
+
+test.each([
+  ["a short address", { addr: [1, 2, 3, 4, 5] as unknown as BleAddress }],
+  ["a byte above 255", { addr: [256, 1, 2, 3, 4, 5] as const }],
+  ["a negative byte", { addr: [-1, 1, 2, 3, 4, 5] as const }],
+  ["a fraction", { addr: [0.5, 1, 2, 3, 4, 5] as const }],
+  ["an unknown address type", { addr: RADAR, addrType: 4 }],
+  ["a negative address type", { addr: RADAR, addrType: -1 }],
+])("a virtual peripheral with %s is refused", (_, peripheral) => {
+  expect(() => setup(peripheral)).toThrow(RangeError);
+});
+
+test("connecting with an unknown address type fails without waiting", async () => {
+  const { central } = setup(radar());
+  expect(await central.connect(RADAR, 4)).toEqual({ ok: false, error: "io_error" });
+  expect(await central.connect(RADAR, -1)).toEqual({ ok: false, error: "io_error" });
+  expect(await central.connect(RADAR)).toMatchObject({ ok: true });
+});
+
+test("a scan returns copies and never more than its limit", async () => {
+  const addr: [number, number, number, number, number, number] = [1, 2, 3, 4, 5, 6];
+  const { air, sim } = setup({ addr }, radar());
+  const scan = async (cap: number) => {
+    const found = air.scan(1, cap);
+    await sim.advance(1);
+    const result = await found;
+    return result.ok ? result.value : [];
+  };
+  addr[0] = 9;
+  const [first] = await scan(1);
+  expect(first?.addr).toEqual([1, 2, 3, 4, 5, 6]);
+  Object.assign(first?.addr ?? [], [7]);
+  Object.assign(first ?? {}, { name: "changed" });
+  expect(await scan(1)).toMatchObject([{ addr: [1, 2, 3, 4, 5, 6], name: "" }]);
+  expect(await scan(-1)).toEqual([]);
+  expect(await scan(300)).toHaveLength(2);
+});
+
+test("a stopped or reattached app leaves no link behind", async () => {
+  const { air, central, program } = await connected();
+  const cut = central.subscribe(SERVICE, NOTIFY, new Uint8Array(4));
+  await Bun.sleep(0);
+  program.stop();
+  expect(air.isConnected()).toBe(false);
+  expect(await cut).toEqual({ ok: false, error: "not_connected" });
+
+  const { board } = createSimBoard("picow");
+  central.attachHal({ ...board.hal, bleCentral: air });
+  expect(await central.connect(RADAR)).toMatchObject({ ok: true });
+  central.attachHal(board.hal);
+  expect(air.isConnected()).toBe(false);
 });
 
 test("reads into the caller's buffer and reports a value that does not fit", async () => {

@@ -12,6 +12,7 @@ import {
   type u32,
   type u8,
   asU32,
+  asU8,
   err,
   sec,
 } from "@0xp/panio/hal";
@@ -42,10 +43,12 @@ export class BleCentral implements HalDevice {
   }
 
   attachHal({ bleCentral }: Hal): void {
+    this.detachHal();
     this.#hal = bleCentral;
   }
 
   detachHal(): void {
+    this.#hal?.disconnect();
     this.#hal = undefined;
   }
 
@@ -54,7 +57,7 @@ export class BleCentral implements HalDevice {
     duration: Duration = sec(5),
     maxResults: u8 = 16,
   ): Promise<Result<readonly BleScanResult[], BleError>> {
-    return this.#hal?.scan(wholeMs(duration), maxResults) ?? err("init_failed");
+    return this.#hal?.scan(wholeMs(duration), asU8(maxResults)) ?? err("init_failed");
   }
 
   /** Takes `addr` and `addrType` from a scan result. Type 0 is a public address, 1 a random one. */
