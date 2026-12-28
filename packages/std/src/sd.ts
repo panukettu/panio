@@ -137,7 +137,8 @@ export class SdCard implements HalDevice {
     if (result.value > maxBytes) {
       return err("buffer_overflow");
     }
-    return ok(new TextDecoder().decode(bytes.subarray(0, result.value)));
+    const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+    return ok(decoder.decode(bytes.subarray(0, result.value)));
   }
 
   /** Replaces the file. After `no_space` it holds the bytes that fit. */

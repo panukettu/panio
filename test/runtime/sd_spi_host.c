@@ -9,7 +9,7 @@ enum { BLOCK = 512, HC_SECTORS = 76355584, SC_SECTORS = 704000 };
 typedef enum {
   NORMAL, ABSENT, BAD_ECHO, BAD_VOLTAGE, NEVER_READY, REJECT_APP, NO_TOKEN,
   BAD_CRC, REJECT_WRITE, BUS_ERROR, RELEASE_ERROR, STALLED_WRITE, BROKEN_PACKET,
-  RESET_CRC, OCR_BUSY, STATUS_IO
+  RESET_CRC, OCR_BUSY, STATUS_IO, REJECT_CRC, FLIPPED_BIT, PULLED
 } fault_t;
 
 typedef struct {
@@ -21,7 +21,7 @@ typedef struct {
   panio_sd_card_type_t type;
   fault_t fault;
   uint32_t ms, hz, lba;
-  bool selected, ready, idle, app, block_len_set;
+  bool selected, ready, idle, app, block_len_set, crc_on;
   unsigned high_bytes, busy, polls, commands[64], stops;
   uint16_t status;
   uint8_t csd[16], cmd[6], stream;
@@ -33,6 +33,8 @@ typedef struct {
   size_t received;
   sector_t sectors[16];
   size_t used;
+  unsigned flip;    /* bit of each data packet that FLIPPED_BIT inverts */
+  unsigned pull_in; /* bytes until the card is PULLED */
 } card_t;
 
 static card_t card_for(panio_sd_card_type_t type) {
@@ -68,12 +70,30 @@ static void push(card_t *c, uint8_t byte) {
   c->reply[c->end++] = byte;
 }
 
+/* Divide the complete wire packet, including its CRC, independently of the driver. */
+static uint32_t residue(const uint8_t *bytes, size_t len, unsigned bits, uint32_t polynomial) {
+  uint32_t value = 0;
+  for (size_t i = 0; i < len; ++i) {
+    for (unsigned mask = 0x80; mask; mask >>= 1) {
+      value = (value << 1) | ((bytes[i] & mask) != 0);
+      if (value & (1u << bits)) value ^= polynomial;
+    }
+  }
+  return value;
+}
+
+/* The trailing bytes are dummies until CMD59 turns the CRC on. */
 static void data_packet(card_t *c, const uint8_t *data, size_t len) {
   push(c, 0xff);
   push(c, 0xfe);
+  uint8_t *packet = c->reply + c->end;
   for (size_t i = 0; i < len; ++i) push(c, data[i]);
-  push(c, 0xff);
-  push(c, 0xff);
+  push(c, 0);
+  push(c, 0);
+  uint32_t crc = c->crc_on ? residue(packet, len + 2, 16, 0x11021) : 0xffff;
+  packet[len] = (uint8_t)(crc >> 8);
+  packet[len + 1] = (uint8_t)crc;
+  if (c->fault == FLIPPED_BIT) packet[c->flip / 8] ^= (uint8_t)(0x80u >> c->flip % 8);
 }
 
 static void respond(card_t *c, uint8_t status) {
@@ -99,6 +119,7 @@ static void init_command(card_t *c, unsigned index, uint32_t arg) {
     case 0:
       assert(arg == 0 && c->cmd[5] == 0x95);
       c->idle = true;
+      c->crc_on = false;
       if (c->fault == RESET_CRC && c->commands[0] == 1) respond(c, 0x09);
       if (c->fault != ABSENT && c->commands[0] > 1) respond(c, 1);
       break;
@@ -126,6 +147,11 @@ static void init_command(card_t *c, unsigned index, uint32_t arg) {
       push(c, 0x80);
       push(c, 0);
       break;
+    case 59:
+      assert(!c->idle && arg == 1);
+      c->crc_on = c->fault != REJECT_CRC;
+      respond(c, c->crc_on ? 0 : 4);
+      break;
     default:
       assert(index == 16 && !c->idle && arg == BLOCK && c->type != PANIO_SD_CARD_SDHC);
       c->block_len_set = true;
@@ -138,18 +164,6 @@ static void program_busy(card_t *c) {
   c->ready = false;
 }
 
-/* Divide the complete wire packet, including its CRC, independently of the driver. */
-static uint32_t residue(const uint8_t *bytes, size_t len, unsigned bits, uint32_t polynomial) {
-  uint32_t value = 0;
-  for (size_t i = 0; i < len; ++i) {
-    for (unsigned mask = 0x80; mask; mask >>= 1) {
-      value = (value << 1) | ((bytes[i] & mask) != 0);
-      if (value & (1u << bits)) value ^= polynomial;
-    }
-  }
-  return value;
-}
-
 static void command(card_t *c) {
   const uint8_t *p = c->cmd;
   unsigned index = p[0] & 63;
@@ -158,7 +172,7 @@ static void command(card_t *c) {
   assert(index == 0 || c->ready);
   c->commands[index]++;
   c->cmd_len = 0;
-  if (c->idle || index == 0 || index == 58 || index == 16) {
+  if (c->idle || index == 0 || index == 16 || index == 58 || index == 59) {
     init_command(c, index, arg);
     return;
   }
@@ -226,6 +240,8 @@ static uint8_t exchange(card_t *c, uint8_t byte) {
     c->high_bytes++;
     return 0xff;
   }
+  if (c->pull_in && --c->pull_in == 0) c->fault = PULLED;
+  if (c->fault == PULLED) return 0xff;
   if (c->pos < c->end) {
     assert(byte == 0xff);
     uint8_t result = c->reply[c->pos++];
@@ -267,7 +283,7 @@ static void set_cs(void *ctx, bool active) {
     released(c);
     if (!c->commands[0]) assert(c->high_bytes >= 10);
     c->ready = false;
-  } else if (c->selected) {
+  } else if (c->selected && c->fault != PULLED) {
     assert(!c->cmd_len && !c->end);
     if (c->writing) {
       assert(c->fault == BROKEN_PACKET && c->received == BLOCK / 2);
@@ -348,6 +364,7 @@ static void exercise(panio_sd_card_type_t type, uint32_t requested, uint32_t exp
   assert(card.polls == 3 && card.commands[55] == 3);
   assert(card.commands[8] == 1 && card.commands[58] == (type != PANIO_SD_CARD_SDSC_V1));
   assert(card.commands[16] == (type != PANIO_SD_CARD_SDHC));
+  assert(card.commands[59] == 1 && card.crc_on);
   uint32_t sectors = type == PANIO_SD_CARD_SDHC ? HC_SECTORS : SC_SECTORS;
   assert(panio_sd_spi_sector_count(&sd) == sectors);
   round_trip(&sd, 0, 1);
@@ -403,6 +420,10 @@ static void init_errors(void) {
   card.fault = OCR_BUSY;
   expect_init_error(&card, PANIO_SD_ERR_UNSUPPORTED);
   assert(card.commands[58] == 1 && !card.commands[9]);
+  card = card_for(PANIO_SD_CARD_SDHC);
+  card.fault = REJECT_CRC;
+  expect_init_error(&card, PANIO_SD_ERR_UNSUPPORTED);
+  assert(card.commands[59] == 1 && !card.commands[9]);
   card = card_for(PANIO_SD_CARD_SDHC);
   card.fault = NO_TOKEN;
   expect_init_error(&card, PANIO_SD_ERR_TIMEOUT);
@@ -486,6 +507,72 @@ static void io_errors(void) {
   round_trip(&sd, 5, 2);
 }
 
+static void flipped_bits(void) {
+  card_t card;
+  for (unsigned bit = 0; bit < (sizeof card.csd + 2) * 8; ++bit) {
+    card = card_for(PANIO_SD_CARD_SDHC);
+    card.fault = FLIPPED_BIT;
+    card.flip = bit;
+    expect_init_error(&card, PANIO_SD_ERR_CRC);
+  }
+  card = card_for(PANIO_SD_CARD_SDHC);
+  panio_sd_spi_io_t io = callbacks(&card);
+  panio_sd_spi_t sd;
+  uint8_t buf[2 * BLOCK];
+  assert(panio_sd_spi_init(&sd, &io, 0) == PANIO_SD_OK);
+  card.fault = FLIPPED_BIT;
+  for (card.flip = 0; card.flip < (BLOCK + 2) * 8; ++card.flip) {
+    assert(panio_sd_spi_read_blocks(&sd, 5, buf, 1 + card.flip % 2) == PANIO_SD_ERR_CRC);
+    released(&card);
+  }
+  assert(panio_sd_spi_present(&sd));
+  released(&card);
+  card.fault = NORMAL;
+  round_trip(&sd, 5, 2);
+}
+
+/* Returns whether the read ended before the card was pulled. */
+static bool read_while_pulled(unsigned pull_in, uint32_t count) {
+  card_t card = card_for(PANIO_SD_CARD_SDHC);
+  panio_sd_spi_io_t io = callbacks(&card);
+  panio_sd_spi_t sd;
+  uint8_t buf[2 * BLOCK];
+  assert(panio_sd_spi_init(&sd, &io, 0) == PANIO_SD_OK);
+  round_trip(&sd, 5, count);
+  assert(panio_sd_spi_present(&sd));
+  card.pull_in = pull_in;
+  panio_sd_err_t err = panio_sd_spi_read_blocks(&sd, 5, buf, count);
+  released(&card);
+  for (uint32_t i = 0; i < count && !err; ++i)
+    assert(memcmp(sector(&card, 5 + i), buf + i * BLOCK, BLOCK) == 0);
+  if (card.fault != PULLED) return true;
+  assert(!panio_sd_spi_present(&sd));
+  released(&card);
+  return false;
+}
+
+static void pulled_reads(void) {
+  for (uint32_t count = 1; count <= 2; ++count) {
+    unsigned pull_in = 1;
+    while (!read_while_pulled(pull_in, count)) ++pull_in;
+    assert(pull_in > count * BLOCK);
+  }
+}
+
+static void presence(void) {
+  card_t card = card_for(PANIO_SD_CARD_SDHC);
+  panio_sd_spi_io_t io = callbacks(&card);
+  panio_sd_spi_t sd = {0};
+  assert(!panio_sd_spi_present(NULL) && !panio_sd_spi_present(&sd));
+  assert(panio_sd_spi_init(&sd, &io, 0) == PANIO_SD_OK);
+  card.status = 0x0820;
+  assert(panio_sd_spi_present(&sd));
+  released(&card);
+  card.busy = 2000;
+  assert(panio_sd_spi_present(&sd));
+  released(&card);
+}
+
 static void interrupted_writes(void) {
   card_t card = card_for(PANIO_SD_CARD_SDHC);
   panio_sd_spi_io_t io = callbacks(&card);
@@ -551,6 +638,9 @@ int main(void) {
   rejected_writes();
   write_status();
   io_errors();
+  flipped_bits();
+  pulled_reads();
+  presence();
   interrupted_writes();
   invalid_arguments();
   puts("PASS sd_spi");

@@ -13,7 +13,8 @@ enum {
   WRITE_MULTIPLE = 25,
   SD_SEND_OP_COND = 41,
   APP_CMD = 55,
-  READ_OCR = 58
+  READ_OCR = 58,
+  CRC_ON_OFF = 59
 };
 
 enum { SECTOR_SIZE = 512, READY_MS = 500, INIT_MS = 1000 };
@@ -123,6 +124,13 @@ static panio_sd_err_t activate(panio_sd_spi_t *sd, uint32_t arg) {
   return PANIO_SD_ERR_TIMEOUT;
 }
 
+static panio_sd_err_t configure(panio_sd_spi_t *sd, uint8_t cmd, uint32_t arg) {
+  uint8_t r1;
+  panio_sd_err_t err = control(sd, cmd, arg, &r1, NULL);
+  if (err) return err;
+  return r1 ? PANIO_SD_ERR_UNSUPPORTED : PANIO_SD_OK;
+}
+
 static panio_sd_err_t identify(panio_sd_spi_t *sd) {
   uint8_t r1, response[4];
   panio_sd_err_t err = control(sd, SEND_IF_COND, 0x1aa, &r1, response);
@@ -143,9 +151,7 @@ static panio_sd_err_t identify(panio_sd_spi_t *sd) {
     return PANIO_SD_ERR_UNSUPPORTED;
   }
   if (sd->card_type == PANIO_SD_CARD_SDHC) return PANIO_SD_OK;
-  err = control(sd, SET_BLOCKLEN, SECTOR_SIZE, &r1, NULL);
-  if (err) return err;
-  return r1 ? PANIO_SD_ERR_UNSUPPORTED : PANIO_SD_OK;
+  return configure(sd, SET_BLOCKLEN, SECTOR_SIZE);
 }
 
 static uint32_t parse_csd(const uint8_t *csd) {
@@ -177,9 +183,10 @@ static panio_sd_err_t receive_data(panio_sd_spi_t *sd, uint8_t *buf, size_t len)
     if (!transfer(sd, NULL, &token, 1)) return PANIO_SD_ERR_IO;
     if (token == 0xff) continue;
     if (token != 0xfe) return PANIO_SD_ERR_IO;
-    if (!transfer(sd, NULL, buf, len)) return PANIO_SD_ERR_IO;
-    /* In default SPI mode the trailing CRC may be dummy bytes. */
-    return transfer(sd, NULL, NULL, 2) ? PANIO_SD_OK : PANIO_SD_ERR_IO;
+    uint8_t crc[2];
+    if (!transfer(sd, NULL, buf, len) || !transfer(sd, NULL, crc, 2)) return PANIO_SD_ERR_IO;
+    uint16_t expected = (uint16_t)(crc[0] << 8 | crc[1]);
+    return panio_sd_crc16_ccitt(buf, len) == expected ? PANIO_SD_OK : PANIO_SD_ERR_CRC;
   } while ((uint32_t)(now(sd) - start) < READY_MS);
   return PANIO_SD_ERR_TIMEOUT;
 }
@@ -206,6 +213,7 @@ panio_sd_err_t panio_sd_spi_init(panio_sd_spi_t *sd, const panio_sd_spi_io_t *io
   *sd = (panio_sd_spi_t){.io = *io, .data_freq_hz = data_freq_hz};
   panio_sd_err_t err = reset_card(sd);
   if (!err) err = identify(sd);
+  if (!err) err = configure(sd, CRC_ON_OFF, 1);
   if (!err) err = read_capacity(sd);
   if (err) {
     sd->card_type = PANIO_SD_CARD_NONE;
@@ -325,4 +333,11 @@ panio_sd_err_t panio_sd_spi_write_blocks(panio_sd_spi_t *sd, uint32_t lba, const
 panio_sd_err_t panio_sd_spi_sync(panio_sd_spi_t *sd) {
   if (!sd || !sd->initialized) return PANIO_SD_ERR_INVALID;
   return deselect(sd, select_card(sd));
+}
+
+bool panio_sd_spi_present(panio_sd_spi_t *sd) {
+  if (!sd || !sd->initialized) return false;
+  bool silent = !select_card(sd) && write_status(sd) == PANIO_SD_ERR_TIMEOUT;
+  deselect(sd, PANIO_SD_OK);
+  return !silent;
 }

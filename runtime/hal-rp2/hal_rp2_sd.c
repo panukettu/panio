@@ -25,7 +25,7 @@ _Static_assert(FF_VOLUMES == 1 && FF_LFN_UNICODE == 2, "FatFs must see ffconf.h 
 
 static struct {
   panio_sd_spi_t card;
-  panio_sd_err_t err; /* of the last access */
+  panio_sd_err_t init_err;
   spi_inst_t *spi;
   uint32_t data_hz;
   uint8_t cs;
@@ -138,11 +138,11 @@ static void configure(const panio_sd_cfg_t *cfg) {
 
 /* ---- FatFs disk ---- */
 
-/* A card that was pulled out leaves commands unanswered. It has to be mounted again. */
+/* A card that was pulled out has to be mounted again. */
 static DRESULT disk_result(panio_sd_err_t err) {
-  sd.err = err;
-  if (err == PANIO_SD_ERR_TIMEOUT) panio_sd_spi_deinit(&sd.card);
-  return err == PANIO_SD_OK ? RES_OK : RES_ERROR;
+  if (err == PANIO_SD_OK) return RES_OK;
+  if (!panio_sd_spi_present(&sd.card)) panio_sd_spi_deinit(&sd.card);
+  return RES_ERROR;
 }
 
 DSTATUS disk_status(BYTE drive) {
@@ -155,7 +155,7 @@ DSTATUS disk_initialize(BYTE drive) {
   if (mounted) return STA_NOINIT;
   const panio_sd_spi_io_t io = {
       .set_cs = set_cs, .set_freq_hz = set_freq_hz, .transfer = transfer, .now_ms = now_ms};
-  sd.err = panio_sd_spi_init(&sd.card, &io, sd.data_hz);
+  sd.init_err = panio_sd_spi_init(&sd.card, &io, sd.data_hz);
   return disk_status(drive);
 }
 
@@ -199,15 +199,20 @@ static bool normalize(const char *path) {
   return used > 0;
 }
 
+/* Without a card, FatFs reports whatever it was doing. A card that fails to start is not missing. */
+static panio_sd_fs_err_t card_error(void) {
+  bool failed = sd.init_err != PANIO_SD_OK && sd.init_err != PANIO_SD_ERR_NO_CARD;
+  return failed ? PANIO_SD_IO_ERROR : PANIO_SD_NO_CARD;
+}
+
 static panio_sd_fs_err_t fs_error(FRESULT result) {
+  if (result != FR_OK && !sd.card.initialized) return card_error();
   switch (result) {
     case FR_OK: return PANIO_SD_OK_ERR;
     case FR_NO_FILE:
     case FR_NO_PATH: return PANIO_SD_NOT_FOUND;
     case FR_EXIST: return PANIO_SD_EXISTS;
-    case FR_NOT_READY: return PANIO_SD_NO_CARD;
     case FR_NOT_ENABLED: return PANIO_SD_NOT_MOUNTED;
-    case FR_DISK_ERR: return sd.err == PANIO_SD_ERR_TIMEOUT ? PANIO_SD_NO_CARD : PANIO_SD_IO_ERROR;
     case FR_DENIED:
     case FR_INVALID_NAME:
     case FR_INVALID_DRIVE:

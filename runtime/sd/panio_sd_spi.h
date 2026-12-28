@@ -55,6 +55,8 @@ panio_sd_err_t panio_sd_spi_read_blocks(panio_sd_spi_t *sd, uint32_t lba, uint8_
 panio_sd_err_t panio_sd_spi_write_blocks(panio_sd_spi_t *sd, uint32_t lba, const uint8_t *buf,
                                          uint32_t count);
 panio_sd_err_t panio_sd_spi_sync(panio_sd_spi_t *sd);
+/* False when the card leaves a command unanswered. A missing card looks ready to sync. */
+bool panio_sd_spi_present(panio_sd_spi_t *sd);
 uint32_t panio_sd_spi_sector_count(const panio_sd_spi_t *sd);
 
 #endif

@@ -162,6 +162,38 @@ test("text longer than its limit overflows, counted in bytes", async () => {
   expect(await sd.readText("t")).toEqual(err("buffer_overflow"));
 });
 
+test("text keeps its byte order mark", async () => {
+  const { sd } = await mounted();
+  await sd.write("t", "\uFEFFhi");
+  expect(await sd.stat("t")).toEqual(ok({ size: 5, isDir: false }));
+  expect(await sd.readText("t")).toEqual(ok("\uFEFFhi"));
+});
+
+test.each([
+  ["straße.txt", "STRASSE.TXT"],
+  ["ı", "I"],
+  ["ſ", "S"],
+  ["µ", "Μ"],
+  ["ﬁ", "FI"],
+  ["𐐨", "𐐀"],
+])("%s and %s are different files", async (first, second) => {
+  const { sd } = await mounted();
+  await sd.write(first, "1");
+  await sd.write(second, "2");
+  expect(await sd.readText(first)).toEqual(ok("1"));
+  expect(await sd.readText(second)).toEqual(ok("2"));
+});
+
+test.each([
+  ["azäöÿ", "AZÄÖŸ"],
+  ["ωя", "ΩЯ"],
+  ["ᾳ", "ᾼ"],
+])("%s and %s are the same file", async (first, second) => {
+  const { sd } = await mounted();
+  await sd.write(first, "1");
+  expect(await sd.readText(second)).toEqual(ok("1"));
+});
+
 test("directories hold files and are removed only when empty", async () => {
   const { sd } = await mounted();
   expect(await sd.write("logs/a.txt", "1")).toEqual(err("not_found"));

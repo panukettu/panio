@@ -1,4 +1,13 @@
-import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  spyOn,
+  test,
+} from "bun:test";
 import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -132,7 +141,7 @@ describe("firmware", () => {
   );
 });
 
-/* ---- hal_rp2_sd.c on a computer: FatFs of the Pico SDK over a FAT12 volume in memory ---- */
+/* ---- hal_rp2_sd.c on a computer: its driver and FatFs over an SPI card with a FAT12 volume ---- */
 
 const RUNTIME = path.join(import.meta.dir, "..", "..", "runtime");
 const CLUSTER = 512;
@@ -183,6 +192,7 @@ int spi_read_blocking(spi_inst_t *spi, uint8_t fill, uint8_t *rx, size_t len);
 const HARNESS = `#include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include "ff.h"
 #include "hal_rp2_internal.h"
 #include "hardware/dma.h"
 #include "hardware/gpio.h"
@@ -192,72 +202,123 @@ const HARNESS = `#include <assert.h>
 enum { SECTORS = 34 + ${CLUSTERS}, CS = 17, OTHER_CR0 = 0x1234, OTHER_CPSR = 56 };
 
 static uint8_t disk[SECTORS][512];
-static bool present = true, cs_level = true;
+static bool present = true, supported = true, cs_level = true;
+static unsigned long wire, pull_at = -1ul, flip_at = -1ul; /* in bytes on the bus */
+static struct {
+  uint8_t cmd[6], reply[520], packet[514];
+  size_t cmd_len, sent, queued, received;
+  uint32_t lba;
+  unsigned stream;
+  bool writing, crc_on;
+} card;
 static unsigned wakes;
 static dma_hw_t dma;
 dma_hw_t *dma_hw = &dma;
 spi_hw_t spi_blocks[2];
 
-void gpio_put(uint pin, bool level) { if (pin == CS) cs_level = level; }
+static void queue(uint8_t byte) { card.reply[card.queued++] = byte; }
+static void queue_data(const uint8_t *bytes, size_t len) {
+  uint16_t crc = card.crc_on ? panio_sd_crc16_ccitt(bytes, len) : 0xffff;
+  queue(0xfe);
+  for (size_t i = 0; i < len; i++) queue(bytes[i]);
+  queue(crc >> 8), queue((uint8_t)crc);
+}
+static void run_command(void) {
+  static const uint8_t csd[16] = {0x40};
+  const uint8_t *cmd = card.cmd;
+  card.cmd_len = 0;
+  queue(0xff);
+  switch (cmd[0] & 63) {
+    case 0: card.crc_on = false, queue(1); break;
+    case 8: queue(1), queue(0), queue(0), queue(1), queue(supported ? 0xaa : 0xab); break;
+    case 9: queue(0), queue_data(csd, sizeof csd); break;
+    case 13: queue(0), queue(0); break;
+    case 17:
+    case 24:
+      card.stream = cmd[0] & 63;
+      card.lba = (uint32_t)cmd[1] << 24 | cmd[2] << 16 | cmd[3] << 8 | cmd[4];
+      assert(card.lba < SECTORS);
+      queue(0);
+      break;
+    case 41:
+    case 55: queue(0); break;
+    case 58: queue(0), queue(0xc0), queue(0xff), queue(0x80), queue(0); break;
+    case 59: card.crc_on = cmd[4], queue(0); break;
+    default: queue(4);
+  }
+}
+static void receive(uint8_t byte) {
+  card.packet[card.received++] = byte;
+  if (card.received < sizeof card.packet) return;
+  memcpy(disk[card.lba], card.packet, 512);
+  card.writing = false;
+  queue(0xe5), queue(0), queue(0);
+}
+static uint8_t answer(uint8_t byte) {
+  if (card.sent < card.queued) return card.reply[card.sent++];
+  card.sent = card.queued = 0;
+  if (card.writing) receive(byte);
+  else if (card.cmd_len || (byte & 0xc0) == 0x40) {
+    card.cmd[card.cmd_len++] = byte;
+    if (card.cmd_len == sizeof card.cmd) run_command();
+  } else if (byte == 0xfe) {
+    assert(card.stream == 24);
+    card.writing = true, card.received = 0;
+  } else if (card.stream == 17) queue_data(disk[card.lba], 512), card.stream = 0;
+  return 0xff;
+}
+static uint8_t exchange(uint8_t byte) {
+  assert(spi_blocks[0].cr0 == 7);
+  if (++wire == pull_at) present = false;
+  uint8_t miso = present && !cs_level ? answer(byte) : 0xff;
+  return wire == flip_at ? miso ^ 0x10 : miso;
+}
+
+void gpio_put(uint pin, bool level) {
+  if (pin != CS) return;
+  cs_level = level;
+  if (!level) return;
+  card.cmd_len = card.sent = card.queued = card.stream = 0;
+  card.writing = false;
+}
 void gpio_set_dir(uint pin, bool out) { assert(pin != CS || !out || cs_level); }
 void gpio_set_function(uint pin, int function) { (void)pin, (void)function; }
 void panio_hal_gpio_configure(uint8_t pin, panio_gpio_mode_t mode, panio_gpio_pull_t pull) {
   assert(mode == PANIO_GPIO_INPUT && (pin != CS || pull == PANIO_GPIO_PULL_UP));
   gpio_put(pin, false);
 }
-uint32_t panio_hal_now_ms(void) { return 0; }
+uint32_t panio_hal_now_ms(void) { static uint32_t ms; return ms++; }
 bool panio_rt_isr_push(panio_isr_event_t event) {
   assert(event.type == PANIO_EVENT_TASK_WAKE && event.id == 3);
   return ++wakes > 0;
 }
 
 uint spi_init(spi_inst_t *spi, uint hz) { return spi->cr1 = SPI_SSPCR1_SSE_BITS, hz; }
-uint spi_set_baudrate(spi_inst_t *spi, uint hz) { return spi->cpsr = hz; }
+uint spi_set_baudrate(spi_inst_t *spi, uint hz) {
+  assert(hz == 400000 || hz == 20000000);
+  return spi->cpsr = hz;
+}
 void spi_set_format(spi_inst_t *spi, uint bits, int cpol, int cpha, int order) {
   assert(bits == 8 && cpol == SPI_CPOL_0 && cpha == SPI_CPHA_0 && order == SPI_MSB_FIRST);
   spi->cr0 = 7;
 }
 int spi_write_read_blocking(spi_inst_t *spi, const uint8_t *tx, uint8_t *rx, size_t len) {
-  return (void)spi, memcpy(rx, tx, len), (int)len;
+  for (size_t i = 0; i < len; i++) rx[i] = exchange(tx[i]);
+  return (void)spi, (int)len;
 }
 int spi_write_blocking(spi_inst_t *spi, const uint8_t *tx, size_t len) {
-  return (void)spi, (void)tx, (int)len;
+  for (size_t i = 0; i < len; i++) exchange(tx[i]);
+  return (void)spi, (int)len;
 }
 int spi_read_blocking(spi_inst_t *spi, uint8_t fill, uint8_t *rx, size_t len) {
-  return (void)spi, memset(rx, fill, len), (int)len;
-}
-
-static panio_sd_err_t access_card(const panio_sd_spi_t *sd) {
-  assert(spi_blocks[0].cr0 == 7);
-  if (!sd->initialized) return PANIO_SD_ERR_INVALID;
-  return present ? PANIO_SD_OK : PANIO_SD_ERR_TIMEOUT;
-}
-panio_sd_err_t panio_sd_spi_init(panio_sd_spi_t *sd, const panio_sd_spi_io_t *io, uint32_t hz) {
-  assert(hz == 20000000);
-  *sd = (panio_sd_spi_t){.io = *io, .initialized = present};
-  io->set_freq_hz(io->ctx, hz);
-  return present ? PANIO_SD_OK : PANIO_SD_ERR_NO_CARD;
-}
-void panio_sd_spi_deinit(panio_sd_spi_t *sd) { *sd = (panio_sd_spi_t){0}; }
-panio_sd_err_t panio_sd_spi_sync(panio_sd_spi_t *sd) { return access_card(sd); }
-panio_sd_err_t panio_sd_spi_read_blocks(panio_sd_spi_t *sd, uint32_t lba, uint8_t *buf,
-                                        uint32_t count) {
-  assert(lba + count <= SECTORS);
-  panio_sd_err_t err = access_card(sd);
-  if (!err) memcpy(buf, disk[lba], count * 512);
-  return err;
-}
-panio_sd_err_t panio_sd_spi_write_blocks(panio_sd_spi_t *sd, uint32_t lba, const uint8_t *buf,
-                                         uint32_t count) {
-  assert(lba + count <= SECTORS);
-  panio_sd_err_t err = access_card(sd);
-  if (!err) memcpy(disk[lba], buf, count * 512);
-  return err;
+  for (size_t i = 0; i < len; i++) rx[i] = exchange(fill);
+  return (void)spi, (int)len;
 }
 
 static void format(void) {
   static const uint8_t boot[] = {0xeb, 0x3c, 0x90, 'M', 'S', 'D', 'O', 'S', '5', '.', '0',
                                  0, 2, 1, 1, 0, 1, 0, 2, SECTORS, 0, 0xf8, 1, 0};
+  memset(disk, 0, sizeof disk);
   memcpy(disk[0], boot, sizeof boot);
   memcpy(&disk[0][510], "\\x55\\xaa", 2);
   memcpy(disk[1], "\\xf8\\xff\\xff", 3);
@@ -273,6 +334,18 @@ static panio_err_t mount(bool sdmmc) {
   const panio_sd_cfg_t config = {
       .sdmmc = sdmmc, .sck = 18, .mosi = 19, .miso = 16, .cs = CS, .freq_hz = 20000000};
   return panio_hal_sd_mount_async(&config, 3, &err);
+}
+
+static bool arrange(char op, unsigned number) {
+  switch (op) {
+    case 'p': present = number, pull_at = -1ul; return true;
+    case 'P': pull_at = wire + number; return true;
+    case 'F': flip_at = wire + number; return true;
+    case 'S': supported = number; return true;
+    case 'N': format(); return true;
+    case 'u': panio_hal_sd_unmount(); return true;
+    default: return false;
+  }
 }
 
 static panio_err_t perform(const char *op, const char *path, unsigned number) {
@@ -297,7 +370,14 @@ static void report(char op) {
   printf("\\n");
 }
 
-int main(void) {
+static int print_folding(void) {
+  for (unsigned unit = 0; unit < 0x10000; unit++) printf("%u\\n", (unsigned)ff_wtoupper(unit));
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  (void)argv;
+  if (argc > 1) return print_folding();
   char op[2], hex[1024], path[512];
   unsigned number, done = 0;
   for (size_t i = 0; i < 32768; i++) data[i] = (uint8_t)(i * 7);
@@ -307,9 +387,7 @@ int main(void) {
     size_t used = 0;
     for (; hex[2 * used + 2]; used++) assert(sscanf(&hex[2 * used + 2], "%2hhx", (unsigned char *)&path[used]) == 1);
     path[used] = 0;
-    if (op[0] == 'p') present = number;
-    else if (op[0] == 'u') panio_hal_sd_unmount();
-    else {
+    if (!arrange(op[0], number)) {
       assert(perform(op, path, number) == PANIO_OK && wakes == ++done);
       report(op[0]);
     }
@@ -331,7 +409,9 @@ const ERRORS: readonly (SdError | "ok")[] = [
 ];
 
 type Operation = "m" | "u" | "p" | "w" | "a" | "r" | "s" | "d" | "k";
-type Step = readonly [operation: Operation, path?: string, number?: number];
+/** Pull the card or flip an incoming bit after so many bytes, support the card, make a new volume. */
+type Fault = "P" | "F" | "S" | "N";
+type Step = readonly [operation: Operation | Fault, path?: string, number?: number];
 
 const BAD_PATHS = ["", "/", "..", "a/../b", "./a", "a/.. /b", "..\\a", "a\nb", "0:/a", "a?"];
 
@@ -371,6 +451,11 @@ const SCRIPT: readonly Step[] = [
   ["w", "a long näme with ünicode.jpeg", 9],
   ["r", "A LONG NÄME WITH ÜNICODE.JPEG", 2],
   ["d", "a long näme with ünicode.jpeg"],
+  ["w", "straße.txt", 1],
+  ["w", "STRASSE.TXT", 2],
+  ["s", "straße.txt"],
+  ["d", "straße.txt"],
+  ["d", "STRASSE.TXT"],
   ["w", "x".repeat(247), 4],
   ["d", "x".repeat(247)],
   ["w", "x".repeat(248), 4],
@@ -450,26 +535,16 @@ async function simulate(card: VirtualSdCard, [operation, file = "", number = 0]:
   }
 }
 
-async function buildHarness(sdk: string): Promise<string> {
-  const dir = path.join(workDir, "host");
-  const source = path.join(sdk, "lib/tinyusb/lib/fatfs/source");
-  await Bun.write(path.join(dir, "harness.c"), HARNESS);
-  for (const [file, text] of Object.entries(FAKE_SDK)) await Bun.write(path.join(dir, file), text);
-  for (const file of ["ff.c", "ff.h", "ffunicode.c", "diskio.h"]) {
-    await copyFile(path.join(source, file), path.join(dir, file));
-  }
-  const flags = ["-std=c11", "-O1", "-g", "-fsanitize=address,undefined"];
-  const includes = [dir, ...["hal-rp2", "sd", "include"].map((name) => path.join(RUNTIME, name))];
+async function writeAll(dir: string, files: Record<string, string>): Promise<void> {
+  for (const [file, text] of Object.entries(files)) await Bun.write(path.join(dir, file), text);
+}
+
+function compile(dir: string, hal: string, sources: readonly string[]): string {
   const binary = path.join(dir, "harness");
-  const hal = path.join(RUNTIME, "hal-rp2", "hal_rp2_sd.c");
-  const sources = [
-    hal,
-    ...["harness.c", "ff.c", "ffunicode.c"].map((name) => path.join(dir, name)),
-  ];
+  const includes = [dir, ...[hal, "sd", "include"].map((name) => path.join(RUNTIME, name))];
   const { exitCode, stderr } = Bun.spawnSync([
     "cc",
-    ...flags,
-    "-fno-sanitize-recover=all",
+    ...["-std=gnu11", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"],
     "-DPANIO_USE_SD=1",
     ...includes.map((include) => `-I${include}`),
     ...sources,
@@ -481,19 +556,47 @@ async function buildHarness(sdk: string): Promise<string> {
   return binary;
 }
 
+async function buildHarness(sdk: string): Promise<string> {
+  const dir = path.join(workDir, "host");
+  const source = path.join(sdk, "lib/tinyusb/lib/fatfs/source");
+  await writeAll(dir, { ...FAKE_SDK, "harness.c": HARNESS });
+  for (const file of ["ff.c", "ff.h", "ffunicode.c", "diskio.h"]) {
+    await copyFile(path.join(source, file), path.join(dir, file));
+  }
+  return compile(dir, "hal-rp2", [
+    path.join(RUNTIME, "hal-rp2", "hal_rp2_sd.c"),
+    path.join(RUNTIME, "sd", "panio_sd_spi.c"),
+    ...["harness.c", "ff.c", "ffunicode.c"].map((name) => path.join(dir, name)),
+  ]);
+}
+
+function run(command: string[], input = ""): string[] {
+  const { stdout, stderr } = Bun.spawnSync(command, { stdin: Buffer.from(input) });
+  expect(stderr.toString()).toBe("");
+  return stdout.toString().trim().split("\n");
+}
+
 function runHarness(binary: string, script: readonly Step[]): string[] {
   const lines = script.map(
     ([operation, file = "", number = 0]) =>
       `${operation} =00${Buffer.from(file).toString("hex")} ${number}`,
   );
-  const { stdout, stderr } = Bun.spawnSync([binary], { stdin: Buffer.from(lines.join("\n")) });
-  expect(stderr.toString()).toBe("");
-  return stdout.toString().trim().split("\n");
+  return run([binary], lines.join("\n"));
 }
 
-test.skipIf(picoSdk === undefined)(
-  "the RP2 HAL and VirtualSdCard agree on every result",
-  async () => {
+const code = (name: SdError | "ok"): string => `${ERRORS.indexOf(name)}`;
+/** Each of the operations below exchanges more bytes than this with the card. */
+const OFFSETS = Array.from({ length: 1900 }, (_, index) => index + 1);
+const FILE = `0 1000 ${checksum(pattern(1000))}`;
+
+describe.skipIf(picoSdk === undefined)("the RP2 HAL on a computer", () => {
+  let binary = "";
+
+  beforeAll(async () => {
+    binary = await buildHarness(picoSdk ?? "");
+  }, 60_000);
+
+  test("agrees with VirtualSdCard on every result", async () => {
     const card = new VirtualSdCard();
     card.setCapacityBytes(CLUSTERS * CLUSTER);
     const simulated: string[] = [];
@@ -502,15 +605,245 @@ test.skipIf(picoSdk === undefined)(
       const line = await simulate(card, step);
       if (typeof line === "string") simulated.push(line);
     }
-    const binary = await buildHarness(picoSdk ?? "");
     const label = (line: string, index: number) => `${operations[index]?.join(" ")} -> ${line}`;
     expect(runHarness(binary, SCRIPT).map(label)).toEqual(simulated.map(label));
-    expect(runHarness(binary, [["m", "", 1]])).toEqual([`${ERRORS.indexOf("invalid")}`]);
-    expect(runHarness(binary, FULL_DIRECTORY).slice(-3)).toEqual(
-      ["ok", "no_space", "not_found"].map(
-        (name) => `${ERRORS.findIndex((error) => error === name)}`,
-      ),
-    );
-  },
-  60_000,
-);
+    expect(runHarness(binary, [["m", "", 1]])).toEqual([code("invalid")]);
+    expect(runHarness(binary, FULL_DIRECTORY).slice(-3)).toEqual([
+      code("ok"),
+      code("no_space"),
+      code("not_found"),
+    ]);
+  });
+
+  test("tells the same file names apart as VirtualSdCard", async () => {
+    const card = new VirtualSdCard();
+    await card.mount({ sdmmc: false } as SdConfig);
+    const folded = run([binary, "folding"]).map(Number);
+    const cased = folded.flatMap((upper, unit) => {
+      const char = String.fromCharCode(unit);
+      const isCased = char.toUpperCase() !== char || char.toLowerCase() !== char;
+      return isCased || upper !== unit ? [unit, upper] : [];
+    });
+    const seen = new Set<number>();
+    for (const unit of new Set(cased)) {
+      const upper = folded[unit] ?? unit;
+      const result = await card.mkdir(String.fromCharCode(unit));
+      expect([unit, status(result)]).toEqual([unit, seen.has(upper) ? 4 : 0]);
+      seen.add(upper);
+    }
+    expect(seen.size).toBeGreaterThan(1000);
+  });
+
+  test.each<{ operation: Step }>([
+    { operation: ["r", "f", 0] },
+    { operation: ["w", "f", 1000] },
+    { operation: ["a", "f", 1000] },
+    { operation: ["k", "d"] },
+  ])("a card pulled at any byte of $operation is lost until it is mounted", ({ operation }) => {
+    const script = OFFSETS.flatMap((offset): Step[] => [
+      ["N"],
+      ["m"],
+      ["w", "f", 1000],
+      ["m"],
+      ["P", "", offset],
+      operation,
+      ["p", "", 1],
+      ["r", "f", 0],
+      ["m"],
+    ]);
+    const results = runHarness(binary, script);
+    expect(results.length).toBe(6 * OFFSETS.length);
+    const [ok, noCard] = [code("ok"), code("no_card")];
+    const expected = [ok, ok, ok, noCard, noCard, ok].join();
+    const isWrong = (_: number, index: number) =>
+      results.slice(6 * index, 6 * index + 6).join() !== expected;
+    expect(OFFSETS.filter(isWrong)).toEqual([]);
+  });
+
+  test("a flipped bit fails a read or is harmless, and the card stays usable", () => {
+    const reads = OFFSETS.flatMap((offset): Step[] => [
+      ["m"],
+      ["F", "", offset],
+      ["r", "f", 0],
+      ["r", "f", 0],
+    ]);
+    const results = runHarness(binary, [["m"], ["w", "f", 1000], ...reads]).slice(2);
+    const flipped = results.filter((_, index) => index % 3 === 1);
+    expect(new Set(flipped)).toEqual(new Set([FILE, code("io_error")]));
+    expect(flipped.filter((line) => line !== FILE).length).toBeGreaterThan(1500);
+    expect(new Set(results.filter((_, index) => index % 3 === 2))).toEqual(new Set([FILE]));
+  });
+
+  test("only a missing card fails to mount with no_card", () => {
+    const flips = OFFSETS.flatMap((offset): Step[] => [["F", "", offset], ["m"]]);
+    const unusable: Step[] = [["S"], ["m"], ["S", "", 1], ["m"], ["p"], ["m"]];
+    expect(runHarness(binary, unusable)).toEqual([code("io_error"), code("ok"), code("no_card")]);
+    expect(new Set(runHarness(binary, flips))).toEqual(new Set([code("ok"), code("io_error")]));
+  });
+});
+
+/* ---- hal_esp32_sd.c on a computer: its worker over files that fail ---- */
+
+const FAKE_IDF = {
+  "driver/ledc.h": "typedef int ledc_mode_t, ledc_timer_t, ledc_channel_t;",
+  "driver/rmt_tx.h": "typedef int esp_err_t, rmt_tx_channel_config_t, rmt_channel_handle_t;",
+  "driver/spi_master.h": "typedef int spi_host_device_t;",
+  "driver/gpio.h": `#pragma once
+typedef int gpio_num_t;
+enum { GPIO_NUM_MAX = 49 };
+#define GPIO_IS_VALID_OUTPUT_GPIO(pin) ((pin) < GPIO_NUM_MAX)
+esp_err_t gpio_pullup_en(gpio_num_t pin);
+`,
+  "driver/sdspi_host.h": `#pragma once
+typedef struct { int max_freq_khz; } sdmmc_host_t;
+typedef struct { int host_id, gpio_cs; } sdspi_device_config_t;
+#define SDSPI_HOST_DEFAULT() {0}
+#define SDSPI_DEVICE_CONFIG_DEFAULT() {0}
+`,
+  "sdmmc_cmd.h": `#pragma once
+enum { ESP_OK, ESP_ERR_INVALID_ARG = 0x102, ESP_ERR_INVALID_STATE, ESP_ERR_TIMEOUT = 0x107 };
+enum { SDMMC_FREQ_PROBING = 400, SDMMC_FREQ_DEFAULT = 20000 };
+typedef struct { int unused; } sdmmc_card_t;
+esp_err_t sdmmc_get_status(sdmmc_card_t *card);
+`,
+  "esp_vfs_fat.h": `#pragma once
+#include "sdmmc_cmd.h"
+typedef struct { int max_files; bool disk_status_check_enable; } esp_vfs_fat_mount_config_t;
+esp_err_t esp_vfs_fat_sdspi_mount(const char *root, const sdmmc_host_t *host,
+                                  const sdspi_device_config_t *device,
+                                  const esp_vfs_fat_mount_config_t *config, sdmmc_card_t **out);
+esp_err_t esp_vfs_fat_sdcard_unmount(const char *root, sdmmc_card_t *card);
+`,
+  "freertos/FreeRTOS.h": "enum { pdTRUE = 1, pdPASS = 1, portMAX_DELAY = -1 };",
+  "freertos/task.h": `#pragma once
+typedef void *TaskHandle_t;
+int xTaskCreate(void (*run)(void *), const char *name, int stack, void *context, int priority,
+                TaskHandle_t *out);
+void xTaskNotifyGive(TaskHandle_t task);
+int ulTaskNotifyTake(int clear, int ticks);
+void vTaskDelay(int ticks);
+`,
+  "soc/soc_caps.h": "enum { SOC_SPI_PERIPH_NUM = 3 };",
+};
+
+/* The worker runs inside xTaskNotifyGive until it waits again. */
+const ESP32_HARNESS = `#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <setjmp.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static enum { WORKS, BUS_FAULT, PULLED } next_read;
+static bool present = true;
+
+static int fake_open(const char *path, int flags, ...) {
+  (void)path, (void)flags;
+  return present ? 3 : (errno = ENODEV, -1);
+}
+static ssize_t fake_pread(int fd, void *buf, size_t len, off_t offset) {
+  (void)fd, (void)buf, (void)offset;
+  if (next_read == PULLED) present = false;
+  return next_read == WORKS ? (ssize_t)len : (errno = EIO, -1);
+}
+static int fake_close(int fd) { return (void)fd, 0; }
+
+#define open fake_open
+#define pread fake_pread
+#define close fake_close
+#include "hal_esp32_sd.c"
+
+static sdmmc_card_t slot;
+static void (*work)(void *);
+static bool notified;
+static jmp_buf waiting;
+
+int xTaskCreate(void (*run)(void *), const char *name, int stack, void *context, int priority,
+                TaskHandle_t *out) {
+  (void)name, (void)stack, (void)context, (void)priority;
+  work = run;
+  *out = &slot;
+  return pdPASS;
+}
+void xTaskNotifyGive(TaskHandle_t task) {
+  (void)task;
+  notified = true;
+  if (!setjmp(waiting)) work(NULL);
+}
+int ulTaskNotifyTake(int clear, int ticks) {
+  (void)clear, (void)ticks;
+  if (!notified) longjmp(waiting, 1);
+  notified = false;
+  return 1;
+}
+void vTaskDelay(int ticks) { (void)ticks; }
+void panio_esp32_push(uint8_t core, panio_isr_event_t event) { assert(core == 0 && event.id == 3); }
+void panio_hal_gpio_configure(uint8_t pin, panio_gpio_mode_t mode, panio_gpio_pull_t pull) {
+  (void)pin, (void)mode, (void)pull;
+}
+esp_err_t gpio_pullup_en(gpio_num_t pin) { return (void)pin, ESP_OK; }
+spi_host_device_t panio_esp32_spi_host_of(uint8_t bus) { return bus; }
+esp_err_t panio_esp32_spi_host_acquire(spi_host_device_t host, uint8_t mosi, uint8_t miso,
+                                       uint8_t sck) {
+  return (void)host, (void)mosi, (void)miso, (void)sck, ESP_OK;
+}
+void panio_esp32_spi_host_release(spi_host_device_t host) { (void)host; }
+esp_err_t sdmmc_get_status(sdmmc_card_t *of) {
+  assert(of == &slot);
+  return present ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+esp_err_t esp_vfs_fat_sdspi_mount(const char *root, const sdmmc_host_t *host,
+                                  const sdspi_device_config_t *device,
+                                  const esp_vfs_fat_mount_config_t *config, sdmmc_card_t **out) {
+  (void)root, (void)host, (void)device;
+  assert(config->disk_status_check_enable);
+  *out = &slot;
+  return present ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+esp_err_t esp_vfs_fat_sdcard_unmount(const char *root, sdmmc_card_t *of) {
+  return (void)root, (void)of, ESP_OK;
+}
+
+int main(void) {
+  const panio_sd_cfg_t config = {.sck = 18, .mosi = 23, .miso = 19, .cs = 5};
+  static uint8_t buf[4];
+  size_t len;
+  panio_sd_fs_err_t err;
+  for (int op; (op = getchar()) != EOF;) {
+    if (op == 'i') present = true;
+    else if (op == 'p') present = false;
+    else if (op == 'm') {
+      assert(panio_hal_sd_mount_async(&config, 3, &err) == PANIO_OK);
+      printf("%d\\n", err);
+    } else {
+      next_read = op == 'r' ? WORKS : op == 'b' ? BUS_FAULT : PULLED;
+      assert(panio_hal_sd_read_async("f", 0, buf, sizeof buf, &len, 3, &err) == PANIO_OK);
+      assert(panio_hal_sd_is_mounted());
+      printf("%d\\n", err);
+    }
+  }
+}
+`;
+
+/** Mount, insert, pull, or a read that works, meets a bus fault or has its card pulled. */
+type Esp32Step = "m" | "i" | "p" | "r" | "b" | "x";
+
+test("the ESP32 HAL reports a card pulled during a read until it is mounted again", async () => {
+  const dir = path.join(workDir, "host-esp32");
+  await writeAll(dir, { ...FAKE_IDF, "harness.c": ESP32_HARNESS });
+  const binary = compile(dir, "hal-esp32", [path.join(dir, "harness.c")]);
+  const results = (steps: readonly Esp32Step[]) =>
+    run([binary], steps.join("")).map((line) => ERRORS[Number(line)]);
+  expect(results(["m", "b", "r"])).toEqual(["ok", "io_error", "ok"]);
+  expect(results(["m", "x", "r", "i", "r", "m", "r"])).toEqual([
+    "ok",
+    "no_card",
+    "no_card",
+    "no_card",
+    "ok",
+    "ok",
+  ]);
+  expect(results(["m", "p", "r", "i", "r"])).toEqual(["ok", "no_card", "no_card"]);
+}, 60_000);

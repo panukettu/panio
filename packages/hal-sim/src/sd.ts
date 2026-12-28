@@ -14,6 +14,9 @@ const DEFAULT_CAPACITY = 32 * 1_048_576;
 const MAX_PATH_BYTES = 248;
 const RESERVED = '\\:*?"<>|\u007F';
 const DIRECTORY = "directory";
+/** All but the characters that have an upper case in Unicode and not in FatFs. */
+const FOLDED =
+  /[^\u0345\u00B5\u0131\u017F\u019B\u01C5\u01C8\u01CB\u01F2\u023F\u0240\u0250-\u0252\u025C\u0261\u0264-\u0266\u026A\u026C\u0271\u0282\u0287\u029D\u029E\u0371\u0373\u0377\u03D0-\u03D7\u03F0\u03F1\u03F3\u03F5\u0514-\u052F\u10D0-\u10FF\u13F8-\u13FD\u1C80-\u1C8A\u1D79\u1D8E\u1E9B\u1EFA-\u1EFF\u1FBE\u2C5F\u2C72\u2C73\u2CEB-\u2CF3\u2D27\u2D2D\uA640-\uABBF\u{10000}-\u{10FFFF}]/gu;
 
 type Entry = Uint8Array | typeof DIRECTORY;
 
@@ -26,10 +29,16 @@ function hasReserved(path: string): boolean {
   return false;
 }
 
+/** Matches names like `ff_wtoupper`, which maps one character to one, so `ß` is not `SS`. */
+function foldCase(char: string): string {
+  const upper = char.toUpperCase();
+  return upper.length === 1 ? upper : char.toLowerCase();
+}
+
 /** FAT ignores case, and dots and spaces at the end of a name, so `..` and the like name nothing. */
 function normalize(path: string): string | undefined {
   const names = path.split("/").filter((name) => name !== "");
-  const keys = names.map((name) => name.replace(/[. ]+$/u, "").toUpperCase());
+  const keys = names.map((name) => name.replace(/[. ]+$/u, "").replace(FOLDED, foldCase));
   const isNamed = keys.length > 0 && !keys.includes("");
   if (!isNamed || hasReserved(path) || Buffer.byteLength(`/${names.join("/")}`) > MAX_PATH_BYTES) {
     return undefined;

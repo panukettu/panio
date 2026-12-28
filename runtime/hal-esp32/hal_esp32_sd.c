@@ -18,6 +18,7 @@
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "sdmmc_cmd.h"
 #include "soc/soc_caps.h"
 
 #if SOC_SDMMC_HOST_SUPPORTED
@@ -55,6 +56,7 @@ static request_t request;
 static char full_path[PATH_CAP];
 static TaskHandle_t worker;
 static sdmmc_card_t *volatile card; /* NULL = not mounted */
+static bool card_lost; /* pulled out, and has to be mounted again */
 static spi_host_device_t spi_host;
 static bool on_spi;
 
@@ -205,6 +207,7 @@ static panio_sd_fs_err_t mount_card(void) {
   esp_err_t err = cfg->sdmmc ? mount_sdmmc(cfg, &found) : mount_sdspi(cfg, &found);
   if (err != ESP_OK) return mount_error(err);
   on_spi = !cfg->sdmmc;
+  card_lost = false;
   card = found;
   return PANIO_SD_OK_ERR;
 }
@@ -274,11 +277,21 @@ static void finish(panio_sd_fs_err_t err) {
   panio_esp32_push(core, (panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = task_id});
 }
 
+/* A card that is pulled out during a transfer fails it before FatFs checks the status again. */
+static panio_sd_fs_err_t run_request(void) {
+  if (card_lost && request.run != mount_card) return PANIO_SD_NO_CARD;
+  panio_sd_fs_err_t err = request.run();
+  if (card == NULL) return err;
+  if (err == PANIO_SD_IO_ERROR && sdmmc_get_status(card) != ESP_OK) err = PANIO_SD_NO_CARD;
+  card_lost = err == PANIO_SD_NO_CARD;
+  return err;
+}
+
 static void run_requests(void *context) {
   (void)context;
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    finish(request.run());
+    finish(run_request());
   }
 }
 
