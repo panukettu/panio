@@ -88,6 +88,14 @@ static panio_err_t panio_max7219_send(panio_max7219_t *dev, panio_max7219_op_t *
                                    &op->err);
 }
 
+static void panio_max7219_begin(panio_max7219_t *dev, panio_max7219_op_t *op, uint8_t first) {
+  dev->busy = true;
+  if (first == PANIO_MAX7219_TEST) dev->shutdown = false;
+  if (first == PANIO_MAX7219_INTENSITY) dev->intensity = op->value > 15 ? 15 : op->value;
+  if (first == PANIO_MAX7219_POWER) dev->shutdown = op->on;
+  op->step = 1;
+}
+
 static panio_poll_t panio_max7219_run(panio_max7219_t *dev, panio_max7219_op_t *op, uint8_t first,
                                       uint8_t count, const panio_ctx_t *ctx) {
   if (op->step == 0) {
@@ -95,8 +103,7 @@ static panio_poll_t panio_max7219_run(panio_max7219_t *dev, panio_max7219_op_t *
       panio_rt_sleep_ms(ctx->rt, ctx->task_id, 1);
       return PANIO_POLL_PENDING;
     }
-    dev->busy = true;
-    op->step = 1;
+    panio_max7219_begin(dev, op, first);
   }
   if (op->err == PANIO_OK && op->step <= count) {
     panio_err_t status = panio_max7219_send(dev, op, (uint8_t)(first + op->step - 1), ctx);
@@ -114,7 +121,6 @@ static panio_poll_t panio_max7219_run(panio_max7219_t *dev, panio_max7219_op_t *
 /* Registers keep their values through a reset of the MCU, so init sets all of them. */
 static panio_poll_t panio_max7219_init(panio_max7219_t *dev, panio_max7219_op_t *op,
                                        const panio_ctx_t *ctx) {
-  if (op->step == 0) dev->shutdown = false;
   return panio_max7219_run(dev, op, PANIO_MAX7219_TEST, PANIO_MAX7219_ALL, ctx);
 }
 
@@ -127,13 +133,11 @@ static panio_poll_t panio_max7219_flush(panio_max7219_t *dev, panio_max7219_op_t
 /* @snippet panio_max7219_set_intensity */
 static panio_poll_t panio_max7219_set_intensity(panio_max7219_t *dev, panio_max7219_op_t *op,
                                                 const panio_ctx_t *ctx) {
-  if (op->step == 0) dev->intensity = op->value > 15 ? 15 : op->value;
   return panio_max7219_run(dev, op, PANIO_MAX7219_INTENSITY, 1, ctx);
 }
 
 /* @snippet panio_max7219_set_shutdown */
 static panio_poll_t panio_max7219_set_shutdown(panio_max7219_t *dev, panio_max7219_op_t *op,
                                                const panio_ctx_t *ctx) {
-  if (op->step == 0) dev->shutdown = op->on;
   return panio_max7219_run(dev, op, PANIO_MAX7219_POWER, 1, ctx);
 }

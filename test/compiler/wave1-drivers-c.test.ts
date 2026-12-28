@@ -42,10 +42,10 @@ typedef struct {
 } panio_st7735s_t;
 typedef struct {
   const uint8_t *data;
-  uint16_t len;
+  uint16_t len, step;
   panio_err_t err;
   status_t result;
-  uint8_t cursor, step, phase, settle_ms, retries, left;
+  uint8_t cursor, phase, settle_ms, retries, left;
 } panio_st7735s_op_t;
 
 typedef struct {
@@ -73,7 +73,7 @@ typedef struct {
   } result;
 } panio_xpt2046_op_t;
 
-typedef struct { uint8_t bus, address; } panio_ds1307_t;
+typedef struct { uint8_t bus, address; bool busy; } panio_ds1307_t;
 typedef struct {
   TRANSFER;
   uint8_t tx[9], rx[7];
@@ -242,6 +242,11 @@ static panio_err_t transfer(uint8_t bus, uint8_t address, const uint8_t *tx, uin
   panio_err_t outcome = mock.i2c_result;
   if (address == 0x50) {
     if (outcome == PANIO_OK) mock.i2c_result = access_eeprom(tx, n, len);
+  } else if (address == 0x0C) {
+    if (tx[0] == 0xF0) assert(len == 0);
+    else if (tx[0] == 0x4F) assert(len == 9);
+    else assert(len == 1);
+    memcpy(mock.i2c_reply, &registers[tx[0]], len);
   } else {
     for (uint16_t i = 1; i < n; i++) registers[(uint8_t)(tx[0] + i - 1)] = tx[i];
     for (uint16_t i = 0; i < len; i++) mock.i2c_reply[i] = registers[(uint8_t)(tx[0] + i)];
@@ -316,7 +321,7 @@ static void convert_touch(uint8_t command, uint8_t *rx) {
       assert(false);
   }
   touch.commands[touch.count++ % sizeof touch.commands] = command;
-  touch.irq_disabled = (command & 3) != 0;
+  touch.irq_disabled = (command & 1) != 0;
   drive_irq();
   rx[0] = 0xFF;
   rx[1] = 0x80 | (uint8_t)(value >> 5);
@@ -340,7 +345,7 @@ static panio_err_t transfer_spi(uint8_t bus, const uint8_t *tx, uint8_t *rx, siz
   panio_err_t status = rx == NULL ? panio_hal_spi_write_async(bus, tx, len, task, err)
                                   : panio_hal_spi_transfer_async(bus, tx, rx, len, task, err);
   if (spi[bus].cs == LCD_CS) {
-    assert(rx == NULL && spi[bus].hz == 20000000);
+    assert(rx == NULL && spi[bus].hz == 15000000);
     write_lcd(tx, len);
   } else if (spi[bus].cs == LED_CS) {
     assert(rx == NULL && spi[bus].hz == 10000000);
@@ -434,7 +439,7 @@ const SPI_CHECKS = String.raw`
 enum { LCD_WIDTH = 3, LCD_HEIGHT = 20, LCD_BYTES = LCD_WIDTH * LCD_HEIGHT * 2 };
 static uint8_t lcd_pixels[LCD_BYTES];
 static panio_st7735s_t lcd = {.canvas = {lcd_pixels, LCD_WIDTH, LCD_HEIGHT, false},
-                              .freq_hz = 20000000, .sck = 18, .mosi = 19, .cs = LCD_CS,
+                              .freq_hz = 15000000, .sck = 18, .mosi = 19, .cs = LCD_CS,
                               .dc = LCD_DC, .rst = LCD_RST, .x_offset = 2, .y_offset = 1};
 TASK(st7735s_init, lcd)
 TASK(st7735s_flush, lcd)
@@ -513,6 +518,25 @@ static void check_lcd_flush(void) {
   assert(lost.result.error == PANIO_SYM_overrun && !lcd.busy);
 }
 
+/* Exercise more than 255 steps independently of the TypeScript panel bounds. */
+static void check_lcd_long_flush(void) {
+#ifndef __AVR__
+  reset();
+  uint8_t pixels[2 * 4096] = {0};
+  panio_canvas_t saved = lcd.canvas;
+  lcd.canvas = (panio_canvas_t){pixels, 1, 4096, false};
+  panio_st7735s_attach(&lcd);
+  panio_st7735s_op_t flush = {0};
+  start(st7735s_flush, &flush);
+  for (uint16_t ms = 0; ms < 300; ms++) {
+    wire_len = 0;
+    run(1);
+  }
+  assert(flush.result.ok && wire_calls == 5 + 256);
+  lcd.canvas = saved;
+#endif
+}
+
 static uint8_t led_rows[8 * MODULES], led_tx[2 * MODULES];
 static panio_max7219_t leds = {.rows = led_rows, .tx = led_tx, .freq_hz = 10000000,
                                .cascaded = MODULES, .intensity = 4, .sck = 18, .mosi = 19,
@@ -521,6 +545,20 @@ TASK(max7219_init, leds)
 TASK(max7219_flush, leds)
 TASK(max7219_set_intensity, leds)
 TASK(max7219_set_shutdown, leds)
+
+static void check_matrix_pair(panio_poll_fn_t setter, uint8_t reg, uint8_t first, uint8_t second) {
+  reset();
+  assert(panio_max7219_attach(&leds) == PANIO_OK);
+  panio_max7219_op_t a = {.value = first, .on = !first};
+  panio_max7219_op_t b = {.value = second, .on = !second};
+  spi[0].busy_until = 1;
+  start(setter, &a);
+  start(setter, &b);
+  run(1);
+  assert(matrix.transfers == 1 && matrix.registers[0][reg] == first);
+  run(2);
+  assert(a.result.ok && b.result.ok && matrix.transfers == 2 && matrix.registers[0][reg] == second);
+}
 
 static void check_matrix(void) {
   reset();
@@ -733,6 +771,36 @@ static void check_nvram(void) {
   assert(!lost.result.ok && lost.result.error == PANIO_SYM_nack && lost.done == 8);
 }
 
+static void check_nvram_concurrency(void) {
+  reset();
+  uint8_t out[20], in[20] = {0};
+  for (uint8_t i = 0; i < sizeof out; i++) out[i] = i + 1;
+  panio_ds1307_ram_op_t write = {.tx = out, .len = sizeof out};
+  panio_ds1307_ram_op_t read = {.rx = in, .len = sizeof in};
+  i2c_busy = 1;
+  start(ds1307_write_ram, &write);
+  start(ds1307_read_ram, &read);
+  run(1);
+  SENT(0x08, 1, 2, 3, 4, 5, 6, 7, 8);
+  i2c_busy = 1;
+  run(10);
+  SENT(0x10, 9, 10, 11, 12, 13, 14, 15, 16, 0x18, 17, 18, 19, 20, 0x08, 0x10, 0x18);
+  assert(write.result.ok && read.result.ok && !memcmp(in, out, sizeof in));
+}
+
+static void check_nvram_timeout(void) {
+  reset();
+  uint8_t out = 1, in = 0;
+  registers[0x08] = 0x5A;
+  panio_ds1307_ram_op_t write = {.tx = &out, .len = 1}, read = {.rx = &in, .len = 1};
+  i2c_busy = 101;
+  start(ds1307_write_ram, &write);
+  start(ds1307_read_ram, &read);
+  run(105);
+  SENT(0x08);
+  assert(write.result.error == PANIO_SYM_timeout && read.result.ok && in == 0x5A);
+}
+
 static panio_bm8563_t stick = {.address = 0x51};
 TASK(bm8563_init, stick)
 TASK(bm8563_read, stick)
@@ -908,8 +976,8 @@ static void check_hall(void) {
   SENT(0x80);
   run(2);
   SENT(0xF0);
-  run(20);
-  SENT(0x60, 0x00, 0x0A, 0x08, 0x3F, 0x4F);
+  run(22);
+  SENT(0x60, 0x00, 0x7C, 0x00, 0x60, 0x00, 0x00, 0x04, 0x60, 0x00, 0x0A, 0x08, 0x3F, 0x4F);
   assert(first.result.ok && hall.ready && mock.i2c_addr == 0x0C);
   CLOSE(first.result.value.tempC, 30);
   CLOSE(first.result.value.xUt, 150);
@@ -932,6 +1000,21 @@ static void check_hall(void) {
   SENT(0x80);
   run(30);
   assert(again.result.ok);
+}
+
+static void check_hall_status(uint8_t command, uint16_t sent) {
+  reset();
+  hall = (panio_mlx90393_t){.address = 0x0C};
+  panio_mlx90393_op_t failed = {0}, retry = {0};
+  registers[command] = 0x10;
+  start(mlx90393_read, &failed);
+  run(30);
+  assert(failed.result.error == PANIO_SYM_sensor_error && mock.i2c_tx.len == sent);
+  mock.i2c_tx.len = 0;
+  registers[command] = 0;
+  start(mlx90393_read, &retry);
+  run(30);
+  assert(retry.result.ok && mock.i2c_tx.bytes[0] == 0x80);
 }
 `;
 
@@ -980,13 +1063,18 @@ static void check_shift_in(void) {
 int main(void) {
   check_lcd_init();
   check_lcd_flush();
+  check_lcd_long_flush();
   check_matrix();
+  check_matrix_pair(max7219_set_intensity, 0x0A, 2, 9);
+  check_matrix_pair(max7219_set_shutdown, 0x0C, 0, 1);
   check_touch();
   check_touch_recovery();
   check_shared_spi();
   check_rtc();
   check_rtc_dates();
   check_nvram();
+  check_nvram_concurrency();
+  check_nvram_timeout();
   check_stick_rtc();
   check_eeprom(5);
   check_eeprom(10);
@@ -995,6 +1083,9 @@ int main(void) {
   check_compass();
   check_compass_errors();
   check_hall();
+  check_hall_status(0x80, 1);
+  check_hall_status(0x60, 6);
+  check_hall_status(0x3F, 15);
   check_shift_out();
   check_shift_in();
   return 0;
@@ -1015,6 +1106,97 @@ async function source(dir: string, extra = ""): Promise<string> {
 }
 
 const SHARED_SPI = ["ST7735S", "MAX7219", "XPT2046"].map((name) => `-DPANIO_${name}_SHARED_BUS`);
+
+// Exercise the HAL configuration routines with observable output latches and directions.
+const PIN_PROBE = String.raw`
+#include <assert.h>
+#include "panio_hal.h"
+enum { PIN_SS = 17, PIN_MOSI = 19, PIN_MISO = 16, PIN_SCK = 18, OTHER_CS = 13 };
+static bool high[32], output[32];
+
+static void check_pin(uint8_t pin) {
+  if (pin == PIN_SS || pin == OTHER_CS) assert(!output[pin] || high[pin]);
+}
+static void drive(uint8_t pin, bool level) {
+  high[pin] = level;
+  check_pin(pin);
+}
+static void direction(uint8_t pin, bool out) {
+  output[pin] = out;
+  check_pin(pin);
+}
+
+int main(void) {
+  uint8_t selects[] = {PIN_SS, OTHER_CS, PIN_SS, PANIO_PIN_NONE, OTHER_CS};
+  for (size_t i = 0; i < sizeof selects; i++) {
+    uint8_t cs = selects[i];
+    assert(panio_hal_spi_configure(0, PIN_MOSI, PIN_MISO, PIN_SCK, cs, 1000000, 0) == PANIO_OK);
+    assert(output[PIN_SS] && high[PIN_SS]);
+    if (i > 0) assert(output[OTHER_CS] && high[OTHER_CS]);
+  }
+}
+`;
+
+const AVR_PINS = String.raw`
+typedef struct { uint8_t port, mask; } avr_pin_t;
+static struct { uint8_t owner, cs; } spi;
+static uint8_t open_drain[32];
+static bool find_pin(uint8_t id, avr_pin_t *pin) {
+  *pin = (avr_pin_t){id, 1};
+  return id < 32;
+}
+#define pin_drive(pin, level) drive((pin).port, level)
+#define pin_output(pin) direction((pin).port, true)
+#define pin_release(pin) direction((pin).port, false)
+#define port_read(port) high[port]
+#define pin_pull_up(pin, on) ((void)(on))
+#define pwm_release(id) ((void)(id))
+#define panio_hal_irq_save() 0
+#define panio_hal_irq_restore(irq) ((void)(irq))
+#define spi_enable(hz, mode) ((hz) != 0)
+`;
+
+const RP2_PINS = String.raw`
+typedef unsigned int uint;
+typedef struct { uint8_t owner; } operation_t;
+typedef int spi_inst_t;
+enum { BUSES = 2, NUM_BANK0_GPIOS = 30, MIN_BUS_HZ = 10000, GPIO_OUT = 1, GPIO_IN = 0 };
+#define atomic_lock() 0
+#define atomic_unlock(irq) ((void)(irq))
+#define gpio_init(pin) do { direction(pin, false); drive(pin, false); } while (0)
+#define gpio_set_pulls(pin, up, down) ((void)(up))
+#define gpio_set_function(pin, function) ((void)(pin))
+#define gpio_set_dir direction
+#define gpio_put drive
+#define gpio_get(pin) high[pin]
+#define SPI_INSTANCE(bus) NULL
+#define spi_init(spi, hz) ((void)(spi))
+#define spi_set_format(...) ((void)0)
+#define dma_claim_unused_channel(required) 0
+#define dma_setup() ((void)0)
+`;
+
+test.each([
+  ["avr", AVR_PINS, "static void write_pin("],
+  ["rp2", RP2_PINS, "static uint32_t open_drain"],
+])("%s keeps chip selects high when switching SPI devices", async (target, pins, gpioStart) => {
+  const hal = await Bun.file(join(ROOT, `runtime/hal-${target}/hal_${target}.c`)).text();
+  const gpio = hal.slice(hal.indexOf(gpioStart), hal.indexOf("void panio_hal_gpio_toggle("));
+  const spi = hal.slice(
+    hal.indexOf("/* ---- SPI"),
+    hal.indexOf("panio_err_t panio_hal_spi_transfer_async("),
+  );
+  const dir = await mkdtemp(join(tmpdir(), "panio-cs-"));
+  try {
+    const file = join(dir, "pins.c");
+    const binary = join(dir, "pins");
+    await Bun.write(file, [PIN_PROBE, pins, gpio, spi].join("\n"));
+    run(["cc", ...FLAGS, "-Os", file, "-o", binary]);
+    run([binary]);
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+});
 
 test.each([
   ["separate SPI buses", []],

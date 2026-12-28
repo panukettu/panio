@@ -90,8 +90,8 @@ export class MAX7219 implements HalDevice {
 
   /** Shows the buffer. The chips keep their registers through a reset of the board. */
   async init(): Promise<Result<void, SpiError>> {
-    this.#isShutdown = false;
     return this.#queue.run(async (session) => {
+      this.#isShutdown = false;
       const configured = await this.#configure(session);
       const flushed = configured.ok ? await this.#sendRows(session) : configured;
       return flushed.ok ? this.#sendPower(session) : flushed;
@@ -100,14 +100,18 @@ export class MAX7219 implements HalDevice {
 
   /** 0 to 15; higher levels count as 15. */
   async setIntensity(level: u8): Promise<Result<void, SpiError>> {
-    this.#intensity = clampIntensity(level);
-    return this.#queue.run(async (session) => this.#sendAll(session, INTENSITY, this.#intensity));
+    return this.#queue.run(async (session) => {
+      this.#intensity = clampIntensity(level);
+      return this.#sendAll(session, INTENSITY, this.#intensity);
+    });
   }
 
   /** The chips keep the picture while they are shut down. */
   async setShutdown(shutdown: bool): Promise<Result<void, SpiError>> {
-    this.#isShutdown = shutdown;
-    return this.#queue.run(async (session) => this.#sendPower(session));
+    return this.#queue.run(async (session) => {
+      this.#isShutdown = shutdown;
+      return this.#sendPower(session);
+    });
   }
 
   /** Bit 7 is the leftmost pixel. */

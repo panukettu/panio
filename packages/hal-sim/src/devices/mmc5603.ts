@@ -3,6 +3,7 @@ import { RegisterModel } from "./ds1307.ts";
 import { requireFinite } from "./registers.ts";
 
 const REGISTER_COUNT = 256;
+const LAST_FIELD_REGISTER = 0x08;
 const STATUS = 0x18;
 const MEASURED = 0x40;
 const CONTROL = 0x1b;
@@ -65,6 +66,13 @@ export class VirtualMMC5603 extends RegisterModel<Mmc5603State> {
 
   state(): Mmc5603State {
     return { kind: this.kind, ...this.#field };
+  }
+
+  protected override register(index: number): number {
+    if (index <= LAST_FIELD_REGISTER) {
+      this.registers[STATUS] = super.register(STATUS) & ~MEASURED;
+    }
+    return super.register(index);
   }
 
   /** The low four bits of all axes follow the high ones. */

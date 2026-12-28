@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { type Hal, type Pin, type Result, err, hz, ok } from "@0xp/panio/hal";
+import { type Hal, type Pin, type Result, err, hz, ms, ok } from "@0xp/panio/hal";
 import { type VirtualI2cDevice, type VirtualSpiDevice, createSimBoard } from "@0xp/panio/hal-sim";
 
 import { VirtualAT24C32 } from "../../packages/hal-sim/src/devices/at24c32.ts";
@@ -115,7 +115,7 @@ test("ST7735S shows its canvas at the offset of a green tab", async () => {
   expect(chunks.map(({ length }) => length)).toEqual(range(10).map(() => 16 * 128 * 2));
   expect(model.frame().pixels).toEqual(lcd.canvas.raw());
   expect([...model.frame().pixels.subarray(-2)]).toEqual([0xf8, 0x1f]);
-  expect(new Set(clocks)).toEqual(new Set([20_000_000]));
+  expect(new Set(clocks)).toEqual(new Set([15_000_000]));
 });
 
 test("ST7735S swaps red and blue with bgr and takes a smaller canvas", async () => {
@@ -132,7 +132,27 @@ test("ST7735S swaps red and blue with bgr and takes a smaller canvas", async () 
   await settle(lcd.flush());
   expect(sent().map(({ length }) => length)).toEqual([1, 4, 1, 4, 1, 80 * 16 * 2, 80 * 4 * 2]);
   expect([model.width, model.height]).toEqual([80, 20]);
-  expect(() => new ST7735S(board.spi0, { ...options, width: 0 })).toThrow(RangeError);
+});
+
+test("ST7735S bounds the entire address window to 132 by 162 pixels", () => {
+  const context = setup();
+  const { board, sim } = context;
+  const options = { ...spiWiring(context), dc: sim.pin("GP20"), xOffset: 4, yOffset: 2 };
+  expect(() => new ST7735S(board.spi0, options)).not.toThrow();
+  const invalid = [
+    { width: 0 },
+    { height: 0 },
+    { xOffset: -1 },
+    { yOffset: -1 },
+    { width: 129 },
+    { height: 161 },
+    { xOffset: 5 },
+    { yOffset: 3 },
+    { xOffset: 0.5 },
+  ];
+  for (const change of invalid) {
+    expect(() => new ST7735S(board.spi0, { ...options, ...change })).toThrow(RangeError);
+  }
 });
 
 test("MAX7219 shows its buffer on every module of the chain", async () => {
@@ -202,6 +222,50 @@ test("MAX7219 dims, shuts down and clears", async () => {
   );
 });
 
+test("MAX7219 sends each queued intensity and shutdown value in order", async () => {
+  const context = setup();
+  const { board, sim, settle, sent } = context;
+  const cs = sim.pin("GP22");
+  const leds = new MAX7219(board.spi0, { ...spiWiring(context), cs });
+  attachSpi(context, new VirtualMAX7219(), cs, leds);
+  await settle(
+    Promise.all([
+      leds.setIntensity(2),
+      leds.setIntensity(9),
+      leds.setShutdown(true),
+      leds.setShutdown(false),
+    ]),
+  );
+  expect(sent()).toEqual([
+    [0x0a, 2],
+    [0x0a, 9],
+    [0x0c, 0],
+    [0x0c, 1],
+  ]);
+});
+
+test("MAX7219 publishes single-row changes and blanks only the sleeping module", () => {
+  const { sim } = setup();
+  const model = new VirtualMAX7219({ cascaded: 2 });
+  sim.attachSpi(0, model);
+  model.transfer(Uint8Array.of(0x0c, 1, 0x0c, 1));
+  const frames: number[][] = [];
+  sim.subscribe((event) => {
+    if (event.type === "display_frame") {
+      frames.push([...event.pixels]);
+    }
+  });
+  model.transfer(Uint8Array.of(1, 0xff, 1, 0xff));
+  model.transfer(Uint8Array.of(0x0c, 0, 0, 0));
+  model.transfer(Uint8Array.of(0x0f, 1, 0, 0));
+  const lit = Array(8).fill(1);
+  expect(frames).toEqual([
+    [...lit, ...lit],
+    [...lit, ...Array(8).fill(0)],
+    [...lit, ...Array(8).fill(0xff)],
+  ]);
+});
+
 function touchPanel() {
   const context = setup();
   const { board, sim } = context;
@@ -210,8 +274,20 @@ function touchPanel() {
   const panel = new XPT2046(board.spi0, wiring);
   const model = new VirtualXPT2046({ setIrq: (high) => sim.setPin(irq, high) });
   attachSpi(context, model, cs, panel);
-  return { ...context, model, panel };
+  return { ...context, model, panel, irq };
 }
+
+test("XPT2046 handles write-only conversions and drives PENIRQ with PD0 alone", async () => {
+  const { model, board, hal, irq } = touchPanel();
+  model.setTouch(100, 200, 1000);
+  await hal.spi.write(board.spi0, Uint8Array.of(0x91, 0, 0));
+  expect(hal.gpio.read(irq)).toBe(true);
+  await hal.spi.write(board.spi0, Uint8Array.of(0x92, 0, 0));
+  expect(hal.gpio.read(irq)).toBe(false);
+  const high = new Uint8Array(2);
+  await hal.spi.transfer(board.spi0, Uint8Array.of(0x90, 0, 0), high);
+  expect([...high]).toEqual([0, 200 >> 5]);
+});
 
 test("XPT2046 reads touches above the threshold and leaves the bus alone without one", async () => {
   const { model, panel, settle, sent, clocks } = touchPanel();
@@ -493,6 +569,25 @@ function value<T>(result: Result<T, unknown>): T {
   return result.value;
 }
 
+function reply(model: I2cModel, length: number, ...command: number[]): number[] {
+  const data = new Uint8Array(length);
+  model.write(Uint8Array.from(command));
+  model.read(data);
+  return [...data];
+}
+
+test("MMC5603 keeps Meas_M_Done set until magnetic data is read", async () => {
+  const context = setup();
+  const model = new VirtualMMC5603();
+  attachModel(context, model, new MMC5603(context.board.i2c0, i2cWiring(context)));
+  model.write(Uint8Array.of(0x1b, 1));
+  await context.sim.advance(7);
+  expect(reply(model, 1, 0x18)).toEqual([0x40]);
+  expect(reply(model, 1, 0x18)).toEqual([0x40]);
+  reply(model, 1, 8);
+  expect(reply(model, 1, 0x18)).toEqual([0]);
+});
+
 test("MMC5603 rejects other chips and gives up on a measurement that never ends", async () => {
   const mock = new MockHal();
   const compass = new MMC5603(createSimBoard("pico").board.i2c0, i2cWiring(setup()));
@@ -506,66 +601,160 @@ test("MMC5603 rejects other chips and gives up on a measurement that never ends"
   expect(await compass.read()).toEqual(err("nack"));
 });
 
-test("MLX90393 resets the chip, picks a filter that works and measures", async () => {
+function hallSensor() {
   const context = setup();
-  const { board, settle, sent } = context;
-  const hall = new MLX90393(board.i2c0, i2cWiring(context));
+  const hall = new MLX90393(context.board.i2c0, i2cWiring(context));
   const model = new VirtualMLX90393();
   attachModel(context, model, hall);
+  return { ...context, hall, model };
+}
+
+test("MLX90393 sets gain, hall spinning, temperature compensation and filtering before measuring", async () => {
+  const { model, hall, settle, sent } = hallSensor();
   model.setField(150, -150, -24.2, 30);
   const reading = value(await settle(hall.read()));
-  expect(reading.xUt).toBeCloseTo(150, 3);
-  expect(reading.yUt).toBeCloseTo(-150, 3);
+  expect(reading).toMatchObject({ xUt: 150, yUt: -150 });
   expect(reading.zUt).toBeCloseTo(-24.2, 3);
   expect(reading.tempC).toBeCloseTo(30, 1);
-  expect(sent()).toEqual([[0x80], [0xf0], [0x60, 0x00, 0x0a, 0x08], [0x3f], [0x4f]]);
+  expect(sent()).toEqual([
+    [0x80],
+    [0xf0],
+    [0x60, 0x00, 0x7c, 0x00],
+    [0x60, 0x00, 0x00, 0x04],
+    [0x60, 0x00, 0x0a, 0x08],
+    [0x3f],
+    [0x4f],
+  ]);
   model.setField(0, 0, 0);
   expect(value(await settle(hall.read()))).toMatchObject({ xUt: 0, yUt: 0, zUt: 0 });
   expect(sent()).toEqual([[0x3f], [0x4f]]);
   expect(model.state().tempC).toBe(30);
 });
 
+test.each([0x80, 0x60, 0x3f, 0x4f])(
+  "MLX90393 stops on an error status from command %i",
+  async (command) => {
+    const { hall, hal, settle, sent } = hallSensor();
+    hall.attachHal({
+      ...hal,
+      i2c: {
+        ...hal.i2c,
+        writeRead: async (bus, address, data, into) => {
+          expect(into.length).toBe(data[0] === 0x4f ? 9 : 1);
+          const result = await hal.i2c.writeRead(bus, address, data, into);
+          if (data[0] === command) {
+            into[0] = 0x10;
+          }
+          return result;
+        },
+      },
+    });
+    expect(await settle(hall.read())).toEqual(err("sensor_error"));
+    expect(sent().at(-1)?.[0]).toBe(command);
+  },
+);
+
 test("MLX90393 resets the chip again after it lost its settings", async () => {
-  const context = setup();
-  const { board, settle, sent } = context;
-  const hall = new MLX90393(board.i2c0, i2cWiring(context));
-  const model = new VirtualMLX90393();
-  attachModel(context, model, hall);
-  expect((await settle(hall.read())).ok).toBe(true);
+  const { model, hall, sim, settle, sent } = hallSensor();
+  expect(await settle(hall.read())).toMatchObject({ ok: true });
   model.write(Uint8Array.of(0xf0));
-  await settle(Promise.resolve());
+  await sim.advance(3);
   sent();
   expect(await settle(hall.read())).toEqual(err("sensor_error"));
-  expect(sent()).toEqual([[0x3f], [0x4f]]);
-  expect((await settle(hall.read())).ok).toBe(true);
+  expect(sent()).toEqual([[0x3f]]);
+  expect(await settle(hall.read())).toMatchObject({ ok: true });
   expect(sent()[0]).toEqual([0x80]);
 });
 
 test("The MLX90393 model skips the words that a command does not select", async () => {
-  const context = setup();
-  const { sim } = context;
-  const model = new VirtualMLX90393();
-  attachModel(context, model, { attachHal: () => {} });
+  const { model, sim } = hallSensor();
   model.setField(150, 0, 0);
-  const answer = (length: number, ...command: number[]) => {
-    const reply = new Uint8Array(length);
-    model.write(Uint8Array.from(command));
-    model.read(reply);
-    return [...reply];
-  };
-  expect(answer(2, 0x3e)).toEqual([0x14, 0xff]);
-  expect(answer(1, 0x60, 0x00, 0x0a, 0x08)).toEqual([0]);
-  expect(answer(3, 0x50, 0x08)).toEqual([0, 0x00, 0x0a]);
-  expect(answer(1, 0x3e)).toEqual([0x20]);
-  expect(answer(1, 0x4e)).toEqual([0x30]);
+  expect(reply(model, 2, 0x3e)).toEqual([0x14, 0xff]);
+  expect(reply(model, 1, 0x60, 0x00, 0x0a, 0x08)).toEqual([0]);
+  expect(reply(model, 3, 0x50, 0x08)).toEqual([0, 0x00, 0x0a]);
+  expect(reply(model, 1, 0x3e)).toEqual([0x20]);
+  expect(reply(model, 1, 0x4e)).toEqual([0x30]);
   await sim.advance(6);
-  expect(answer(9, 0x4e)).toEqual([2, 0x03, 0xe8, 0, 0, 0, 0, 0xff, 0xff]);
+  expect(reply(model, 9, 0x4e)).toEqual([2, 0x03, 0xe8, 0, 0, 0, 0, 0xff, 0xff]);
+});
+
+test("MLX90393 exit cancels the previous conversion even when another starts", async () => {
+  const { model, sim } = hallSensor();
+  model.write(Uint8Array.of(0x60, 0, 0x0a, 0x08));
+  model.write(Uint8Array.of(0x32));
+  await sim.advance(3);
+  expect(reply(model, 1, 0x80)).toEqual([0]);
+  expect(reply(model, 1, 0x32)).toEqual([0x20]);
+  await sim.advance(3);
+  expect(reply(model, 1, 0x42)).toEqual([0x30]);
+  model.setField(150, 0, 0);
+  await sim.advance(3);
+  expect(reply(model, 3, 0x42)).toEqual([0, 0x03, 0xe8]);
 });
 
 interface Reader extends HalDevice {
   readonly detachHal: () => void;
   readonly read: () => Promise<Result<object, string>>;
 }
+
+function delayLastTransfer(hal: Hal): Hal {
+  let samples = 0;
+  return {
+    ...hal,
+    i2c: {
+      ...hal.i2c,
+      writeRead: async (bus, address, data, into) => {
+        const result = await hal.i2c.writeRead(bus, address, data, into);
+        if (into.length === 9) {
+          await hal.clock.sleep(ms(100));
+        }
+        return result;
+      },
+    },
+    spi: {
+      ...hal.spi,
+      transfer: async (bus, data, into) => {
+        const result = await hal.spi.transfer(bus, data, into);
+        samples += 1;
+        if (samples === 8) {
+          await hal.clock.sleep(ms(100));
+        }
+        return result;
+      },
+    },
+  };
+}
+
+async function reattachDuringRead(context: Setup, device: Reader, error: string) {
+  const { hal, sim, settle, sent } = context;
+  device.attachHal(delayLastTransfer(hal));
+  const stale = device.read();
+  await sim.advance(20);
+  device.detachHal();
+  device.attachHal(hal);
+  expect(await settle(device.read())).toMatchObject({ ok: true });
+  expect(await stale).toEqual(err(error));
+  sent();
+  expect(await settle(device.read())).toMatchObject({ ok: true });
+  return sent();
+}
+
+test("A detached XPT2046 read cannot disable the next session's PENIRQ", async () => {
+  const context = touchPanel();
+  expect(await reattachDuringRead(context, context.panel, "timeout")).toBeEmpty();
+});
+
+test("A detached MMC5603 read cannot invalidate the next session's preparation", async () => {
+  const context = setup();
+  const compass = new MMC5603(context.board.i2c0, i2cWiring(context));
+  attachModel(context, new VirtualMMC5603(), compass);
+  expect(await reattachDuringRead(context, compass, "bus_error")).toEqual([[0x1b, 1], [0x18], [0]]);
+});
+
+test("A detached MLX90393 read cannot invalidate the next session's configuration", async () => {
+  const context = hallSensor();
+  expect(await reattachDuringRead(context, context.hall, "bus_error")).toEqual([[0x3f], [0x4f]]);
+});
 
 const READERS: [string, (context: Setup) => Reader][] = [
   ["DS1307", (context) => new DS1307(context.board.i2c0, i2cWiring(context))],

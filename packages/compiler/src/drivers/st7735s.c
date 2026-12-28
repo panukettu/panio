@@ -162,11 +162,11 @@ static void panio_st7735s_range(panio_st7735s_t *dev, panio_st7735s_op_t *op, ui
 }
 
 static bool panio_st7735s_rows(const panio_canvas_t *c, panio_st7735s_op_t *op) {
-  int16_t first = (int16_t)((op->step - 3) * PANIO_ST7735S_ROWS);
-  int16_t left = (int16_t)(c->height - first);
-  if (left <= 0) return false;
+  uint16_t first = (uint16_t)((op->step - 3u) * PANIO_ST7735S_ROWS);
+  if (c->height <= 0 || first >= (uint16_t)c->height) return false;
+  uint16_t left = (uint16_t)c->height - first;
   size_t stride = (size_t)c->width * 2;
-  uint16_t rows = left < PANIO_ST7735S_ROWS ? (uint16_t)left : PANIO_ST7735S_ROWS;
+  uint16_t rows = left < PANIO_ST7735S_ROWS ? left : PANIO_ST7735S_ROWS;
   panio_st7735s_load(op, PANIO_ST7735S_DATA, &c->data[(size_t)first * stride],
                      (uint16_t)(rows * stride), 0);
   return true;

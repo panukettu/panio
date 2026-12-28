@@ -122,7 +122,9 @@ export class XPT2046 implements HalDevice {
       if (!samples.ok) {
         return samples;
       }
-      this.#isIrqEnabled = session.attached;
+      if (session.attached) {
+        this.#isIrqEnabled = true;
+      }
       return ok(decode(samples.value, this.#threshold));
     });
   }

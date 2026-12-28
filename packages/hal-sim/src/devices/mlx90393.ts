@@ -44,8 +44,8 @@ function temperatureWord(tempC: number): readonly number[] {
 }
 
 /**
- * Answers every command with a status byte. It measures with the gain and resolution of the
- * power-up only, and not in its burst and wake-up modes.
+ * Models single measurements at gain 7, HALLCONF C, resolution 0 and no temperature compensation.
+ * Every command except reset returns a status byte.
  */
 export class VirtualMLX90393 extends I2cModel<Mlx90393State> {
   readonly kind = "mlx90393";
@@ -56,6 +56,7 @@ export class VirtualMLX90393 extends I2cModel<Mlx90393State> {
   #isStarting = false;
   #wasReset = true;
   #isMeasuring = false;
+  #generation = 0;
   /** Of the last measurement, by axis bit. */
   #results: ReadonlyMap<number, readonly number[]> = new Map();
 
@@ -78,8 +79,9 @@ export class VirtualMLX90393 extends I2cModel<Mlx90393State> {
     const reply = this.#execute(command >> 4, command & 0x0f, data.subarray(1));
     const [status = 0, ...values] = reply;
     const mode = this.#isMeasuring ? MEASURING : 0;
-    this.#reply = [status | mode | (this.#wasReset ? WAS_RESET : 0), ...values];
+    const flags = status | mode | (this.#wasReset ? WAS_RESET : 0);
     this.#wasReset = command >> 4 === RESET;
+    this.#reply = this.#wasReset ? [] : [flags, ...values];
   }
 
   read(into: Uint8Array): void {
@@ -123,6 +125,7 @@ export class VirtualMLX90393 extends I2cModel<Mlx90393State> {
   }
 
   #leaveMode(command: number): boolean {
+    this.#generation += 1;
     this.#isMeasuring = false;
     if (command === RESET) {
       this.#registers = new Map(POWER_ON);
@@ -147,12 +150,15 @@ export class VirtualMLX90393 extends I2cModel<Mlx90393State> {
     const temperatureUs = 67 + 192;
     this.#isMeasuring = true;
     this.#results = new Map();
-    this.host?.schedule(3 * axisUs + temperatureUs + OVERHEAD_US, () => this.#finish(axes));
+    const generation = this.#generation;
+    this.host?.schedule(3 * axisUs + temperatureUs + OVERHEAD_US, () =>
+      this.#finish(axes, generation),
+    );
     return true;
   }
 
-  #finish(axes: number): void {
-    if (!this.#isMeasuring) {
+  #finish(axes: number, generation: number): void {
+    if (generation !== this.#generation) {
       return;
     }
     const { xUt, yUt, zUt } = this.#field;

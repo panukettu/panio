@@ -213,8 +213,8 @@ static void write_pin(avr_pin_t pin, bool level) {
   }
 }
 
-/* Outputs start low, open-drain pins start released. AVR has no pull-downs. */
-void panio_hal_gpio_configure(uint8_t id, panio_gpio_mode_t mode, panio_gpio_pull_t pull) {
+static void configure_gpio(uint8_t id, panio_gpio_mode_t mode, panio_gpio_pull_t pull,
+                           bool initial_high) {
   avr_pin_t pin;
   if (!find_pin(id, &pin)) return;
   uint32_t irq = panio_hal_irq_save();
@@ -223,12 +223,17 @@ void panio_hal_gpio_configure(uint8_t id, panio_gpio_mode_t mode, panio_gpio_pul
   if (mode == PANIO_GPIO_OPEN_DRAIN) open_drain[pin.port] |= pin.mask;
   pin_pull_up(pin, pull == PANIO_GPIO_PULL_UP && mode != PANIO_GPIO_OUTPUT);
   if (mode == PANIO_GPIO_OUTPUT) {
-    pin_drive(pin, false);
+    pin_drive(pin, initial_high);
     pin_output(pin);
   } else {
     pin_release(pin);
   }
   panio_hal_irq_restore(irq);
+}
+
+/* Outputs start low, open-drain pins start released. AVR has no pull-downs. */
+void panio_hal_gpio_configure(uint8_t id, panio_gpio_mode_t mode, panio_gpio_pull_t pull) {
+  configure_gpio(id, mode, pull, false);
 }
 
 bool panio_hal_gpio_read(uint8_t id) {
@@ -396,8 +401,7 @@ panio_err_t panio_hal_spi_configure(uint8_t bus, uint8_t mosi, uint8_t miso, uin
   /* Classic AVR drops out of master mode when SS is an input and reads low. */
   uint8_t outputs[] = {PIN_SS, cs, mosi, sck};
   for (uint8_t i = 0; i < sizeof outputs; i++) {
-    panio_hal_gpio_configure(outputs[i], PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
-    if (i < 2) panio_hal_gpio_write(outputs[i], true);
+    configure_gpio(outputs[i], PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE, i < 2);
   }
   if (!spi_enable(freq_hz, mode)) return PANIO_ERR_INVALID;
   if (miso == PIN_MISO) panio_hal_gpio_configure(miso, PANIO_GPIO_INPUT, PANIO_GPIO_PULL_NONE);

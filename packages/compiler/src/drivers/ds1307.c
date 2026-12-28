@@ -93,6 +93,7 @@ static panio_poll_t panio_ds1307_set(const panio_ds1307_t *dev, panio_ds1307_op_
 
 /* @snippet panio_ds1307_ram */
 enum { PANIO_DS1307_RAM = 0x08, PANIO_DS1307_RAM_SIZE = 56, PANIO_DS1307_CHUNK = 8 };
+enum { PANIO_DS1307_START = 0, PANIO_DS1307_NEXT, PANIO_DS1307_SENT };
 
 static uint8_t panio_ds1307_chunk(const panio_ds1307_ram_op_t *op) {
   uint16_t left = op->len - op->done;
@@ -113,35 +114,46 @@ static panio_err_t panio_ds1307_transfer(const panio_ds1307_t *dev, panio_ds1307
                                    &op->err);
 }
 
-static panio_poll_t panio_ds1307_ram(const panio_ds1307_t *dev, panio_ds1307_ram_op_t *op,
+static void panio_ds1307_advance(panio_ds1307_ram_op_t *op) {
+  uint8_t len = panio_ds1307_chunk(op);
+  if (op->rx != NULL) memcpy(&op->rx[op->done], &op->buf[1], len);
+  op->done += len;
+  op->step = PANIO_DS1307_NEXT;
+}
+
+static panio_poll_t panio_ds1307_ram(panio_ds1307_t *dev, panio_ds1307_ram_op_t *op,
                                      const panio_ctx_t *ctx) {
   if ((uint32_t)op->offset + op->len > PANIO_DS1307_RAM_SIZE) {
     op->result.error = PANIO_SYM_invalid_address;
     return PANIO_POLL_READY;
   }
-  if (op->step != 0 && op->err == PANIO_OK) {
-    uint8_t len = panio_ds1307_chunk(op);
-    if (op->rx != NULL) memcpy(&op->rx[op->done], &op->buf[1], len);
-    op->done += len;
-    op->step = 0;
+  if (op->step == PANIO_DS1307_START) {
+    if (dev->busy) {
+      panio_rt_sleep_ms(ctx->rt, ctx->task_id, 1);
+      return PANIO_POLL_PENDING;
+    }
+    dev->busy = true;
+    op->step = PANIO_DS1307_NEXT;
   }
+  if (op->step == PANIO_DS1307_SENT && op->err == PANIO_OK) panio_ds1307_advance(op);
   if (op->err == PANIO_OK && op->done < op->len) {
     panio_err_t status = panio_ds1307_transfer(dev, op, ctx);
     if (panio_i2c_retry(status, &op->step, &op->retries, &op->err, ctx)) return PANIO_POLL_PENDING;
   }
+  dev->busy = false;
   op->result.ok = op->err == PANIO_OK;
   if (!op->result.ok) op->result.error = panio_i2c_error(op->err);
   return PANIO_POLL_READY;
 }
 
 /* @snippet panio_ds1307_read_ram */
-static panio_poll_t panio_ds1307_read_ram(const panio_ds1307_t *dev, panio_ds1307_ram_op_t *op,
+static panio_poll_t panio_ds1307_read_ram(panio_ds1307_t *dev, panio_ds1307_ram_op_t *op,
                                           const panio_ctx_t *ctx) {
   return panio_ds1307_ram(dev, op, ctx);
 }
 
 /* @snippet panio_ds1307_write_ram */
-static panio_poll_t panio_ds1307_write_ram(const panio_ds1307_t *dev, panio_ds1307_ram_op_t *op,
+static panio_poll_t panio_ds1307_write_ram(panio_ds1307_t *dev, panio_ds1307_ram_op_t *op,
                                            const panio_ctx_t *ctx) {
   return panio_ds1307_ram(dev, op, ctx);
 }

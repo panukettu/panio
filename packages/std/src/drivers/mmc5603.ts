@@ -81,7 +81,7 @@ export class MMC5603 implements HalDevice {
       this.#prepared = undefined;
       const prepared = isPrepared ? ok(undefined) : await this.#prepare(session);
       const reading = prepared.ok ? await this.#measure(session) : prepared;
-      if (reading.ok) {
+      if (reading.ok && session.attached) {
         this.#prepared = session;
       }
       return reading;

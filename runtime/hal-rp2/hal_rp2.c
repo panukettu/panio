@@ -618,6 +618,16 @@ static bool spi_config_ok(uint8_t bus, uint8_t mosi, uint8_t miso, uint8_t sck, 
   return miso == PANIO_PIN_NONE || spi_pin_ok(bus, miso, 0);
 }
 
+/* gpio_init clears the output latch. A rising CS edge can latch unrelated bus traffic. */
+static void spi_configure_cs(uint8_t cs) {
+  if (cs == PANIO_PIN_NONE) return;
+  gpio_put(cs, true);
+  gpio_set_dir(cs, GPIO_OUT);
+  gpio_set_function(cs, GPIO_FUNC_SIO);
+  gpio_set_pulls(cs, false, false);
+  set_gpio_role(cs, false);
+}
+
 /* The clock is the fastest supported one that does not exceed freq_hz. */
 panio_err_t panio_hal_spi_configure(uint8_t bus, uint8_t mosi, uint8_t miso, uint8_t sck,
                                     uint8_t cs, uint32_t freq_hz, uint8_t mode) {
@@ -635,8 +645,7 @@ panio_err_t panio_hal_spi_configure(uint8_t bus, uint8_t mosi, uint8_t miso, uin
     panio_hal_gpio_configure(pins[i], PANIO_GPIO_INPUT, PANIO_GPIO_PULL_NONE);
     gpio_set_function(pins[i], GPIO_FUNC_SPI);
   }
-  panio_hal_gpio_configure(cs, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
-  panio_hal_gpio_write(cs, true);
+  spi_configure_cs(cs);
   transfer->cs = cs;
   if (transfer->claimed) return PANIO_OK;
   transfer->tx_channel = (uint)dma_claim_unused_channel(true);

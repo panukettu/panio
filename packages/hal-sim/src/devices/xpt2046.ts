@@ -4,7 +4,7 @@ import { requireFinite } from "./registers.ts";
 const FULL_SCALE = 4095;
 const START = 0x80;
 /** The converter stays on after the conversion, which disables PENIRQ. */
-const POWER_ON = 0x03;
+const PD0 = 0x01;
 
 const Y = 1;
 const Z1 = 3;
@@ -62,12 +62,22 @@ export class VirtualXPT2046 implements VirtualSpiDevice {
     into.fill(0);
     for (const [index, command] of data.entries()) {
       if ((command & START) !== 0) {
-        const result = this.#convert((command >> 4) & 7) << 3;
-        into.set([result >> 8, result & 0xff].slice(0, into.length - index - 1), index + 1);
-        this.#isIrqEnabled = (command & POWER_ON) === 0;
+        this.#writeSample(into, index + 1, (command >> 4) & 7);
+        this.#isIrqEnabled = (command & PD0) === 0;
       }
     }
     this.#driveIrq();
+  }
+
+  #writeSample(into: Uint8Array, offset: number, channel: number): void {
+    if (offset >= into.length) {
+      return;
+    }
+    const result = this.#convert(channel) << 3;
+    into[offset] = result >> 8;
+    if (offset + 1 < into.length) {
+      into[offset + 1] = result & 0xff;
+    }
   }
 
   #convert(channel: number): number {

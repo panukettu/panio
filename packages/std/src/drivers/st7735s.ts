@@ -21,6 +21,8 @@ import type { HalDevice, PanelCommand } from "../types.ts";
 
 const WIDTH = 128;
 const HEIGHT = 160;
+const RAM_WIDTH = 132;
+const RAM_HEIGHT = 162;
 /** Rows per transfer: other devices on the bus get their turn between two of them. */
 const ROWS = 16;
 const MADCTL = 0x36;
@@ -40,7 +42,7 @@ export interface ST7735SOptions<W extends number, H extends number> {
   readonly dc: Pin<number, "gpio">;
   readonly cs?: Pin<number, "spi_cs">;
   readonly rst?: Pin<number, "gpio">;
-  /** 20 MHz by default. */
+  /** 15 MHz by default. */
   readonly frequency?: Frequency;
   /** 128 by default. */
   readonly width?: W;
@@ -91,9 +93,17 @@ function addressRange(code: u8, first: u8, size: u16): PanelCommand {
   return command(code, 0, first, last >> 8, last & 0xff);
 }
 
-function requireSide(pixels: number): void {
-  if (!Number.isInteger(pixels) || pixels <= 0) {
-    throw new RangeError(`canvas sides must be positive integers, not ${pixels}`);
+function requireSide(pixels: number, offset: u8, limit: number): void {
+  if (
+    !Number.isInteger(pixels) ||
+    !Number.isInteger(offset) ||
+    pixels <= 0 ||
+    offset < 0 ||
+    offset + pixels > limit
+  ) {
+    throw new RangeError(
+      `ST7735S window of ${pixels} pixels at ${offset} must fit in ${limit} pixels`,
+    );
   }
 }
 
@@ -108,10 +118,10 @@ export class ST7735S<W extends number = 128, H extends number = 160> implements 
   readonly #queue = new DeviceQueue<SpiError>("timeout");
 
   constructor(bus: SpiBusRef, options: ST7735SOptions<W, H>) {
-    const { sck, mosi, dc, cs, rst, frequency = hz(20_000_000), bgr = false } = options;
+    const { sck, mosi, dc, cs, rst, frequency = hz(15_000_000), bgr = false } = options;
     const { width = WIDTH, height = HEIGHT, xOffset = 0, yOffset = 0 } = options;
-    requireSide(width);
-    requireSide(height);
+    requireSide(width, xOffset, RAM_WIDTH);
+    requireSide(height, yOffset, RAM_HEIGHT);
     this.canvas = new Canvas(width, height, "rgb565");
     this.#bus = bus;
     this.#config = { sck, mosi, frequency, mode: 0, ...(cs !== undefined ? { cs } : {}) };

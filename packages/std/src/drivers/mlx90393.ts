@@ -31,15 +31,16 @@ interface Command {
   readonly settleMs: number;
 }
 
-/**
- * The reset selects the gain that `decode` expects. It also selects the fastest filter and
- * oversampling, which do not work with the default hall plate spinning.
- */
+function writeRegister(address: u8, value: u8): Command {
+  return { data: Uint8Array.of(WRITE_REGISTER, 0, value, address << 2), settleMs: 0 };
+}
+
 const CONFIGURE: readonly Command[] = [
   { data: Uint8Array.of(EXIT), settleMs: 2 },
   { data: Uint8Array.of(RESET), settleMs: 3 },
-  // 16 lowest bits, DIG_FILT 2, OSR 2: 5.3 ms per measurement.
-  { data: Uint8Array.of(WRITE_REGISTER, 0x00, 0x0a, 0x02 << 2), settleMs: 0 },
+  writeRegister(0, 0x7c), // GAIN_SEL 7, HALLCONF C
+  writeRegister(1, 0), // TCMP_EN 0
+  writeRegister(2, 0x0a), // RES 0, DIG_FILT 2, OSR 2
 ];
 
 /** 0x0C to 0x0F with the pins A0 and A1; other versions of the chip have addresses up to 0x1B. */
@@ -102,14 +103,14 @@ export class MLX90393 implements HalDevice {
       this.#configured = undefined;
       const configured = isConfigured ? ok(undefined) : await this.#configure(session);
       const reading = configured.ok ? await this.#measure(session) : configured;
-      if (reading.ok) {
+      if (reading.ok && session.attached) {
         this.#configured = session;
       }
       return reading;
     });
   }
 
-  async #configure(session: DeviceSession): Promise<Result<void, I2cError>> {
+  async #configure(session: DeviceSession): Promise<Result<void, Mlx90393Error>> {
     for (const command of CONFIGURE) {
       const sent = await this.#send(session, command);
       if (!sent.ok) {
@@ -120,31 +121,38 @@ export class MLX90393 implements HalDevice {
   }
 
   async #measure(session: DeviceSession): Promise<Result<Mlx90393Reading, Mlx90393Error>> {
-    const data = Uint8Array.of(MEASURE);
-    const started = await this.#send(session, { data, settleMs: CONVERSION_MS });
-    if (!started.ok || !session.attached) {
-      return started.ok ? err("bus_error") : started;
+    const started = await this.#send(session, {
+      data: Uint8Array.of(MEASURE),
+      settleMs: CONVERSION_MS,
+    });
+    if (!started.ok) {
+      return started;
     }
-    const { i2c } = session.hal;
     const received = new Uint8Array(9);
-    const command = Uint8Array.of(READ_MEASUREMENT);
-    const result = await i2c.writeRead(this.#bus, this.#address, command, received);
-    if (!result.ok) {
-      return result;
-    }
-    const [status = 0] = received;
-    return (status & STATUS_ERROR) === 0 ? ok(decode(received)) : err("sensor_error");
+    const data = Uint8Array.of(READ_MEASUREMENT);
+    const result = await this.#send(session, { data, settleMs: 0 }, received);
+    return result.ok ? ok(decode(received)) : result;
   }
 
   async #send(
     { hal, attached }: DeviceSession,
     { data, settleMs }: Command,
-  ): Promise<Result<void, I2cError>> {
+    received: Uint8Array = new Uint8Array(1),
+  ): Promise<Result<void, Mlx90393Error>> {
     if (!attached) {
       return err("bus_error");
     }
-    const sent = await hal.i2c.write(this.#bus, this.#address, data);
-    if (sent.ok && settleMs > 0) {
+    const sent =
+      data[0] === RESET
+        ? await hal.i2c.write(this.#bus, this.#address, data)
+        : await hal.i2c.writeRead(this.#bus, this.#address, data, received);
+    if (!sent.ok) {
+      return sent;
+    }
+    if (((received[0] ?? 0) & STATUS_ERROR) !== 0) {
+      return err("sensor_error");
+    }
+    if (settleMs > 0) {
       await hal.clock.sleep(ms(settleMs));
     }
     return sent;

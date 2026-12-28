@@ -3,7 +3,6 @@ import type { DeviceHost, Mono1Frame, VirtualSpiDevice } from "../types.ts";
 const ROWS = 8;
 const COLUMNS = 8;
 const REGISTERS = 16;
-const LAST_ROW = 0x08;
 const INTENSITY = 0x0a;
 const SCAN_LIMIT = 0x0b;
 const NORMAL_OPERATION = 0x0c;
@@ -20,6 +19,10 @@ function bit(registers: Uint8Array, register: number): boolean {
   return ((registers[register] ?? 0) & 1) !== 0;
 }
 
+function displayOn(registers: Uint8Array): boolean {
+  return bit(registers, NORMAL_OPERATION) || bit(registers, DISPLAY_TEST);
+}
+
 /** What the LEDs show unless the module is shut down. Bit 7 is the leftmost pixel. */
 function litRows(registers: Uint8Array): readonly number[] {
   const isTest = bit(registers, DISPLAY_TEST);
@@ -32,6 +35,9 @@ function litRows(registers: Uint8Array): readonly number[] {
 
 /** From rows of pixels to columns with the least significant bit on top. */
 function litColumns(registers: Uint8Array): readonly number[] {
+  if (!displayOn(registers)) {
+    return Array.from({ length: COLUMNS }, () => 0);
+  }
   const rows = litRows(registers);
   return Array.from({ length: COLUMNS }, (_, column) =>
     rows
@@ -64,7 +70,7 @@ export class VirtualMAX7219 implements VirtualSpiDevice {
   transfer(data: Uint8Array): void {
     this.#chain = Uint8Array.of(...this.#chain, ...data).slice(-this.#chain.length);
     const latched = this.#modules.map((registers, module) => this.#latch(registers, module));
-    if (latched.some((register) => register >= LAST_ROW)) {
+    if (latched.some((register) => register !== 0)) {
       this.#host?.showFrame(this.frame());
     }
   }
@@ -77,9 +83,7 @@ export class VirtualMAX7219 implements VirtualSpiDevice {
       width: this.#modules.length * COLUMNS,
       height: ROWS,
       pixels: Uint8Array.from(this.#modules.flatMap(litColumns)),
-      displayOn: this.#modules.some(
-        (registers) => bit(registers, NORMAL_OPERATION) || bit(registers, DISPLAY_TEST),
-      ),
+      displayOn: this.#modules.some(displayOn),
       contrast: (intensity * MAX_CONTRAST) / MAX_INTENSITY,
       inverted: false,
     };
