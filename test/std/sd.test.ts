@@ -88,8 +88,8 @@ test("every operation needs a mounted card, and files outlive an unmount", async
 });
 
 test("a board without SD support answers invalid", async () => {
-  const { board, sd } = setup();
-  sd.attachHal(board.hal);
+  const { sd } = setup();
+  sd.attachHal(createSimBoard("arduino-nano").board.hal);
   expect(await sd.mount()).toEqual(err("invalid"));
   expect(sd.isMounted()).toBe(false);
 });

@@ -1,3 +1,13 @@
+export { VirtualAudio } from "./audio.ts";
+export type { PcmSource } from "./audio.ts";
+export { VirtualBleCentral } from "./ble-central.ts";
+export type {
+  VirtualGattCharacteristic,
+  VirtualGattPeripheral,
+  VirtualGattService,
+} from "./ble-central.ts";
+export { VirtualCamera } from "./camera.ts";
+export type { VirtualCameraOptions } from "./camera.ts";
 export { runSimCli } from "./cli.ts";
 export type { SimCliRuntime } from "./cli.ts";
 export { VirtualADS1115 } from "./devices/ads1115.ts";
@@ -65,12 +75,17 @@ export type { VirtualST7789Options } from "./devices/st7789.ts";
 export { VirtualXPT2046 } from "./devices/xpt2046.ts";
 export type { VirtualXPT2046Options } from "./devices/xpt2046.ts";
 export { AutoDevices } from "./auto-devices.ts";
+export { VirtualPulse } from "./pulse.ts";
+export type { PulseTransmission } from "./pulse.ts";
 export { SimRunner, startSimProject } from "./runner.ts";
+export { VirtualSdCard } from "./sd.ts";
+export type { VirtualSdCardOptions } from "./sd.ts";
 export { startSimServer } from "./server.ts";
 export type { SimServer } from "./server.ts";
 export { SimController, createSimBoard } from "./sim.ts";
 export type { Simulation } from "./sim.ts";
 export { SimDeepSleepError } from "./sleep.ts";
+export { VirtualStepper } from "./stepper.ts";
 export type { UdpSent } from "./udp.ts";
 export type * from "./types.ts";
 export type {

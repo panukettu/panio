@@ -14,6 +14,8 @@ import type { DeviceSession } from "../bus.ts";
 import type { I2cDeviceOptions } from "../types.ts";
 import { PowerDevice } from "./chargers.ts";
 
+export type AP33772SOptions = I2cDeviceOptions;
+
 export interface Ap33772sStatus {
   readonly voltageMv: u16;
   readonly currentMa: u16;

@@ -31,11 +31,17 @@ import type {
   WsSocket,
 } from "@0xp/panio/hal";
 
+import type { VirtualAudio } from "./audio.ts";
+import type { VirtualBleCentral } from "./ble-central.ts";
+import type { VirtualCamera } from "./camera.ts";
 import type { At24c32State } from "./devices/at24c32.ts";
 import type { Bm8563State } from "./devices/bm8563.ts";
 import type { Ds1307State } from "./devices/ds1307.ts";
 import type { Mlx90393State } from "./devices/mlx90393.ts";
 import type { Mmc5603State } from "./devices/mmc5603.ts";
+import type { VirtualPulse } from "./pulse.ts";
+import type { VirtualSdCard } from "./sd.ts";
+import type { VirtualStepper } from "./stepper.ts";
 import type { RunnerListener } from "./worker-protocol.ts";
 
 type Esp32S3BoardId = "esp32-s3" | "xiao-esp32-s3" | "esp32-s3-n16r8" | "esp32-s3-supermini";
@@ -109,6 +115,17 @@ export interface SimBoard<Cores extends 1 | 2 = 1 | 2>
   readonly uart0: UartBusRef<0>;
   /** By name and alias. */
   readonly pins: Readonly<Record<string, SimPin>>;
+}
+
+/** The outside of the board's own subsystems. A board lacks those that its chip has no HAL for. */
+export interface BoardPeripherals {
+  /** Every deep sleep puts a new one in its place, because its state is in the RAM of the chip. */
+  stepper: VirtualStepper;
+  readonly camera?: VirtualCamera;
+  readonly sd?: VirtualSdCard;
+  readonly pulse?: VirtualPulse;
+  readonly bleCentral?: VirtualBleCentral;
+  readonly audio?: VirtualAudio;
 }
 
 export interface PinHandle {
@@ -312,6 +329,8 @@ export interface UnmatchedI2c {
   readonly address: number;
   /** Bytes of the write that found no device; empty for a plain read. */
   readonly data: Uint8Array;
+  /** How many bytes the app reads in the same transfer; 0 for a plain write. */
+  readonly rxLength: number;
 }
 
 export interface UnmatchedSpi {

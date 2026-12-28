@@ -20,6 +20,7 @@ import type { HalDevice, I2cDeviceOptions } from "../types.ts";
 export interface IP236xOptions extends I2cDeviceOptions {
   readonly intPin?: Pin<number, "gpio">;
 }
+export type SW2303Options = I2cDeviceOptions;
 export interface Ip236xReading {
   readonly batteryMv: u16;
   readonly busMv: u16;

@@ -42,7 +42,7 @@ async function capture(camera: Camera): Promise<Uint8Array> {
 }
 
 test("a camera opens once, resets its controls and closes with its program", async () => {
-  const { camera, sensor, board } = setup();
+  const { camera, sensor } = setup();
   const buffer = new Uint8Array(32_768);
   expect(await camera.capture(buffer)).toEqual(err("invalid"));
   expect(camera.setControl("vflip", 1)).toEqual(err("invalid"));
@@ -59,7 +59,7 @@ test("a camera opens once, resets its controls and closes with its program", asy
   camera.detachHal();
   expect(sensor.isOpen).toBe(false);
   expect(camera.init()).toEqual(err("invalid"));
-  camera.attachHal(board.hal);
+  camera.attachHal(createSimBoard("pico").board.hal);
   expect(camera.init()).toEqual(err("invalid"));
 });
 

@@ -8,7 +8,7 @@ import { VirtualDS3231 } from "./devices/ds3231.ts";
 import { VirtualFT6336U } from "./devices/ft6336u.ts";
 import { VirtualFUSB302 } from "./devices/fusb302.ts";
 import { VirtualGC9A01 } from "./devices/gc9a01.ts";
-import { VirtualADXL345, VirtualQMC5883L } from "./devices/gy85.ts";
+import { VirtualADXL345, VirtualITG3205, VirtualQMC5883L } from "./devices/gy85.ts";
 import { VirtualINA219 } from "./devices/ina219.ts";
 import { VirtualINA226 } from "./devices/ina226.ts";
 import { VirtualINA3221 } from "./devices/ina3221.ts";
@@ -69,8 +69,11 @@ const CHIPS: readonly ChipSignature[] = [
     create: (address) => new VirtualADXL345({ address }),
   },
   {
-    addresses: [0x22],
-    openings: [{ starts: [0x01], length: 1 }], // device ID
+    addresses: [0x22, 0x25],
+    openings: [
+      { starts: [0x01], length: 1 }, // device ID
+      { starts: [0x02, 0x07], length: 2 }, // SWITCHES0, which measures CC1
+    ],
     create: (address) => new VirtualFUSB302({ address }),
   },
   {
@@ -96,13 +99,19 @@ const CHIPS: readonly ChipSignature[] = [
     create: (address) => new VirtualBM8563({ address }),
   },
   {
-    addresses: [0x52],
+    addresses: [0x52, 0x53],
     openings: [
       { starts: [0x01], length: 1 }, // STATUS
       { starts: [0x20], length: 1 }, // SRCPDO
       { starts: [0x31], length: 3 }, // PD_REQMSG
     ],
     create: (address) => new VirtualAP33772S({ address }),
+  },
+  {
+    // At 0x68 this could also be a write to the RAM of a DS1307
+    addresses: [0x69],
+    openings: [{ starts: [0x3e, 0x01], length: 2 }], // clock source
+    create: (address) => new VirtualITG3205({ address }),
   },
 ];
 
@@ -200,12 +209,13 @@ function detectMotionOrClock({ address, data }: UnmatchedI2c): VirtualI2cDevice 
     : undefined;
 }
 
-function isPca9685({ address, data }: UnmatchedI2c): boolean {
+/** Two bytes before a read are the position in an AT24C32. */
+function isPca9685({ address, data, rxLength }: UnmatchedI2c): boolean {
   if (address < 0x40 || address > 0x7f) {
     return false;
   }
   const [reg, value = 0] = data;
-  if (data.length !== 2) {
+  if (data.length !== 2 || rxLength !== 0) {
     return false;
   }
   return reg === PCA9685_PRE_SCALE || (reg === 0 && (value & PCA9685_SLEEP_OR_AI) !== 0);

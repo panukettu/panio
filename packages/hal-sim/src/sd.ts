@@ -46,14 +46,24 @@ function normalize(path: string): string | undefined {
   return `/${keys.join("/")}`;
 }
 
+export interface VirtualSdCardOptions {
+  /** Whether the chip has an SDMMC host besides SPI. */
+  readonly supportsSdmmc?: boolean;
+}
+
 /** A FAT card in memory, which keeps its files while it is unmounted or pulled out. */
 export class VirtualSdCard implements SdHal {
+  readonly #supportsSdmmc: boolean;
   readonly #entries = new Map<string, Entry>();
   #config: SdConfig | undefined;
   #present = true;
   /** A card that was pulled out has to be mounted again. */
   #lost = false;
   #capacity = DEFAULT_CAPACITY;
+
+  constructor({ supportsSdmmc = true }: VirtualSdCardOptions = {}) {
+    this.#supportsSdmmc = supportsSdmmc;
+  }
 
   /** What the app mounted the card with. */
   get config(): SdConfig | undefined {
@@ -75,6 +85,9 @@ export class VirtualSdCard implements SdHal {
 
   async mount(config: SdConfig): Promise<Result<void, SdError>> {
     this.unmount();
+    if (config.sdmmc && !this.#supportsSdmmc) {
+      return err("invalid");
+    }
     if (!this.#present) {
       return err("no_card");
     }

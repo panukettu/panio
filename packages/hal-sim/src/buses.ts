@@ -22,6 +22,7 @@ import type {
   UartPort,
   UartSnapshot,
   UnmatchedHooks,
+  UnmatchedI2c,
   VirtualI2cDevice,
   VirtualSpiDevice,
 } from "./types.ts";
@@ -81,7 +82,7 @@ export class I2cBuses {
     data: Uint8Array,
     into: Uint8Array,
   ): Result<void, I2cError> {
-    const device = this.#select(busId, address, data);
+    const device = this.#select({ busId, address, data, rxLength: into.length });
     if (device === undefined) {
       return err("nack");
     }
@@ -94,10 +95,11 @@ export class I2cBuses {
     return ok(undefined);
   }
 
-  #select(busId: number, address: number, data: Uint8Array): VirtualI2cDevice | undefined {
+  #select(request: UnmatchedI2c): VirtualI2cDevice | undefined {
+    const { busId, address, data } = request;
     const id = i2cDeviceId(busId, address);
     if (this.devices.get(id) === undefined) {
-      const device = this.#hooks.onUnmatchedI2c?.({ busId, address, data: Uint8Array.from(data) });
+      const device = this.#hooks.onUnmatchedI2c?.({ ...request, data: Uint8Array.from(data) });
       if (device !== undefined) {
         this.attach(busId, device);
       }

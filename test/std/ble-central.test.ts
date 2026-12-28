@@ -263,7 +263,7 @@ test("a subscription ends with a notification, its timeout or the link", async (
 test("without a central in the HAL every operation fails", async () => {
   const { board } = createSimBoard("picow");
   const central = new BleCentral(board.ble);
-  central.attachHal(board.hal);
+  central.attachHal(createSimBoard("pico").board.hal);
   const failed = { ok: false, error: "init_failed" } as const;
   expect(await central.scan()).toEqual(failed);
   expect(await central.connect(RADAR)).toEqual(failed);

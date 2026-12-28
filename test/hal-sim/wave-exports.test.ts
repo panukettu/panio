@@ -187,6 +187,8 @@ const DETECTED: readonly (readonly [string, number, DriverClass])[] = [
   ["adxl345", 0x1d, std.ADXL345],
   ["qmc5883l", 0x0d, std.QMC5883L],
   ["fusb302", 0x22, std.FUSB302],
+  ["fusb302", 0x25, std.FUSB302],
+  ["itg3205", 0x69, std.ITG3205],
 ];
 
 test.each(DETECTED)("A %s at %i is detected and works", async (kind, address, Driver) => {
@@ -207,12 +209,34 @@ test.each([
   ["readStatus", (sink: std.AP33772S) => sink.readStatus()],
   ["readPdoCount", (sink: std.AP33772S) => sink.readPdoCount()],
   ["requestFixed", (sink: std.AP33772S) => sink.requestFixed(1)],
-] as const)("An AP33772S is detected by %s", async (_name, operate) => {
+] as const)("An AP33772S is detected by %s at both of its addresses", async (_name, operate) => {
+  for (const address of [0x52, 0x53]) {
+    const { board, sim, attached, settle, wiring } = setup();
+    const sink = new std.AP33772S(board.i2c0, { ...wiring, address });
+    sink.attachHal(board.hal);
+    expect(await settle<Result<unknown, string>>(operate(sink))).toMatchObject({ ok: true });
+    expect(attached).toEqual([`i2c0:0x${address.toString(16)} ap33772s`]);
+    await sim.dispose();
+  }
+});
+
+test.each([0x22, 0x25])("A FUSB302 at %i is detected by detectCc", async (address) => {
   const { board, sim, attached, settle, wiring } = setup();
-  const sink = new std.AP33772S(board.i2c0, wiring);
-  sink.attachHal(board.hal);
-  expect(await settle<Result<unknown, string>>(operate(sink))).toMatchObject({ ok: true });
-  expect(attached).toEqual(["i2c0:0x52 ap33772s"]);
+  const port = new std.FUSB302(board.i2c0, { ...wiring, address });
+  port.attachHal(board.hal);
+  expect(await settle(port.detectCc())).toEqual(ok(1));
+  expect(attached).toEqual([`i2c0:0x${address.toString(16)} fusb302`]);
+  await sim.dispose();
+});
+
+test("A read of an AT24C32 attaches no PCA9685 at any of its addresses", async () => {
+  const { board, sim, attached, settle, wiring } = setup();
+  for (let address = 0x50; address <= 0x57; address += 1) {
+    const eeprom = new std.AT24C32(board.i2c0, { ...wiring, address });
+    eeprom.attachHal(board.hal);
+    expect(await settle(eeprom.readByte(0x30))).toEqual(err("nack"));
+  }
+  expect(attached).toBeEmpty();
   await sim.dispose();
 });
 
@@ -272,6 +296,7 @@ test.each([
   ["the ID register of an AK8963", 0x0c, [0x00]],
   ["the ID register of a BMP085 or BME280 elsewhere", 0x38, [0xd0]],
   ["an address scan", 0x51, []],
+  ["the clock source of an ITG3205 or RAM of a DS1307", 0x68, [0x3e, 0x01]],
 ] as const)("%s at %i attaches nothing", async (_name, address, bytes) => {
   const { board, sim, attached } = setup();
   const { i2c } = board.hal;

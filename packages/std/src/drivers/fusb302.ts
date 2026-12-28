@@ -13,6 +13,7 @@ import type { DeviceSession } from "../bus.ts";
 import type { I2cDeviceOptions } from "../types.ts";
 import { PowerDevice } from "./chargers.ts";
 
+export type FUSB302Options = I2cDeviceOptions;
 export type Fusb302Error = I2cError | "invalid" | "wrong_chip_id" | "framing" | "rejected";
 export type CcOrientation = 0 | 1 | 2;
 export interface FixedPdo {

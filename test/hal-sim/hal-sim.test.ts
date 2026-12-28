@@ -455,8 +455,8 @@ describe("buses", () => {
     await board.hal.spi.write(board.spi0, Uint8Array.of(0x11));
     expect(chipId[0]).toBe(0x60);
     expect(requests).toEqual([
-      { busId: 0, address: 0x76, data: Uint8Array.of(0xd0) },
-      { busId: 0, address: 0x77, data: Uint8Array.of(0xd0) },
+      { busId: 0, address: 0x76, data: Uint8Array.of(0xd0), rxLength: 1 },
+      { busId: 0, address: 0x77, data: Uint8Array.of(0xd0), rxLength: 1 },
       { busId: 0, csPinId: undefined, data: Uint8Array.of(0x01) },
     ]);
     expect(attached).toMatchObject([

@@ -24,12 +24,15 @@ export class SimDeepSleepError extends Error {
 export class VirtualSleep implements SleepHal {
   readonly clock: ClockHal;
   readonly #hardware: VirtualHardware;
+  readonly #powerDown: () => void;
   #reason: WakeReason = "power_on";
   #request?: SleepRequest;
   #sleeping = false;
 
-  constructor(hardware: VirtualHardware) {
+  /** `powerDown` runs at the start of every deep sleep. */
+  constructor(hardware: VirtualHardware, powerDown: () => void) {
     this.#hardware = hardware;
+    this.#powerDown = powerDown;
     this.clock = {
       ...hardware.clock.hal,
       sleep: async (duration) => this.#waitForTick(duration.us),
@@ -66,7 +69,7 @@ export class VirtualSleep implements SleepHal {
       pins.requireMode(wakePin.id, "input");
       pins.update(wakePin.id, { mode: "input" });
     }
-    this.#stopRadios();
+    this.#stopHardware();
     const request = { timerMs, wakeLevel, ...(wakePin && { wakePin: wakePin.id }) };
     this.#request = request;
     this.#sleeping = true;
@@ -88,7 +91,8 @@ export class VirtualSleep implements SleepHal {
     });
   }
 
-  #stopRadios(): void {
+  #stopHardware(): void {
+    this.#powerDown();
     const { radios } = this.#hardware;
     radios.ble?.hal.stopAdvertising();
     radios.ble?.disconnect();

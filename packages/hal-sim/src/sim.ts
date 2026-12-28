@@ -9,7 +9,7 @@ import {
 import { getBoard, getPinById } from "#boards";
 
 import type { VirtualBle } from "./ble.ts";
-import { createBoard } from "./board.ts";
+import { createBoard, createPeripherals, powerDown } from "./board.ts";
 import { VirtualADS1115 } from "./devices/ads1115.ts";
 import { VirtualAS5600 } from "./devices/as5600.ts";
 import { VirtualDS3231 } from "./devices/ds3231.ts";
@@ -24,6 +24,7 @@ import { VirtualHardware } from "./hal.ts";
 import { VirtualSleep } from "./sleep.ts";
 import type {
   BleCharRef,
+  BoardPeripherals,
   CoresOf,
   MagnetStatus,
   MotionReading,
@@ -59,16 +60,45 @@ export class SimController {
   readonly #pins: Readonly<Record<string, SimPin>>;
   readonly #chips: WiredChips;
   readonly #sleep: VirtualSleep;
+  readonly #peripherals: BoardPeripherals;
 
   constructor(
     hardware: VirtualHardware,
     pins: Readonly<Record<string, SimPin>>,
     sleep: VirtualSleep,
+    peripherals: BoardPeripherals,
   ) {
     this.#hardware = hardware;
     this.#pins = pins;
     this.#chips = new WiredChips(hardware);
     this.#sleep = sleep;
+    this.#peripherals = peripherals;
+  }
+
+  get stepper(): BoardPeripherals["stepper"] {
+    return this.#peripherals.stepper;
+  }
+
+  /** This and the ones below throw `RangeError` when the board lacks them. */
+  get camera(): NonNullable<BoardPeripherals["camera"]> {
+    return this.#peripheral("camera");
+  }
+
+  get sd(): NonNullable<BoardPeripherals["sd"]> {
+    return this.#peripheral("sd");
+  }
+
+  get pulse(): NonNullable<BoardPeripherals["pulse"]> {
+    return this.#peripheral("pulse");
+  }
+
+  get audio(): NonNullable<BoardPeripherals["audio"]> {
+    return this.#peripheral("audio");
+  }
+
+  /** The peripherals in range of an app that is a BLE central. */
+  get bleCentral(): NonNullable<BoardPeripherals["bleCentral"]> {
+    return this.#peripheral("bleCentral");
   }
 
   wake(reason: WakeReason = "reset"): void {
@@ -299,6 +329,16 @@ export class SimController {
     await this.#hardware.dispose();
   }
 
+  #peripheral<Name extends keyof BoardPeripherals>(
+    name: Name,
+  ): NonNullable<BoardPeripherals[Name]> {
+    const peripheral = this.#peripherals[name];
+    if (peripheral === undefined) {
+      throw new RangeError(`${this.#hardware.manifest.id} has no ${name}`);
+    }
+    return peripheral;
+  }
+
   #device<T extends VirtualI2cDevice>(id: string, model: new () => T): T {
     const device = this.#hardware.i2c.devices.get(id);
     if (!(device instanceof model)) {
@@ -342,7 +382,8 @@ export function createSimBoard<Id extends BoardId>(
 ): Simulation<CoresOf<Id>, RadiosOf<Id>>;
 export function createSimBoard(boardId: BoardId, options: SimOptions = {}): Simulation {
   const hardware = new VirtualHardware(getBoard(boardId), options);
-  const sleep = new VirtualSleep(hardware);
-  const board = createBoard(hardware.manifest, hardware.hal, sleep);
-  return { board, sim: new SimController(hardware, board.pins, sleep) };
+  const sleep = new VirtualSleep(hardware, () => powerDown(hardware, peripherals));
+  const peripherals = createPeripherals(hardware, sleep.clock);
+  const board = createBoard(hardware, sleep, peripherals);
+  return { board, sim: new SimController(hardware, board.pins, sleep, peripherals) };
 }
