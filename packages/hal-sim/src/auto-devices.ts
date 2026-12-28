@@ -1,12 +1,19 @@
 import { i2cDeviceId } from "./buses.ts";
 import { VirtualADS1115 } from "./devices/ads1115.ts";
+import { VirtualAP33772S } from "./devices/ap33772s.ts";
 import { VirtualAS5600 } from "./devices/as5600.ts";
+import { VirtualBM8563 } from "./devices/bm8563.ts";
 import { VirtualBME280 } from "./devices/bme280.ts";
 import { VirtualDS3231 } from "./devices/ds3231.ts";
+import { VirtualFT6336U } from "./devices/ft6336u.ts";
+import { VirtualFUSB302 } from "./devices/fusb302.ts";
 import { VirtualGC9A01 } from "./devices/gc9a01.ts";
+import { VirtualADXL345, VirtualQMC5883L } from "./devices/gy85.ts";
 import { VirtualINA219 } from "./devices/ina219.ts";
 import { VirtualINA226 } from "./devices/ina226.ts";
 import { VirtualINA3221 } from "./devices/ina3221.ts";
+import { VirtualMLX90393 } from "./devices/mlx90393.ts";
+import { VirtualMMC5603 } from "./devices/mmc5603.ts";
 import { VirtualMPU6050 } from "./devices/mpu6050.ts";
 import { VirtualMT6701 } from "./devices/mt6701.ts";
 import { VirtualPCA9685 } from "./devices/pca9685.ts";
@@ -20,6 +27,84 @@ import type {
   VirtualI2cDevice,
   VirtualSpiDevice,
 } from "./types.ts";
+
+/** A transfer that a driver starts with. */
+interface Opening {
+  readonly starts: readonly number[];
+  readonly length: number;
+}
+
+interface ChipSignature {
+  readonly addresses: readonly number[];
+  readonly openings: readonly Opening[];
+  readonly create: (address: number) => VirtualI2cDevice;
+}
+
+/** No other supported chip at these addresses has the same openings. */
+const CHIPS: readonly ChipSignature[] = [
+  {
+    addresses: [0x0c, 0x0d, 0x0e, 0x0f],
+    openings: [
+      { starts: [0x80], length: 1 }, // exit
+      { starts: [0xf0], length: 1 }, // reset
+    ],
+    create: (address) => new VirtualMLX90393({ address }),
+  },
+  {
+    addresses: [0x0d],
+    openings: [
+      { starts: [0x0b], length: 2 }, // set/reset period
+      { starts: [0x09], length: 2 }, // control
+    ],
+    create: () => new VirtualQMC5883L(),
+  },
+  {
+    addresses: [0x1d, 0x53],
+    openings: [
+      { starts: [0x00], length: 1 }, // DEVID
+      { starts: [0x2d], length: 2 }, // POWER_CTL
+      { starts: [0x31], length: 2 }, // DATA_FORMAT
+      { starts: [0x32], length: 1 }, // DATAX0
+    ],
+    create: (address) => new VirtualADXL345({ address }),
+  },
+  {
+    addresses: [0x22],
+    openings: [{ starts: [0x01], length: 1 }], // device ID
+    create: (address) => new VirtualFUSB302({ address }),
+  },
+  {
+    addresses: [0x30],
+    openings: [{ starts: [0x39], length: 1 }], // product ID
+    create: (address) => new VirtualMMC5603({ address }),
+  },
+  {
+    addresses: [0x38],
+    openings: [
+      { starts: [0xa3], length: 1 }, // chip ID
+      { starts: [0xa8], length: 1 }, // vendor ID
+    ],
+    create: () => new VirtualFT6336U(),
+  },
+  {
+    addresses: [0x51],
+    openings: [
+      { starts: [0x00, 0x00, 0x00], length: 3 }, // both control registers
+      { starts: [0x02], length: 1 }, // reads the time
+      { starts: [0x02], length: 8 }, // sets the time
+    ],
+    create: (address) => new VirtualBM8563({ address }),
+  },
+  {
+    addresses: [0x52],
+    openings: [
+      { starts: [0x01], length: 1 }, // STATUS
+      { starts: [0x20], length: 1 }, // SRCPDO
+      { starts: [0x31], length: 3 }, // PD_REQMSG
+    ],
+    create: (address) => new VirtualAP33772S({ address }),
+  },
+];
 
 const SSD1306_ADDRESSES: ReadonlySet<number> = new Set([0x3c, 0x3d]);
 const SSD1306_COMMANDS = 0x00;
@@ -57,6 +142,18 @@ const ST7789_COLUMNS = 0x2a;
 /** The vendor's init sequence starts with it. */
 const GC9A01_UNLOCK = 0xef;
 
+function opensWith(data: Uint8Array, { starts, length }: Opening): boolean {
+  return data.length === length && starts.every((byte, index) => data[index] === byte);
+}
+
+function detectChip({ address, data }: UnmatchedI2c): VirtualI2cDevice | undefined {
+  const chip = CHIPS.find(
+    ({ addresses, openings }) =>
+      addresses.includes(address) && openings.some((opening) => opensWith(data, opening)),
+  );
+  return chip?.create(address);
+}
+
 function panelHeight(data: Uint8Array): number {
   const multiplex = data[0] === SSD1306_COMMANDS ? data.indexOf(SSD1306_MULTIPLEX, 1) : -1;
   const height = multiplex === -1 ? 0 : (data[multiplex + 1] ?? 0) + 1;
@@ -71,7 +168,8 @@ function hasInternalIref(data: Uint8Array): boolean {
 
 function detectOled({ address, data }: UnmatchedI2c): VirtualI2cDevice | undefined {
   const [control] = data;
-  if (control !== SSD1306_COMMANDS && control !== SSD1306_DATA) {
+  const isOled = control === SSD1306_COMMANDS || control === SSD1306_DATA;
+  if (!isOled || data.length < 2) {
     return undefined;
   }
   const height = panelHeight(data);
@@ -183,7 +281,7 @@ export class AutoDevices implements UnmatchedHooks {
       this.#sensors.set(i2cDeviceId(busId, address), sensor);
       return sensor;
     }
-    return detectPeripheral(request);
+    return detectChip(request) ?? detectPeripheral(request);
   };
 
   /** Without `deviceId` the sensor that was attached first. Values left out stay as they are. */

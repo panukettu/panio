@@ -27,6 +27,11 @@ import type {
   WsSocket,
 } from "@0xp/panio/hal";
 
+import type { At24c32State } from "./devices/at24c32.ts";
+import type { Bm8563State } from "./devices/bm8563.ts";
+import type { Ds1307State } from "./devices/ds1307.ts";
+import type { Mlx90393State } from "./devices/mlx90393.ts";
+import type { Mmc5603State } from "./devices/mmc5603.ts";
 import type { RunnerListener } from "./worker-protocol.ts";
 
 type Esp32S3BoardId = "esp32-s3" | "xiao-esp32-s3" | "esp32-s3-n16r8" | "esp32-s3-supermini";
@@ -229,7 +234,12 @@ export type PeripheralState =
   | ({ readonly kind: "mt6701" } & AngleReading)
   | ({ readonly kind: "as5600"; readonly magnet: MagnetStatus } & AngleReading)
   | { readonly kind: "ads1115"; readonly voltages: readonly number[] }
-  | { readonly kind: "pca9685"; readonly duties: readonly number[]; readonly frequencyHz: number };
+  | { readonly kind: "pca9685"; readonly duties: readonly number[]; readonly frequencyHz: number }
+  | At24c32State
+  | Bm8563State
+  | Ds1307State
+  | Mlx90393State
+  | Mmc5603State;
 
 export type PeripheralSnapshot = PeripheralState & { readonly deviceId: string };
 export type PeripheralChangeEvent = PeripheralSnapshot & { readonly type: "peripheral_change" };
