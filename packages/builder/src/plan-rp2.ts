@@ -75,7 +75,10 @@ const SLEEP_SOURCES = {
   rp2040: ["rp2_common/hardware_rtc/rtc.c"],
   rp2350: ["rp2_common/hardware_powman/powman.c", "rp2_common/pico_aon_timer/aon_timer.c"],
 };
+
 const FATFS = "lib/tinyusb/lib/fatfs/source";
+const FATFS_SOURCES = ["ff.c", "ffunicode.c"] as const;
+const FATFS_HEADERS = ["ff.h", "diskio.h"] as const;
 
 const TINYUSB_SOURCES = [
   "class/cdc/cdc_device.c",
@@ -252,7 +255,6 @@ async function sdkIncludes(context: Rp2Context, generated: string): Promise<stri
     path.join(src, "rp2_common", "cmsis", "stub", "CMSIS", "Core", "Include"),
     path.join(src, "rp2_common", "cmsis", "stub", "CMSIS", "Device", chip.toUpperCase(), "Include"),
     path.join(sdk, "lib", "tinyusb", "src"),
-    ...(features.sd ? [path.join(sdk, FATFS)] : []),
     path.join(sdk, "lib", "cyw43-driver", "src"),
     path.join(sdk, "lib", "cyw43-driver", "firmware"),
     ...radioIncludes(features).map((directory) => path.join(sdk, directory)),
@@ -277,6 +279,19 @@ async function writeGeneratedHeaders(context: Rp2Context, directory: string): Pr
     Bun.write(path.join(directory, "pico", "version.h"), `${version.join("\n")}\n`),
     Bun.write(path.join(directory, "pico", "config_autogen.h"), `${config.join("\n")}\n`),
   ]);
+}
+
+/** Copies FatFs away from the SDK's ffconf.h, which ff.h would find before the one in hal-rp2. */
+async function copyFatFs({ sdk, features }: Rp2Context, directory: string): Promise<string[]> {
+  if (!features.sd) {
+    return [];
+  }
+  await Promise.all(
+    [...FATFS_SOURCES, ...FATFS_HEADERS].map(async (file) =>
+      Bun.write(path.join(directory, file), Bun.file(path.join(sdk, FATFS, file))),
+    ),
+  );
+  return FATFS_SOURCES.map((file) => path.join(directory, file));
 }
 
 /** CRC-32/MPEG-2, which the RP2040 boot ROM checks over the second stage. */
@@ -342,7 +357,6 @@ function sdkFiles({ sdk, chip, board, features }: Rp2Context): readonly string[]
     ...TINYUSB_SOURCES.map((file) => `lib/tinyusb/src/${file}`),
     ...(board.wireless.length > 0 ? WIRELESS_SOURCES : []),
     ...radioSources(features),
-    ...(features.sd ? [`${FATFS}/ff.c`, `${FATFS}/ffunicode.c`] : []),
     ...(features.bleCentral ? ["lib/btstack/src/ble/gatt_client.c"] : []),
   ].map((file) => path.join(sdk, file));
 }
@@ -362,6 +376,7 @@ async function rp2Sources(
 ): Promise<readonly SourceGroup[]> {
   const generated = path.join(workDir, "generated");
   await writeGeneratedHeaders(context, generated);
+  const fatFs = await copyFatFs(context, generated);
   const { sources } = await halFiles(runtimeDir, "rp2", context.features);
   const includes = await sdkIncludes(context, generated);
   const boot2 = context.chip === "rp2040" ? [await buildBoot2(context, includes, workDir)] : [];
@@ -370,7 +385,7 @@ async function rp2Sources(
   return [
     { files: sources, flags: [...COMMON_FLAGS, ...context.flags, ...halIncludes, ...system] },
     {
-      files: [...sdkFiles(context), ...boot2],
+      files: [...sdkFiles(context), ...fatFs, ...boot2],
       // The SDK uses GNU inline assembly keywords
       flags: [...COMMON_FLAGS, "-std=gnu11", "-w", ...context.flags, ...halIncludes, ...includes],
     },
