@@ -1,6 +1,6 @@
 {
   "name": "@0xp/panio",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Write microcontroller firmware in TypeScript, compiled to C11",
   "license": "MIT",
   "repository": {
