@@ -87,7 +87,7 @@ export async function testFirmwares(firmwares: Firmwares): Promise<void> {
   });
   const { boards } = await doctor({ boards: Object.keys(firmwares) as BoardId[], search });
   describe.each(boards)("$board", ({ board, ready }) => {
-    test.skipIf(!ready).concurrent(
+    test.skipIf(!ready)(
       "builds firmware out of a program with these features",
       async () => {
         const { source, symbols } = firmwares[board] ?? { source: "", symbols: [] };

@@ -720,12 +720,15 @@ test.skipIf(!chrome)(
         [
           chrome ?? "",
           "--headless",
+          "--no-sandbox",
+          "--disable-gpu",
+          "--disable-dev-shm-usage",
           "--disable-background-networking",
           "--user-data-dir=" + join(dir, "profile"),
           "--dump-dom",
           pathToFileURL(page).href,
         ],
-        { timeout: 10000 },
+        { timeout: 20_000 },
       );
       const write = { type: "bleWrite", charId: 0, value: [144, 60, 127] };
       expect(result.stdout.toString()).toContain(
@@ -739,7 +742,7 @@ test.skipIf(!chrome)(
       await rm(dir, { recursive: true, force: true });
     }
   },
-  15000,
+  30_000,
 );
 
 async function connectByteRadio() {

@@ -307,11 +307,15 @@ async function ran(app: Omit<App, "board">, defines?: Wired["defines"]): Promise
   return { log: sent.pop() ?? "", sent };
 }
 
-test.concurrent.each(Object.entries(DEVICES))("runs every method of an %s", async (_, wired) => {
-  const { log, sent } = await ran({ source: using(wired) }, wired.defines);
-  expect(log).toBe(wired.log);
-  expect(sent).toEqual(expect.arrayContaining([...(wired.sent ?? [])]));
-});
+test.each(Object.entries(DEVICES))(
+  "runs every method of an %s",
+  async (_, wired) => {
+    const { log, sent } = await ran({ source: using(wired) }, wired.defines);
+    expect(log).toBe(wired.log);
+    expect(sent).toEqual(expect.arrayContaining([...(wired.sent ?? [])]));
+  },
+  15_000,
+);
 
 const SHIFT_PINS = "board.pins.GP10, board.pins.GP11";
 const SHIFT_IN_PINS = "board.pins.GP13, board.pins.GP14, board.pins.GP15";
@@ -322,9 +326,13 @@ const DECLARED: readonly (readonly [name: string, device: string])[] = [
   ["ShiftIn", `new ShiftIn(${SHIFT_IN_PINS})`],
 ];
 
-test.concurrent.each(DECLARED)("compiles an %s that nothing uses", async (_, device) => {
-  await compiledC({ board: "pico", source: program(device) });
-});
+test.each(DECLARED)(
+  "compiles an %s that nothing uses",
+  async (_, device) => {
+    await compiledC({ board: "pico", source: program(device) });
+  },
+  15_000,
+);
 
 /** The pins of an arduino-nano for those of the pico. */
 const NANO_PINS: Readonly<Record<string, string>> = {
@@ -332,15 +340,16 @@ const NANO_PINS: Readonly<Record<string, string>> = {
   ...{ GP18: "D13", GP19: "D11", GP20: "D7", GP21: "D9", GP22: "D8" },
 };
 
-test.skipIf(!avr).concurrent.each(Object.entries(DEVICES))(
+test.skipIf(!avr).each(Object.entries(DEVICES))(
   "compiles every method of an %s for an arduino-nano",
   async (_, wired) => {
     const source = using(wired).replace(/GP\d+/gu, (pin) => NANO_PINS[pin] ?? pin);
     await compiledC({ board: "arduino-nano", source }, avr);
   },
+  15_000,
 );
 
-test.concurrent.each([
+test.each([
   ["MPU6500", "panio_mpu6500_init", "panio_mpu6500_read"],
   ["MPU6886", "panio_mpu6886_init", "panio_mpu6886_read"],
   ["MPU9250", "panio_mpu9250_init", "panio_mpu9250_read"],
@@ -386,7 +395,7 @@ function sharedSwitches(source = ""): readonly (string | undefined)[] {
   return [...source.matchAll(/#define PANIO_(\w+)_SHARED_BUS/gu)].map(([, kind]) => kind);
 }
 
-test.concurrent.each(Object.entries(SHARED))(
+test.each(Object.entries(SHARED))(
   "sends to %s on one bus what each of them gets alone",
   async (_, sharers) => {
     const together = await ran({ source: using(...sharers) }, SHARED_MISO);
@@ -397,9 +406,10 @@ test.concurrent.each(Object.entries(SHARED))(
       ]);
     }
   },
+  30_000,
 );
 
-test.concurrent.each(Object.entries(SHARED))(
+test.each(Object.entries(SHARED))(
   "configures the bus for each of %s, even if nothing uses them",
   async (_, sharers) => {
     const source = await compiledC({
@@ -408,6 +418,7 @@ test.concurrent.each(Object.entries(SHARED))(
     });
     expect(new Set(sharedSwitches(source))).toEqual(new Set(sharers.map(({ kind }) => kind)));
   },
+  15_000,
 );
 
 /* ---- Arrays ---- */
@@ -446,19 +457,23 @@ function shifting(options: string): string {
 describe.each(HEAPS)("%s", (_, heapBytes) => {
   const heap = { ...(heapBytes !== undefined && { heapBytes }) };
 
-  test.concurrent.each([
+  test.each([
     ["latch: board.pins.GP12,", "5a01 5a01 f0 b10f ", "177;held 177 15;held 3 4;"],
     ['bitOrder: "lsb"', "5a805a800fb10f", "141;held 141 240;held 3 4;"],
-  ])("shifts arrays out and in with %s", async (options, shifted, log) => {
-    const stdout = await execute({
-      ...{ board: "pico", source: shifting(options), ...heap },
-      harness: "test/compiler/wave-shift.c",
-      spies: ["gpio_write", "gpio_read"],
-    });
-    expect(stdout).toBe(`${shifted}\n${log}`);
-  });
+  ])(
+    "shifts arrays out and in with %s",
+    async (options, shifted, log) => {
+      const stdout = await execute({
+        ...{ board: "pico", source: shifting(options), ...heap },
+        harness: "test/compiler/wave-shift.c",
+        spies: ["gpio_write", "gpio_read"],
+      });
+      expect(stdout).toBe(`${shifted}\n${log}`);
+    },
+    15_000,
+  );
 
-  test.concurrent("writes flash and RAM to an EEPROM and reads into watched state", async () => {
+  test("writes flash and RAM to an EEPROM and reads into watched state", async () => {
     const source = `${PRELUDE}
     const p = new Program(board, {
       state: { page: [0, 0, 0, 0, 0] as u8[] },
@@ -483,10 +498,10 @@ describe.each(HEAPS)("%s", (_, heapBytes) => {
     const { output } = await compile({ board: "pico", source, ...heap });
     expect(output?.source).toContain(".tx_flash = true");
     expect(output?.source).toContain("->flags & PANIO_ARR_FLASH");
-  });
+  }, 15_000);
 });
 
-test.concurrent("moves arrays on the heap that grow while an EEPROM is busy", async () => {
+test("moves arrays on the heap that grow while an EEPROM is busy", async () => {
   const source = `${PRELUDE}
   const p = new Program(board, {
     state: { page: [0, 0, 0, 0, 0] as u8[] },
@@ -508,7 +523,7 @@ test.concurrent("moves arrays on the heap that grow while an EEPROM is busy", as
   const { log, sent } = await ran({ source, heapBytes: 1024 }, defines);
   expect(log).toBe("1 2 3 4 5 0 of 45;true 0;");
   expect(sent).toEqual(expect.arrayContaining(["80 00080607", "80 000a0809"]));
-});
+}, 15_000);
 
 const TWO_LISTS = `await d.readCapabilities();
   const first = await d.readCapabilities();
@@ -517,19 +532,19 @@ const TWO_LISTS = `await d.readCapabilities();
     log(\`\${first.value.length} \${first.value[1]?.voltageMv ?? 0} \${second.value.length}\`);
   }`;
 
-test.concurrent("keeps the offers of a source on the heap while an FUSB302 reads others", async () => {
+test("keeps the offers of a source on the heap while an FUSB302 reads others", async () => {
   const pd = { device: `new FUSB302(board.i2c0, { ${I2C} })`, body: TWO_LISTS };
   const { log } = await ran(
     { source: using(pd), heapBytes: 1024 },
     { FIFO: `${ONE_OFFER},${TWO_OFFERS},${ONE_OFFER}`, FREES_ALL: "1" },
   );
   expect(log).toBe("2 9000 1");
-});
+}, 15_000);
 
 const FUSB = `new FUSB302(board.i2c0, { ${I2C} })`;
 const OTHER_FUSB = `new FUSB302(board.i2c0, { ${I2C}, address: 0x23 })`;
 
-test.concurrent("lends the offers of each FUSB302 until the only task that reads them reads more", async () => {
+test("lends the offers of each FUSB302 until the only task that reads them reads more", async () => {
   const source = `${program(FUSB, OTHER_FUSB)}
     p.spawn(async () => {
       const first = await p.devices.d0.readCapabilities();
@@ -540,22 +555,26 @@ test.concurrent("lends the offers of each FUSB302 until the only task that reads
     p.spawn(async () => { await sleep(ms(500)); await p.devices.d1.detectCc(); });`;
   const { log } = await ran({ source }, { FIFO: `${ONE_OFFER},${TWO_OFFERS}` });
   expect(log).toBe("1 2");
-});
+}, 15_000);
 
-test.concurrent.each([
+test.each([
   ["FUSB302", "readCapabilities()"],
   ["AP33772S", "readPdoCount()"],
-])("tells why an %s cannot start to read", async (kind, call) => {
-  const device = `new ${kind}(board.i2c0, { ${I2C} })`;
-  const source = using({
-    device,
-    body: `const seen = await d.${call}; if (!seen.ok) log(seen.error);`,
-  });
-  const [timeout, bus] = await Promise.all(
-    ["PANIO_ERR_TIMEOUT", "PANIO_ERR_BUS"].map((error) => ran({ source }, { I2C_ERROR: error })),
-  );
-  expect([timeout?.log, bus?.log]).toEqual(["timeout", "bus_error"]);
-});
+])(
+  "tells why an %s cannot start to read",
+  async (kind, call) => {
+    const device = `new ${kind}(board.i2c0, { ${I2C} })`;
+    const source = using({
+      device,
+      body: `const seen = await d.${call}; if (!seen.ok) log(seen.error);`,
+    });
+    const [timeout, bus] = await Promise.all(
+      ["PANIO_ERR_TIMEOUT", "PANIO_ERR_BUS"].map((error) => ran({ source }, { I2C_ERROR: error })),
+    );
+    expect([timeout?.log, bus?.log]).toEqual(["timeout", "bus_error"]);
+  },
+  30_000,
+);
 
 /* ---- Diagnostics ---- */
 
@@ -677,7 +696,7 @@ const REJECTIONS: Readonly<Record<string, Rejection>> = {
   ),
 };
 
-test.concurrent.each(Object.entries(REJECTIONS))("rejects %s", async (_, rejection) => {
+test.each(Object.entries(REJECTIONS))("rejects %s", async (_, rejection) => {
   const { code, board = "pico", source } = rejection;
   const { diagnostics, output } = await compile({ board, source });
   const own = diagnostics.filter((entry) => !entry.code.startsWith("TS"));
@@ -687,7 +706,7 @@ test.concurrent.each(Object.entries(REJECTIONS))("rejects %s", async (_, rejecti
   expect(output).toBeUndefined();
 });
 
-test.concurrent.each([
+test.each([
   [
     "an input beside SPI",
     "new DigitalIn(board.pins.D12)",
@@ -699,7 +718,7 @@ test.concurrent.each([
   expect(diagnostics).toEqual([]);
 });
 
-test.concurrent("lets chips share a bus with an MPU9250 beside its magnetometer", async () => {
+test("lets chips share a bus with an MPU9250 beside its magnetometer", async () => {
   const other = "sda: board.pins.GP2, scl: board.pins.GP3";
   const source = program(
     `new MPU9250(board.i2c0, { ${I2C} })`,

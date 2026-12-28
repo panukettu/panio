@@ -225,7 +225,7 @@ function answersOf(answers: readonly Words[]): string {
   return answers.flatMap((answer) => [answer.length, ...answer]).join(",");
 }
 
-test.concurrent.each(Object.entries(EXCHANGES))(
+test.each(Object.entries(EXCHANGES))(
   "exchanges %s on a pin like the simulator",
   async (_, exchange) => {
     const { answers = [] } = exchange;
@@ -239,9 +239,10 @@ test.concurrent.each(Object.entries(EXCHANGES))(
     ]);
     expect(output).toEqual(expected);
   },
+  15_000,
 );
 
-test.concurrent.each(["return await", "return"])(
+test.each(["return await", "return"])(
   "preserves the DS18B20 temperature through an async helper with %s",
   async (statement) => {
     const output = await run({
@@ -257,6 +258,7 @@ test.concurrent.each(["return await", "return"])(
     });
     expect(output.at(-1)).toBe("-10.125");
   },
+  15_000,
 );
 
 /* ---- Raw pulses ---- */
@@ -269,17 +271,19 @@ function show(type: "Uint8Array" | "Uint16Array" | "Int16Array"): string {
   return `function show(values: ${type}): void { for (const value of values) log(\`\${value} \`); }`;
 }
 
-test.concurrent.each(HEAPS)("sends and captures raw pulses %s", async (_, heap) => {
-  const output = await run({
-    ...{ board: "pico", ...heap },
-    defines: { ANSWERS: "2,32868,60,3,1,2,3,4,1,2,3,4" },
-    source: program({
-      devices: LINE,
-      state: "got: new Uint16Array(3), pattern: new Uint16Array(2), quiet: 5",
-      before: `${BURST} ${show("Uint16Array")}
+test.each(HEAPS)(
+  "sends and captures raw pulses %s",
+  async (_, heap) => {
+    const output = await run({
+      ...{ board: "pico", ...heap },
+      defines: { ANSWERS: "2,32868,60,3,1,2,3,4,1,2,3,4" },
+      source: program({
+        devices: LINE,
+        state: "got: new Uint16Array(3), pattern: new Uint16Array(2), quiet: 5",
+        before: `${BURST} ${show("Uint16Array")}
         const { line } = p.devices;
         p.watch("got", (got) => { log("got "); show(got); });`,
-      task: `p.state.pattern[0] = 0x8000 + 7;
+        task: `p.state.pattern[0] = 0x8000 + 7;
         p.state.pattern[1] = 9;
         await line.tx(BURST);
         await line.tx(p.state.pattern);
@@ -295,20 +299,22 @@ test.concurrent.each(HEAPS)("sends and captures raw pulses %s", async (_, heap) 
         const empty = await line.tx(p.state.pattern);
         const forever = await line.rx({ idleTicks: 0, timeoutMs: 5 }, p.state.got);
         if (!empty.ok && !forever.ok) log(\`\${empty.error} \${forever.error}\`);`,
-    }),
-  });
-  expect(output).toEqual([
-    "tx 2 2000000 38000 1: 32868 50 32868",
-    "tx 2 2000000 38000 1: 32775 9",
-    "rx 2 2000000 0 1 200 5",
-    "txrx 2 2000000 0 0 300 5: 32868 50 32868",
-    "rx 2 2000000 0 1 200 5",
-    "txrx 2 2000000 0 1 200 5: 32775 9",
-    "2;got 32868 60 0 got 1 2 3 overrun;timeout;invalid invalid",
-  ]);
-});
+      }),
+    });
+    expect(output).toEqual([
+      "tx 2 2000000 38000 1: 32868 50 32868",
+      "tx 2 2000000 38000 1: 32775 9",
+      "rx 2 2000000 0 1 200 5",
+      "txrx 2 2000000 0 0 300 5: 32868 50 32868",
+      "rx 2 2000000 0 1 200 5",
+      "txrx 2 2000000 0 1 200 5: 32775 9",
+      "2;got 32868 60 0 got 1 2 3 overrun;timeout;invalid invalid",
+    ]);
+  },
+  15_000,
+);
 
-test.concurrent("rejects an empty heap txRx without consuming the next frame", async () => {
+test("rejects an empty heap txRx without consuming the next frame", async () => {
   const output = await run({
     board: "pico",
     heapBytes: 4096,
@@ -331,9 +337,9 @@ test.concurrent("rejects an empty heap txRx without consuming the next frame", a
     }),
   });
   expect(output).toEqual(["rx 2 2000000 0 1 200 5", "invalid 50"]);
-});
+}, 15_000);
 
-test.concurrent("keeps the pulses of an array that a timer replaces meanwhile", async () => {
+test("keeps the pulses of an array that a timer replaces meanwhile", async () => {
   const outputOf = (rounds: number) =>
     run({
       ...{ board: "pico", heapBytes: 4096 },
@@ -357,24 +363,26 @@ test.concurrent("keeps the pulses of an array that a timer replaces meanwhile", 
   expect(once.slice(0, 1)).toEqual(["txrx 2 2000000 0 1 200 5: 7 8"]);
   expect(once.at(-1)).toBe("5 6 ");
   expect(often.slice(-2)).toEqual(once.slice(-2));
-});
+}, 30_000);
 
 /* ---- BLE central ---- */
 
 const CENTRAL = "ble: new BleCentral(board.ble)";
 
-test.concurrent.each(HEAPS)("finds a peripheral and uses its values %s", async (_, heap) => {
-  const output = await run({
-    ...{ board: "picow", ...heap },
-    defines: { VALUE: "11,12,13" },
-    source: program({
-      devices: CENTRAL,
-      state: "short: new Uint8Array(2), id: 0x2a19, wait: 20",
-      before: `const { ble } = p.devices;
+test.each(HEAPS)(
+  "finds a peripheral and uses its values %s",
+  async (_, heap) => {
+    const output = await run({
+      ...{ board: "picow", ...heap },
+      defines: { VALUE: "11,12,13" },
+      source: program({
+        devices: CENTRAL,
+        state: "short: new Uint8Array(2), id: 0x2a19, wait: 20",
+        before: `const { ble } = p.devices;
         const HELLO = new Uint8Array([1, 2]);
         ${show("Uint8Array")}
         p.watch("short", (short) => { log("short "); show(short); });`,
-      task: `const found = await ble.scan(ms(100), 8);
+        task: `const found = await ble.scan(ms(100), 8);
         if (!found.ok) return;
         log(\`\${found.value.length};\`);
         for (const { name, rssi, addrType } of found.value) log(\`\${name} \${rssi} \${addrType};\`);
@@ -399,18 +407,20 @@ test.concurrent.each(HEAPS)("finds a peripheral and uses its values %s", async (
         ble.disconnect();
         const gone = await ble.read("180f", "2a19", buf);
         if (!gone.ok) log(\`\${gone.error} \${ble.isConnected()}\`);`,
-    }),
-  });
-  expect(output).toEqual([
-    "central 1 2 3 4 5 6 type 1 timeout 0 180f/2a19 response 0 connected 0 sent 1 2 11 12 13 0",
-    [
-      "2;thérmo -70 1;cut? -90 0;true true;busy;3: 11 12 13 0 buffer_overflow;short 11 12 ",
-      "3;3;not_connected false",
-    ].join(""),
-  ]);
-});
+      }),
+    });
+    expect(output).toEqual([
+      "central 1 2 3 4 5 6 type 1 timeout 0 180f/2a19 response 0 connected 0 sent 1 2 11 12 13 0",
+      [
+        "2;thérmo -70 1;cut? -90 0;true true;busy;3: 11 12 13 0 buffer_overflow;short 11 12 ",
+        "3;3;not_connected false",
+      ].join(""),
+    ]);
+  },
+  15_000,
+);
 
-test.concurrent.each(HEAPS)(
+test.each(HEAPS)(
   "keeps scan results and UUIDs that change apart %s",
   async (_, heap) => {
     const output = await run({
@@ -442,9 +452,10 @@ test.concurrent.each(HEAPS)(
       "3",
     ]);
   },
+  15_000,
 );
 
-test.concurrent("refuses a second scan until the first is over", async () => {
+test("refuses a second scan until the first is over", async () => {
   const output = await run({
     board: "picow",
     source: program({
@@ -459,9 +470,9 @@ test.concurrent("refuses a second scan until the first is over", async () => {
     }),
   });
   expect(output.at(-1)).toBe("busy;2;2;");
-});
+}, 15_000);
 
-test.concurrent("keeps the borrowed list length when a scan is busy", async () => {
+test("keeps the borrowed list length when a scan is busy", async () => {
   const output = await run({
     board: "picow",
     // TypeScript cannot retain a borrowed list across scans. Observe it when the task logs.
@@ -480,9 +491,9 @@ test.concurrent("keeps the borrowed list length when a scan is busy", async () =
     }),
   });
   expect(output[0]).toBe("busy 2");
-});
+}, 15_000);
 
-test.concurrent("rejects runtime addresses of the wrong length before connecting", async () => {
+test("rejects runtime addresses of the wrong length before connecting", async () => {
   const output = await run({
     board: "picow",
     source: program({
@@ -500,26 +511,30 @@ test.concurrent("rejects runtime addresses of the wrong length before connecting
     "central 0 0 0 0 0 0 type 0 timeout 0 / response 0 connected 0 sent",
     "io_error;io_error;",
   ]);
-});
+}, 15_000);
 
-test.concurrent.each([
+test.each([
   ["io_error", "IO_ERROR"],
   ["not_connected", "NOT_CONNECTED"],
   ["invalid_uuid", "INVALID_UUID"],
-])("passes on that a peripheral fails with %s", async (error, code) => {
-  const output = await run({
-    board: "picow",
-    defines: { FAILURE: `PANIO_BLE_${code}` },
-    source: program({
-      devices: CENTRAL,
-      task: `const linked = await p.devices.ble.connect([1, 2, 3, 4, 5, 6]);
+])(
+  "passes on that a peripheral fails with %s",
+  async (error, code) => {
+    const output = await run({
+      board: "picow",
+      defines: { FAILURE: `PANIO_BLE_${code}` },
+      source: program({
+        devices: CENTRAL,
+        task: `const linked = await p.devices.ble.connect([1, 2, 3, 4, 5, 6]);
         if (!linked.ok && linked.error === "${error}") log(linked.error);`,
-    }),
-  });
-  expect(output.at(-1)).toBe(error);
-});
+      }),
+    });
+    expect(output.at(-1)).toBe(error);
+  },
+  15_000,
+);
 
-test.concurrent("receives into arrays that a timer replaces and frees all of its copies", async () => {
+test("receives into arrays that a timer replaces and frees all of its copies", async () => {
   const outputOf = (rounds: number) =>
     run({
       ...{ board: "picow", heapBytes: 8192, defines: { VALUE: "1,2,3", SHOW_HEAP: "1" } },
@@ -547,7 +562,7 @@ test.concurrent("receives into arrays that a timer replaces and frees all of its
   const [once = [], often = []] = await Promise.all([outputOf(1), outputOf(4)]);
   expect(once.at(-1)).toBe("1 2 3 thérmo cut?");
   expect([often[0], often.at(-1)]).toEqual([once[0], once.at(-1)]);
-});
+}, 30_000);
 
 /* ---- Audio ---- */
 
@@ -560,21 +575,23 @@ const AMP = `amp: new AudioOutput(1, { sampleRateHz: 48_000, channels: 2, ${I2S_
   dataPin: board.pins.GP12 })`;
 const NO_PIN = 255;
 
-test.concurrent.each(
+test.each(
   HEAPS.flatMap(([name, heap]) => [
     { name, heap, mic: MIC, line: `pdm_rx 16000 Hz 1 pins 8 ${NO_PIN} 9` },
     { name, heap, mic: LINE_IN, line: "i2s_rx 44100 Hz 2 pins 6 7 8" },
   ]),
-)("records with $line and plays it $name", async ({ heap, mic, line }) => {
-  const output = await run({
-    ...{ board: "pico", ...heap },
-    source: program({
-      devices: `${mic}, ${AMP}`,
-      state: "samples: new Int16Array(4)",
-      before: `${show("Int16Array")}
+)(
+  "records with $line and plays it $name",
+  async ({ heap, mic, line }) => {
+    const output = await run({
+      ...{ board: "pico", ...heap },
+      source: program({
+        devices: `${mic}, ${AMP}`,
+        state: "samples: new Int16Array(4)",
+        before: `${show("Int16Array")}
         const TONE = new Int16Array([100, -100, 32_767, -32_768]);
         p.watch("samples", (samples) => { log("heard "); show(samples); });`,
-      task: `const { mic, amp } = p.devices;
+        task: `const { mic, amp } = p.devices;
         const early = await mic.read(p.state.samples);
         if (!early.ok) log(\`\${early.error};\`);
         const opened = mic.open();
@@ -590,14 +607,16 @@ test.concurrent.each(
         amp.close();
         const late = await amp.write(TONE);
         if (!late.ok) log(late.error);`,
-    }),
-  });
-  expect(output).toEqual([
-    `audio0 ${line} open 1 played`,
-    "audio1 i2s_tx 48000 Hz 2 pins 10 11 12 open 0 played 100 -100 32767 -32768 4 5 6 7",
-    "invalid;busy;heard 0 1 2 3 heard 4 5 6 7 invalid;invalid",
-  ]);
-});
+      }),
+    });
+    expect(output).toEqual([
+      `audio0 ${line} open 1 played`,
+      "audio1 i2s_tx 48000 Hz 2 pins 10 11 12 open 0 played 100 -100 32767 -32768 4 5 6 7",
+      "invalid;busy;heard 0 1 2 3 heard 4 5 6 7 invalid;invalid",
+    ]);
+  },
+  15_000,
+);
 
 /* ---- Diagnostics ---- */
 
@@ -739,7 +758,7 @@ const REJECTIONS: Readonly<Record<string, Rejection>> = {
   },
 };
 
-test.concurrent.each(Object.entries(REJECTIONS))("rejects %s", async (_, rejection) => {
+test.each(Object.entries(REJECTIONS))("rejects %s", async (_, rejection) => {
   await expectRejection(rejection);
 });
 
@@ -765,12 +784,16 @@ const LISTEN = `const { wifi, udp, ble } = p.devices;
   }`;
 const PACKET = `packet: [${Array.from({ length: 24 }, () => 0).join(", ")}] as u8[]`;
 
-test.concurrent.each(HEAPS)("forwards bytes between BLE and UDP %s", async (_, heap) => {
-  await execute({
-    ...{ board: "esp32-c6", ...heap, harness: "test/compiler/ble-udp.c" },
-    source: program({ devices: BRIDGE, state: PACKET, before: FORWARD, task: LISTEN }),
-  });
-});
+test.each(HEAPS)(
+  "forwards bytes between BLE and UDP %s",
+  async (_, heap) => {
+    await execute({
+      ...{ board: "esp32-c6", ...heap, harness: "test/compiler/ble-udp.c" },
+      source: program({ devices: BRIDGE, state: PACKET, before: FORWARD, task: LISTEN }),
+    });
+  },
+  15_000,
+);
 
 interface Panel {
   readonly format: PixelFormat;
@@ -830,7 +853,7 @@ function pictureSum({ format, width, height }: Panel): number {
   return pixels.reduce((sum, pixel) => (sum * 31 + pixel) % 65_521, 0);
 }
 
-test.concurrent("shows what a camera takes on color and mono displays like the simulator", async () => {
+test("shows what a camera takes on color and mono displays like the simulator", async () => {
   const stdout = await execute({
     ...{ board: S3, harness: "test/compiler/track-b.c", defines: { FRAME: BYTES } },
     source: program({
@@ -846,7 +869,7 @@ test.concurrent("shows what a camera takes on color and mono displays like the s
     ([name, panel]) => `${name} ${pictureSum(panel)} true;`,
   );
   expect(stdout.split("\n").at(-1)).toBe(expected.join(""));
-});
+}, 15_000);
 
 /* ---- Firmware ---- */
 

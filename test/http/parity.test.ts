@@ -1334,7 +1334,7 @@ async function runC11(projectRoot: string, sources: readonly string[] = []): Pro
       ...["rt/panio_rt.c", "rt/panio_heap.c", "http/panio_http.c", "http/panio_json.c"].map(
         (name) => `runtime/${name}`,
       ),
-      ...[...HAL, ...sources, path.join(outDir, "app.c"), "-pthread", "-o", binary],
+      ...[...HAL, ...sources, path.join(outDir, "app.c"), "-pthread", "-lm", "-o", binary],
     ],
     { cwd: ROOT },
   );
@@ -1449,7 +1449,7 @@ describe.each([
 
   afterAll(async () => {
     await rm(projectRoot, { recursive: true });
-    await server.stop();
+    await server?.stop();
   });
 
   test.each(exchanges)("$name", async (exchange) => {

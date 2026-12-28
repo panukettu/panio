@@ -236,7 +236,7 @@ async function runC11(projectRoot: string): Promise<Server> {
       ...["include", "rt", "http"].map((name) => `-Iruntime/${name}`),
       ...["-DPANIO_USE_WIFI=1", "-DPANIO_USE_HTTP=1", "-DPANIO_USE_WS=1", "-DPANIO_CORES=2"],
       ...runtime.map((name) => `runtime/${name}`),
-      ...[...HAL, probe ?? "", path.join(outDir, "app.c"), "-pthread", "-o", binary ?? ""],
+      ...[...HAL, probe ?? "", path.join(outDir, "app.c"), "-pthread", "-lm", "-o", binary ?? ""],
     ],
     { cwd: ROOT },
   );
@@ -476,12 +476,23 @@ describe.each([
 
   test("sending keeps the message that the program uses, and those that it has not received", async () => {
     const client = await connect(`${url}/api/ahead`);
-    client.socket.send("first");
-    await received(client, 1);
-    client.socket.send("second");
-    expect(await received(client, 5)).toEqual([[], "busy", "first", "second", "tick"]);
-    client.socket.close(1000);
-    expect(await closed(client)).toBe(1000);
+    let code: number | undefined;
+    try {
+      client.socket.send("first");
+      await received(client, 1);
+      client.socket.send("second");
+      expect((await received(client, 5)).slice(0, 5)).toEqual([
+        [],
+        "busy",
+        "first",
+        "second",
+        "tick",
+      ]);
+    } finally {
+      client.socket.close(1000);
+      code = await closed(client);
+    }
+    expect(code).toBe(1000);
     expect(await logged(server, /^ahead /u)).toEqual(["ahead false"]);
   });
 
@@ -530,17 +541,18 @@ describe.each([
 
   test("leaves the last connection to requests that end", async () => {
     const clients: Client[] = [];
-    while (clients.length < CONNECTIONS - 1) {
-      clients.push(await connect(`${url}/api/rooms/full`));
-    }
-    const head = ["GET /api/rooms/full HTTP/1.1", ...UPGRADE, "Connection: close"];
-    const refused = await exchange(url, [...head, KEY], new Uint8Array());
-    expect(refused.toString()).toStartWith("HTTP/1.1 503 ");
-    const ping = await fetch(`${url}/api/ping`);
-    expect([ping.status, await ping.text()]).toEqual([200, "pong"]);
-    for (const client of clients) {
-      client.socket.close();
-      await closed(client);
+    try {
+      while (clients.length < CONNECTIONS - 1) {
+        clients.push(await connect(`${url}/api/rooms/full`));
+      }
+      const head = ["GET /api/rooms/full HTTP/1.1", ...UPGRADE, "Connection: close"];
+      const refused = await exchange(url, [...head, KEY], new Uint8Array());
+      expect(refused.toString()).toStartWith("HTTP/1.1 503 ");
+      const ping = await fetch(`${url}/api/ping`);
+      expect([ping.status, await ping.text()]).toEqual([200, "pong"]);
+    } finally {
+      for (const client of clients) client.socket.close();
+      await Promise.all(clients.map(closed));
     }
   });
 

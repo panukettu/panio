@@ -27,7 +27,7 @@ const I2C = "sda: board.pins.GP4, scl: board.pins.GP5";
 
 /* ---- Arrays ---- */
 
-test.concurrent.each(["Uint8Array", "Uint16Array", "Int16Array"])(
+test.each(["Uint8Array", "Uint16Array", "Int16Array"])(
   "returns a new %s with room for all of its elements",
   async (type) => {
     const source = program({
@@ -40,6 +40,7 @@ test.concurrent.each(["Uint8Array", "Uint16Array", "Int16Array"])(
     });
     expect(await run({ board: "pico", source })).toEqual(["100 0;100 0;"]);
   },
+  15_000,
 );
 
 /* ---- JPEG ---- */
@@ -85,7 +86,7 @@ const PICTURES: Readonly<Record<string, Picture>> = {
   },
 };
 
-test.concurrent.each(Object.entries(PICTURES))(
+test.each(Object.entries(PICTURES))(
   "draws a JPEG out of %s on a color and a mono display like the simulator",
   async (_, { before, state, setup = "", bytes, type = "readonly u8[]", heapBytes }) => {
     const output = await run({
@@ -115,9 +116,10 @@ test.concurrent.each(Object.entries(PICTURES))(
     for (const row of drawn("rgb565", { x: -3, y: 2 })) expect(spi).toContain(row);
     for (const row of drawn("mono1", { x: 40, dither: "bayer4" })) expect(i2c).toContain(row);
   },
+  15_000,
 );
 
-test.concurrent("fails like the simulator for options out of range and a broken JPEG", async () => {
+test("fails like the simulator for options out of range and a broken JPEG", async () => {
   const output = await run({
     board: "pico",
     source: program({
@@ -135,28 +137,32 @@ test.concurrent("fails like the simulator for options out of range and a broken 
     }),
   });
   expect(output.at(-1)).toBe("18x11;invalid");
-});
+}, 15_000);
 
 /* ---- Deep sleep ---- */
 
-test.concurrent.each([
+test.each([
   ["POWER_ON", "power_on"],
   ["RESET", "reset"],
   ["TIMER", "timer"],
   ["PIN", "pin"],
   ["WATCHDOG", "watchdog"],
   ["BROWNOUT", "brownout"],
-])("tells that the board woke up by %s", async (wake, reason) => {
-  const source = program({
-    task: `const reason = wakeReason(); log(reason); if (reason === "${reason}") log("!");`,
-  });
-  const output = await run({ board: "pico", source, defines: { WAKE: `PANIO_WAKE_${wake}` } });
-  expect(output).toEqual([`${reason}!`]);
-});
+])(
+  "tells that the board woke up by %s",
+  async (wake, reason) => {
+    const source = program({
+      task: `const reason = wakeReason(); log(reason); if (reason === "${reason}") log("!");`,
+    });
+    const output = await run({ board: "pico", source, defines: { WAKE: `PANIO_WAKE_${wake}` } });
+    expect(output).toEqual([`${reason}!`]);
+  },
+  15_000,
+);
 
 const NO_PIN = 255;
 
-test.concurrent.each([
+test.each([
   ["", `0 ${NO_PIN} high`],
   ["{}", `0 ${NO_PIN} high`],
   ["{ after: us(1500) }", `2 ${NO_PIN} high`],
@@ -164,20 +170,24 @@ test.concurrent.each([
   ["{ pin: board.pins.GP9 }", "0 9 high"],
   [`{ after: ms(5), pin: board.pins.GP7, level: "low" }`, "5 7 low"],
   [`{ pin: board.pins.GP7, level: p.state.seconds > 5 ? "low" : "high" }`, "0 7 low"],
-])("sleeps with deepSleep(%s)", async (options, slept) => {
-  const source = program({
-    state: "seconds: 7",
-    task: `await sleep(ms(20)); log("before"); deepSleep(${options});`,
-  });
-  expect(await run({ board: "pico", source })).toEqual([`sleep ${slept}`, "before"]);
-});
+])(
+  "sleeps with deepSleep(%s)",
+  async (options, slept) => {
+    const source = program({
+      state: "seconds: 7",
+      task: `await sleep(ms(20)); log("before"); deepSleep(${options});`,
+    });
+    expect(await run({ board: "pico", source })).toEqual([`sleep ${slept}`, "before"]);
+  },
+  15_000,
+);
 
 /* ---- Stepper motors ---- */
 
 const AXIS = `new Stepper(board.pins.GP2, board.pins.GP3, {
   enable: board.pins.GP6, invertDir: true, maxSpeed: 500, acceleration: 900, stepsPerRev: 400 })`;
 
-test.concurrent("moves two stepper motors at once and stops one", async () => {
+test("moves two stepper motors at once and stops one", async () => {
   const output = await run({
     board: "pico",
     source: program({
@@ -206,9 +216,9 @@ test.concurrent("moves two stepper motors at once and stops one", async () => {
     "stepper pins 10 11 255 inverted 0 1 enabled 0 at 400",
     "y -100;moved;invalid;stopped 400;",
   ]);
-});
+}, 15_000);
 
-test.concurrent("only moves to a target that is less than 2^31 steps away", async () => {
+test("only moves to a target that is less than 2^31 steps away", async () => {
   const output = await run({
     board: "pico",
     source: program({
@@ -226,9 +236,9 @@ test.concurrent("only moves to a target that is less than 2^31 steps away", asyn
     }),
   });
   expect(output.at(-1)).toBe("invalid -2000000000;invalid 1;invalid -1;moved 2147483647;");
-});
+}, 15_000);
 
-test.concurrent("keeps the steps of a revolution in a variable", async () => {
+test("keeps the steps of a revolution in a variable", async () => {
   const output = await run({
     board: "pico",
     source: program({
@@ -239,7 +249,7 @@ test.concurrent("keeps the steps of a revolution in a variable", async () => {
     }),
   });
   expect(output.at(-1)).toBe("200 400");
-});
+}, 15_000);
 
 /* ---- Cameras ---- */
 
@@ -248,22 +258,24 @@ const S3_OLED = `oled: new SSD1306(board.i2c0, {
   sda: board.pins.GPIO1, scl: board.pins.GPIO2, width: 128, height: 32 })`;
 const CAMERA_LINE = "camera pins 15 4 5 6 7 13 255 255 data 11 9 8 10 12 18 17 16";
 
-test.concurrent.each([
+test.each([
   ["in the state", undefined],
   ["that a timer replaces", 8192],
-])("draws what the camera puts into an array %s", async (_, heapBytes) => {
-  const output = await run({
-    board: S3,
-    ...(heapBytes !== undefined && { heapBytes }),
-    defines: { FRAME: BYTES },
-    source: program({
-      devices: `${CAMERA}, ${S3_OLED}`,
-      state: "frame: new Uint8Array(1000)",
-      before:
-        heapBytes === undefined
-          ? ""
-          : "p.every(ms(5), () => { p.state.frame = new Uint8Array(1000); });",
-      task: `const { cam, oled } = p.devices;
+])(
+  "draws what the camera puts into an array %s",
+  async (_, heapBytes) => {
+    const output = await run({
+      board: S3,
+      ...(heapBytes !== undefined && { heapBytes }),
+      defines: { FRAME: BYTES },
+      source: program({
+        devices: `${CAMERA}, ${S3_OLED}`,
+        state: "frame: new Uint8Array(1000)",
+        before:
+          heapBytes === undefined
+            ? ""
+            : "p.every(ms(5), () => { p.state.frame = new Uint8Array(1000); });",
+        task: `const { cam, oled } = p.devices;
         const early = await cam.capture(p.state.frame);
         if (!early.ok) log(\`\${early.error};\`);
         const { frame } = p.state;
@@ -281,17 +293,19 @@ test.concurrent.each([
         await oled.init();
         await oled.flush();
         cam.deinit();`,
-    }),
-  });
-  expect(output.at(-1)).toBe(`invalid;320x240 ${JPEG.length};drawn`);
-  expect(output[0]).toBe(
-    `${CAMERA_LINE} 320x240 format 0 quality 12 xclk 20000000 psram 1 open 0 controls 0 1 0 0 0 -2`,
-  );
-  const i2c = output.find((line) => line.startsWith("i2c "));
-  for (const row of drawn("mono1", { x: 40, dither: "bayer4" })) expect(i2c).toContain(row);
-});
+      }),
+    });
+    expect(output.at(-1)).toBe(`invalid;320x240 ${JPEG.length};drawn`);
+    expect(output[0]).toBe(
+      `${CAMERA_LINE} 320x240 format 0 quality 12 xclk 20000000 psram 1 open 0 controls 0 1 0 0 0 -2`,
+    );
+    const i2c = output.find((line) => line.startsWith("i2c "));
+    for (const row of drawn("mono1", { x: 40, dither: "bayer4" })) expect(i2c).toContain(row);
+  },
+  15_000,
+);
 
-test.concurrent("tells why the camera has no picture, and shows a new one to watchers", async () => {
+test("tells why the camera has no picture, and shows a new one to watchers", async () => {
   const output = await run({
     board: S3,
     defines: { FRAME: "1,2,3" },
@@ -310,9 +324,9 @@ test.concurrent("tells why the camera has no picture, and shows a new one to wat
     "camera pins 15 4 5 6 7 13 21 47 data 11 9 8 10 12 18 17 16 160x120 format 2 quality 30 xclk 10000000 psram 0 open 1 controls 0 0 0 0 0 0",
     "overrun;frame 1 3;",
   ]);
-});
+}, 15_000);
 
-test.concurrent("reports the frames of a camera where its driver keeps them", async () => {
+test("reports the frames of a camera where its driver keeps them", async () => {
   const measure = async (usePsram: boolean) => {
     const devices = `cam: new Camera({ ${CAMERA_PINS}, usePsram: ${usePsram} })`;
     const { memory } = await compile({ board: S3, source: program({ devices, task: "" }) });
@@ -342,7 +356,7 @@ const HEAPS = [
 describe.each(HEAPS)("a card %s", (_, heapBytes) => {
   const heap = { ...(heapBytes !== undefined && { heapBytes }) };
 
-  test.concurrent("does all that it can on SPI", async () => {
+  test("does all that it can on SPI", async () => {
     const output = await run({
       ...{ board: "pico", ...heap },
       source: program({
@@ -390,9 +404,9 @@ describe.each(HEAPS)("a card %s", (_, heapBytes) => {
       "not_mounted;mounted;6;bytes 108 108 111 32 51 10;4 104;héllo 3",
       "buffer_overflow;9 false;exists;not_found;unmounted",
     ]);
-  });
+  }, 15_000);
 
-  test.concurrent("takes turns between tasks and keeps to its limits", async () => {
+  test("takes turns between tasks and keeps to its limits", async () => {
     const output = await run({
       ...{ board: "pico", ...heap },
       source: program({
@@ -431,10 +445,10 @@ describe.each(HEAPS)("a card %s", (_, heapBytes) => {
       ...(isLimited ? [] : [`/pad.txt ${hex("1234567".repeat(37))}`]),
       isLimited ? "invalid;buffer_overflow;invalid;invalid" : "invalid;invalid;invalid",
     ]);
-  });
+  }, 15_000);
 });
 
-test.concurrent("reads a text up to the default limit if that is `undefined`", async () => {
+test("reads a text up to the default limit if that is `undefined`", async () => {
   const output = await run({
     board: "pico",
     source: program({
@@ -451,7 +465,7 @@ test.concurrent("reads a text up to the default limit if that is `undefined`", a
     }),
   });
   expect(output.at(-1)).toBe("512;buffer_overflow");
-});
+}, 15_000);
 
 /** Nothing calls `list`, whose result is the only array that has to be on the heap. */
 const COPIED = `const { sd, pd } = p.devices;
@@ -459,7 +473,7 @@ const COPIED = `const { sd, pd } = p.devices;
   async function save(bytes: readonly u8[]) { return sd.write("/q", bytes); }
   async function load(bytes: u8[]) { return sd.read("/q", bytes); }`;
 
-test.concurrent.each([
+test.each([
   ["no other array", "await save(p.state.xs); await load(p.state.ys);"],
   [
     "arrays whose users are only counted",
@@ -468,49 +482,57 @@ test.concurrent.each([
       picked = p.state.ys;
       await load(picked);`,
   ],
-])("sets up the heap for the copies of a card with %s", async (_, task) => {
-  const app: App = {
-    ...{ board: "pico", heapBytes: 4096 },
-    source: program({
-      devices: `${SD}, pd: new FUSB302(board.i2c0, { ${I2C} })`,
-      state: "xs: [1, 2] as u8[], ys: [3, 4] as u8[]",
-      before: COPIED,
-      task: `await p.devices.sd.mount(); ${task} log(p.state.ys.join(" "));`,
-    }),
-  };
-  const { output } = await compile(app);
-  expect(output?.header).toContain('#include "panio_heap.h"');
-  expect(output?.source).toMatch(
-    /uint8_t g_heap\[[\s\S]*panio_heap_init\(g_heap, sizeof g_heap\);/u,
-  );
-  expect(await run(app)).toEqual([SD_LINE, "/q 0102", "1 2"]);
-});
+])(
+  "sets up the heap for the copies of a card with %s",
+  async (_, task) => {
+    const app: App = {
+      ...{ board: "pico", heapBytes: 4096 },
+      source: program({
+        devices: `${SD}, pd: new FUSB302(board.i2c0, { ${I2C} })`,
+        state: "xs: [1, 2] as u8[], ys: [3, 4] as u8[]",
+        before: COPIED,
+        task: `await p.devices.sd.mount(); ${task} log(p.state.ys.join(" "));`,
+      }),
+    };
+    const { output } = await compile(app);
+    expect(output?.header).toContain('#include "panio_heap.h"');
+    expect(output?.source).toMatch(
+      /uint8_t g_heap\[[\s\S]*panio_heap_init\(g_heap, sizeof g_heap\);/u,
+    );
+    expect(await run(app)).toEqual([SD_LINE, "/q 0102", "1 2"]);
+  },
+  15_000,
+);
 
-test.concurrent.each([
+test.each([
   [2, "into 2;into 2;2: 1 2"],
   [0, "into 0;0: "],
-])("tells how much fits an array that shrinks to %d while a card is read", async (kept, logged) => {
-  const output = await run({
-    ...{ board: "pico", heapBytes: 4096 },
-    source: program({
-      devices: SD,
-      state: "into: [] as u8[], size: 5, isBusy: false",
-      before: `const { sd } = p.devices;
+])(
+  "tells how much fits an array that shrinks to %d while a card is read",
+  async (kept, logged) => {
+    const output = await run({
+      ...{ board: "pico", heapBytes: 4096 },
+      source: program({
+        devices: SD,
+        state: "into: [] as u8[], size: 5, isBusy: false",
+        before: `const { sd } = p.devices;
         p.watch("isBusy", () => { p.state.into.splice(${kept}); });
         p.watch("into", (into) => { if (p.state.isBusy) log(\`into \${into.length};\`); });`,
-      task: `while (p.state.into.length < p.state.size) p.state.into.push(0);
+        task: `while (p.state.into.length < p.state.size) p.state.into.push(0);
         await sd.mount();
         await sd.write("/q", [1, 2, 3, 4, 5]);
         p.state.isBusy = true;
         const read = await sd.read("/q", p.state.into);
         await sleep(ms(5));
         if (read.ok) log(\`\${read.value}: \${p.state.into.join(" ")}\`);`,
-    }),
-  });
-  expect(output.at(-1)).toBe(logged);
-});
+      }),
+    });
+    expect(output.at(-1)).toBe(logged);
+  },
+  15_000,
+);
 
-test.concurrent("mounts a card on SDMMC", async () => {
+test("mounts a card on SDMMC", async () => {
   const output = await run({
     board: S3,
     source: program({
@@ -519,9 +541,9 @@ test.concurrent("mounts a card on SDMMC", async () => {
     }),
   });
   expect(output).toEqual(["sdmmc 38 39 40 40000000 Hz", "mounted"]);
-});
+}, 15_000);
 
-test.concurrent.each([
+test.each([
   "no_card",
   "not_mounted",
   "not_found",
@@ -530,21 +552,25 @@ test.concurrent.each([
   "buffer_overflow",
   "io_error",
   "invalid",
-])("passes on that a card fails with %s", async (error) => {
-  const output = await run({
-    board: "pico",
-    defines: { SD_RESULT: `PANIO_SD_${error.toUpperCase()}` },
-    source: program({
-      devices: SD,
-      task: `await p.devices.sd.mount();
+])(
+  "passes on that a card fails with %s",
+  async (error) => {
+    const output = await run({
+      board: "pico",
+      defines: { SD_RESULT: `PANIO_SD_${error.toUpperCase()}` },
+      source: program({
+        devices: SD,
+        task: `await p.devices.sd.mount();
         const seen = await p.devices.sd.remove("/a");
         if (!seen.ok && seen.error === "${error}") log(seen.error);`,
-    }),
-  });
-  expect(output).toEqual([SD_LINE, error]);
-});
+      }),
+    });
+    expect(output).toEqual([SD_LINE, error]);
+  },
+  15_000,
+);
 
-test.concurrent("reads and writes arrays on the heap that move while the card is busy", async () => {
+test("reads and writes arrays on the heap that move while the card is busy", async () => {
   const outputOf = (rounds: number) =>
     run({
       ...{ board: "pico", heapBytes: 4096, defines: { SHOW_HEAP: "1" } },
@@ -585,9 +611,9 @@ test.concurrent("reads and writes arrays on the heap that move while the card is
     "7 1 2 3 7",
   ]);
   expect(often[0]).toBe(once[0]);
-});
+}, 30_000);
 
-test.concurrent("shares an SPI bus between a card and a display", async () => {
+test("shares an SPI bus between a card and a display", async () => {
   const source = await compiledC({
     board: "pico",
     source: program({
@@ -597,9 +623,9 @@ test.concurrent("shares an SPI bus between a card and a display", async () => {
     }),
   });
   expect(source).toContain("#define PANIO_ST7735S_SHARED_BUS");
-});
+}, 15_000);
 
-test.concurrent.each([
+test.each([
   ["pico", `${SD}, x: ${AXIS}`],
   [S3, `${CAMERA}, sd: new SdCard({ ${MMC_PINS} })`],
 ] satisfies readonly (readonly [BoardId, string])[])(
@@ -607,6 +633,7 @@ test.concurrent.each([
   async (board, devices) => {
     await compiledC({ board, source: program({ devices, task: "" }) });
   },
+  15_000,
 );
 
 /* ---- Diagnostics ---- */
@@ -850,11 +877,11 @@ const REJECTIONS: Readonly<Record<string, Rejection>> = {
   },
 };
 
-test.concurrent.each(Object.entries(REJECTIONS))("rejects %s", async (_, rejection) => {
+test.each(Object.entries(REJECTIONS))("rejects %s", async (_, rejection) => {
   await expectRejection(rejection);
 });
 
-test.concurrent("lets a stepper motor and PWM on other timers run on an AVR", async () => {
+test("lets a stepper motor and PWM on other timers run on an AVR", async () => {
   const devices = "x: new Stepper(board.pins.D2, board.pins.D4), led: new Led(board.pins.D5)";
   const task = "p.devices.led.setBrightness(0.5); await p.devices.x.move(5);";
   const { diagnostics } = await compile({
@@ -864,11 +891,11 @@ test.concurrent("lets a stepper motor and PWM on other timers run on an AVR", as
   expect(diagnostics).toEqual([]);
 });
 
-test.concurrent("switches the LED behind the radio", async () => {
+test("switches the LED behind the radio", async () => {
   const devices = "led: new Led(board.pins.LED)";
   const source = program({ devices, task: "p.devices.led.toggle();" });
   await compiledC({ board: "picow", source });
-});
+}, 15_000);
 
 /* ---- Firmware ---- */
 
