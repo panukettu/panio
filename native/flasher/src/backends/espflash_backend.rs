@@ -1,4 +1,4 @@
-//! ESP32-S3/C3/C6/C5: the serial protocol of the ROM bootloader, without a RAM stub.
+//! ESP32 family ROM bootloader serial protocol without a RAM stub.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -34,8 +34,9 @@ const BLOCK_BYTES: usize = 0x400;
 const ERASED: u8 = 0xFF;
 const IMAGE_MAGIC: u8 = 0xE9;
 const IMAGE_CHIP_ID_OFFSET: usize = 12;
+const CHIP_MAGIC_REG: u32 = 0x4000_1000;
 const UART_CLKDIV: u32 = 0x6000_0014;
-const RTC_WDT_KEY: u32 = 0x50D8_3AA1;
+const WDT_KEY: u32 = 0x50D8_3AA1;
 
 const READ_SLICE: Duration = Duration::from_millis(20);
 const SYNC_TIMEOUT: Duration = Duration::from_millis(100);
@@ -53,9 +54,11 @@ const BOOT_HOLDS: [Duration; 4] = [
 
 pub struct EspChip {
     name: &'static str,
-    id: u16,
+    chip_id: u16,
     flash_bytes: u32,
     bootloader_offset: usize,
+    magic: Option<u32>,
+    four_word_flash_begin: bool,
     watchdog: Watchdog,
     /// Register whose bit 0 keeps the chip in download mode across resets.
     force_download: Option<u32>,
@@ -64,6 +67,12 @@ pub struct EspChip {
 }
 
 impl EspChip {
+    fn has_bootloader(&self, image: &[u8]) -> bool {
+        let header = image.get(self.bootloader_offset..).unwrap_or_default();
+        let id = header.get(IMAGE_CHIP_ID_OFFSET..IMAGE_CHIP_ID_OFFSET + 2);
+        header.first() == Some(&IMAGE_MAGIC) && id == Some(&self.chip_id.to_le_bytes()[..])
+    }
+
     fn with_flash_bytes(self, bytes: Option<u32>) -> Result<Self, Error> {
         let flash_bytes = bytes.unwrap_or(self.flash_bytes);
         if !flash_bytes.is_power_of_two() || !(1 << 20..=128 << 20).contains(&flash_bytes) {
@@ -76,35 +85,68 @@ impl EspChip {
 }
 
 struct Watchdog {
-    rtc_config: u32,
-    rtc_protect: u32,
-    super_config: u32,
-    super_protect: u32,
-    super_key: u32,
-    super_auto_feed: u32,
+    rtc: WatchdogRegisters,
+    timg0: Option<WatchdogRegisters>,
+    super_wdt: Option<SuperWatchdog>,
+}
+
+struct WatchdogRegisters {
+    config: u32,
+    protect: u32,
+}
+
+struct SuperWatchdog {
+    config: u32,
+    protect: u32,
+    key: u32,
+    auto_feed: u32,
 }
 
 const LP_WATCHDOG: Watchdog = Watchdog {
-    rtc_config: 0x600B_1C00,
-    rtc_protect: 0x600B_1C18,
-    super_config: 0x600B_1C1C,
-    super_protect: 0x600B_1C20,
-    super_key: 0x50D8_3AA1,
-    super_auto_feed: 1 << 18,
+    rtc: WatchdogRegisters { config: 0x600B_1C00, protect: 0x600B_1C18 },
+    timg0: None,
+    super_wdt: Some(SuperWatchdog {
+        config: 0x600B_1C1C,
+        protect: 0x600B_1C20,
+        key: WDT_KEY,
+        auto_feed: 1 << 18,
+    }),
 };
+
+pub const ESP32: EspChip = EspChip {
+    name: "ESP32",
+    chip_id: 0,
+    flash_bytes: 4 << 20,
+    bootloader_offset: 0x1000,
+    magic: Some(0x00F0_1D83),
+    four_word_flash_begin: true,
+    watchdog: Watchdog {
+        rtc: WatchdogRegisters { config: 0x3FF4_808C, protect: 0x3FF4_80A4 },
+        timg0: Some(WatchdogRegisters { config: 0x3FF5_F048, protect: 0x3FF5_F064 }),
+        super_wdt: None,
+    },
+    force_download: None,
+    assumed_crystal: None,
+};
+
+pub const ESP32_8M: EspChip = EspChip { flash_bytes: 8 << 20, ..ESP32 };
 
 pub const ESP32_S3: EspChip = EspChip {
     name: "ESP32-S3",
-    id: 9,
+    chip_id: 9,
     flash_bytes: 8 << 20,
     bootloader_offset: 0,
+    magic: None,
+    four_word_flash_begin: false,
     watchdog: Watchdog {
-        rtc_config: 0x6000_8098,
-        rtc_protect: 0x6000_80B0,
-        super_config: 0x6000_80B4,
-        super_protect: 0x6000_80B8,
-        super_key: 0x8F1D_312A,
-        super_auto_feed: 1 << 31,
+        rtc: WatchdogRegisters { config: 0x6000_8098, protect: 0x6000_80B0 },
+        timg0: None,
+        super_wdt: Some(SuperWatchdog {
+            config: 0x6000_80B4,
+            protect: 0x6000_80B8,
+            key: 0x8F1D_312A,
+            auto_feed: 1 << 31,
+        }),
     },
     force_download: Some(0x6000_812C),
     assumed_crystal: None,
@@ -115,16 +157,20 @@ pub const ESP32_S3_N16R8: EspChip = EspChip { flash_bytes: 16 << 20, ..ESP32_S3 
 
 pub const ESP32_C3: EspChip = EspChip {
     name: "ESP32-C3",
-    id: 5,
+    chip_id: 5,
     flash_bytes: 4 << 20,
     bootloader_offset: 0,
+    magic: None,
+    four_word_flash_begin: false,
     watchdog: Watchdog {
-        rtc_config: 0x6000_8090,
-        rtc_protect: 0x6000_80A8,
-        super_config: 0x6000_80AC,
-        super_protect: 0x6000_80B0,
-        super_key: 0x8F1D_312A,
-        super_auto_feed: 1 << 31,
+        rtc: WatchdogRegisters { config: 0x6000_8090, protect: 0x6000_80A8 },
+        timg0: None,
+        super_wdt: Some(SuperWatchdog {
+            config: 0x6000_80AC,
+            protect: 0x6000_80B0,
+            key: 0x8F1D_312A,
+            auto_feed: 1 << 31,
+        }),
     },
     force_download: None,
     assumed_crystal: None,
@@ -132,9 +178,11 @@ pub const ESP32_C3: EspChip = EspChip {
 
 pub const ESP32_C6: EspChip = EspChip {
     name: "ESP32-C6",
-    id: 13,
+    chip_id: 13,
     flash_bytes: 4 << 20,
     bootloader_offset: 0,
+    magic: None,
+    four_word_flash_begin: false,
     watchdog: LP_WATCHDOG,
     force_download: None,
     assumed_crystal: None,
@@ -142,9 +190,11 @@ pub const ESP32_C6: EspChip = EspChip {
 
 pub const ESP32_C5: EspChip = EspChip {
     name: "ESP32-C5",
-    id: 23,
+    chip_id: 23,
     flash_bytes: 4 << 20,
     bootloader_offset: 0x2000,
+    magic: None,
+    four_word_flash_begin: false,
     watchdog: LP_WATCHDOG,
     force_download: None,
     assumed_crystal: Some(0x6009_6110),
@@ -161,12 +211,11 @@ pub fn flash(
     let usb_jtag = detect::usb_id(&name) == Some(detect::ESP_USB_JTAG);
     let mut rom = connect(&name, usb_jtag, reporter)?;
     rom.expect_chip(chip)?;
-    if usb_jtag {
-        rom.silence_watchdogs(&chip.watchdog)?;
-    } else {
+    rom.silence_watchdogs(&chip.watchdog)?;
+    if !usb_jtag {
         rom.raise_baud(chip, request.baud.unwrap_or(DEFAULT_BAUD))?;
     }
-    rom.write_image(chip.flash_bytes, &image, reporter)?;
+    rom.write_image(chip, &image, reporter)?;
     if request.verify {
         rom.verify_image(&image, reporter)?;
     }
@@ -182,9 +231,7 @@ pub fn reset(name: &str) -> Result<(), Error> {
 /// The artifact is a merged image (bootloader, partition table, application) for offset 0.
 fn load_image(chip: &EspChip, path: &Path) -> Result<Vec<u8>, Error> {
     let mut image = read_artifact(path)?;
-    let header = image.get(chip.bootloader_offset..).unwrap_or_default();
-    let id = header.get(IMAGE_CHIP_ID_OFFSET..IMAGE_CHIP_ID_OFFSET + 2);
-    if header.first() != Some(&IMAGE_MAGIC) || id != Some(&chip.id.to_le_bytes()[..]) {
+    if !chip.has_bootloader(&image) {
         return Err(Error::InvalidArtifact(format!(
             "{} has no {} bootloader at offset {:#x}",
             path.display(),
@@ -359,44 +406,65 @@ impl<L: Read + Write> Rom<L> {
     }
 
     fn expect_chip(&mut self, chip: &EspChip) -> Result<(), Error> {
+        if let Some(expected) = chip.magic {
+            let magic = self.read_register(CHIP_MAGIC_REG)?;
+            if magic != expected {
+                return Err(Error::FlashFailed(format!(
+                    "connected chip has magic {magic:#010x}, expected {expected:#010x} ({})",
+                    chip.name
+                )));
+            }
+            return Ok(());
+        }
         let info = self.command(Request {
             reply_bytes: 20,
             ..Request::new("GET_SECURITY_INFO", GET_SECURITY_INFO, &[])
         })?;
         let id = word(&info.data[12..]);
-        if id != u32::from(chip.id) {
+        if id != u32::from(chip.chip_id) {
             return Err(Error::FlashFailed(format!(
                 "connected chip has id {id}, expected {} ({})",
-                chip.id, chip.name
+                chip.chip_id, chip.name
             )));
         }
         Ok(())
     }
 
-    /// Over USB-JTAG a reset leaves the watchdogs running, and they would interrupt the flash.
+    fn disable_watchdog(&mut self, registers: &WatchdogRegisters) -> Result<(), Error> {
+        self.write_register(registers.protect, WDT_KEY)?;
+        self.write_register(registers.config, 0)?;
+        self.write_register(registers.protect, 0)
+    }
+
     fn silence_watchdogs(&mut self, watchdog: &Watchdog) -> Result<(), Error> {
-        self.write_register(watchdog.rtc_protect, RTC_WDT_KEY)?;
-        self.write_register(watchdog.rtc_config, 0)?;
-        self.write_register(watchdog.rtc_protect, 0)?;
-        self.write_register(watchdog.super_protect, watchdog.super_key)?;
-        let config = self.read_register(watchdog.super_config)?;
-        self.write_register(watchdog.super_config, config | watchdog.super_auto_feed)?;
-        self.write_register(watchdog.super_protect, 0)
+        self.disable_watchdog(&watchdog.rtc)?;
+        if let Some(timg0) = &watchdog.timg0 {
+            self.disable_watchdog(timg0)?;
+        }
+        if let Some(swd) = &watchdog.super_wdt {
+            self.write_register(swd.protect, swd.key)?;
+            let config = self.read_register(swd.config)?;
+            self.write_register(swd.config, config | swd.auto_feed)?;
+            self.write_register(swd.protect, 0)?;
+        }
+        Ok(())
     }
 
     fn write_image(
         &mut self,
-        flash_bytes: u32,
+        chip: &EspChip,
         image: &[u8],
         reporter: &mut Reporter,
     ) -> Result<(), Error> {
         let blocks = image.len().div_ceil(BLOCK_BYTES);
         self.command(Request::new("SPI_ATTACH", SPI_ATTACH, &[0; 8]))?;
-        let geometry = words(&[0, flash_bytes, 0x1_0000, 0x1000, 0x100, 0xFFFF]);
+        let geometry = words(&[0, chip.flash_bytes, 0x1_0000, 0x1000, 0x100, 0xFFFF]);
         self.command(Request::new("SPI_SET_PARAMS", SPI_SET_PARAMS, &geometry))?;
 
         reporter.progress(Stage::Erase, "erasing flash", 0, 1);
-        let begin = words(&[image.len() as u32, blocks as u32, BLOCK_BYTES as u32, 0, 0]);
+        let params = [image.len() as u32, blocks as u32, BLOCK_BYTES as u32, 0, 0];
+        let count = if chip.four_word_flash_begin { 4 } else { 5 };
+        let begin = words(&params[..count]);
         self.command(Request {
             timeout: scaled_timeout(ERASE_SECONDS_PER_MB, image.len()),
             ..Request::new("FLASH_BEGIN", FLASH_BEGIN, &begin)
@@ -450,10 +518,9 @@ impl<L: Read + Write> Rom<L> {
 
         let deadline = Instant::now() + request.timeout;
         while let Some(frame) = self.next_frame(deadline)? {
-            if frame.len() < 10 || frame[0] != 0x01 || frame[1] != request.op {
-                continue;
+            if frame.starts_with(&[0x01, request.op]) {
+                return parse_reply(&request, &frame);
             }
-            return parse_reply(&request, &frame);
         }
         Err(Error::FlashFailed(format!("no reply to {}", request.name)))
     }
@@ -484,7 +551,10 @@ impl<L: Read + Write> Rom<L> {
 
 /// The status byte pair follows the reply data; failures may omit that data.
 fn parse_reply(request: &Request<'_>, frame: &[u8]) -> Result<Reply, Error> {
-    let body = &frame[8..];
+    let body = frame.get(8..).unwrap_or_default();
+    if body.len() < 2 {
+        return Err(Error::FlashFailed(format!("short ROM reply to {}", request.name)));
+    }
     let status = body.get(request.reply_bytes..request.reply_bytes + 2).unwrap_or(&body[..2]);
     if status[0] != 0 || body.len() < request.reply_bytes + 2 {
         return Err(Error::FlashFailed(format!(
@@ -568,10 +638,13 @@ fn scaled_timeout(seconds_per_mb: u64, bytes: usize) -> Duration {
 mod tests {
     use super::*;
 
-    /// Emulates the ROM loader: boot log noise, eight SYNC replies, four status bytes per reply.
+    /// Emulates the ROM loader, including boot log noise and eight SYNC replies.
     struct FakeRom {
         slip: SlipDecoder,
         output: VecDeque<u8>,
+        magic: Option<u32>,
+        writes: Vec<(u32, u32)>,
+        flash_begin: Vec<u8>,
         flash: Vec<u8>,
         flash_bytes: u32,
         attached: bool,
@@ -583,6 +656,9 @@ mod tests {
             Self {
                 slip: SlipDecoder::default(),
                 output: b"boot:0x7 (DOWNLOAD)\r\nwaiting for download\r\n".to_vec().into(),
+                magic: None,
+                writes: Vec::new(),
+                flash_begin: Vec::new(),
                 flash: vec![0; 0x4000],
                 flash_bytes: 0,
                 attached: false,
@@ -590,11 +666,12 @@ mod tests {
             }
         }
 
-        fn reply(&mut self, op: u8, data: &[u8], error: u8) {
+        fn reply(&mut self, op: u8, value: u32, data: &[u8], error: u8) {
             let status = [u8::from(error != 0), error, 0, 0];
+            let status = if self.magic.is_some() { &status[..2] } else { &status[..] };
             let mut packet = vec![0x01, op];
-            packet.extend(((data.len() + 4) as u16).to_le_bytes());
-            packet.extend([0; 4]);
+            packet.extend(((data.len() + status.len()) as u16).to_le_bytes());
+            packet.extend(value.to_le_bytes());
             packet.extend(data);
             packet.extend(status);
             self.output.extend(slip_encode(&packet));
@@ -604,32 +681,40 @@ mod tests {
             let (op, data) = (packet[1], &packet[8..]);
             assert_eq!(usize::from(u16::from_le_bytes([packet[2], packet[3]])), data.len());
             match op {
-                SYNC => (0..8).for_each(|_| self.reply(op, &[], 0)),
-                SPI_ATTACH => {
-                    self.attached = true;
-                    self.reply(op, &[], 0);
+                SYNC => return (0..8).for_each(|_| self.reply(op, 0, &[], 0)),
+                READ_REG => {
+                    let value = match (self.magic, word(data)) {
+                        (Some(magic), 0x4000_1000) => magic,
+                        (None, 0x6000_80AC) => 0x1234,
+                        _ => return self.reply(op, 0, &[], 0x05),
+                    };
+                    return self.reply(op, value, &[], 0);
                 }
-                SPI_SET_PARAMS => {
-                    self.flash_bytes = word(&data[4..]);
-                    self.reply(op, &[], 0);
+                WRITE_REG => {
+                    assert_eq!(data[8..], words(&[u32::MAX, 0]));
+                    self.writes.push((word(data), word(&data[4..])));
                 }
-                GET_SECURITY_INFO => self.reply(op, &words(&[0, 0, 0, 5, 0]), 0),
+                SPI_ATTACH => self.attached = true,
+                SPI_SET_PARAMS => self.flash_bytes = word(&data[4..]),
+                GET_SECURITY_INFO if self.magic.is_none() => {
+                    return self.reply(op, 0, &words(&[0, 0, 0, 5, 0]), 0);
+                }
                 FLASH_BEGIN if self.attached => {
+                    self.flash_begin = data.to_vec();
                     self.flash[..word(data) as usize].fill(ERASED);
-                    self.reply(op, &[], 0);
                 }
                 FLASH_DATA if word(&packet[4..]) == checksum(&data[16..]) => {
                     let start = word(&data[4..]) as usize * BLOCK_BYTES;
                     self.flash[start..start + BLOCK_BYTES].copy_from_slice(&data[16..]);
-                    self.reply(op, &[], 0);
                 }
                 SPI_FLASH_MD5 => {
                     self.flash[0] ^= u8::from(self.corrupt);
                     let digest = md5::compute(&self.flash[..word(&data[4..]) as usize]);
-                    self.reply(op, format!("{digest:x}").as_bytes(), 0);
+                    return self.reply(op, 0, format!("{digest:x}").as_bytes(), 0);
                 }
-                _ => self.reply(op, &[], 0x05),
+                _ => return self.reply(op, 0, &[], 0x05),
             }
+            self.reply(op, 0, &[], 0);
         }
     }
 
@@ -661,17 +746,74 @@ mod tests {
         (0..BLOCK_BYTES * 3 + 100).map(|index| [0xC0, 0xDB, index as u8][index % 3]).collect()
     }
 
-    #[test]
-    fn syncs_through_boot_noise_and_writes_a_verified_image() {
-        let mut rom = Rom::new(FakeRom::new());
-        let chip = ESP32_C3.with_flash_bytes(Some(32 << 20)).unwrap();
-        rom.sync().unwrap();
-        rom.expect_chip(&chip).unwrap();
+    fn flash_and_verify(link: FakeRom, chip: &EspChip) -> FakeRom {
+        let mut rom = Rom::new(link);
         let reporter = &mut Reporter::new(|_| {});
-        rom.write_image(chip.flash_bytes, &image(), reporter).unwrap();
-        rom.verify_image(&image(), reporter).unwrap();
-        assert_eq!(rom.link.flash_bytes, 32 << 20);
-        assert_eq!(rom.link.flash[..image().len()], image());
+        let image = image();
+        rom.sync().unwrap();
+        rom.expect_chip(chip).unwrap();
+        rom.silence_watchdogs(&chip.watchdog).unwrap();
+        rom.write_image(chip, &image, reporter).unwrap();
+        rom.verify_image(&image, reporter).unwrap();
+        assert_eq!(rom.link.flash[..image.len()], image);
+        rom.link
+    }
+
+    #[test]
+    fn c3_uses_the_super_watchdog_and_five_word_flash_begin() {
+        let chip = ESP32_C3.with_flash_bytes(Some(32 << 20)).unwrap();
+        let link = flash_and_verify(FakeRom::new(), &chip);
+        assert_eq!(link.flash_bytes, 32 << 20);
+        assert_eq!(link.flash_begin, words(&[image().len() as u32, 4, 0x400, 0, 0]));
+        assert_eq!(
+            link.writes,
+            [
+                (0x6000_80A8, 0x50D8_3AA1),
+                (0x6000_8090, 0),
+                (0x6000_80A8, 0),
+                (0x6000_80B0, 0x8F1D_312A),
+                (0x6000_80AC, 0x8000_1234),
+                (0x6000_80B0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn classic_esp32_disables_rtc_and_timg0_and_uses_four_word_flash_begin() {
+        let rom = FakeRom { magic: Some(0x00F0_1D83), ..FakeRom::new() };
+        let link = flash_and_verify(rom, &ESP32_8M);
+        assert_eq!(link.flash_bytes, 8 << 20);
+        assert_eq!(link.flash_begin, words(&[image().len() as u32, 4, 0x400, 0]));
+        assert_eq!(
+            link.writes,
+            [
+                (0x3FF4_80A4, 0x50D8_3AA1),
+                (0x3FF4_808C, 0),
+                (0x3FF4_80A4, 0),
+                (0x3FF5_F064, 0x50D8_3AA1),
+                (0x3FF5_F048, 0),
+                (0x3FF5_F064, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn classic_esp32_rejects_mismatched_magic() {
+        let mut rom = Rom::new(FakeRom { magic: Some(0xDEAD_BEEF), ..FakeRom::new() });
+        let error = rom.expect_chip(&ESP32).unwrap_err();
+        assert!(matches!(error, Error::FlashFailed(message)
+            if message.contains("0xdeadbeef") && message.contains("0x00f01d83")));
+    }
+
+    #[test]
+    fn classic_esp32_requires_a_chip_zero_bootloader_at_offset_0x1000() {
+        let mut image = vec![0; 0x1000 + 14];
+        image[0] = 0xE9;
+        assert!(!ESP32.has_bootloader(&image));
+        image[0x1000] = 0xE9;
+        assert!(ESP32.has_bootloader(&image));
+        image[0x1000 + 12] = 9;
+        assert!(!ESP32.has_bootloader(&image));
     }
 
     #[test]
@@ -679,8 +821,21 @@ mod tests {
         let mut rom = Rom::new(FakeRom { corrupt: true, ..FakeRom::new() });
         assert!(matches!(rom.expect_chip(&ESP32_S3), Err(Error::FlashFailed(_))));
         let reporter = &mut Reporter::new(|_| {});
-        rom.write_image(ESP32_C3.flash_bytes, &image(), reporter).unwrap();
+        rom.write_image(&ESP32_C3, &image(), reporter).unwrap();
         assert!(matches!(rom.verify_image(&image(), reporter), Err(Error::FlashFailed(_))));
+    }
+
+    #[test]
+    fn accepts_two_status_bytes_and_rejects_truncated_replies() {
+        let request = Request::new("READ_REG", READ_REG, &[]);
+        let mut frame = [1, READ_REG, 2, 0, 0x83, 0x1D, 0xF0, 0, 0, 0];
+        assert_eq!(parse_reply(&request, &frame).unwrap().value, 0x00F0_1D83);
+        frame[8..].copy_from_slice(&[1, 0x05]);
+        assert!(matches!(parse_reply(&request, &frame), Err(Error::FlashFailed(message))
+            if message.contains("0x05")));
+        for len in [8, 9] {
+            assert!(matches!(parse_reply(&request, &frame[..len]), Err(Error::FlashFailed(_))));
+        }
     }
 
     #[test]

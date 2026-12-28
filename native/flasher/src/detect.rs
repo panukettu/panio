@@ -163,7 +163,7 @@ fn board_hints(vid: u16, pid: u16) -> &'static [Board] {
             Esp32S3Supermini,
         ],
         (VID_SILABS | VID_WCH | VID_FTDI, _) => {
-            &[Esp32S3, Esp32C3, Esp32C6, Esp32C5, ArduinoNano, Esp32S3N16R8]
+            &[Esp32S3, Esp32C3, Esp32C6, Esp32C5, ArduinoNano, Esp32S3N16R8, Esp32, M5stickcPlus2]
         }
         (VID_ARDUINO | VID_ARDUINO_ORG, 0x0037 | 0x0237 | 0x8037 | 0x8237) => &[ArduinoMicro],
         MEDBG => &[ArduinoUnoV2],
@@ -308,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn uart_bridges_include_the_s3_n16r8() {
+    fn uart_bridges_include_classic_esp32_boards_after_existing_candidates() {
         for (vid, pid) in [
             (0x10C4, 0xEA60),
             (0x1A86, 0x55D4),
@@ -318,7 +318,16 @@ mod tests {
         ] {
             assert_eq!(
                 hints(vid, pid),
-                ["esp32-s3", "esp32-c3", "esp32-c6", "esp32-c5", "arduino-nano", "esp32-s3-n16r8"]
+                [
+                    "esp32-s3",
+                    "esp32-c3",
+                    "esp32-c6",
+                    "esp32-c5",
+                    "arduino-nano",
+                    "esp32-s3-n16r8",
+                    "esp32",
+                    "m5stickc-plus2"
+                ]
             );
         }
     }

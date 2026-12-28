@@ -27,6 +27,10 @@ pub enum Board {
     BeetleRp2350,
     #[serde(rename = "ws-rp2040-round")]
     WsRp2040Round,
+    #[serde(rename = "esp32")]
+    Esp32,
+    #[serde(rename = "m5stickc-plus2")]
+    M5stickcPlus2,
     #[serde(rename = "esp32-s3")]
     Esp32S3,
     #[serde(rename = "xiao-esp32-s3")]

@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -160,6 +160,9 @@ fn events(output: &Output) -> Vec<Value> {
 fn esp_image(name: &str, chip: u16, bytes: u64) -> PathBuf {
     let path = scratch(name);
     let mut image = fs::File::create(&path).unwrap();
+    if chip == 0 {
+        image.seek(SeekFrom::Start(0x1000)).unwrap();
+    }
     let mut header = [0; 14];
     header[0] = 0xE9;
     header[12..].copy_from_slice(&chip.to_le_bytes());
@@ -172,6 +175,8 @@ fn esp_image(name: &str, chip: u16, bytes: u64) -> PathBuf {
 fn esp_variants_check_their_bootloader_and_default_capacity() {
     let mut flasher = Flasher::spawn();
     for (board, chip, capacity) in [
+        ("esp32", 0, 4 << 20),
+        ("m5stickc-plus2", 0, 8 << 20),
         ("esp32-c3-supermini", 5, 4 << 20),
         ("esp32-c3-oled", 5, 4 << 20),
         ("esp32-c6-supermini", 13, 4 << 20),
