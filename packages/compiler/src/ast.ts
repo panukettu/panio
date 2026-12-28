@@ -1,4 +1,5 @@
 import {
+  type ArrayLiteralExpression,
   type BinaryExpression,
   type Expression,
   type NewExpression,
@@ -46,6 +47,24 @@ export function handle<Context, Target extends Node, Result>(
   return (context, node) => (guard(node) ? run(context, node) : undefined);
 }
 
+export const TYPED_ARRAYS: ReadonlySet<string | undefined> = new Set([
+  "Uint8Array",
+  "Uint16Array",
+  "Int16Array",
+]);
+
+function constructsTyped(node: Node): node is NewExpression {
+  return (
+    isNewExpression(node) && isIdentifier(node.expression) && TYPED_ARRAYS.has(node.expression.text)
+  );
+}
+
+/** `[a, b]` in `new Uint16Array([a, b])`, which only gives its elements a size. */
+export function typedElements(node: Node): ArrayLiteralExpression | undefined {
+  const [elements] = constructsTyped(node) ? (node.arguments ?? []) : [];
+  return elements && isArrayLiteralExpression(elements) ? elements : undefined;
+}
+
 function innerExpression(node: Node | undefined): Expression | undefined {
   if (node === undefined) {
     return undefined;
@@ -55,10 +74,10 @@ function innerExpression(node: Node | undefined): Expression | undefined {
     isAsExpression(node) ||
     isSatisfiesExpression(node) ||
     isNonNullExpression(node);
-  return isTransparent ? node.expression : undefined;
+  return isTransparent ? node.expression : typedElements(node);
 }
 
-/** Strips syntax without a runtime effect: parentheses, `as`, `satisfies` and `!`. */
+/** Strips parentheses, `as`, `satisfies` and `!`, and the typed array around a literal. */
 export function unwrap(node: Node): Node {
   let current = node;
   let inner = innerExpression(current);
@@ -86,9 +105,9 @@ function constructs(node: Node, name: string): node is NewExpression {
   return isNewExpression(node) && isIdentifier(node.expression) && node.expression.text === name;
 }
 
-/** `new Uint8Array(length)` */
-export function isByteArray(node: Node): node is NewExpression {
-  return constructs(node, "Uint8Array");
+/** `new Uint8Array(length)`, and the same for the other sizes. */
+export function isTypedArray(node: Node): node is NewExpression {
+  return constructsTyped(node) && typedElements(node) === undefined;
 }
 
 /** `new Array<T>(length)` in `new Array<T>(length).fill(value)`. */
@@ -103,7 +122,7 @@ export function filledArray(node: Node): NewExpression | undefined {
 
 /** Whether the source writes the array itself, unlike the result of a call. */
 export function isArrayNode(node: Node): node is ArrayNode {
-  return isArrayLiteralExpression(node) || isByteArray(node) || filledArray(node) !== undefined;
+  return isArrayLiteralExpression(node) || isTypedArray(node) || filledArray(node) !== undefined;
 }
 
 /** Whether `source` is an array itself, rather than a name for one. */

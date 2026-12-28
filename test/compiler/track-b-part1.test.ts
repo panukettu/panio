@@ -1,62 +1,25 @@
-import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, test } from "bun:test";
 
 import { Canvas, type PixelFormat } from "@0xp/panio/std/gfx";
 import { type JpegDecodeOptions, decodeJpegToCanvas } from "@0xp/panio/std/jpeg";
 
-import { type BoardId, getBoard } from "#boards";
-import { buildFirmware, defaultSearch, doctor } from "#builder";
+import type { BoardId } from "#boards";
 
-import { linkBuildPackages } from "../link-panio.ts";
 import { type App, type HarnessedApp, compile, compiledC, execute } from "./c11.ts";
-
-const PRELUDE = `import { board } from "@0xp/panio/board";
-import { Button, Camera, Program, SSD1306, ST7735S, ST7789, SdCard, Servo, Stepper, decodeJpegToCanvas, deepSleep, hz, log, ms, sec, sleep, us, wakeReason } from "@0xp/panio/std";
-import type { i32, u8 } from "@0xp/panio/hal";
-`;
-
-/** 35 x 21 pixels with 4:2:0 chroma and restart markers, as in test/runtime/jpeg.test.ts. */
-const JPEG = Buffer.from(
-  [
-    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAQDAwMDAgQDAwMEBAQFBgoGBgUFBgwICQcKDgwPDg4MDQ0PERYTDxAVEQ0N",
-    "ExoTFRcYGRkZDxIbHRsYHRYYGRj/2wBDAQQEBAYFBgsGBgsYEA0QGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY",
-    "GBgYGBgYGBgYGBgYGBgYGBgYGBj/wAARCAAVACMDASIAAhEBAxEB/8QAGQABAQEAAwAAAAAAAAAAAAAAAAcGBAUI/8QA",
-    "KxAAAQMDAgYBAwUAAAAAAAAAAQIDBAAFEQYHEhMhMTKhIxRBURUiYYHB/8QAFgEBAQEAAAAAAAAAAAAAAAAABwYF/8QA",
-    "JxEAAQMEAQMDBQAAAAAAAAAAAQIDEQAEBTEhBgcSE0FRMkJxgfH/3QAEAAL/2gAMAwEAAhEDEQA/APLmn9H+Hxeqqun9",
-    "H+Hxeq1Wn9H+HxeqqNl0oiPH5zjeEoGTVJ07lEMo9VxUJSJJ+ANmp2zz8kAGpm3pgPXBDSEZS0Mdh5ff/B/VULT+j/D4",
-    "vVauxaSU47zFt5Uo8ROO5NUeLYodksEu83EpZhwY65T7qyEhDaElSiSSAAACckgUT2vUbmaybl6rbiuB7xpI/QgUk2Wf",
-    "Sw1yrgD+1//Qo8k6btUlUCfM5UhsDjRyHFYyAR1CSOxFKn+oN49pGNSy0XnWkZc4qC3DFjSJTQ4gFAJcbQpJABAwFHGM",
-    "dxilW6bWxbAQ89CxwR5JEH3EEfNRT/eLq9bqlWeOJaJPiS06SU/aSQqCYjXFUfT9ih/s6eq4W7W4sXamJYY6dPfqouxf",
-    "Kj9VyOWGuX08FZyXB+McP3zSlF7KA/jXGXPpUIPJEgkAiRzyOKz+2lkzk8/bWl2PJtXlIkjSFEcgg7AO6//R6ob4bgXy",
-    "GiLHlwbMgoW24bZH4VuBQA83FLUkjrgoKSM5z2xjNyLjc7pbYEe73SdcnpWUKkTX1PLDbZCg2CvJA4l8XQjGD+TSlXXb",
-    "LF2lreNJYaSnehzone6Y+sbRjEdM3asegNkhIkATClpSoE7MgkfipCbRFkKL6gcrJOD1x/FKUouduXX1l51UqUZJ+SeT",
-    "Qal1YAANf//Z",
-  ].join(""),
-  "base64",
-);
-const BYTES = [...JPEG].join(",");
+import {
+  BYTES,
+  CAMERA_PINS,
+  JPEG,
+  type Rejection,
+  S3,
+  expectRejection,
+  program,
+  testFirmwares,
+} from "./track-b.ts";
 
 async function run(app: App & Pick<HarnessedApp, "defines">): Promise<readonly string[]> {
   const stdout = await execute({ ...app, harness: "test/compiler/track-b.c" });
   return stdout.split("\n");
-}
-
-interface Body {
-  readonly devices?: string;
-  readonly state?: string;
-  /** Code between the program and its task. */
-  readonly before?: string;
-  readonly task: string;
-}
-
-function program({ devices = "", state = "", before = "", task }: Body): string {
-  return `${PRELUDE}
-const p = new Program(board, { state: { ${state} }, devices: { ${devices} } });
-${before}
-p.spawn(async () => { ${task} });
-`;
 }
 
 const SPI = "sck: board.pins.GP18, mosi: board.pins.GP19";
@@ -230,14 +193,9 @@ test.concurrent("moves two stepper motors at once and stops one", async () => {
 
 /* ---- Cameras ---- */
 
-const CAMERA_PINS = `xclk: board.pins.GPIO15, siod: board.pins.GPIO4, sioc: board.pins.GPIO5,
-  vsync: board.pins.GPIO6, href: board.pins.GPIO7, pclk: board.pins.GPIO13,
-  data: [board.pins.GPIO11, board.pins.GPIO9, board.pins.GPIO8, board.pins.GPIO10, board.pins.GPIO12,
-    board.pins.GPIO18, board.pins.GPIO17, board.pins.GPIO16]`;
 const CAMERA = `cam: new Camera({ ${CAMERA_PINS}, usePsram: true })`;
 const S3_OLED = `oled: new SSD1306(board.i2c0, {
   sda: board.pins.GPIO1, scl: board.pins.GPIO2, width: 128, height: 32 })`;
-const S3: BoardId = "esp32-s3-n16r8";
 const CAMERA_LINE = "camera pins 15 4 5 6 7 13 255 255 data 11 9 8 10 12 18 17 16";
 
 test.concurrent.each([
@@ -525,11 +483,6 @@ test.concurrent.each([
 
 /* ---- Diagnostics ---- */
 
-interface Rejection extends Body {
-  readonly code: string;
-  readonly board?: BoardId;
-}
-
 const NANO_OLED = `oled: new SSD1306(board.i2c0, {
   sda: board.pins.A4, scl: board.pins.A5, width: 128, height: 32 })`;
 const SUPERMINI_CAMERA = CAMERA_PINS.replace("GPIO15", "GPIO43")
@@ -694,10 +647,7 @@ const REJECTIONS: Readonly<Record<string, Rejection>> = {
 };
 
 test.concurrent.each(Object.entries(REJECTIONS))("rejects %s", async (_, rejection) => {
-  const { code, board = "pico", ...body } = rejection;
-  const { diagnostics, output } = await compile({ board, source: program(body) });
-  expect(new Set(diagnostics.map((entry) => entry.code as string))).toEqual(new Set([code]));
-  expect(output).toBeUndefined();
+  await expectRejection(rejection);
 });
 
 test.concurrent("lets a stepper motor and PWM on other timers run on an AVR", async () => {
@@ -712,21 +662,7 @@ test.concurrent("lets a stepper motor and PWM on other timers run on an AVR", as
 
 /* ---- Firmware ---- */
 
-const CACHE = await mkdtemp(join(tmpdir(), "panio-track-b-"));
-const defaults = defaultSearch();
-const search = { ...defaults, cacheDir: CACHE };
-await linkBuildPackages(defaults.cacheDir, CACHE);
-
-afterAll(async () => {
-  await rm(CACHE, { recursive: true });
-});
-
-interface Firmware {
-  readonly source: string;
-  readonly symbols: readonly string[];
-}
-
-const FIRMWARES: Readonly<Partial<Record<BoardId, Firmware>>> = {
+await testFirmwares({
   [S3]: {
     symbols: ["panio_jpeg_decode", "esp_camera_init", "esp_psram_init", "panio_hal_sd_read_async"],
     source: program({
@@ -762,29 +698,4 @@ const FIRMWARES: Readonly<Partial<Record<BoardId, Firmware>>> = {
       task: `p.devices.x.enable(); await p.devices.x.move(200); deepSleep({ after: sec(8) });`,
     }),
   },
-};
-
-const FIRMWARE_BOARDS = Object.keys(FIRMWARES) as readonly BoardId[];
-const { boards } = await doctor({ boards: [...FIRMWARE_BOARDS], search });
-
-describe.each(boards)("$board", ({ board, ready }) => {
-  test.skipIf(!ready).concurrent(
-    "builds firmware out of a program with these features",
-    async () => {
-      const { source, symbols } = FIRMWARES[board] ?? { source: "", symbols: [] };
-      const { diagnostics, output } = await compile({ board, source });
-      expect(diagnostics).toEqual([]);
-      const outDir = join(CACHE, board);
-      const appSource = join(outDir, "app.c");
-      await Bun.write(appSource, output?.source ?? "");
-      await Bun.write(join(outDir, "panio_gen.h"), output?.header ?? "");
-      const features = { ...output?.features };
-      const image = await buildFirmware({ board, appSource, outDir, features, search });
-      const elf = Buffer.from(await Bun.file(image.elfPath).arrayBuffer());
-      for (const symbol of symbols) expect(elf.includes(symbol)).toBe(true);
-      expect(image.sramBytes).toBeLessThan(getBoard(board).sramBytes);
-      expect(image.flashBytes).toBeLessThan(getBoard(board).flashBytes);
-    },
-    240_000,
-  );
 });

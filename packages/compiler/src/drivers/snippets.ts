@@ -5,6 +5,8 @@ import ap33772s from "./ap33772s.c" with { type: "text" };
 import array from "./array.c" with { type: "text" };
 import as5600 from "./as5600.c" with { type: "text" };
 import at24c32 from "./at24c32.c" with { type: "text" };
+import audio from "./audio.c" with { type: "text" };
+import bleCentral from "./ble-central.c" with { type: "text" };
 import ble from "./ble.c" with { type: "text" };
 import bm8563 from "./bm8563.c" with { type: "text" };
 import bme280 from "./bme280.c" with { type: "text" };
@@ -45,6 +47,7 @@ import mpu6050 from "./mpu6050.c" with { type: "text" };
 import mt6701 from "./mt6701.c" with { type: "text" };
 import neopixel from "./neopixel.c" with { type: "text" };
 import pca9685 from "./pca9685.c" with { type: "text" };
+import pulse from "./pulse.c" with { type: "text" };
 import rc522 from "./rc522.c" with { type: "text" };
 import sd from "./sd.c" with { type: "text" };
 import shift from "./shift.c" with { type: "text" };
@@ -140,6 +143,9 @@ const SNIPPETS: readonly CSnippet[] = [
   http,
   ws,
   ble,
+  bleCentral,
+  pulse,
+  audio,
 ].flatMap(splitSnippets);
 
 /** Programs that build strings and keep them have other versions of some of the helpers. */

@@ -1,4 +1,5 @@
-/* @snippet panio_utf8_repair */
+/* @snippet panio_utf8_width */
+/* 0 for a byte that starts no valid character. */
 static uint8_t panio_utf8_width(const uint8_t *bytes, uint16_t left) {
   uint8_t first = bytes[0];
   if (first < 0x80) return 1;
@@ -14,6 +15,7 @@ static uint8_t panio_utf8_width(const uint8_t *bytes, uint16_t left) {
   return width;
 }
 
+/* @snippet panio_utf8_repair */
 /* Preserve valid UTF-8 and replace each malformed byte with U+FFFD. text has room for a NUL after
  * cap bytes. */
 static bool panio_utf8_repair(char *text, uint16_t length, uint16_t cap) {

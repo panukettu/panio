@@ -1168,8 +1168,11 @@ enum { BUSES = 2, NUM_BANK0_GPIOS = 30, MIN_BUS_HZ = 10000, GPIO_OUT = 1, GPIO_I
 #define SPI_INSTANCE(bus) NULL
 #define spi_init(spi, hz) ((void)(spi))
 #define spi_set_format(...) ((void)0)
-#define dma_claim_unused_channel(required) 0
-#define dma_setup() ((void)0)
+#define get_core_num() 0
+#define dma_irqn_set_channel_enabled(irq, channel, on) ((void)(channel))
+#define panio_rp2_dma_claim(done, ctx) ((void)(done), (void)(ctx), 0)
+#define panio_rp2_dma_release(channel) ((void)(channel))
+#define complete(op, result) ((void)(op))
 `;
 
 test.each([

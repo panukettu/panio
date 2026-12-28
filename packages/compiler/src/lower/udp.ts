@@ -11,7 +11,7 @@ import { heapPlace } from "./items.ts";
 import { checkOperandOrder } from "./order.ts";
 import { lowerTimeout } from "./sockets.ts";
 import { printParts, storedParts } from "./text.ts";
-import { bytesOf, dataOf, filledBytes } from "./transfers.ts";
+import { dataOf, filledArray, sentArray } from "./transfers.ts";
 import { INVALID, fail, temporary, use } from "./values.ts";
 
 /** One more than an address needs, so that a longer text is not cut to a valid one. */
@@ -36,7 +36,7 @@ function startSend(
   checkOperandOrder(scope, call, [...call.arguments]);
   const address = storedParts(scope, ip);
   const target = lowerAs(scope, port, U16);
-  const bytes = bytesOf(scope, data);
+  const bytes = sentArray(scope, data);
   if (bytes === undefined) {
     return;
   }
@@ -82,7 +82,7 @@ function startReceive(
 ): ArrayView | undefined {
   const [into = call, timeout] = call.arguments;
   checkOperandOrder(scope, call, [...call.arguments]);
-  const array = filledBytes(scope, into);
+  const array = filledArray(scope, into);
   const ms = lowerTimeout(scope, timeout, "PANIO_UDP_NO_TIMEOUT");
   const args = [`&${cName}`, `&${frame}.op`, `${frame}.bytes`, `sizeof ${frame}.bytes`, ms, "ctx"];
   scope.lines.push(`${use(scope.codegen, "panio_udp_recv")}(${args.join(", ")});`);

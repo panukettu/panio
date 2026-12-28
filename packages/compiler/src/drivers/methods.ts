@@ -1,4 +1,4 @@
-import { BOOL, DURATION, F32, I32, STRING, U16, U8, VOID, resultOf } from "../ctypes.ts";
+import { BOOL, DURATION, F32, I32, I8, STRING, U16, U8, VOID, resultOf } from "../ctypes.ts";
 import type {
   CanvasInfo,
   Device,
@@ -10,6 +10,7 @@ import type {
   StructRegistry,
 } from "../types.ts";
 import { halMethods, isHalDevice } from "./hal-methods.ts";
+import { SIGNAL_METHODS } from "./signal-methods.ts";
 import { type Methods, method, operation, params } from "./specs.ts";
 import {
   ANALOG_OP,
@@ -301,7 +302,6 @@ function radioCall(
   return { ...method(fn, types, returns), takesDevice: false };
 }
 
-const RSSI: ScalarType = { kind: "scalar", name: "i8" };
 const URL: ParamSpec = { name: "url", type: STRING, buffer: "url_buf" };
 
 /** The name and the key of a network, which the HAL reads while it connects. */
@@ -345,7 +345,7 @@ function wifiMethods(structs: StructRegistry): Methods {
     disconnect: radioCall("panio_hal_wifi_disconnect"),
     setPowerSave: radioCall("panio_hal_wifi_set_power_save", VOID, { enabled: BOOL }),
     isConnected: radioCall("panio_hal_wifi_is_connected", BOOL),
-    rssi: radioCall("panio_hal_wifi_rssi", RSSI),
+    rssi: radioCall("panio_hal_wifi_rssi", I8),
     ip: radioCall("panio_hal_wifi_ip", STRING),
     ...accessPointMethods(structs),
     httpGet: { ...http, params: [URL] },
@@ -370,6 +370,12 @@ function bleMethods(structs: StructRegistry): Methods {
     isConnected: radioCall("panio_hal_ble_is_connected", BOOL),
   };
 }
+
+/** Everything that waits for the other device takes texts or arrays and is lowered separately. */
+const CENTRAL_METHODS: Methods = {
+  disconnect: radioCall("panio_hal_ble_disconnect_central"),
+  isConnected: radioCall("panio_hal_ble_central_is_connected", BOOL),
+};
 
 function serverMethods(structs: StructRegistry): Methods {
   return {
@@ -420,8 +426,10 @@ const DEVICE_METHODS: Readonly<
   ADS1115: ads1115Methods,
   PCA9685: pca9685Methods,
   ...WAVE_METHODS,
+  ...SIGNAL_METHODS,
   Wifi: wifiMethods,
   Ble: bleMethods,
+  BleCentral: () => CENTRAL_METHODS,
   HttpServer: serverMethods,
   UdpSocket: () => UDP_METHODS,
 };

@@ -88,11 +88,7 @@ function awaitSend(scope: FunctionScope, call: CallExpression, isText: boolean):
 /* ---- Receiving ---- */
 
 /** A timeout that is missing when the program runs counts as none, too. */
-export function lowerTimeout(
-  scope: FunctionScope,
-  node: Node | undefined,
-  none: "PANIO_TCP_NO_TIMEOUT" | "PANIO_UDP_NO_TIMEOUT",
-): string {
+export function lowerTimeout(scope: FunctionScope, node: Node | undefined, none: string): string {
   if (node === undefined || isUndefined(scope, node)) {
     return none;
   }

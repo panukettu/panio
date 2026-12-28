@@ -6,7 +6,10 @@ import { type BoardId, getBoard } from "#boards";
 import { type CompileResult, compileProject } from "#compiler";
 
 const ROOT = join(import.meta.dir, "../..");
-const INCLUDES = ["runtime/include", "runtime/rt", "runtime/gfx", "test/runtime", "test/compiler"];
+const INCLUDES = [
+  ...["runtime/include", "runtime/rt", "runtime/gfx", "runtime/pulse"],
+  ...["test/runtime", "test/compiler"],
+];
 const STRICT = [
   ...["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Os"],
   ...INCLUDES.map((path) => `-I${path}`),
@@ -65,6 +68,10 @@ async function run(command: readonly string[]): Promise<string> {
   return stdout;
 }
 
+function featureFlag(name: string): string {
+  return `-DPANIO_USE_${name.replace(/[A-Z]/gu, "_$&").toUpperCase()}=1`;
+}
+
 /** The spies come behind the headers that declare what they replace. */
 async function emit(app: App, spies: readonly string[] = []): Promise<Emitted> {
   const { diagnostics, output } = await compile(app);
@@ -78,7 +85,7 @@ async function emit(app: App, spies: readonly string[] = []): Promise<Emitted> {
   await Bun.write(join(dir, "panio_gen.h"), header);
   await Bun.write(join(dir, "app.c"), spied);
   const used = Object.entries(features).filter(([, isOn]) => isOn);
-  return { dir, source, features: used.map(([name]) => `-DPANIO_USE_${name.toUpperCase()}=1`) };
+  return { dir, source, features: used.map(([name]) => featureFlag(name)) };
 }
 
 /** The C of a program, which a compiler takes without a warning. */
@@ -107,7 +114,8 @@ export async function execute(harnessed: HarnessedApp): Promise<string> {
       ...[...HOST, `-I${dir}`, ...features],
       ...Object.entries(defines).map(([name, value]) => `-D${name}=${value}`),
       ...["runtime/rt/panio_rt.c", "test/compiler/malloc-heap.c", "test/runtime/mock_hal.c"],
-      ...(features.includes("-DPANIO_USE_JPEG=1") ? ["runtime/gfx/panio_jpeg.c"] : []),
+      ...(features.includes(featureFlag("jpeg")) ? ["runtime/gfx/panio_jpeg.c"] : []),
+      ...(features.includes(featureFlag("pulse")) ? ["runtime/pulse/panio_pulse_proto.c"] : []),
       ...[harness, join(dir, "app.c"), "-o", binary, "-lm"],
     ]);
     return await run([binary]);

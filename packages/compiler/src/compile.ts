@@ -34,7 +34,9 @@ import { checkReplacements } from "./analysis/replacements.ts";
 import { passedArrays, projectNodes, resizedArrays } from "./analysis/resizes.ts";
 import { checkReturns } from "./analysis/results.ts";
 import { ringArrays } from "./analysis/rings.ts";
+import { checkSignalDevices } from "./analysis/signal-devices.ts";
 import { checkSubset } from "./analysis/subset.ts";
+import { constantTables } from "./analysis/tables.ts";
 import { buildsText, checkTexts, isFileText, isReadLine } from "./analysis/texts.ts";
 import { listDevice } from "./analysis/transfers.ts";
 import { analyzeUsage, bindArrays } from "./analysis/usage.ts";
@@ -142,14 +144,17 @@ function emptyAnalysis(project: Project, reporter: DiagnosticLog, heap?: HeapPla
     observed: new Set(),
     getsPayloads: false,
     readsLists: false,
+    tables: new Set(),
   };
 }
 
 /** Before anything is known about the arrays of the program but whether devices give it any. */
 function baseAnalysis(project: Project, reporter: DiagnosticLog, heap?: HeapPlan): Analysis {
   const empty = emptyAnalysis(project, reporter, heap);
-  const readsLists = projectNodes(empty).some((node) => listDevice(empty, node) !== undefined);
-  return { ...emptyAnalysis(project, reporter, heap), readsLists };
+  const nodes = projectNodes(empty);
+  const readsLists = nodes.some((node) => listDevice(empty, node) !== undefined);
+  const tables = constantTables(empty, nodes);
+  return { ...emptyAnalysis(project, reporter, heap), readsLists, tables };
 }
 
 function createAnalysis(project: Project, reporter: DiagnosticLog, heap?: HeapPlan): Analysis {
@@ -203,6 +208,7 @@ function checkWiring(analysis: Analysis, model: ProgramModel): void {
   checkPins(analysis, devices);
   checkPwm(analysis, devices);
   checkHalDevices(analysis, devices);
+  checkSignalDevices(analysis, devices);
 }
 
 /** The result is only valid if `isSettled` still holds at the end. */

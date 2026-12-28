@@ -139,7 +139,7 @@ export class VirtualBleCentral implements BleCentralHal {
   #linked: Peripheral | undefined;
   /** The operation that runs, unless it only waits for a notification. */
   #running: object | undefined;
-  /** Ends a connection attempt to a peripheral out of range. */
+  /** Ends a scan, or a connection attempt to a peripheral out of range. */
   #endAttempt: (() => void) | undefined;
   #listener: Listener | undefined;
 
@@ -169,7 +169,7 @@ export class VirtualBleCentral implements BleCentralHal {
 
   async scan(durationMs: number, cap: number): Promise<Result<readonly BleScanResult[], BleError>> {
     return this.#exclusively(async () => {
-      await this.#wait(durationMs);
+      await this.#attempt(durationMs);
       const found = [...this.#peripherals.values()].slice(0, asU8(cap));
       return ok(
         found.map(({ advertisement }) => ({
@@ -202,7 +202,7 @@ export class VirtualBleCentral implements BleCentralHal {
     });
   }
 
-  /** Also stands for a peripheral that goes away. */
+  /** Also stands for a peripheral that goes away. A scan ends early, with what it has found. */
   disconnect(): void {
     this.#endAttempt?.();
     this.#linked = undefined;
@@ -329,12 +329,6 @@ export class VirtualBleCentral implements BleCentralHal {
       };
       this.#endAttempt = end;
       this.#host.schedule(timeoutMs * 1000, end);
-    });
-  }
-
-  async #wait(durationMs: number): Promise<void> {
-    await new Promise<void>((resolve) => {
-      this.#host.schedule(durationMs * 1000, resolve);
     });
   }
 }

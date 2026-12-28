@@ -10,8 +10,8 @@ import {
 import type { Analysis, InstanceRef } from "../types.ts";
 import { resolveRef } from "./refs.ts";
 
-/** The bytes that a method sends or fills, and where they are in a chip or on a card. */
-type TransferShape = readonly ("at" | "tx" | "rx")[];
+/** The array that a method sends or fills, and where its bytes are in a chip or on a card. */
+type TransferShape = readonly ("at" | "tx" | "rx" | "other")[];
 
 const TRANSFERS: Readonly<Record<string, Readonly<Record<string, TransferShape>>>> = {
   I2cDevice: { write: ["tx"], read: ["rx"], writeRead: ["tx", "rx"] },
@@ -23,6 +23,14 @@ const TRANSFERS: Readonly<Record<string, Readonly<Record<string, TransferShape>>
   ShiftIn: { read: ["rx"] },
   Camera: { capture: ["rx"] },
   SdCard: { read: ["at", "rx"], write: ["at", "tx"], append: ["at", "tx"] },
+  PulsePin: { tx: ["tx"], rx: ["other", "rx"], txRx: ["tx", "other", "rx"] },
+  AudioInput: { read: ["rx"] },
+  AudioOutput: { write: ["tx"] },
+  BleCentral: {
+    read: ["other", "other", "rx"],
+    write: ["other", "other", "tx"],
+    subscribe: ["other", "other", "rx"],
+  },
 };
 
 /** Devices without a bus, whose transfers are over before anything else can run. */
@@ -44,7 +52,10 @@ export interface BusTransfer {
 }
 
 /** The device that `node` calls a method of. */
-function calledDevice(analysis: Analysis, { expression }: CallExpression): InstanceRef | undefined {
+export function calledDevice(
+  analysis: Analysis,
+  { expression }: CallExpression,
+): InstanceRef | undefined {
   const callee = resolveRef(analysis, expression);
   const owner = callee?.kind === "member" ? callee.owner : undefined;
   return owner?.kind === "instance" ? owner : undefined;
@@ -76,31 +87,37 @@ export function transferAt(analysis: Analysis, node: Node): BusTransfer | undefi
   );
 }
 
-/** A method whose result stays in the device until any task calls it again. */
-interface KeepingMethod {
-  readonly className: string;
-  readonly method: string;
-}
+/** The methods whose result stays in the device until any task calls them again, by its class. */
+type KeepingMethods = Readonly<Record<string, string>>;
+
+const LISTS: KeepingMethods = { FUSB302: "readCapabilities", BleCentral: "scan" };
+const TEXTS: KeepingMethods = { SdCard: "readText" };
 
 function keepingDevice(
   analysis: Analysis,
   node: Node,
-  { className, method }: KeepingMethod,
+  methods: KeepingMethods,
 ): NewExpression | undefined {
-  const isRead =
-    isCallExpression(node) &&
-    isPropertyAccessExpression(node.expression) &&
-    node.expression.name.text === method;
+  const method =
+    isCallExpression(node) && isPropertyAccessExpression(node.expression)
+      ? node.expression.name.text
+      : "";
+  const isRead = isCallExpression(node) && Object.values(methods).includes(method);
   const device = isRead ? calledDevice(analysis, node) : undefined;
-  return device?.className === className ? device.node : undefined;
+  return device !== undefined && methods[device.className] === method ? device.node : undefined;
 }
 
 /** The device that `node` reads a list of. */
 export function listDevice(analysis: Analysis, node: Node): NewExpression | undefined {
-  return keepingDevice(analysis, node, { className: "FUSB302", method: "readCapabilities" });
+  return keepingDevice(analysis, node, LISTS);
 }
 
 /** The card that `node` reads a text of. */
 export function textDevice(analysis: Analysis, node: Node): NewExpression | undefined {
-  return keepingDevice(analysis, node, { className: "SdCard", method: "readText" });
+  return keepingDevice(analysis, node, TEXTS);
+}
+
+/** The BLE radio that `node` scans with, which finds names. */
+export function scanDevice(analysis: Analysis, node: Node): NewExpression | undefined {
+  return keepingDevice(analysis, node, { BleCentral: "scan" });
 }

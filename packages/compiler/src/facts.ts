@@ -43,7 +43,9 @@ import {
   BOOL,
   DURATION,
   F32,
+  I16,
   SYMBOL,
+  U16,
   U8,
   VOID,
   cIdentifier,
@@ -135,8 +137,11 @@ function packageRoot(): string {
 const PACKAGE_ROOT = packageRoot();
 const HTTP_SOURCES = ["/packages/hal/src/types.ts", "/packages/std/src/http.ts"];
 
-function isHttpSource(file: string): boolean {
-  return HTTP_SOURCES.some(
+/** Readings here have plain numbers with fractions, unlike those of the program. */
+const READING_SOURCES = ["/packages/std/src/pulse.ts"];
+
+function isPanioSource(file: string, sources: readonly string[]): boolean {
+  return sources.some(
     (suffix) =>
       file === `${PACKAGE_ROOT}${suffix}` || file.endsWith(`/node_modules/@0xp/panio${suffix}`),
   );
@@ -147,7 +152,9 @@ function httpValue(type: Type, symbol: TsSymbol): HttpValue | undefined {
   if (value === undefined || !isClassOrInterfaceType(type)) {
     return undefined;
   }
-  const panio = symbol.declarations.some((declaration) => isHttpSource(declaration.path));
+  const panio = symbol.declarations.some((declaration) =>
+    isPanioSource(declaration.path, HTTP_SOURCES),
+  );
   return panio ? value : undefined;
 }
 
@@ -298,9 +305,13 @@ function isOmittable({ flags }: TsSymbol): boolean {
   return (flags & SymbolFlags.Optional) !== 0;
 }
 
+function isReading({ declarations }: TsSymbol): boolean {
+  return declarations.some((declaration) => isPanioSource(declaration.path, READING_SOURCES));
+}
+
 async function convertField(conversion: Conversion, symbol: TsSymbol): Promise<Field | undefined> {
   const fact = await convert(conversion, await conversion.checker.getTypeOfSymbol(symbol));
-  const type = sizedType(fact);
+  const type = fact.kind === "number" && isReading(symbol) ? F32 : sizedType(fact);
   if (type === undefined || type.kind === "void") {
     return undefined;
   }
@@ -379,6 +390,8 @@ async function convertData(
 const KNOWN_OBJECTS: ReadonlyMap<string | undefined, TypeFact> = new Map<string, TypeFact>([
   ["Duration", DURATION],
   ["Uint8Array", { kind: "sequence", element: U8, isReadonly: false }],
+  ["Uint16Array", { kind: "sequence", element: U16, isReadonly: false }],
+  ["Int16Array", { kind: "sequence", element: I16, isReadonly: false }],
 ]);
 
 async function convertObject(conversion: Conversion, type: Type): Promise<TypeFact> {

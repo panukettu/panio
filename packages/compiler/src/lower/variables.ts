@@ -29,7 +29,7 @@ import {
 } from "../analysis/refs.ts";
 import { isLiveCallback } from "../analysis/streams.ts";
 import { contains, isArrayNode, isFunctionNode, unwrap } from "../ast.ts";
-import { U16, countsUsers, declare } from "../ctypes.ts";
+import { U16, countsUsers, declare, isNumeric } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, Expr, FunctionScope, Project, TypeFact } from "../types.ts";
 import { declareArray } from "./arrays.ts";
@@ -177,7 +177,26 @@ export function defineFromValue(
   }
 }
 
+function isNumberResult(fact: TypeFact | undefined): boolean {
+  return (
+    fact?.kind === "struct" &&
+    fact.role === "result" &&
+    fact.fields.some((field) => field.name === "value" && isNumeric(field.type))
+  );
+}
+
+/** A driver knows the size of the number in its `Result`, which TypeScript can only guess. */
+function isMeasured({ codegen }: FunctionScope, name: Identifier, value: Node): boolean {
+  const fact = codegen.analysis.project.facts.ofNode.get(name);
+  return isNumberResult(fact) && !isAnnotated(name) && isAwaitExpression(unwrap(value));
+}
+
 function lowerNamed(scope: FunctionScope, name: Identifier, value: Node | undefined): void {
+  if (value !== undefined && isMeasured(scope, name, value)) {
+    const { code, type } = lowerExpression(scope, value);
+    defineLocal(scope, name, type, code);
+    return;
+  }
   const type = variableType(scope, name);
   if (type !== undefined) {
     const code = value === undefined ? zeroOf(scope.codegen, type) : lowerAs(scope, value, type);

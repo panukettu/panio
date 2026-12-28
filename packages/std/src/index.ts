@@ -49,7 +49,7 @@ export type {
 } from "./core.ts";
 export { ADS1115, type ADS1115Options } from "./drivers/ads1115.ts";
 export { AP33772S } from "./drivers/ap33772s.ts";
-export type { Ap33772sError, Ap33772sStatus } from "./drivers/ap33772s.ts";
+export type { AP33772SOptions, Ap33772sError, Ap33772sStatus } from "./drivers/ap33772s.ts";
 export { AS5600, type AS5600Options, type As5600Reading } from "./drivers/as5600.ts";
 export { AT24C32 } from "./drivers/at24c32.ts";
 export type { AT24C32Options, At24c32Error } from "./drivers/at24c32.ts";
@@ -58,14 +58,19 @@ export type { BM8563Options, Bm8563Reading, Bm8563Time } from "./drivers/bm8563.
 export { BME280 } from "./drivers/bme280.ts";
 export type { BME280Options, Bme280Error, Bme280Reading } from "./drivers/bme280.ts";
 export { IP2363, IP2366, IP2368, IP2369, SW2303 } from "./drivers/chargers.ts";
-export type { IP236xOptions, Ip236xReading, Sw2303Reading } from "./drivers/chargers.ts";
+export type {
+  IP236xOptions,
+  Ip236xReading,
+  SW2303Options,
+  Sw2303Reading,
+} from "./drivers/chargers.ts";
 export { DS1307 } from "./drivers/ds1307.ts";
 export type { DS1307Options, Ds1307Reading, Ds1307Time } from "./drivers/ds1307.ts";
 export { DS3231, type DS3231Options, type Ds3231Time } from "./drivers/ds3231.ts";
 export { FT6336U } from "./drivers/ft6336u.ts";
 export type { FT6336UOptions, Ft6336uReading } from "./drivers/ft6336u.ts";
 export { FUSB302 } from "./drivers/fusb302.ts";
-export type { CcOrientation, FixedPdo, Fusb302Error } from "./drivers/fusb302.ts";
+export type { CcOrientation, FUSB302Options, FixedPdo, Fusb302Error } from "./drivers/fusb302.ts";
 export { GC9A01, type GC9A01Options } from "./drivers/gc9a01.ts";
 export { ADXL345, BMP085, ITG3205, QMC5883L } from "./drivers/gy85.ts";
 export type {

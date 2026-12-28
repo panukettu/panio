@@ -7,7 +7,7 @@
 
 #define MOCK_PINS 65
 #define MOCK_IRQ_QUEUE 8
-#define MOCK_CAPTURE 2048
+#define MOCK_CAPTURE 4096
 
 typedef struct {
   uint8_t bytes[MOCK_CAPTURE];
@@ -122,6 +122,55 @@ typedef struct {
 } mock_sd_t;
 #endif
 
+#if defined(PANIO_USE_PULSE) && PANIO_USE_PULSE
+#define MOCK_PULSES 128
+
+typedef struct {
+  /* The latest call. One that only sends has no timeout, and one that only listens no pulses. */
+  uint8_t pin;
+  uint32_t tick_hz, carrier_hz, timeout_ms;
+  bool idle_level;
+  uint16_t idle_ticks;
+  uint16_t tx[MOCK_PULSES];
+  uint16_t tx_count;
+  /* Runs when a call ends. Writes what the line answers and returns the number of pulses; without
+   * any, a call that listens ends with a timeout. */
+  uint16_t (*answer)(uint16_t *pulses);
+} mock_pulse_t;
+#endif
+
+#if defined(PANIO_USE_BLE_CENTRAL) && PANIO_USE_BLE_CENTRAL
+#define MOCK_UUID 48
+
+typedef struct {
+  panio_ble_err_t result; /* outcome of upcoming operations of a connected peripheral */
+  const panio_ble_scan_result_t *found;
+  uint8_t found_count;
+  const uint8_t *value; /* what is read, and what each notification has */
+  uint16_t value_len;
+  /* The link and the latest arguments. */
+  bool connected;
+  uint8_t addr[6];
+  uint8_t addr_type;
+  uint32_t timeout_ms;
+  char service[MOCK_UUID];
+  char characteristic[MOCK_UUID];
+  bool with_response;
+  mock_capture_t tx;
+} mock_ble_central_t;
+#endif
+
+#if defined(PANIO_USE_AUDIO) && PANIO_USE_AUDIO
+#define MOCK_AUDIO_SLOTS 2
+
+typedef struct {
+  bool open;
+  panio_audio_cfg_t cfg;
+  int16_t next; /* the next sample of a microphone, which counts up */
+  mock_capture_t played;
+} mock_audio_t;
+#endif
+
 typedef struct {
   uint32_t now_ms;
   bool levels[MOCK_PINS];
@@ -162,6 +211,15 @@ typedef struct {
 #endif
 #if defined(PANIO_USE_SD) && PANIO_USE_SD
   mock_sd_t sd;
+#endif
+#if defined(PANIO_USE_PULSE) && PANIO_USE_PULSE
+  mock_pulse_t pulse;
+#endif
+#if defined(PANIO_USE_BLE_CENTRAL) && PANIO_USE_BLE_CENTRAL
+  mock_ble_central_t central;
+#endif
+#if defined(PANIO_USE_AUDIO) && PANIO_USE_AUDIO
+  mock_audio_t audio[MOCK_AUDIO_SLOTS];
 #endif
 } mock_hal_t;
 

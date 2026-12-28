@@ -22,16 +22,15 @@ static uint8_t panio_hal_error(panio_err_t err) {
 
 /* @snippet panio_bytes_copy */
 /* The HAL reads a copy, because the array can move on the heap meanwhile. */
-static uint8_t *panio_bytes_copy(const uint8_t *data, uint16_t len, const char *file,
-                                 uint16_t line) {
-  uint8_t *copy = panio_heap_alloc(len, file, line);
+static void *panio_bytes_copy(const void *data, size_t len, const char *file, uint16_t line) {
+  void *copy = panio_heap_alloc(len, file, line);
   if (len != 0) memcpy(copy, data, len);
   return copy;
 }
 
 /* @snippet panio_bytes_take */
 /* Moves what the HAL has received into the array, which can be shorter by now. */
-static void panio_bytes_take(uint8_t *data, uint16_t cap, uint8_t *bytes, size_t len) {
+static void panio_bytes_take(void *data, size_t cap, void *bytes, size_t len) {
   if (len > cap) len = cap;
   if (len != 0) memcpy(data, bytes, len);
   panio_heap_free(bytes);

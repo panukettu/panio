@@ -32,7 +32,15 @@ import {
   numberChoice,
   option,
 } from "./options.ts";
-import { buildBle, buildHttpServer, buildUdpSocket, buildWifi } from "./radios.ts";
+import { buildBle, buildBleCentral, buildHttpServer, buildUdpSocket, buildWifi } from "./radios.ts";
+import {
+  buildAudioInput,
+  buildAudioOutput,
+  buildDShot,
+  buildOok,
+  buildPulsePin,
+  pulseLine,
+} from "./signal-devices.ts";
 import { WAVE_BUILDERS } from "./wave-devices.ts";
 import { claim } from "./wiring.ts";
 
@@ -285,10 +293,19 @@ const BUILDERS: Readonly<Record<string, DeviceBuilder>> = {
   Stepper: buildStepper,
   Camera: buildCamera,
   SdCard: buildSdCard,
+  PulsePin: buildPulsePin,
+  DShot: buildDShot,
+  IrNec: pulseLine("IrNec"),
+  DHT11: pulseLine("DHT11"),
+  DS18B20: pulseLine("DS18B20"),
+  Ook433: buildOok,
+  AudioInput: buildAudioInput,
+  AudioOutput: buildAudioOutput,
   Wifi: buildWifi,
   HttpServer: buildHttpServer,
   UdpSocket: buildUdpSocket,
   Ble: buildBle,
+  BleCentral: buildBleCentral,
 };
 
 /** Where the options are for classes that take more than one argument before them. */
@@ -304,6 +321,9 @@ const OPTIONS_INDEX: Readonly<Record<string, number>> = {
 };
 
 function optionsArgument(className: string, node: NewExpression): Node | undefined {
+  if (className === "DShot") {
+    return undefined;
+  }
   const isOptionsOnly = isTwoPinMotor(className, node) || (className === "SdCard" && isSdMmc(node));
   const index = isOptionsOnly ? 0 : (OPTIONS_INDEX[className] ?? 1);
   return node.arguments?.[index];

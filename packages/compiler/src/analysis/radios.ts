@@ -59,6 +59,7 @@ const MAX_UDP_SOCKETS = 4;
 const RADIO_KINDS: ReadonlySet<ProgramDevice["kind"]> = new Set([
   "Wifi",
   "Ble",
+  "BleCentral",
   "HttpServer",
   "UdpSocket",
 ]);
@@ -293,8 +294,21 @@ export function buildBle(context: DeviceContext): Device {
   };
 }
 
+export function buildBleCentral(context: DeviceContext): Device {
+  checkRadio(context, "ble");
+  return { ...deviceBase(context, []), kind: "BleCentral" };
+}
+
+/** The most results that a scan keeps; `undefined` if the source does not tell. */
+export function scanLimit(analysis: Analysis, call: CallExpression): number | undefined {
+  const [, node] = call.arguments;
+  const limit = node === undefined ? 16 : evaluate(analysis, node);
+  const isValid = typeof limit === "number" && Number.isInteger(limit);
+  return isValid && limit >= 0 && limit <= 0xff ? limit : undefined;
+}
+
 export function checkSingleRadios({ reporter }: Analysis, devices: readonly ProgramDevice[]): void {
-  for (const kind of ["Wifi", "Ble", "HttpServer"]) {
+  for (const kind of ["Wifi", "Ble", "BleCentral", "HttpServer"]) {
     const [, ...extra] = devices.filter((device) => device.kind === kind);
     for (const { node } of extra) {
       const message = `a program has at most one \`${kind}\` device`;

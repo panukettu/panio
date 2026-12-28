@@ -579,7 +579,7 @@ function returnTarget(analysis: Analysis, carrier: Node): ArrayTarget | undefine
 function ownFact(analysis: Analysis, node: ArrayNode): TypeFact | undefined {
   const { ofNode } = analysis.project.facts;
   return carriersOf(analysis, node)
-    .map((carrier) => ofNode.get(unwrap(carrier)))
+    .map((carrier) => ofNode.get(carrier) ?? ofNode.get(unwrap(carrier)))
     .find((fact) => fact !== undefined);
 }
 
@@ -670,8 +670,11 @@ export function hasGuessedElements(analysis: Analysis, node: ArrayNode): boolean
   return pointer !== undefined && !isAnnotatedPointer(pointer);
 }
 
-/** Whether no expression may change the array: it is declared readonly, or nothing names it. */
+/** Whether nothing changes the array: it is a table, it is declared readonly, or it has no name. */
 export function isImmutable(analysis: Analysis, node: ArrayNode): boolean {
+  if (analysis.tables.has(node)) {
+    return true;
+  }
   const carriers = carriersOf(analysis, node).slice(0, -1);
   if (!carriers.every((carrier) => isConditionalExpression(unwrap(carrier)))) {
     return false;

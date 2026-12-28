@@ -25,6 +25,7 @@ import type {
   StructType,
   UartDevice,
 } from "../types.ts";
+import { awaitCentral } from "./ble-central.ts";
 import { type PreparedCall, callFunction, prepareCall, calledValue } from "./calls.ts";
 import { channelOf } from "./channels.ts";
 import { deviceArgument, deviceSpec, lowerDeviceCall, methodArguments } from "./devices.ts";
@@ -35,6 +36,7 @@ import { awaitCapture, awaitCard } from "./hal-devices.ts";
 import { keepList } from "./lists.ts";
 import { isAwaitFirst } from "./order.ts";
 import { isPromiseCall } from "./promises.ts";
+import { awaitAudio, awaitPulses } from "./signals.ts";
 import { awaitSocket } from "./sockets.ts";
 import { awaitWrite } from "./streams.ts";
 import { lowerTextInto } from "./text.ts";
@@ -216,6 +218,36 @@ function awaitDevice(
   return DONE;
 }
 
+/** Devices whose operations have their own code. */
+function awaitOwn(
+  scope: FunctionScope,
+  call: CallExpression,
+  device: Device,
+  name: string,
+): Expr | undefined {
+  switch (device.kind) {
+    case "UdpSocket": {
+      return awaitUdp(scope, call, device, name);
+    }
+    case "SdCard": {
+      return awaitCard(scope, call, device, name);
+    }
+    case "PulsePin": {
+      return awaitPulses(scope, call, device, name);
+    }
+    case "AudioInput":
+    case "AudioOutput": {
+      return awaitAudio(scope, call, device, name);
+    }
+    case "BleCentral": {
+      return awaitCentral(scope, call, device, name);
+    }
+    default: {
+      return undefined;
+    }
+  }
+}
+
 /** Operations on texts and arrays that a device copies. */
 function awaitCopied(
   scope: FunctionScope,
@@ -226,14 +258,12 @@ function awaitCopied(
   if (device.kind === "Uart" && name === "write") {
     return awaitSerial(scope, call, device);
   }
-  if (device.kind === "UdpSocket") {
-    return awaitUdp(scope, call, device, name);
-  }
   if (device.kind === "Camera" && name === "capture") {
     return awaitCapture(scope, call);
   }
-  if (device.kind === "SdCard") {
-    return awaitCard(scope, call, device, name);
+  const own = awaitOwn(scope, call, device, name);
+  if (own !== undefined) {
+    return own;
   }
   const transfer = transferAt(scope.codegen.analysis, call);
   return transfer && awaitTransfer(scope, transfer, device);

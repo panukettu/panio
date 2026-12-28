@@ -1,4 +1,4 @@
-/* @snippet panio_ble_start */
+/* @snippet panio_ble_error */
 static uint8_t panio_ble_error(panio_ble_err_t err) {
   switch (err) {
     case PANIO_BLE_BUSY:
@@ -16,6 +16,7 @@ static uint8_t panio_ble_error(panio_ble_err_t err) {
   }
 }
 
+/* @snippet panio_ble_start */
 static panio_poll_t panio_ble_start(panio_ble_start_op_t *op, const panio_ctx_t *ctx) {
   if (!op->started) {
     op->started = true;

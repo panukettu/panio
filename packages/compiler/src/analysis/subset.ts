@@ -17,6 +17,7 @@ import {
 
 import {
   type NodeHandlers,
+  TYPED_ARRAYS,
   descendants,
   enclosingFunction,
   handle,
@@ -59,7 +60,7 @@ function isValueConstruction(
   name: string | undefined,
 ): boolean {
   if (httpType(analysis.project, node) !== "Response") {
-    return name === "Uint8Array" || (name === "Array" && isArrayNode(node.parent.parent));
+    return TYPED_ARRAYS.has(name) || (name === "Array" && isArrayNode(node.parent.parent));
   }
   return isResponse(resolveRef(analysis, node.expression));
 }

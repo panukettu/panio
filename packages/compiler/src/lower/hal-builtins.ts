@@ -12,7 +12,7 @@ import { canvasAt, lowerOption } from "./devices.ts";
 import { lengthOf } from "./elements.ts";
 import { checkOperandOrder } from "./order.ts";
 import { isUndefined } from "./presence.ts";
-import { bytesOf, dataOf } from "./transfers.ts";
+import { sentArray, dataOf } from "./transfers.ts";
 import { INVALID, fail, symbolName, temporary, use } from "./values.ts";
 
 function optionOf(
@@ -58,7 +58,7 @@ export function lowerDeepSleep(
 /** The decoder reads its bytes from RAM, and flash of an AVR has addresses of its own. */
 function jpegBytes(scope: FunctionScope, node: Node): ArrayView | undefined {
   const { analysis } = scope.codegen;
-  const bytes = bytesOf(scope, node);
+  const bytes = sentArray(scope, node);
   const source = arraySource(resolveRef(analysis, node));
   const arrays = source === undefined ? [] : arraysFor(analysis.bindings, source);
   const isInFlash = arrays.some((array) => arrayStorage(analysis, array) === "flash");

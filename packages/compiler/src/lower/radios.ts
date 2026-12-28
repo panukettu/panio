@@ -19,7 +19,7 @@ import { heapPlace, reserve } from "./items.ts";
 import { heapCall } from "./managed.ts";
 import { matchTypes } from "./sizes.ts";
 import { lowerText } from "./text.ts";
-import { bytesOf, dataOf } from "./transfers.ts";
+import { sentArray, dataOf } from "./transfers.ts";
 import { INVALID, fail, localName, use } from "./values.ts";
 
 /** A characteristic whose value fits a variable. */
@@ -120,7 +120,7 @@ function getBytes(scope: FunctionScope, call: CallExpression, char: BleChar): Ex
 
 /** The HAL leaves out what is longer than the characteristic. */
 function setBytes(scope: FunctionScope, value: Node, { id, notify }: BleChar): Expr {
-  const array = bytesOf(scope, value);
+  const array = sentArray(scope, value);
   if (array === undefined) {
     return INVALID;
   }

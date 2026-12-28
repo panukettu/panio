@@ -1,8 +1,14 @@
 import type { NeoPixelOrder } from "@0xp/panio/hal";
+import { isCallExpression } from "typescript/ast";
 
 import { isSpiDevice } from "../analysis/pins.ts";
-import { CHAR, cIdentifier } from "../ctypes.ts";
+import { scanLimit } from "../analysis/radios.ts";
+import { projectNodes } from "../analysis/resizes.ts";
+import { scanDevice } from "../analysis/transfers.ts";
+import { CHAR, U8, cIdentifier, headerOf } from "../ctypes.ts";
+import { FOUND, bleCentral, scanResult } from "../drivers/central-structs.ts";
 import { isHalDevice } from "../drivers/hal-methods.ts";
+import { isSignalDevice } from "../drivers/signal-methods.ts";
 import {
   ADS1115,
   ANALOG,
@@ -43,6 +49,7 @@ import { textBuffer } from "../lower/radios.ts";
 import { floatLiteral, stringLiteral, use } from "../lower/values.ts";
 import type {
   AnalogDevice,
+  BleCentralDevice,
   BleChar,
   BleDevice,
   ButtonDevice,
@@ -86,6 +93,7 @@ import {
 } from "./device-objects.ts";
 import { initializer } from "./format.ts";
 import { halObjects } from "./hal-devices.ts";
+import { signalObject } from "./signal-devices.ts";
 import { waveObjects } from "./wave-devices.ts";
 
 type DisplayDevice = Exclude<Extract<Device, { readonly canvas: CanvasInfo }>, WaveDevice>;
@@ -446,10 +454,45 @@ function bleObjects(device: BleDevice, codegen: Codegen): readonly StaticObject[
   return [...(chars.length === 0 ? [] : [table]), ...texts];
 }
 
-type NetworkDevice = RadioDevice | UdpSocketDevice;
+/** The most results that any scan of the program keeps, if it has one. */
+function scanCapacity({ analysis }: Codegen, device: BleCentralDevice): number | undefined {
+  const scans = projectNodes(analysis)
+    .filter(isCallExpression)
+    .filter((call) => scanDevice(analysis, call) === device.node);
+  return scans.length === 0
+    ? undefined
+    : Math.max(1, ...scans.map((call) => scanLimit(analysis, call) ?? 0));
+}
+
+/** The list that a program without a heap borrows, and the fields that point to it. */
+function borrowedList(device: BleCentralDevice, { analysis }: Codegen, capacity: number) {
+  const { structs, facts } = analysis.project;
+  const list = buffer(device, "list", capacity, "list", scanResult(structs, facts.text));
+  const addrs = buffer(device, "addrs", capacity, "addresses", headerOf(U8));
+  const header = `{${list.name}, 0, ${capacity}, 0, PANIO_ARR_UNWATCHED}`;
+  return { objects: [list, addrs], fields: { list: header, addrs: addrs.name } };
+}
+
+/** Only scans need memory; a program with a heap copies what they find. */
+function centralObjects(device: BleCentralDevice, codegen: Codegen): readonly StaticObject[] {
+  const { heap, project } = codegen.analysis;
+  const capacity = scanCapacity(codegen, device);
+  if (capacity === undefined) {
+    return [];
+  }
+  const found = buffer(device, "found", capacity, "scan results", FOUND);
+  const borrowed = heap === undefined ? borrowedList(device, codegen, capacity) : undefined;
+  const type = bleCentral(project.structs, project.facts.text, heap !== undefined);
+  const values = { found: found.name, ...borrowed?.fields };
+  return [found, ...(borrowed?.objects ?? []), deviceObject(device, type, values)];
+}
+
+type NetworkDevice = RadioDevice | UdpSocketDevice | BleCentralDevice;
+
+const NETWORK_KINDS: ReadonlySet<DeviceKind> = new Set(["Wifi", "Ble", "BleCentral", "UdpSocket"]);
 
 function isNetworkDevice(device: Device): device is NetworkDevice {
-  return device.kind === "Wifi" || device.kind === "Ble" || device.kind === "UdpSocket";
+  return NETWORK_KINDS.has(device.kind);
 }
 
 function networkObjects(device: NetworkDevice, codegen: Codegen): readonly StaticObject[] {
@@ -459,6 +502,9 @@ function networkObjects(device: NetworkDevice, codegen: Codegen): readonly Stati
     }
     case "Ble": {
       return bleObjects(device, codegen);
+    }
+    case "BleCentral": {
+      return centralObjects(device, codegen);
     }
     default: {
       return udpObjects(device, codegen);
@@ -472,6 +518,9 @@ function objectsOf(codegen: Codegen, device: Device): readonly StaticObject[] {
   }
   if (isHalDevice(device)) {
     return halObjects(device, codegen);
+  }
+  if (isSignalDevice(device)) {
+    return [signalObject(device)];
   }
   if (isNetworkDevice(device)) {
     return networkObjects(device, codegen);
@@ -532,6 +581,9 @@ const ATTACH: Readonly<Partial<Record<DeviceKind, string>>> = {
   Stepper: "panio_stepper_init",
 };
 
+/** Radios, which only have an object of their own if the program needs its memory. */
+const UNATTACHED: ReadonlySet<DeviceKind> = new Set(["Wifi", "BleCentral"]);
+
 function attachOption(device: Device): readonly string[] {
   if (device.kind === "DigitalOut") {
     return [String(device.initial)];
@@ -546,7 +598,7 @@ function attach(codegen: Codegen, device: Device): readonly string[] {
   const fn = ATTACH[device.kind];
   if (fn === undefined) {
     // Constant dimensions or an idle bus sibling can leave the device unreferenced in C.
-    return device.kind === "Wifi" ? [] : [`(void)&${device.cName};`];
+    return UNATTACHED.has(device.kind) ? [] : [`(void)&${device.cName};`];
   }
   const args = [`&${device.cName}`, ...attachOption(device)].join(", ");
   return [`${use(codegen, fn)}(${args});`];

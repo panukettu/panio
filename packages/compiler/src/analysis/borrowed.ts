@@ -34,7 +34,7 @@ import {
   enclosingFunction,
   handle,
   isArrayNode,
-  isByteArray,
+  isTypedArray,
   isCreatedArray,
   isFunctionNode,
   unwrap,
@@ -54,7 +54,7 @@ import { arrayHome, arraySource, changeAt } from "./arrays.ts";
 import { type ArrayCall, arrayCallAt } from "./callbacks.ts";
 import { entryOf, propertyKey, resolveRef } from "./refs.ts";
 import { isRouteInput } from "./sockets.ts";
-import { listDevice, packetSocket, textDevice } from "./transfers.ts";
+import { listDevice, packetSocket, scanDevice, textDevice } from "./transfers.ts";
 import { arraysFor } from "./usage.ts";
 
 /** The last packet of a UDP socket, list or text of a device, or the last message of a WebSocket. */
@@ -154,12 +154,13 @@ export function isTextJson({ project: { facts } }: Analysis, node: Node): boolea
   return facts.json.has(node) && fact !== undefined && holdsText(fact);
 }
 
-/** Whether `node` gets a message of a WebSocket or a UDP socket, or the text of a file. */
+/** Whether `node` gets a message of a socket, the text of a file or the names that a scan finds. */
 export function receivesMessage(analysis: Analysis, node: Node): boolean {
   return (
     analysis.project.facts.receives.has(node) ||
     packetSocket(analysis, node) !== undefined ||
-    textDevice(analysis, node) !== undefined
+    textDevice(analysis, node) !== undefined ||
+    scanDevice(analysis, node) !== undefined
   );
 }
 
@@ -466,7 +467,7 @@ function textFlows(analysis: Analysis, nodes: readonly Node[]): readonly TextFlo
 function isOrigin(place: Place): boolean {
   return typeof place === "string"
     ? place !== "static"
-    : isParameterDeclaration(place) || (isNewExpression(place) && !isByteArray(place));
+    : isParameterDeclaration(place) || (isNewExpression(place) && !isTypedArray(place));
 }
 
 function originsAt(origins: Origins, places: readonly Place[]): readonly Place[] {

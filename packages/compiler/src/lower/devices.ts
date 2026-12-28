@@ -12,6 +12,7 @@ import { transferAt } from "../analysis/transfers.ts";
 import { unwrap } from "../ast.ts";
 import { I32, U16, VOID, isScalar } from "../ctypes.ts";
 import { canvasMethod, canvasOf, defaultInk, deviceMethod } from "../drivers/methods.ts";
+import { isAudioDevice } from "../drivers/signal-methods.ts";
 import type {
   CanvasInfo,
   Device,
@@ -28,6 +29,7 @@ import { lowerAs } from "./expressions.ts";
 import { cameraCall } from "./hal-devices.ts";
 import { checkOperandOrder } from "./order.ts";
 import { isUndefined } from "./presence.ts";
+import { openAudio } from "./signals.ts";
 import { lowerText, lowerTextInto } from "./text.ts";
 import { lowerShift } from "./transfers.ts";
 import { lowerBind } from "./udp.ts";
@@ -51,7 +53,7 @@ export function hasSpread({ properties }: ObjectLiteralExpression): boolean {
   return properties.some((property) => entryOf(property) === undefined);
 }
 
-function isMissing(scope: FunctionScope, node: Node | undefined): node is undefined {
+export function isMissing(scope: FunctionScope, node: Node | undefined): node is undefined {
   return node === undefined || isUndefined(scope, node);
 }
 
@@ -158,6 +160,9 @@ function specialCall(
   }
   if (device.kind === "Camera") {
     return cameraCall(scope, call, device, name);
+  }
+  if (isAudioDevice(device) && name === "open") {
+    return openAudio(scope, device);
   }
   const transfer = transferAt(scope.codegen.analysis, call);
   return transfer?.waits === false ? lowerShift(scope, transfer, device) : undefined;

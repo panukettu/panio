@@ -36,7 +36,7 @@ import {
   children,
   descendants,
   handle,
-  isByteArray,
+  isTypedArray,
   isFunctionNode,
   isMemberName,
   outermost,
@@ -85,7 +85,7 @@ interface Replacements {
 const NONE: ReadonlySet<Replaced> = new Set();
 
 function isMessage(item: Replaced): item is Message {
-  return item === "message" || (isNewExpression(item) && !isByteArray(item));
+  return item === "message" || (isNewExpression(item) && !isTypedArray(item));
 }
 
 function withoutMessages(items: Iterable<Replaced>): ReadonlySet<ArrayNode> {

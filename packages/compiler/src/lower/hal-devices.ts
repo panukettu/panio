@@ -6,7 +6,7 @@ import { MAX_TEXT_BYTES, textLimit } from "../analysis/hal-devices.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { isFileText, isText } from "../analysis/texts.ts";
 import { unwrap } from "../ast.ts";
-import { BOOL, CHAR, I32, SYMBOL, U16, VOID, isManaged, isSlice, resultOf } from "../ctypes.ts";
+import { CHAR, I32, SYMBOL, U16, isManaged, isSlice } from "../ctypes.ts";
 import {
   SD_PATH_BYTES,
   SD_TEXT_BYTES,
@@ -19,8 +19,6 @@ import {
 } from "../drivers/hal-structs.ts";
 import { bytes, struct } from "../drivers/structs.ts";
 import type {
-  ArrayView,
-  CType,
   CameraDevice,
   Expr,
   FunctionScope,
@@ -28,60 +26,32 @@ import type {
   SdCardDevice,
   StructRegistry,
   StructType,
-  TextTarget,
 } from "../types.ts";
-import { awaitWhile, childFrame } from "./await.ts";
+import { childFrame } from "./await.ts";
 import { calledValue, saturate } from "./calls.ts";
-import { lengthOf, markChange } from "./elements.ts";
+import { lengthOf } from "./elements.ts";
 import { lowerAs, lowerExpression } from "./expressions.ts";
-import { heapPlace } from "./items.ts";
+import {
+  awaitDriver,
+  checkedCall,
+  constantText,
+  deviceText,
+  finishReceiving,
+  finishSending,
+  formatText,
+  receivedBy,
+  receivingData,
+  resultType,
+  sendingData,
+} from "./hal-calls.ts";
 import { storeValue } from "./managed.ts";
 import { checkOperandOrder } from "./order.ts";
 import { isUndefined } from "./presence.ts";
-import { formatInto, lowerParts } from "./text.ts";
-import { bytesOf, dataOf, filledBytes } from "./transfers.ts";
+import { lowerParts } from "./text.ts";
+import { filledArray, sentArray } from "./transfers.ts";
 import { INVALID, stringLiteral, temporary, use } from "./values.ts";
 
-function resultType({ fields }: StructType): CType {
-  return fields.find(({ name }) => name === "result")?.type ?? VOID;
-}
-
-/* ---- Arrays ---- */
-
-/** An array on the heap moves when another handler adds to it, which the HAL would not notice. */
-function canMove(view: ArrayView): boolean {
-  return view.storage === "param" && view.isHeap;
-}
-
-function receivingData({ codegen }: FunctionScope, call: Node, view: ArrayView): string {
-  return canMove(view)
-    ? `panio_heap_alloc(${lengthOf(view)}, ${heapPlace(codegen, call)})`
-    : dataOf(view);
-}
-
-/** Runs when `op` is done, which has `data` and `len` for what it has received. */
-function finishReceiving(scope: FunctionScope, view: ArrayView, op: string): void {
-  const { codegen, lines } = scope;
-  const isFilled = `${op}.result.ok && ${op}.len != 0`;
-  const mark = markChange(scope, view);
-  if (canMove(view)) {
-    const args = [dataOf(view), lengthOf(view), `${op}.data`, `${op}.result.ok ? ${op}.len : 0`];
-    lines.push(`${use(codegen, "panio_bytes_take")}(${args.join(", ")});`);
-  }
-  if (mark !== "") {
-    lines.push(`if (${isFilled}) ${mark};`);
-  }
-}
-
 /* ---- Cameras ---- */
-
-/** A call that is done when it returns; `run` gets the place for the reason of a failure. */
-function checkedCall(scope: FunctionScope, run: (error: string) => string): Expr {
-  const type = resultOf(scope.codegen.analysis.project.structs, VOID);
-  const result = temporary(scope, "done", type);
-  scope.lines.push(`${result}.ok = ${run(`&${result}.error`)};`);
-  return { code: result, type };
-}
 
 /** The methods of a camera that give a `Result` without waiting. */
 export function cameraCall(
@@ -111,7 +81,7 @@ export function cameraCall(
 
 export function awaitCapture(scope: FunctionScope, call: CallExpression): Expr {
   const { codegen, lines } = scope;
-  const picture = filledBytes(scope, call.arguments[0] ?? call);
+  const picture = filledArray(scope, call.arguments[0] ?? call);
   if (picture === undefined) {
     return INVALID;
   }
@@ -119,9 +89,8 @@ export function awaitCapture(scope: FunctionScope, call: CallExpression): Expr {
   const op = childFrame(scope, "camera", type);
   const data = `.data = ${receivingData(scope, call, picture)}`;
   lines.push(`${op} = (${type.name}){${data}, .cap = ${lengthOf(picture)}};`);
-  const poll = `${use(codegen, "panio_camera_capture")}(&${op}, ctx)`;
-  awaitWhile(scope, call, `${poll} == PANIO_POLL_PENDING`);
-  finishReceiving(scope, picture, op);
+  awaitDriver(scope, call, "panio_camera_capture", [`&${op}`]);
+  finishReceiving(scope, picture, receivedBy(op));
   return { code: `${op}.result`, type: resultType(type) };
 }
 
@@ -159,32 +128,17 @@ interface CardFields {
   readonly finish?: () => void;
 }
 
-/** Formats a text into the frame of an operation, and returns the flag for one that does not fit. */
-function formatText(
-  scope: FunctionScope,
-  node: Node,
-  { chars, length }: Pick<TextTarget, "chars" | "length">,
-): string {
-  const parts = lowerParts(scope, node);
-  const overflow = temporary(scope, "cut", BOOL);
-  scope.lines.push(`${overflow} = false;`);
-  const target = { chars, capacity: `sizeof ${chars}`, overflow };
-  formatInto(scope, parts, length === undefined ? target : { ...target, length });
-  return overflow;
-}
-
 /** Without a heap, a text that is built for a file has a limited length. */
 function isFormatted({ codegen: { analysis } }: FunctionScope, data: Node | undefined): boolean {
   return data !== undefined && isFileText(analysis, unwrap(data)) && analysis.heap === undefined;
 }
 
 /** The path in C, unless it has to be formatted; `mount` has none. */
-function constantPath({ codegen }: FunctionScope, path: Node | undefined): string | undefined {
+function constantPath(scope: FunctionScope, path: Node | undefined): string | undefined {
   if (path === undefined) {
     return "NULL";
   }
-  const constant = evaluate(codegen.analysis, path);
-  return typeof constant === "string" ? stringLiteral(constant) : undefined;
+  return constantText(scope, path);
 }
 
 function cardFrame(scope: FunctionScope, call: CallExpression, op: StructType): string {
@@ -221,29 +175,21 @@ function sentText({ scope, frame }: CardCall, data: Node): CardFields {
   if (isFormatted(scope, data)) {
     const chars = `${frame}.text`;
     const length = temporary(scope, "size", U16);
-    const cut = formatText(scope, data, { chars, length });
+    const cut = formatText(scope, lowerParts(scope, data), { chars, length });
     return { fields: [`.data = (const uint8_t *)${chars}`, `.len = ${length}`], cut };
   }
   const [chars, length] = textBytes(scope, data);
   return { fields: [`.data = (const uint8_t *)${chars}`, `.len = ${length}`] };
 }
 
-function sentArray({ scope, call, frame }: CardCall, data: Node): CardFields | undefined {
-  const { codegen, lines } = scope;
-  const view = bytesOf(scope, data);
-  if (view === undefined) {
-    return undefined;
-  }
-  const length = `.len = ${lengthOf(view)}`;
-  if (!canMove(view)) {
-    return { fields: [`.data = ${dataOf(view)}`, length] };
-  }
-  const args = [dataOf(view), lengthOf(view), heapPlace(codegen, call)];
-  const copy = `${use(codegen, "panio_bytes_copy")}(${args.join(", ")})`;
-  const finish = (): void => {
-    lines.push(`panio_heap_free((void *)${frame}.op.data);`);
-  };
-  return { fields: [`.data = ${copy}`, length], finish };
+function sentBytes({ scope, call, frame }: CardCall, data: Node): CardFields | undefined {
+  const view = sentArray(scope, data);
+  return (
+    view && {
+      fields: [`.data = ${sendingData(scope, call, view)}`, `.len = ${lengthOf(view)}`],
+      finish: () => finishSending(scope, view, `${frame}.op.data`),
+    }
+  );
 }
 
 /** Only names, fields and calls have facts; other texts are literals or built right here. */
@@ -254,14 +200,14 @@ function isArray({ codegen: { analysis } }: FunctionScope, data: Node): boolean 
 }
 
 function writeFields(card: CardCall, data: Node): CardFields | undefined {
-  const sent = isArray(card.scope, data) ? sentArray(card, data) : sentText(card, data);
+  const sent = isArray(card.scope, data) ? sentBytes(card, data) : sentText(card, data);
   const mode = `.append = ${String(card.method === "append")}`;
   return sent && { ...sent, fields: [...sent.fields, mode] };
 }
 
 function readFields(card: CardCall, into: Node, offset: Node | undefined): CardFields | undefined {
   const { scope, call, frame } = card;
-  const view = filledBytes(scope, into);
+  const view = filledArray(scope, into);
   if (view === undefined) {
     return undefined;
   }
@@ -270,17 +216,8 @@ function readFields(card: CardCall, into: Node, offset: Node | undefined): CardF
   const data = `.data = ${receivingData(scope, call, view)}`;
   return {
     fields: [data, `.cap = ${lengthOf(view)}`, `.offset = ${start}`],
-    finish: () => finishReceiving(scope, view, `${frame}.op`),
+    finish: () => finishReceiving(scope, view, receivedBy(`${frame}.op`)),
   };
-}
-
-/** Without a heap, the text is only borrowed until a task reads the next one from the card. */
-function fileText({ codegen }: FunctionScope, call: Node, chars: string): string {
-  const { text } = codegen.analysis.project.facts;
-  if (isManaged(text)) {
-    return `${use(codegen, "panio_string_copy")}(${chars}, ${heapPlace(codegen, call)})`;
-  }
-  return isSlice(text) ? `${use(codegen, "panio_slice_of")}(${chars})` : chars;
 }
 
 function textFields(card: CardCall, { cName }: SdCardDevice): CardFields | undefined {
@@ -293,7 +230,7 @@ function textFields(card: CardCall, { cName }: SdCardDevice): CardFields | undef
   }
   const result = `${frame}.op.result`;
   const finish = (): void => {
-    const text = fileText(scope, call, `${cName}.text`);
+    const text = deviceText(scope, call, `${cName}.text`);
     scope.lines.push(`if (${result}.ok) ${result}.value = ${text};`);
   };
   return { fields: [`.cap = ${limit}`], finish };
@@ -329,7 +266,7 @@ function callState({ scope, call, frame }: CardCall, dataCut: string | undefined
   if (constant !== undefined) {
     return `{.path = ${constant}, .err = ${overflow}PANIO_SD_OK_ERR}`;
   }
-  const cut = formatText(scope, path, { chars: `${frame}.path` });
+  const cut = formatText(scope, lowerParts(scope, path), { chars: `${frame}.path` });
   const error = `${overflow}${cut} ? PANIO_SD_INVALID : PANIO_SD_OK_ERR`;
   return `{.path = ${frame}.path, .err = ${error}}`;
 }
@@ -348,8 +285,7 @@ function runCard(card: CardCall, device: SdCardDevice, { fn, type }: CardPoll): 
   }
   const start = [`.call = ${callState(card, state.cut)}`, ...state.fields].join(", ");
   scope.lines.push(`${frame}.op = (${type.name}){${start}};`);
-  const poll = `${use(scope.codegen, fn)}(&${device.cName}, &${frame}.op, ctx)`;
-  awaitWhile(scope, call, `${poll} == PANIO_POLL_PENDING`);
+  awaitDriver(scope, call, fn, [`&${device.cName}`, `&${frame}.op`]);
   state.finish?.();
   return calledValue(scope, { code: `${frame}.op.result`, type: resultType(type) });
 }

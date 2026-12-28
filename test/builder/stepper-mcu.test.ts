@@ -4,14 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
 import { type BoardId, getBoard } from "#boards";
-import {
-  COMMON_FLAGS,
-  boardFlags,
-  buildFirmware,
-  defaultSearch,
-  doctor,
-  parseElf32,
-} from "#builder";
+import { COMMON_FLAGS, buildFirmware, defaultSearch, doctor } from "#builder";
 
 import { linkBuildPackages } from "../link-panio.ts";
 
@@ -91,42 +84,10 @@ afterAll(async () => {
   await rm(workDir, { recursive: true });
 });
 
-// The AVR build plan currently omits features when selecting sources and flags.
-async function linkAvr(board: BoardId, appSource: string, outDir: string) {
-  const gcc = report.toolchains.find(({ id }) => id === "avr-gcc")?.installed;
-  if (!gcc) throw new Error("Missing avr-gcc");
-  const { cpu, defines, link } = boardFlags(getBoard(board), FEATURES);
-  const runtime = join(import.meta.dir, "../../runtime");
-  const elfPath = join(outDir, `${board}.elf`);
-  const result = Bun.spawnSync([
-    join(gcc.root, "bin/avr-gcc"),
-    ...COMMON_FLAGS,
-    ...STRICT,
-    ...cpu,
-    ...defines,
-    ...link,
-    `-I${runtime}/include`,
-    `-I${runtime}/rt`,
-    `-I${runtime}/motion`,
-    appSource,
-    join(runtime, "rt/panio_rt.c"),
-    join(runtime, "rt/panio_heap.c"),
-    join(runtime, "hal-avr/hal_avr.c"),
-    join(runtime, "motion/panio_stepper_ramp.c"),
-    join(runtime, "hal-avr/hal_avr_stepper.c"),
-    "-lm",
-    "-o",
-    elfPath,
-  ]);
-  if (!result.success) throw new Error(result.stderr.toString());
-  return { elfPath, ...parseElf32(await Bun.file(elfPath).bytes(), "avr") };
-}
-
 async function linkFirmware(board: BoardId) {
   const outDir = join(workDir, board);
   const appSource = join(outDir, "app.c");
   await Bun.write(appSource, APP);
-  if (getBoard(board).hal === "avr") return linkAvr(board, appSource, outDir);
   const image = await buildFirmware({ board, appSource, outDir, features: FEATURES, search });
   expect(strictSources).toContain(`hal_${getBoard(board).hal}_stepper.c`);
   expect(strictSources).toContain("panio_stepper_ramp.c");

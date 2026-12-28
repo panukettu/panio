@@ -1,5 +1,6 @@
 import type {
   ApiRoute,
+  AudioMode,
   BleCharSpec,
   BusKind,
   CameraFormat,
@@ -239,7 +240,15 @@ export interface CheckResult {
 export type RadioKind = "wifi" | "ble";
 
 /** Parts of the HAL that the firmware leaves out unless a program needs them. */
-export type OptionalFeature = "stepper" | "psram" | "camera" | "sd" | "jpeg";
+export type OptionalFeature =
+  | "stepper"
+  | "psram"
+  | "camera"
+  | "sd"
+  | "jpeg"
+  | "pulse"
+  | "bleCentral"
+  | "audio";
 
 /** What the firmware needs, each with a `PANIO_USE_` flag of its own. */
 export type Features = Readonly<Record<RadioKind | "http" | "ws" | "udp", boolean>> &
@@ -635,7 +644,7 @@ export interface RecordRef {
 
 /**
  * `[a, b]`, `new Array<T>(length).fill(value)`, `new Uint8Array(length)`, or a call that results in
- * a new array.
+ * a new array. The typed array around a literal is not a part of it.
  */
 export type ArrayNode = ArrayLiteralExpression | CallExpression | NewExpression;
 
@@ -770,6 +779,8 @@ export interface Analysis {
   readonly getsPayloads: boolean;
   /** Whether a device results in a list, which is on the heap if there is one. */
   readonly readsLists: boolean;
+  /** Typed arrays with elements from the source that nothing changes or passes on. */
+  readonly tables: ReadonlySet<ArrayNode>;
 }
 
 /* ---- Program model ---- */
@@ -1258,6 +1269,52 @@ export type SdCardDevice = SdSpiDevice | SdMmcDevice;
 /** Devices whose driver is a part of the HAL. */
 export type HalDevice = StepperDevice | CameraDevice | SdCardDevice;
 
+export interface PulsePinDevice extends DeviceBase {
+  readonly kind: "PulsePin";
+  readonly pin: number;
+  readonly tickHz: number;
+  readonly carrierHz: number;
+  readonly idleLevel: boolean;
+}
+
+export interface DShotDevice extends DeviceBase {
+  readonly kind: "DShot";
+  readonly pin: number;
+  readonly rateHz: number;
+}
+
+/** Devices whose protocol leaves nothing to choose but the pin. */
+export interface PulseLineDevice extends DeviceBase {
+  readonly kind: "IrNec" | "DHT11" | "DS18B20";
+  readonly pin: number;
+}
+
+export interface OokDevice extends DeviceBase {
+  readonly kind: "Ook433";
+  readonly pin: number;
+  readonly shortUs: number;
+  readonly longUs: number;
+  /** 0 leaves the sync out. */
+  readonly syncLowUs: number;
+}
+
+export type PulseDevice = PulsePinDevice | DShotDevice | PulseLineDevice | OokDevice;
+
+export interface AudioDevice extends DeviceBase {
+  readonly kind: "AudioInput" | "AudioOutput";
+  readonly slot: number;
+  readonly mode: AudioMode;
+  readonly sampleRateHz: number;
+  readonly channels: number;
+  readonly clk: number;
+  /** Absent for a PDM microphone. */
+  readonly ws?: number;
+  readonly data: number;
+}
+
+/** Devices that send or receive a train of pulses or a stream of samples. */
+export type SignalDevice = PulseDevice | AudioDevice;
+
 /** Buffer capacities are in UTF-8 bytes. */
 export interface WifiDevice extends DeviceBase {
   readonly kind: "Wifi";
@@ -1279,6 +1336,11 @@ export interface BleDevice extends DeviceBase {
   readonly advertisedName: string;
   /** By id. */
   readonly chars: readonly BleChar[];
+}
+
+/** The radio in its role as the client of another device. */
+export interface BleCentralDevice extends DeviceBase {
+  readonly kind: "BleCentral";
 }
 
 export type RadioDevice = WifiDevice | BleDevice;
@@ -1331,7 +1393,9 @@ export type Device =
   | ShiftOutDevice
   | ShiftInDevice
   | HalDevice
+  | SignalDevice
   | RadioDevice
+  | BleCentralDevice
   | UdpSocketDevice;
 
 export type DeviceKind = Device["kind"];

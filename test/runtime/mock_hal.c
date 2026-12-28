@@ -222,6 +222,43 @@ static struct {
 } sd_op;
 #endif
 
+#if defined(PANIO_USE_PULSE) && PANIO_USE_PULSE
+static struct {
+  bool pending;
+  const uint16_t *tx;
+  uint16_t *rx;
+  uint16_t cap;
+  uint16_t *out_count;
+  panio_err_t *out_err;
+} pulse_op;
+#endif
+
+#if defined(PANIO_USE_BLE_CENTRAL) && PANIO_USE_BLE_CENTRAL
+static struct {
+  bool pending;
+  panio_ble_err_t (*run)(void);
+  panio_ble_scan_result_t *found;
+  uint8_t *out_count;
+  uint8_t *buf;
+  const uint8_t *data;
+  uint16_t len;
+  uint16_t *out_len;
+  panio_ble_err_t *out_err;
+} central_op;
+#endif
+
+#if defined(PANIO_USE_AUDIO) && PANIO_USE_AUDIO
+typedef struct {
+  bool pending;
+  int16_t *in;
+  const int16_t *out;
+  uint16_t count;
+  panio_err_t *out_err;
+} audio_op_t;
+
+static audio_op_t audio_ops[MOCK_AUDIO_SLOTS];
+#endif
+
 static void schedule(mock_irq_t irq) {
   for (uint8_t i = 0; i < MOCK_IRQ_QUEUE; i++) {
     if (irqs[i].pending) continue;
@@ -316,6 +353,15 @@ static void reset_interrupts(void) {
 #endif
 #if defined(PANIO_USE_SD) && PANIO_USE_SD
   sd_op.pending = false;
+#endif
+#if defined(PANIO_USE_PULSE) && PANIO_USE_PULSE
+  pulse_op.pending = false;
+#endif
+#if defined(PANIO_USE_BLE_CENTRAL) && PANIO_USE_BLE_CENTRAL
+  central_op.pending = false;
+#endif
+#if defined(PANIO_USE_AUDIO) && PANIO_USE_AUDIO
+  memset(audio_ops, 0, sizeof audio_ops);
 #endif
   memset(irqs, 0, sizeof irqs);
   memset(watched, 0, sizeof watched);
@@ -1198,4 +1244,263 @@ void mock_core1_join(void) { require(pthread_join(core1, NULL) == 0, "core 1 joi
 
 void panio_hal_core_notify(uint8_t target_core) { mock_notified[target_core]++; }
 uint8_t panio_hal_core_id(void) { return mock_core; }
+#endif
+
+/* ---- Pulses ---- */
+
+#if defined(PANIO_USE_PULSE) && PANIO_USE_PULSE
+/* The pulses are read again and the answer is written here, so that ASan finds freed arrays. */
+static void finish_pulse(void) {
+  mock_pulse_t *line = &mock.pulse;
+  uint16_t answer[MOCK_PULSES];
+  if (pulse_op.tx) memcpy(line->tx, pulse_op.tx, line->tx_count * sizeof *line->tx);
+  uint16_t count = line->answer ? line->answer(answer) : 0;
+  *pulse_op.out_err = PANIO_OK;
+  if (pulse_op.rx) {
+    if (count == 0) *pulse_op.out_err = PANIO_ERR_TIMEOUT;
+    if (count > pulse_op.cap) *pulse_op.out_err = PANIO_ERR_OVERRUN;
+    if (count > pulse_op.cap) count = pulse_op.cap;
+    if (count) memcpy(pulse_op.rx, answer, count * sizeof *answer);
+    *pulse_op.out_count = count;
+  }
+  pulse_op.pending = false;
+}
+
+static panio_err_t start_pulse(uint8_t task_id) {
+  mock_pulse_t *line = &mock.pulse;
+  if (pulse_op.pending) return PANIO_ERR_BUSY;
+  bool listens = pulse_op.rx != NULL;
+  if (!line->tick_hz || (listens && (!pulse_op.cap || !line->timeout_ms || !line->idle_ticks ||
+                                     line->idle_ticks > 0x7FFF))) {
+    return PANIO_ERR_INVALID;
+  }
+  if (!pulse_op.tx && !listens) return PANIO_ERR_INVALID;
+  if (pulse_op.tx && !line->tx_count) return PANIO_ERR_INVALID;
+  require(line->tx_count <= MOCK_PULSES, "more than MOCK_PULSES pulses");
+  for (uint16_t i = 0; i < line->tx_count; i++) {
+    if ((pulse_op.tx[i] & 0x7FFF) == 0) return PANIO_ERR_INVALID;
+  }
+  pulse_op.pending = true;
+  uint32_t delay = listens && !line->answer ? line->timeout_ms : 1;
+  schedule((mock_irq_t){.at_ms = mock.now_ms + delay,
+                        .event = {.type = PANIO_EVENT_TASK_WAKE, .id = task_id},
+                        .finish = finish_pulse});
+  return PANIO_OK;
+}
+
+panio_err_t panio_hal_pulse_tx_async(uint8_t pin, uint32_t tick_hz, uint32_t carrier_hz,
+                                     bool idle_level, const uint16_t *pulses, uint16_t count,
+                                     uint8_t task_id, panio_err_t *out_err) {
+  if (pulse_op.pending) return PANIO_ERR_BUSY;
+  uint16_t (*answer)(uint16_t *) = mock.pulse.answer;
+  mock.pulse = (mock_pulse_t){.pin = pin, .tick_hz = tick_hz, .carrier_hz = carrier_hz,
+                              .idle_level = idle_level, .tx_count = count, .answer = answer};
+  pulse_op.tx = pulses;
+  pulse_op.rx = NULL;
+  pulse_op.out_err = out_err;
+  return start_pulse(task_id);
+}
+
+panio_err_t panio_hal_pulse_rx_async(uint8_t pin, uint32_t tick_hz, bool idle_level,
+                                     uint16_t idle_ticks, uint32_t timeout_ms, uint16_t *out_pulses,
+                                     uint16_t cap, uint16_t *out_count, uint8_t task_id,
+                                     panio_err_t *out_err) {
+  return panio_hal_pulse_tx_rx_async(pin, tick_hz, idle_level, NULL, 0, idle_ticks, timeout_ms,
+                                     out_pulses, cap, out_count, task_id, out_err);
+}
+
+panio_err_t panio_hal_pulse_tx_rx_async(uint8_t pin, uint32_t tick_hz, bool idle_level,
+                                        const uint16_t *tx_pulses, uint16_t tx_count,
+                                        uint16_t rx_idle_ticks, uint32_t rx_timeout_ms,
+                                        uint16_t *rx_pulses, uint16_t rx_cap, uint16_t *out_rx_count,
+                                        uint8_t task_id, panio_err_t *out_err) {
+  if (pulse_op.pending) return PANIO_ERR_BUSY;
+  uint16_t (*answer)(uint16_t *) = mock.pulse.answer;
+  mock.pulse = (mock_pulse_t){.pin = pin, .tick_hz = tick_hz, .timeout_ms = rx_timeout_ms,
+                              .idle_level = idle_level, .idle_ticks = rx_idle_ticks,
+                              .tx_count = tx_count, .answer = answer};
+  pulse_op.tx = tx_pulses;
+  pulse_op.rx = rx_pulses;
+  pulse_op.cap = rx_cap;
+  pulse_op.out_count = out_rx_count;
+  pulse_op.out_err = out_err;
+  return start_pulse(task_id);
+}
+#endif
+
+/* ---- BLE central ---- */
+
+#if defined(PANIO_USE_BLE_CENTRAL) && PANIO_USE_BLE_CENTRAL
+static void finish_central(void) {
+  *central_op.out_err = central_op.run();
+  central_op.pending = false;
+}
+
+static panio_err_t start_central(uint32_t delay_ms, uint8_t task_id) {
+  central_op.pending = true;
+  schedule((mock_irq_t){.at_ms = mock.now_ms + delay_ms + 1,
+                        .event = {.type = PANIO_EVENT_TASK_WAKE, .id = task_id},
+                        .finish = finish_central});
+  return PANIO_OK;
+}
+
+static panio_ble_err_t finish_scan(void) {
+  uint8_t count = mock.central.found_count < central_op.len ? mock.central.found_count
+                                                            : (uint8_t)central_op.len;
+  if (count) memcpy(central_op.found, mock.central.found, count * sizeof *central_op.found);
+  *central_op.out_count = count;
+  return PANIO_BLE_OK;
+}
+
+panio_err_t panio_hal_ble_scan_async(uint32_t duration_ms, panio_ble_scan_result_t *out_results,
+                                     uint8_t cap, uint8_t *out_count, uint8_t task_id,
+                                     panio_ble_err_t *out_err) {
+  if (central_op.pending) return PANIO_ERR_BUSY;
+  central_op.run = finish_scan;
+  central_op.found = out_results;
+  central_op.len = cap;
+  central_op.out_count = out_count;
+  central_op.out_err = out_err;
+  mock.central.timeout_ms = duration_ms;
+  return start_central(duration_ms, task_id);
+}
+
+static panio_ble_err_t finish_connect(void) {
+  mock.central.connected = mock.central.result == PANIO_BLE_OK;
+  return mock.central.result;
+}
+
+panio_err_t panio_hal_ble_connect_async(const uint8_t addr[6], uint8_t addr_type,
+                                        uint32_t timeout_ms, uint8_t task_id,
+                                        panio_ble_err_t *out_err) {
+  if (central_op.pending || mock.central.connected) return PANIO_ERR_BUSY;
+  if (addr_type > 3) return PANIO_ERR_INVALID;
+  memcpy(mock.central.addr, addr, sizeof mock.central.addr);
+  mock.central.addr_type = addr_type;
+  mock.central.timeout_ms = timeout_ms;
+  central_op.run = finish_connect;
+  central_op.out_err = out_err;
+  return start_central(0, task_id);
+}
+
+void panio_hal_ble_disconnect_central(void) { mock.central.connected = false; }
+bool panio_hal_ble_central_is_connected(void) { return mock.central.connected; }
+
+/* Like the HALs, this copies the UUIDs before it returns. */
+static bool target(const char *service_uuid, const char *char_uuid, panio_ble_err_t *out_err) {
+  if (central_op.pending) return false;
+  snprintf(mock.central.service, MOCK_UUID, "%s", service_uuid);
+  snprintf(mock.central.characteristic, MOCK_UUID, "%s", char_uuid);
+  central_op.out_err = out_err;
+  return true;
+}
+
+static panio_ble_err_t link_result(void) {
+  if (!mock.central.connected) return PANIO_BLE_NOT_CONNECTED;
+  if (*mock.central.service == '\0') return PANIO_BLE_INVALID_UUID;
+  return mock.central.result;
+}
+
+static panio_ble_err_t finish_gatt_read(void) {
+  panio_ble_err_t result = link_result();
+  uint16_t len = mock.central.value_len;
+  if (result != PANIO_BLE_OK) return result;
+  if (mock.central.value == NULL) return PANIO_BLE_IO_ERROR;
+  uint16_t copied = len < central_op.len ? len : central_op.len;
+  if (copied) memcpy(central_op.buf, mock.central.value, copied);
+  *central_op.out_len = len;
+  return len > copied ? PANIO_BLE_BUFFER_OVERFLOW : PANIO_BLE_OK;
+}
+
+static panio_err_t start_gatt_read(uint8_t *buf, uint16_t cap, uint16_t *out_len, uint32_t delay_ms,
+                                   uint8_t task_id) {
+  central_op.run = finish_gatt_read;
+  central_op.buf = buf;
+  central_op.len = cap;
+  central_op.out_len = out_len;
+  return start_central(delay_ms, task_id);
+}
+
+panio_err_t panio_hal_ble_gatt_read_async(const char *service_uuid, const char *char_uuid,
+                                          uint8_t *buf, uint16_t cap, uint16_t *out_len,
+                                          uint8_t task_id, panio_ble_err_t *out_err) {
+  if (!target(service_uuid, char_uuid, out_err)) return PANIO_ERR_BUSY;
+  return start_gatt_read(buf, cap, out_len, 0, task_id);
+}
+
+static panio_ble_err_t finish_gatt_write(void) {
+  panio_ble_err_t result = link_result();
+  if (result == PANIO_BLE_OK) capture(&mock.central.tx, central_op.data, central_op.len);
+  return result;
+}
+
+panio_err_t panio_hal_ble_gatt_write_async(const char *service_uuid, const char *char_uuid,
+                                           const uint8_t *data, uint16_t len, bool with_response,
+                                           uint8_t task_id, panio_ble_err_t *out_err) {
+  if (!target(service_uuid, char_uuid, out_err)) return PANIO_ERR_BUSY;
+  mock.central.with_response = with_response;
+  central_op.run = finish_gatt_write;
+  central_op.data = data;
+  central_op.len = len;
+  return start_central(0, task_id);
+}
+
+panio_err_t panio_hal_ble_gatt_subscribe_async(const char *service_uuid, const char *char_uuid,
+                                               uint8_t *buf, uint16_t cap, uint16_t *out_len,
+                                               uint32_t timeout_ms, uint8_t task_id,
+                                               panio_ble_err_t *out_err) {
+  if (!target(service_uuid, char_uuid, out_err)) return PANIO_ERR_BUSY;
+  mock.central.timeout_ms = timeout_ms;
+  return start_gatt_read(buf, cap, out_len, mock.central.value ? 0 : timeout_ms, task_id);
+}
+#endif
+
+/* ---- Audio ---- */
+
+#if defined(PANIO_USE_AUDIO) && PANIO_USE_AUDIO
+panio_err_t panio_hal_audio_open(uint8_t slot, const panio_audio_cfg_t *cfg) {
+  if (slot >= MOCK_AUDIO_SLOTS) return PANIO_ERR_INVALID;
+  if (mock.audio[slot].open) return PANIO_ERR_BUSY;
+  mock.audio[slot].cfg = *cfg;
+  mock.audio[slot].open = true;
+  return PANIO_OK;
+}
+
+void panio_hal_audio_close(uint8_t slot) { mock.audio[slot].open = false; }
+
+static void finish_audio(uint8_t slot) {
+  audio_op_t *op = &audio_ops[slot];
+  mock_audio_t *audio = &mock.audio[slot];
+  for (uint16_t i = 0; op->in && i < op->count; i++) op->in[i] = audio->next++;
+  if (op->out) capture(&audio->played, (const uint8_t *)op->out, op->count * sizeof *op->out);
+  *op->out_err = audio->open ? PANIO_OK : PANIO_ERR_BUS;
+  op->pending = false;
+}
+
+static void finish_audio0(void) { finish_audio(0); }
+static void finish_audio1(void) { finish_audio(1); }
+
+static panio_err_t start_audio(uint8_t slot, audio_op_t op, uint8_t task_id) {
+  const mock_audio_t *audio = &mock.audio[slot];
+  if (!audio->open || !op.count || op.count % audio->cfg.channels) return PANIO_ERR_INVALID;
+  if (audio_ops[slot].pending) return PANIO_ERR_BUSY;
+  audio_ops[slot] = op;
+  audio_ops[slot].pending = true;
+  schedule((mock_irq_t){.at_ms = mock.now_ms + 1,
+                        .event = {.type = PANIO_EVENT_TASK_WAKE, .id = task_id},
+                        .finish = slot == 0 ? finish_audio0 : finish_audio1});
+  return PANIO_OK;
+}
+
+panio_err_t panio_hal_audio_read_async(uint8_t slot, int16_t *samples, uint16_t count,
+                                       uint8_t task_id, panio_err_t *out_err) {
+  return start_audio(slot, (audio_op_t){.in = samples, .count = count, .out_err = out_err},
+                     task_id);
+}
+
+panio_err_t panio_hal_audio_write_async(uint8_t slot, const int16_t *samples, uint16_t count,
+                                        uint8_t task_id, panio_err_t *out_err) {
+  return start_audio(slot, (audio_op_t){.out = samples, .count = count, .out_err = out_err},
+                     task_id);
+}
 #endif

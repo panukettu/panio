@@ -10,6 +10,7 @@ import {
   defineStruct,
 } from "../ctypes.ts";
 import { canvasOf } from "../drivers/methods.ts";
+import { isAudioDevice, isPulseDevice } from "../drivers/signal-methods.ts";
 import { selectSnippets } from "../drivers/snippets.ts";
 import { SSD1306_MIN_TX } from "../drivers/structs.ts";
 import { inputsOf } from "../lower/functions.ts";
@@ -289,6 +290,13 @@ function hasHeaders({ ownership, analysis, counted }: Codegen): boolean {
   );
 }
 
+function signalFeatures(devices: readonly Device[]): Pick<Features, OptionalFeature> {
+  return {
+    ...(devices.some(isPulseDevice) && { pulse: true }),
+    ...(devices.some(isAudioDevice) && { audio: true }),
+  };
+}
+
 function optionalFeatures({ model, snippets }: Codegen): Pick<Features, OptionalFeature> {
   const devices = [...model.devices.values()];
   const kinds = new Set(devices.map(({ kind }) => kind));
@@ -299,6 +307,8 @@ function optionalFeatures({ model, snippets }: Codegen): Pick<Features, Optional
     ...(kinds.has("Camera") && { camera: true }),
     ...(kinds.has("SdCard") && { sd: true }),
     ...(snippets.has("panio_canvas_jpeg") && { jpeg: true }),
+    ...(kinds.has("BleCentral") && { bleCentral: true }),
+    ...signalFeatures(devices),
   };
 }
 
@@ -310,14 +320,15 @@ function featuresOf(codegen: Codegen): Features {
   const http = server !== undefined || isSlice(analysis.project.facts.text);
   const ws = server !== undefined && hasWebSockets;
   const udp = kinds.has("UdpSocket");
-  const radios = { wifi: http || udp || kinds.has("Wifi"), ble: kinds.has("Ble") };
+  const ble = kinds.has("Ble") || kinds.has("BleCentral");
+  const radios = { wifi: http || udp || kinds.has("Wifi"), ble };
   return { ...radios, http, ws, udp, ...optionalFeatures(codegen) };
 }
 
 /** Without its flag, `panio_hal.h` leaves the functions of a feature out. */
 function featureChecks(features: Features): readonly string[] {
   const flags = Object.entries(features).flatMap(([name, isUsed]) =>
-    isUsed ? [`PANIO_USE_${name.toUpperCase()}`] : [],
+    isUsed ? [`PANIO_USE_${name.replaceAll(/[A-Z]/gu, "_$&").toUpperCase()}`] : [],
   );
   return flags.flatMap((flag) => [
     `#if !defined(${flag}) || !${flag}`,
@@ -372,20 +383,26 @@ function usesLibm({ snippets }: Codegen, used: ReadonlySet<string>): boolean {
 
 const JSON_TYPES = ["panio_json_writer_t", "panio_json_scanner_t"];
 
+function featureIncludes({ http, ws, jpeg, pulse }: Features): readonly string[] {
+  return [
+    ...(http ? ['#include "panio_http.h"'] : []),
+    ...(ws ? ['#include "panio_ws.h"'] : []),
+    ...(jpeg ? ['#include "panio_jpeg.h"'] : []),
+    ...(pulse ? ['#include "panio_pulse_proto.h"'] : []),
+  ];
+}
+
 function includes(codegen: Codegen, used: ReadonlySet<string>): readonly string[] {
-  const { http, ws, jpeg } = featuresOf(codegen);
   return [
     ...(usesLibm(codegen, used) ? ["#include <math.h>"] : []),
     "#include <string.h>",
     "",
     '#include "panio_rt.h"',
-    ...(http ? ['#include "panio_http.h"'] : []),
-    ...(ws ? ['#include "panio_ws.h"'] : []),
+    ...featureIncludes(featuresOf(codegen)),
     ...(codegen.json.size > 0 || JSON_TYPES.some((name) => used.has(name))
       ? ['#include "panio_json.h"']
       : []),
     ...(usesHeap(codegen) ? ['#include "panio_heap.h"'] : []),
-    ...(jpeg ? ['#include "panio_jpeg.h"'] : []),
     "",
   ];
 }

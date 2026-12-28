@@ -11,6 +11,7 @@ import type {
   Expr,
   FunctionScope,
   ParamSpec,
+  ScalarType,
   StructRegistry,
   StructType,
 } from "../types.ts";
@@ -45,21 +46,30 @@ const TRANSFERS: Readonly<Record<string, TransferSpec>> = {
 
 /* ---- Arrays ---- */
 
-export function bytesOf(scope: FunctionScope, node: Node): ArrayView | undefined {
-  scope.expected.set(unwrap(node), U8);
+export function sentArray(
+  scope: FunctionScope,
+  node: Node,
+  element: ScalarType = U8,
+): ArrayView | undefined {
+  scope.expected.set(unwrap(node), element);
   const view = arrayView(scope, node);
   if (view === undefined) {
     return undefined;
   }
-  if (!matchTypes(scope.codegen, node, arrayPointer(U8), arrayPointer(view.element))) {
-    fail(scope, node, `only bytes can be sent or received; declare \`${view.name}\` as \`u8[]\``);
+  if (!matchTypes(scope.codegen, node, arrayPointer(element), arrayPointer(view.element))) {
+    const { name } = element;
+    fail(scope, node, `this takes \`${name}\` elements; declare \`${view.name}\` as \`${name}[]\``);
     return undefined;
   }
   return view;
 }
 
-export function filledBytes(scope: FunctionScope, node: Node): ArrayView | undefined {
-  const view = bytesOf(scope, node);
+export function filledArray(
+  scope: FunctionScope,
+  node: Node,
+  element: ScalarType = U8,
+): ArrayView | undefined {
+  const view = sentArray(scope, node, element);
   if (view !== undefined && !isWritable(scope, node, view)) {
     fail(scope, node, "this array is `readonly` or has no name, so nothing can be read into it");
     return undefined;
@@ -86,8 +96,8 @@ type TransferViews = Readonly<Partial<Record<"tx" | "rx", ArrayView>>>;
 
 /** `undefined` if one of the arrays cannot be used. */
 function lowerViews(scope: FunctionScope, { tx, rx }: BusTransfer): TransferViews | undefined {
-  const sent = tx && bytesOf(scope, tx);
-  const filled = rx && filledBytes(scope, rx);
+  const sent = tx && sentArray(scope, tx);
+  const filled = rx && filledArray(scope, rx);
   const views = { ...(sent && { tx: sent }), ...(filled && { rx: filled }) };
   const arrays = [tx, rx].filter((array) => array !== undefined);
   return Object.keys(views).length === arrays.length ? views : undefined;
