@@ -1123,12 +1123,12 @@ static void direction(uint8_t pin, bool out) {
 }
 
 int main(void) {
-  uint8_t selects[] = {PIN_SS, OTHER_CS, PIN_SS, PANIO_PIN_NONE, OTHER_CS};
+  uint8_t selects[] = {OTHER_CS, PIN_SS, OTHER_CS, PANIO_PIN_NONE, PIN_SS};
   for (size_t i = 0; i < sizeof selects; i++) {
     uint8_t cs = selects[i];
     assert(panio_hal_spi_configure(0, PIN_MOSI, PIN_MISO, PIN_SCK, cs, 1000000, 0) == PANIO_OK);
-    assert(output[PIN_SS] && high[PIN_SS]);
-    if (i > 0) assert(output[OTHER_CS] && high[OTHER_CS]);
+    assert(output[OTHER_CS] && high[OTHER_CS]);
+    if (i > 0) assert(output[PIN_SS] && high[PIN_SS]);
   }
 }
 `;
@@ -1149,7 +1149,10 @@ static bool find_pin(uint8_t id, avr_pin_t *pin) {
 #define pwm_release(id) ((void)(id))
 #define panio_hal_irq_save() 0
 #define panio_hal_irq_restore(irq) ((void)(irq))
-#define spi_enable(hz, mode) ((hz) != 0)
+static bool spi_enable(uint32_t hz, uint8_t mode) {
+  assert(output[PIN_SS] && high[PIN_SS]);
+  return hz != 0 && mode <= 3;
+}
 `;
 
 const RP2_PINS = String.raw`
@@ -1181,10 +1184,14 @@ test.each([
 ])("%s keeps chip selects high when switching SPI devices", async (target, pins, gpioStart) => {
   const hal = await Bun.file(join(ROOT, `runtime/hal-${target}/hal_${target}.c`)).text();
   const gpio = hal.slice(hal.indexOf(gpioStart), hal.indexOf("void panio_hal_gpio_toggle("));
-  const spi = hal.slice(
-    hal.indexOf("/* ---- SPI"),
-    hal.indexOf("panio_err_t panio_hal_spi_transfer_async("),
-  );
+  const spiSource =
+    target === "avr" ? await Bun.file(join(ROOT, "runtime/hal-avr/hal_avr_spi.c")).text() : hal;
+  const spiStart = target === "avr" ? "panio_err_t panio_hal_spi_configure(" : "/* ---- SPI";
+  const start = spiSource.indexOf(spiStart);
+  const end = spiSource.indexOf("panio_err_t panio_hal_spi_transfer_async(");
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  const spi = spiSource.slice(start, end);
   const dir = await mkdtemp(join(tmpdir(), "panio-cs-"));
   try {
     const file = join(dir, "pins.c");
