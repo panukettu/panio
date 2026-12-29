@@ -23,6 +23,16 @@ await linkBuildPackages(defaultSearch().cacheDir, cacheDir);
 const ready = await doctor({ boards, search });
 afterAll(async () => rm(cacheDir, { recursive: true }));
 
+function checkCoreLockout(functions: string[]) {
+  const notify = functions.find((fn) => fn.includes("<panio_hal_core_notify>:"));
+  // Load the target core's alarm by index. The FIFO belongs to the lockout handler.
+  expect(notify).toMatch(/\bldr(?:\.w)?\s+r0, \[r\d+, r\d+[^]*<hardware_alarm_force_irq>/u);
+  const launch = functions.find((fn) => fn.includes("<panio_hal_core1_launch>:"));
+  expect(launch).toMatch(
+    /<multicore_launch_core1>\n([\da-f]+):.*<multicore_lockout_ready>[^]*\bbeq(?:\.n)?\s+\1 /u,
+  );
+}
+
 async function checkRamCode(elf: string) {
   const tools = ready.toolchains.find(({ id }) => id === "arm-none-eabi-gcc")?.installed;
   if (!tools) throw new Error("missing ARM toolchain");
@@ -30,6 +40,7 @@ async function checkRamCode(elf: string) {
   const child = Bun.spawn([dump, "-d", elf]);
   const functions = (await child.stdout.text()).split("\n\n");
   expect(await child.exited).toBe(0);
+  checkCoreLockout(functions);
   for (const name of [
     "multicore_lockout_handler",
     "flash_range_erase",
@@ -90,13 +101,8 @@ for (const { board, ready: installed } of ready.boards) {
       const appSource = join(outDir, "app.c");
       await Bun.write(appSource, output.source);
       await Bun.write(join(outDir, "panio_gen.h"), output.header);
-      const build = await buildFirmware({
-        board,
-        appSource,
-        outDir,
-        features: output.features,
-        search,
-      });
+      const options = { board, appSource, outDir, features: output.features, search };
+      const build = await buildFirmware(options);
       const { hal, flashBytes, sramBytes } = getBoard(board);
       expect(build.sramBytes).toBeLessThan(sramBytes);
       if (hal === "rp2") {
@@ -113,6 +119,14 @@ for (const { board, ready: installed } of ready.boards) {
         expect(offset + image.readUInt32LE(entry + 8)).toBe(flashBytes);
         expect(image.readUInt32LE(0x8048) + 0x10000).toBe(offset);
         expect(image.length).toBeLessThanOrEqual(offset);
+        if (board === "esp32-c3") {
+          const bytes = offset - image.length + 1024;
+          const asset = `__attribute__((used, retain)) const unsigned char asset[${bytes}] = {1};`;
+          await Bun.write(appSource, output.source + "\n" + asset);
+          await expect(buildFirmware(options)).rejects.toThrow(
+            "overlaps the persisted state partition",
+          );
+        }
       }
     },
     180_000,

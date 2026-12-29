@@ -33,6 +33,24 @@ test("every cut of an EEPROM save restores one complete generation before user c
   });
 });
 
+test("AVR detects a bad EEPROM byte and retries the same value after another edit", async () => {
+  await execute({
+    board: "arduino-nano",
+    harness: "test/compiler/persist-retry.c",
+    source:
+      IMPORTS +
+      `
+      const p = new Program(board, { state: { level: 0 }, persist: ["level"] });
+      log(\`\${p.state.level}\`);
+      p.state.level = 42;
+      p.spawn(async () => {
+        await sleep(ms(4500));
+        p.state.level++;
+        p.state.level--;
+      });`,
+  });
+});
+
 test("RP2 appends core 1 changes, skips reversions and replaces only a full sector", async () => {
   await execute({
     board: "pico",
