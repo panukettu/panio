@@ -104,6 +104,7 @@ export class VirtualSleep implements SleepHal {
   }
 
   #stopHardware(): void {
+    this.#hardware.hal.persist?.flush?.();
     this.#powerDown();
     const { radios } = this.#hardware;
     radios.ble?.hal.stopAdvertising();

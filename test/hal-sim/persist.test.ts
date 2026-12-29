@@ -1,0 +1,100 @@
+import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { SimDeepSleepError, createSimBoard, startSimProject } from "@0xp/panio/hal-sim";
+import { Program, deepSleep, ms } from "@0xp/panio/std";
+
+test("reusing the boot configuration discards unsaved edits", async () => {
+  const { board, sim } = createSimBoard("pico");
+  const config = { state: { led: { on: false } }, persist: ["led"] as const };
+  const first = new Program(board, config);
+  first.state.led.on = true;
+  first.stop();
+  const next = new Program(board, config);
+  expect(next.state.led.on).toBe(false);
+  next.stop();
+  await sim.dispose();
+});
+
+test("the first change starts the save timer and a new boot drops later edits", async () => {
+  const { board, sim } = createSimBoard("pico");
+  const first = new Program(board, {
+    state: { led: { isOn: false }, level: 1, ticks: 0 },
+    persist: ["led", "level"],
+  });
+  first.state.led.isOn = true;
+  await sim.advance(1999);
+  first.state.level = 8;
+  await sim.advance(1);
+  first.state.level = 9;
+  first.state.ticks++;
+  first.stop();
+  const next = new Program(board, {
+    state: { level: 2, ticks: 0, led: { color: 3, isOn: false } },
+    persist: ["level", "led"],
+  });
+  expect(next.state).toEqual({ level: 8, ticks: 0, led: { color: 3, isOn: true } });
+  const changes: number[] = [];
+  next.watch("level", (_, prev) => {
+    changes.push(prev);
+  });
+  await sim.advance(2100);
+  expect(changes).toEqual([]);
+  next.state.level = 2;
+  await sim.advance(1);
+  expect(changes).toEqual([8]);
+  next.stop();
+  await sim.dispose();
+});
+
+test("deep sleep commits settings and a changed field type starts fresh", async () => {
+  const { board, sim } = createSimBoard("arduino-nano");
+  const first = new Program(board, {
+    state: { mode: "auto" as "auto" | "manual", x: 1 },
+    persist: ["mode", "x"],
+  });
+  first.state.mode = "manual";
+  first.state.x = 2;
+  expect(() => deepSleep({ after: ms(5) })).toThrow(SimDeepSleepError);
+  await sim.advance(5);
+  const next = new Program(board, {
+    state: { x: false, mode: "auto" as "auto" | "manual" },
+    persist: ["mode", "x"],
+  });
+  expect(next.state).toEqual({ x: false, mode: "manual" });
+  next.stop();
+  await sim.dispose();
+});
+
+test("reloading a running project reads the last save for that board", async () => {
+  const projectRoot = await mkdtemp(join(tmpdir(), "panio-persist-"));
+  await Bun.write(join(projectRoot, "panio.config.json"), '{"board":"pico"}');
+  await Bun.write(
+    join(projectRoot, "src/main.ts"),
+    `
+    import { board } from "@0xp/panio/board";
+    import { Program, log } from "@0xp/panio/std/core";
+    const p = new Program(board, { state: { level: 1 }, persist: ["level"] });
+    log(String(p.state.level));
+    p.state.level++;
+  `,
+  );
+  const runner = await startSimProject({ projectRoot, clock: "stepped", watch: false });
+  try {
+    await runner.send({ type: "step", ms: 1999 });
+    await runner.snapshot();
+    await runner.reload();
+    expect((await runner.snapshot()).logs[0]?.message).toBe("1");
+    await runner.send({ type: "step", ms: 2000 });
+    await runner.snapshot();
+    await runner.reload();
+    expect((await runner.snapshot()).logs[0]?.message).toBe("2");
+    await runner.switchBoard("pico2");
+    expect((await runner.snapshot()).logs[0]?.message).toBe("1");
+  } finally {
+    await runner.stop();
+    await rm(projectRoot, { recursive: true });
+  }
+});

@@ -56,6 +56,7 @@ import { frameBuffers } from "./hal-devices.ts";
 import { emitHandlers } from "./handlers.ts";
 import { copiesToHeap, emitHeap, emptyArrays } from "./heap.ts";
 import { emitHttp, paramCount } from "./http.ts";
+import { emitPersist } from "./persist.ts";
 import { emitState } from "./state.ts";
 
 export interface ProgramParts {
@@ -302,6 +303,7 @@ function optionalFeatures({ model, snippets }: Codegen): Pick<Features, Optional
   const kinds = new Set(devices.map(({ kind }) => kind));
   const usesPsram = devices.some((device) => device.kind === "Camera" && device.usePsram);
   return {
+    ...(model.persist.size > 0 && { persist: true }),
     ...(kinds.has("Stepper") && { stepper: true }),
     ...(usesPsram && { psram: true }),
     ...(kinds.has("Camera") && { camera: true }),
@@ -383,8 +385,9 @@ function usesLibm({ snippets }: Codegen, used: ReadonlySet<string>): boolean {
 
 const JSON_TYPES = ["panio_json_writer_t", "panio_json_scanner_t"];
 
-function featureIncludes({ http, ws, jpeg, pulse }: Features): readonly string[] {
+function featureIncludes({ http, ws, jpeg, pulse, persist }: Features): readonly string[] {
   return [
+    ...(persist ? ['#include "panio_persist.h"'] : []),
     ...(http ? ['#include "panio_http.h"'] : []),
     ...(ws ? ['#include "panio_ws.h"'] : []),
     ...(jpeg ? ['#include "panio_jpeg.h"'] : []),
@@ -484,6 +487,7 @@ function bodiesOf(units: readonly CodeUnit[]): readonly string[] {
 export function emitProgram(codegen: Codegen, parts: ProgramParts): GeneratedProgram {
   const functions = emitFunctions(codegen);
   const units = [
+    ...(codegen.model.persist.size ? [emitPersist(codegen)] : []),
     emitDevices(codegen),
     emitJson(codegen),
     functions,

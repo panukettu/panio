@@ -69,11 +69,11 @@ function usageRow(name: string, used: number, limit: number): Lines {
   return [name, `${used} B`, `${limit} B`, formatPercent((used / limit) * 100)];
 }
 
-function formatUsage(id: BoardId, { flashBytes, sramBytes }: BuildResult): Lines {
+function formatUsage(id: BoardId, { flashBytes, flashLimitBytes, sramBytes }: BuildResult): Lines {
   const board = describeBoard(id);
   return formatTable([
     ["MEMORY", "USED", "LIMIT", "USAGE"],
-    usageRow("Flash", flashBytes, board.flashBytes),
+    usageRow("Flash", flashBytes, flashLimitBytes ?? board.flashBytes),
     usageRow("SRAM", sramBytes, board.sramBytes),
   ]);
 }

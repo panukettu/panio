@@ -250,6 +250,7 @@ export type RadioKind = "wifi" | "ble";
 
 /** Parts of the HAL that the firmware leaves out unless a program needs them. */
 export type OptionalFeature =
+  | "persist"
   | "stepper"
   | "psram"
   | "camera"
@@ -484,6 +485,7 @@ export interface TypeFacts {
   readonly ofNode: ReadonlyMap<Node, TypeFact>;
   /** Keys of the second argument's params object, before C name mangling. */
   readonly routeParams: ReadonlyMap<Node, readonly string[]>;
+  readonly stateStrings: ReadonlyMap<string, readonly string[]>;
   /** String literals that a successful `find` or `filter` predicate guarantees. */
   readonly matchedStrings: ReadonlyMap<Node, readonly string[]>;
   /** C names of the fields that an object which is spread can lack. */
@@ -807,6 +809,7 @@ export interface Analysis {
 /* ---- Program model ---- */
 
 export interface StateFieldBase {
+  readonly root: string;
   /** The path from `program.state`, e.g. `led.isOn`. */
   readonly name: string;
   readonly cName: string;
@@ -825,6 +828,12 @@ export interface StateArray extends StateFieldBase {
 }
 
 export type StateField = StateScalar | StateArray;
+
+export interface PersistedField {
+  readonly field: StateScalar;
+  readonly id: number;
+  readonly symbols: ReadonlyMap<string, number>;
+}
 
 export type PinRole =
   | "output"
@@ -1541,6 +1550,7 @@ export interface RouteModel {
 export interface ProgramModel {
   readonly node: NewExpression;
   readonly state: ReadonlyMap<string, StateField>;
+  readonly persist: ReadonlyMap<string, PersistedField>;
   readonly devices: ReadonlyMap<NewExpression, Device>;
   readonly http: RouteModel;
   readonly registrations: readonly Registration[];

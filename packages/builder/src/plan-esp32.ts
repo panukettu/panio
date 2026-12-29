@@ -1,10 +1,15 @@
 import path from "node:path";
 
-import { type BoardManifest, getBoard } from "#boards";
+import { type BoardManifest, getBoard, persistFlashBytes } from "#boards";
 
 import { requirePackage } from "./cache.ts";
 import { parseElf32 } from "./elf.ts";
-import { buildPartitionTable, elfToEspImage, packEsp32MergedImage } from "./esp-image.ts";
+import {
+  APPLICATION_OFFSET,
+  buildPartitionTable,
+  elfToEspImage,
+  packEsp32MergedImage,
+} from "./esp-image.ts";
 import { COMMON_FLAGS, boardFlags, normalizeFeatures } from "./flags.ts";
 import { SDKS, TOOLCHAINS } from "./registry.ts";
 import { halFiles, runtimeIncludes } from "./runtime.ts";
@@ -119,6 +124,11 @@ const AUDIO: ComponentSet = {
   libraries: ["esp_driver_i2s"],
 };
 
+const NVS: ComponentSet = {
+  headers: /^(?:esp_partition|nvs_flash)\//u,
+  libraries: ["nvs_flash", "stdc++"],
+};
+
 /** Shared by Wi-Fi and BLE. */
 const RADIO: ComponentSet = {
   headers: /^(?:esp_coex|esp_event|esp_partition|esp_phy|mbedtls|nvs_flash|wpa_supplicant)\//u,
@@ -200,6 +210,7 @@ function componentSets(mcu: string, features: BuildFeatures): readonly Component
   return [
     WIRED,
     ...(wifi || ble ? [RADIO] : []),
+    ...(features.persist ? [NVS] : []),
     ...(wifi ? [wifiStack] : []),
     ...(ble ? [BLE] : []),
     ...peripheralComponents(features),
@@ -320,11 +331,16 @@ async function mergedImage(context: Esp32Context, application: Elf32): Promise<U
   const { board, chipDir, flashBytes } = context;
   const file = Bun.file(path.join(chipDir, "bin", BOOTLOADER));
   const bootloader = parseElf32(await file.bytes(), getBoard(board).arch);
+  const reserved = context.features.persist ? persistFlashBytes(getBoard(board)) : 0;
+  const image = elfToEspImage(application, { board, flashBytes });
+  if (reserved && image.length + APPLICATION_OFFSET > flashBytes - reserved) {
+    throw new Error(`the ${board} application overlaps the persisted state partition`);
+  }
   return packEsp32MergedImage({
     board,
     bootloader: elfToEspImage(bootloader, { board, flashBytes }),
-    partitionTable: buildPartitionTable(flashBytes),
-    application: elfToEspImage(application, { board, flashBytes }),
+    partitionTable: buildPartitionTable(flashBytes, reserved),
+    application: image,
   });
 }
 

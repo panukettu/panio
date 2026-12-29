@@ -1,6 +1,6 @@
 import path from "node:path";
 
-import { type BoardManifest, getBoard } from "#boards";
+import { applicationFlashBytes, type BoardManifest, getBoard } from "#boards";
 
 import { requirePackage } from "./cache.ts";
 import { parseElf32 } from "./elf.ts";
@@ -230,6 +230,7 @@ function sdkFlags(board: BoardManifest, features: BuildFeatures): readonly strin
     `-DPICO_${board.mcu.toUpperCase()}=1`,
     `-DPICO_BOARD="${sdkBoardName(board)}"`,
     ...SDK_DEFINES,
+    ...(features.persist ? [`-DPANIO_PERSIST_OFFSET=${applicationFlashBytes(board, true)}`] : []),
     ...(board.wireless.length > 0 ? wirelessDefines(features) : []),
   ];
 }
@@ -351,6 +352,7 @@ function sdkFiles({ sdk, chip, board, features }: Rp2Context): readonly string[]
   const int64 = chip === "rp2040" ? ["src/rp2_common/pico_int64_ops/pico_int64_ops_aeabi.S"] : [];
   return [
     ...SDK_SOURCES.map((file) => `src/${file}`),
+    ...(features.persist ? ["src/rp2_common/pico_flash/flash.c"] : []),
     ...SLEEP_SOURCES[chip].map((file) => `src/${file}`),
     `src/${chip}/pico_platform/platform.c`,
     ...int64,
@@ -369,6 +371,22 @@ function runtimeHalIncludes(runtimeDir: string, features: BuildFeatures): readon
   ];
 }
 
+// At -Os the RAM lockout handler can call a flash copy of the FIFO acknowledgement.
+const LOCKOUT_FLAGS = ["-O2"];
+
+function sdkGroups(context: Rp2Context, files: string[], flags: string[]): SourceGroup[] {
+  if (!context.features.persist) {
+    return [{ files, flags }];
+  }
+  const { victim = [], other = [] } = Object.groupBy(files, (file) =>
+    file.endsWith(path.join("pico_multicore", "multicore.c")) ? "victim" : "other",
+  );
+  return [
+    { files: other, flags },
+    { files: victim, flags: [...flags, ...LOCKOUT_FLAGS] },
+  ];
+}
+
 async function rp2Sources(
   context: Rp2Context,
   runtimeDir: string,
@@ -384,11 +402,11 @@ async function rp2Sources(
   const system = includes.map((flag) => flag.replace(/^-I/u, "-isystem"));
   return [
     { files: sources, flags: [...COMMON_FLAGS, ...context.flags, ...halIncludes, ...system] },
-    {
-      files: [...sdkFiles(context), ...fatFs, ...boot2],
-      // The SDK uses GNU inline assembly keywords
-      flags: [...COMMON_FLAGS, "-std=gnu11", "-w", ...context.flags, ...halIncludes, ...includes],
-    },
+    ...sdkGroups(
+      context,
+      [...sdkFiles(context), ...fatFs, ...boot2],
+      [...COMMON_FLAGS, "-std=gnu11", "-w", ...context.flags, ...halIncludes, ...includes],
+    ),
   ];
 }
 
@@ -399,14 +417,14 @@ function region(name: string, origin: string, bytes: number): string {
 }
 
 async function linkRp2(
-  { sdk, chip, board, flags }: Rp2Context,
+  { sdk, chip, board, flags, features }: Rp2Context,
   { appObject, archive, output, outDir }: LinkInput,
 ): Promise<readonly string[]> {
   const scripts = path.join(outDir, "linker");
   await Promise.all([
     Bun.write(
       path.join(scripts, "pico_flash_region.ld"),
-      region("FLASH(rx)", "0x10000000", board.flashBytes),
+      region("FLASH(rx)", "0x10000000", applicationFlashBytes(board, features.persist)),
     ),
     Bun.write(path.join(scripts, "pico_psram_region.ld"), region("PSRAM(rwx)", "0x11000000", 0)),
   ]);
@@ -431,6 +449,11 @@ async function linkRp2(
     "-o",
     output,
   ];
+}
+
+function sdkInputs(context: Rp2Context): readonly string[] {
+  const lockout = context.features.persist ? LOCKOUT_FLAGS : [];
+  return [...COMMON_FLAGS, ...context.flags, ...sdkFiles(context), ...lockout];
 }
 
 export async function planRp2({
@@ -458,7 +481,7 @@ export async function planRp2({
     archiver: path.join(toolchain, "bin", `${toolPrefix}gcc-ar`),
     appFlags: [...COMMON_FLAGS, ...shared, ...runtimeIncludes(runtimeDir, features)],
     hashedFiles: inputs,
-    hashedText: [version, toolchain, sdk, ...COMMON_FLAGS, ...flags, ...sdkFiles(context)],
+    hashedText: [version, toolchain, sdk, ...sdkInputs(context)],
     halSources: async (workDir) => rp2Sources(context, runtimeDir, workDir),
     linkArguments: async (input) => linkRp2(context, input),
     artifactFormat: "uf2",

@@ -3,6 +3,8 @@ import path from "node:path";
 import { type Node, isCallExpression, isNewExpression } from "typescript/ast";
 import type { Program } from "typescript/async";
 
+import { applicationFlashBytes } from "#boards";
+
 import {
   checkBorrowed,
   escapingTexts,
@@ -101,15 +103,12 @@ function byPosition(a: Diagnostic, b: Diagnostic): number {
   return a.file.localeCompare(b.file) || a.line - b.line || a.col - b.col;
 }
 
-/** The ESP32 keeps its bootloader and partition table in front of the app. */
-const ESP32_APP_OFFSET = 0x1_00_00;
-
 function checkFlash(
   { project: { board }, reporter }: Analysis,
   model: ProgramModel,
   used = 0,
 ): void {
-  const limit = board.flashBytes - (board.hal === "esp32" ? ESP32_APP_OFFSET : 0);
+  const limit = applicationFlashBytes(board, model.persist.size > 0);
   if (used <= limit) {
     return;
   }

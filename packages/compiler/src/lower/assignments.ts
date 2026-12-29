@@ -88,7 +88,7 @@ function statePlace(scope: FunctionScope, node: Node, name: string): Place | und
   }
   const { cName, type } = field;
   const store = (value: string): string =>
-    watched.has(name) || conditions.sharedFields.has(name)
+    watched.has(name) || conditions.sharedFields.has(name) || model.persist.has(name)
       ? `state_set_${cName}(${value});`
       : `${putValue(scope.codegen, `g_state.${cName}`, { node, type, value })};`;
   return { type, store };

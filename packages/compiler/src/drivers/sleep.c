@@ -18,6 +18,9 @@ static uint8_t panio_wake_reason(void) {
 
 /* @snippet panio_deep_sleep */
 static _Noreturn void panio_deep_sleep(uint32_t timer_ms, uint8_t pin, uint8_t level) {
+#if defined(PANIO_USE_PERSIST) && PANIO_USE_PERSIST
+  panio_persist_flush();
+#endif
   panio_hal_deep_sleep(&(panio_sleep_cfg_t){
       .timer_ms = timer_ms,
       .wake_pin = pin,

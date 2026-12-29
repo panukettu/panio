@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import path from "node:path";
 
-import { getBoard } from "#boards";
+import { applicationFlashBytes, getBoard } from "#boards";
 
 import { defaultSearch } from "./cache.ts";
 import { parseElf32 } from "./elf.ts";
@@ -180,6 +180,9 @@ export async function buildFirmware(options: BuildOptions): Promise<BuildResult>
   job.emit({ type: "artifact_ready", path: artifactPath, format: artifactFormat, bytes });
   return {
     ...size,
+    ...(options.features?.persist && {
+      flashLimitBytes: applicationFlashBytes(getBoard(options.board), true),
+    }),
     elfPath,
     artifactPath,
     artifactFormat,

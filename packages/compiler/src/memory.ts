@@ -24,6 +24,16 @@ const RT_BYTES = { avr: 312, rp2: 844, esp32: 844 };
  */
 const AVR_STACK_BYTES = 256;
 
+/** The record is already in state. Include RP2 RAM code or ESP-IDF NVS and a sector at boot. */
+function persistItems({ hal, mcu }: BoardManifest, { persist }: Features): MemoryBreakdownItem[] {
+  if (!persist) {
+    return [];
+  }
+  const rp2 = mcu === "rp2350" ? 1088 : 448;
+  const bytes = { avr: 19, rp2, esp32: 6144 };
+  return [{ name: "persist runtime and storage", category: "hal", bytes: bytes[hal] }];
+}
+
 function rtItems({ hal, cores }: BoardManifest): readonly MemoryBreakdownItem[] {
   return Array.from({ length: cores }, (_, core) => ({
     name: `executor of core ${core}`,
@@ -111,6 +121,7 @@ export function reportMemory(
   const abi = abiOf(board.hal);
   const items: readonly MemoryBreakdownItem[] = [
     ...halItems(board, features),
+    ...persistItems(board, features),
     ...frameItems(frames),
     ...rtItems(board),
     ...stackItems(board),

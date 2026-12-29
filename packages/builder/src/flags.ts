@@ -59,6 +59,7 @@ function hardwareDefines(board: BoardManifest): readonly string[] {
 }
 
 const DEFAULT_FEATURES: Required<BuildFeatures> = {
+  persist: false,
   wifi: false,
   ble: false,
   udp: false,

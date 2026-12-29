@@ -340,7 +340,19 @@ function asyncHandler(codegen: Codegen, handler: Handler, frame: StructType): Co
     { name: `pending_${name}`, category: "tasks", type: U8, label: `queue of ${name}` },
     ...seen,
   ];
-  return { statics, prototypes: [], functions, init: NO_INIT };
+  return { statics, prototypes: [], functions, init: seenInit(codegen, handler, seen) };
+}
+
+function seenInit(
+  codegen: Codegen,
+  handler: Handler,
+  seen: readonly StaticObject[],
+): CodeUnit["init"] {
+  const field = watchedField(handler);
+  if (!field || !codegen.model.persist.has(field.name)) {
+    return NO_INIT;
+  }
+  return { 0: seen.map((object) => `${object.name} = g_state.${field.cName};`), 1: [] };
 }
 
 /* ---- Tasks ---- */

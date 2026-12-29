@@ -43,6 +43,7 @@ import type {
 import { arraySource, isConstantArray } from "./arrays.ts";
 import { evaluate, isStaticVariable } from "./constants.ts";
 import { buildDevice } from "./devices.ts";
+import { persistedFields } from "./persist.ts";
 import { boundChar, checkSingleRadios, checkSockets } from "./radios.ts";
 import {
   type Entry,
@@ -121,8 +122,13 @@ function stateType(fact: TypeFact | undefined, initial: Constant): ScalarType | 
   return fact?.kind === "scalar" ? storedScalar(fact) : undefined;
 }
 
-function buildStateField(analysis: Analysis, name: string, entry: Entry): StateField | undefined {
-  const base = { name, cName: cIdentifier(name.replaceAll(".", "_")), node: entry.node };
+function buildStateField(
+  analysis: Analysis,
+  name: string,
+  entry: Entry,
+  root: string,
+): StateField | undefined {
+  const base = { root, name, cName: cIdentifier(name.replaceAll(".", "_")), node: entry.node };
   const created = unwrap(entry.value);
   return isArrayNode(created)
     ? { ...base, kind: "array", array: created }
@@ -134,6 +140,7 @@ function buildStateFields(
   analysis: Analysis,
   property: Node,
   group?: string,
+  root?: string,
 ): readonly StateField[] {
   const entry = entryOf(property);
   const key = entry && propertyKey(entry.name);
@@ -144,9 +151,11 @@ function buildStateFields(
   const name = statePath(group, key);
   const created = unwrap(entry.value);
   if (isObjectLiteralExpression(created)) {
-    return created.properties.flatMap((member) => buildStateFields(analysis, member, name));
+    return created.properties.flatMap((member) =>
+      buildStateFields(analysis, member, name, root ?? key),
+    );
   }
-  const field = buildStateField(analysis, name, entry);
+  const field = buildStateField(analysis, name, entry, root ?? key);
   return field ? [field] : [];
 }
 
@@ -197,9 +206,9 @@ function stateLiteral(
 
 function buildState(
   analysis: Analysis,
-  literal: ObjectLiteralExpression | undefined,
-): ReadonlyMap<string, StateField> {
-  const properties = literal?.properties ?? [];
+  program: NewExpression,
+): Pick<ProgramModel, "state" | "persist"> {
+  const properties = stateLiteral(analysis, program)?.properties ?? [];
   const fields = new Map<string, StateField>();
   const cNames = new Set<string>();
   for (const field of properties.flatMap((property) => buildStateFields(analysis, property))) {
@@ -209,7 +218,7 @@ function buildState(
     }
     fields.set(field.name, { ...field, cName: claimName(cNames, field.cName) });
   }
-  return fields;
+  return { state: fields, persist: persistedFields(analysis, program, fields) };
 }
 
 /* ---- Devices ---- */
@@ -570,7 +579,7 @@ export function buildModel(analysis: Analysis): ProgramModel | undefined {
   checkBoardArgument(analysis, node);
   const model: Draft = {
     node,
-    state: buildState(analysis, stateLiteral(analysis, node)),
+    ...buildState(analysis, node),
     ...buildDevices(analysis, node),
   };
   return { ...model, ...buildStatements(analysis, model) };

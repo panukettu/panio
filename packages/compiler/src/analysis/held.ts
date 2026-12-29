@@ -32,6 +32,7 @@ import {
   entryOf,
   isOptionalArray,
   replacedArray,
+  resolveInstance,
   resolveRef,
   sequenceOf,
 } from "./refs.ts";
@@ -113,6 +114,10 @@ function isNamedValue(node: Node): boolean {
 
 /** The arrays of an object that the source names; those of an initial state are state fields. */
 function namedValues(analysis: Analysis, node: Node): readonly Node[] {
+  const { parent } = outermost(node);
+  if (isNewExpression(parent) && resolveInstance(analysis, parent, "Program")) {
+    return [];
+  }
   const ref = isNamedValue(node) ? resolveRef(analysis, node) : undefined;
   return ref?.kind === "record" && !analysis.initialStates.has(ref.node) ? valuesOf(ref.node) : [];
 }

@@ -7,7 +7,7 @@ import { type CompileResult, compileProject } from "#compiler";
 
 const ROOT = join(import.meta.dir, "../..");
 const INCLUDES = [
-  ...["runtime/include", "runtime/rt", "runtime/gfx", "runtime/pulse"],
+  ...["runtime/include", "runtime/rt", "runtime/gfx", "runtime/pulse", "runtime/persist"],
   ...["test/runtime", "test/compiler"],
 ];
 const STRICT = [
@@ -111,6 +111,7 @@ export async function execute(harnessed: HarnessedApp): Promise<string> {
   const { harness, spies, defines = {}, ...app } = harnessed;
   const { dir, features } = await emit(app, spies);
   const binary = join(dir, "app");
+  const { hal } = getBoard(app.board);
   try {
     await run([
       ...[...HOST, `-I${dir}`, ...features],
@@ -118,6 +119,9 @@ export async function execute(harnessed: HarnessedApp): Promise<string> {
       ...["runtime/rt/panio_rt.c", "test/compiler/malloc-heap.c", "test/runtime/mock_hal.c"],
       ...(features.includes(featureFlag("jpeg")) ? ["runtime/gfx/panio_jpeg.c"] : []),
       ...(features.includes(featureFlag("pulse")) ? ["runtime/pulse/panio_pulse_proto.c"] : []),
+      ...(features.includes(featureFlag("persist"))
+        ? ["runtime/persist/panio_persist.c", `runtime/hal-${hal}/hal_${hal}_persist.c`]
+        : []),
       ...[harness, join(dir, "app.c"), "-o", binary, "-lm"],
     ]);
     return await run([binary]);

@@ -19,6 +19,22 @@ import {
   XIAO_ESP32_S3,
 } from "./variants.ts";
 
+/** RP2 keeps two sectors below BTstack's two and the RP2350-E10 sector. ESP32 uses NVS. */
+export function persistFlashBytes({ hal, mcu }: BoardManifest): number {
+  if (hal === "avr") {
+    return 0;
+  }
+  if (hal === "esp32") {
+    return 8 * 4096;
+  }
+  return (mcu === "rp2350" ? 5 : 4) * 4096;
+}
+
+export function applicationFlashBytes(board: BoardManifest, persist = false): number {
+  const offset = board.hal === "esp32" ? 0x1_00_00 : 0;
+  return board.flashBytes - offset - (persist ? persistFlashBytes(board) : 0);
+}
+
 export const BOARDS: Readonly<Record<BoardId, BoardManifest>> = {
   pico: PICO,
   "esp32-c3": ESP32_C3,

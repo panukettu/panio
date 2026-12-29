@@ -95,6 +95,7 @@ export class VirtualHardware {
     const { clock, i2c, spi, uart } = this;
     const { wifi, udp, ble, httpServer } = this.radios;
     return {
+      persist: { values: new Map() },
       clock: clock.hal,
       gpio,
       pwm,

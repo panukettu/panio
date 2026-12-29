@@ -164,7 +164,7 @@ function pinMember({ project }: Analysis, name: string): Ref | undefined {
 export function configValue(
   analysis: Analysis,
   program: NewExpression,
-  key: ProgramPartRef["kind"],
+  key: ProgramPartRef["kind"] | "persist",
 ): Node | undefined {
   const argument = program.arguments?.[1];
   const config = argument && resolveRef(analysis, argument);

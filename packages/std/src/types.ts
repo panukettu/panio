@@ -28,6 +28,8 @@ export interface HalDevice {
 
 export interface ProgramConfig<S extends object, D extends object> {
   readonly state?: S;
+  /** Settings restored at boot. Selecting an object includes all its fields. */
+  readonly persist?: readonly (keyof NoInfer<S> & string)[];
   readonly devices?: D;
 }
 

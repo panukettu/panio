@@ -1239,6 +1239,9 @@ void panio_hal_init(void) {
 
 static void (*core1_entry)(void);
 
+#if defined(PANIO_USE_PERSIST) && PANIO_USE_PERSIST
+static void accept_notifications(void) { multicore_lockout_victim_init(); }
+#else
 /* The interrupt itself is the message: it ends the target core's WFI. */
 static void on_fifo_irq(void) {
   multicore_fifo_drain();
@@ -1250,6 +1253,7 @@ static void accept_notifications(void) {
   multicore_fifo_clear_irq();
   irq_set_enabled(irq, true);
 }
+#endif
 
 static void core1_main(void) {
   claim_core_alarm();
@@ -1259,17 +1263,28 @@ static void core1_main(void) {
 
 void panio_hal_core1_launch(void (*entry)(void)) {
   core1_entry = entry;
+#if defined(PANIO_USE_PERSIST) && PANIO_USE_PERSIST
+  accept_notifications();
+  multicore_launch_core1(core1_main);
+  while (!multicore_lockout_ready()) tight_loop_contents();
+#else
   irq_set_exclusive_handler(SIO_FIFO_IRQ_NUM(0), on_fifo_irq);
 #if SIO_FIFO_IRQ_NUM(0) != SIO_FIFO_IRQ_NUM(1)
   irq_set_exclusive_handler(SIO_FIFO_IRQ_NUM(1), on_fifo_irq);
 #endif
   multicore_launch_core1(core1_main);
   accept_notifications();
+#endif
 }
 
-/* A full FIFO means that a notification is already pending there. */
 void panio_hal_core_notify(uint8_t target_core) {
+#if defined(PANIO_USE_PERSIST) && PANIO_USE_PERSIST
+  /* The SDK owns the FIFO for flash lockout. Each executor already has an alarm IRQ. */
+  if (target_core != get_core_num()) hardware_alarm_force_irq(core_alarm[target_core]);
+#else
+  /* A full FIFO means that a notification is already pending there. */
   if (target_core != get_core_num()) multicore_fifo_push_timeout_us(0, 0);
+#endif
 }
 
 uint8_t panio_hal_core_id(void) { return (uint8_t)get_core_num(); }

@@ -12,6 +12,7 @@ import { inRegion } from "./lower/regions.ts";
 import { forgetValues, settle } from "./lower/sizes.ts";
 import { lowerStatement } from "./lower/statements.ts";
 import { tagCode } from "./lower/unions.ts";
+import { symbolName } from "./lower/values.ts";
 import type {
   Codegen,
   DiagnosticCode,
@@ -182,6 +183,11 @@ export function generate(
   const conditions = conditionReads(analysis, model, ownership);
   const pass = shareRooms({ ...analyzed, conditions, inferences: new Map(), pools: new Map() });
   const { codegen, handlers, routes, boot, problems } = pass;
+  for (const { symbols } of model.persist.values()) {
+    for (const text of symbols.keys()) {
+      symbolName(codegen, text);
+    }
+  }
   const usage = checkLimits(codegen, handlers);
   const program = emitProgram(codegen, { handlers, routes, boot, usage });
   for (const { node, code, message, severity } of problems) {

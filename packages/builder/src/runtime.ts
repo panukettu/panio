@@ -78,6 +78,7 @@ export async function resolveRuntimeDir(cacheDir: string): Promise<string> {
 
 function portableDirectories(features: BuildFeatures): string[] {
   return [
+    ...(features.persist ? ["persist"] : []),
     ...(features.http ? ["http"] : []),
     ...(features.jpeg ? ["gfx"] : []),
     ...(features.stepper ? ["motion"] : []),
@@ -113,6 +114,7 @@ export async function executorFiles(runtimeDir: string): Promise<HalFiles> {
 }
 
 const HAL_MODULES: readonly (readonly [string, keyof BuildFeatures])[] = [
+  ["_persist.c", "persist"],
   ["_wifi.c", "wifi"],
   ["_ble.c", "ble"],
   ["_stepper.c", "stepper"],

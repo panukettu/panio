@@ -1,5 +1,7 @@
 import path from "node:path";
 
+import type { SavedState } from "@0xp/panio/hal";
+
 import type { BoardId } from "#boards";
 
 import { ProjectWatcher } from "./project-watcher.ts";
@@ -15,6 +17,7 @@ import type {
   AppErrorMessage,
   RunnerListener,
   RunnerMessage,
+  SavedMessage,
   ShutDownMessage,
   SimCommand,
   SnapshotResponse,
@@ -49,6 +52,7 @@ export class SimRunner {
   #lastRequestId = 0;
   /** Outlast reloads, so that they also answer what the app requests while it starts. */
   readonly #wifiRoutes = new Map<string, WifiRoute>();
+  readonly #saved = new Map<BoardId, SavedState>();
   /** Wins over the board in the config. */
   #board: BoardId | undefined;
   #project: SimProject | undefined;
@@ -261,6 +265,7 @@ export class SimRunner {
     const fallbackBoard = this.#project && (board ?? this.#project.boardId);
     this.#post({
       type: "start",
+      saved: this.#saved,
       projectRoot: this.#projectRoot,
       clock,
       autoDevices,
@@ -300,7 +305,11 @@ export class SimRunner {
     }
   }
 
-  #onEvent(message: JsonSimEvent | ShutDownMessage): void {
+  #onEvent(message: JsonSimEvent | ShutDownMessage | SavedMessage): void {
+    if (message.type === "saved") {
+      this.#saved.set(message.boardId, message.values);
+      return;
+    }
     if (message.type === "shut_down") {
       this.#onShutDown?.();
       return;

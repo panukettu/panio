@@ -157,8 +157,24 @@ async function simulate(request: StartRequest): Promise<Simulated> {
     ...(request.autoDevices && { onUnmatchedI2c, onUnmatchedSpi }),
   });
   sim.subscribe((event) => post(toJsonEvent(event)));
+  bindSettings(board, request);
   provideModule("@0xp/panio/board", { board: { ...board, pins: requirePins(board) } });
   return { sim, autoDevices, project };
+}
+
+function bindSettings(board: SimBoard, request: StartRequest): void {
+  const { id: boardId } = board;
+  const store = board.hal.persist;
+  if (store) {
+    let values = request.saved.get(boardId) ?? store.values;
+    Object.defineProperty(store, "values", {
+      get: () => values,
+      set: (saved: typeof values) => {
+        values = saved;
+        post({ type: "saved", boardId, values });
+      },
+    });
+  }
 }
 
 async function loadEntry({ entry }: SimProject): Promise<boolean> {

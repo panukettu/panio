@@ -114,6 +114,7 @@ function setter(codegen: Codegen, field: StateScalar): readonly string[] {
   return defineFunction(`static void state_set_${cName}(${declare(type, "value")})`, [
     `if (${isSameValue(codegen, type, place, "value")}) return;`,
     `${putValue(codegen, place, { node, type, value: "value" })};`,
+    ...(codegen.model.persist.has(name) ? ["panio_persist_changed();"] : []),
     ...marks(codegen, name),
   ]);
 }

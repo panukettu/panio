@@ -123,7 +123,7 @@ type Port = {
 - **uf2-picoboot**: `port` is a serial port (rebooted into BOOTSEL first) or a mounted UF2 volume. There is no readback: success means the board left BOOTSEL, which the bootrom does only after receiving the whole image. `verify` has no effect. `flash_complete.port` is the serial port when one was used, otherwise the volume.
 - **espflash** writes a merged image (bootloader, partition table, application) at offset 0 through the ROM bootloader. The bootloader starts at `0x1000` on `esp32` and `m5stickc-plus2`, `0x2000` on ESP32-C5 and `0x0` on ESP32-S3, C3 and C6. Verify compares the flash MD5. `baud` is ignored over USB-Serial/JTAG.
 - **stk500v1 / avr109**: images may use 30720 bytes on Nano and 28672 on Micro. The Micro bootloader appears as a separate port; `flash_complete.port` is the port the command was given.
-- **updi**: on the on-board mEDBG port the target is programmed over the mEDBG's USB HID interface and `baud` is ignored. Any other port is treated as a jtag2updi adapter at 19200, 38400, 57600 or 115200 baud. Flashing erases the whole chip and never writes fuses.
+- **updi** uses the on-board mEDBG's USB HID interface and ignores `baud` on that port. Any other port is treated as a jtag2updi adapter at 19200, 38400, 57600 or 115200 baud. Flashing erases only the flash pages in the image so EEPROM and fuses survive.
 
 ### ESP flash capacity
 

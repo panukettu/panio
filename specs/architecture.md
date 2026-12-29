@@ -104,7 +104,7 @@ panio compiles a strict, statically analyzable TypeScript subset so standard TS 
 
 ### Supported Constructs
 
-- **Program model**: Single declarative `new Program(board, { state, devices })` encapsulating all static reactive `state`, hardware `devices`, tasks (`spawn`, dual-core `spawn1`), timers (`every(ms(n), cb)`), hardware event handlers (`on(event, cb)`), and reactive state watchers (`watch("key", cb)`).
+- **Program model**: Single declarative `new Program(board, { state, persist, devices })` encapsulating all static reactive `state`, hardware `devices`, tasks (`spawn`, dual-core `spawn1`), timers (`every(ms(n), cb)`), hardware event handlers (`on(event, cb)`), and reactive state watchers (`watch("key", cb)`).
 - **Sized primitives**: `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `f32`, `bool` (branded TS number types mapping 1:1 to C11 `uint8_t`..`float`; plain `number` literals coerce via contextual typing).
 - **Mixed signs**: no 32-bit type holds both a `u32` and `-1`, so `#compiler` calculates in 64 bits where a `u32` meets a number that can be negative, and for every `-` with a `u32`. `cond ? value : -1`, `value - 10` and `Math.min(value, n)` log the same as in Bun. `(now - since) >>> 0` stays 32-bit and is the way to subtract times of a clock that wraps. Variables, arrays, parameters and results of plain numbers take the smallest size that holds every value the program stores in them, also through helpers. Struct fields of type `number` are `i32`, as are the elements of a `number[]` field, and so are single numbers in `program.state`, or `f32` if they start with a fraction. Two differences to Bun remain: `+` and `*` wrap past the size of their type (array indices with a `u32` do not, and the total of a `reduce` takes 64 bits where a `u32` could wrap), and so does a value stored in a sized place that cannot hold it, e.g. `const x: u32 = value - 10`.
 - **Duration helpers**: Zero-cost compile-time helpers `us(n)`, `ms(n)`, `sec(n)`, `hz(n)` lowered to constant integer ticks.
@@ -228,7 +228,7 @@ Each `Program` and `async function` compiles to:
 
 On all RP2 and Xtensa boards, `.panio/board.d.ts` exposes `program.spawn1(...)`. The compiler rejects it on single-core boards.
 
-- **RP2040 / RP2350**: Launches a second bare-metal `panio-rt` executor via `multicore_launch_core1()`; cross-core wakeups use the SIO FIFO IRQ waking `__WFI()`.
+- **RP2040 / RP2350**: Launches a second bare-metal `panio-rt` executor via `multicore_launch_core1()`. Cross-core wakeups use the SIO FIFO IRQ, or the target core's alarm IRQ when `persist` reserves the FIFO for flash lockout.
 - **Classic ESP32 and ESP32-S3** pin the core 1 executor via `xTaskCreatePinnedToCore(..., 1)`. Cross-core wakeups use `xTaskNotifyGive()`.
 - **Cross-core access** promotes primitive `program.state` fields used on core 1 to C11 `_Atomic` with cross-core dirty-bit wakeup. Use `Channel<T, N>` for streams. The compiler rejects sharing a device, bus or ADC between cores, even across different `AnalogInput` pins.
 
@@ -260,6 +260,18 @@ boot -> panio_hal_init() -> init devices and tasks -> repeat:
 - `program.watch(read, handler)` runs the handler with the new and the previous value when `read` gives another boolean, number or string than before, compared like `Object.is`. It does not run at the start. A value that changes and returns within a cycle goes unseen. Arrays need `watch("xs", ...)`. Without a heap, it cannot give the text of a BLE characteristic (`BORROWED_TEXT`).
 - Conditions and watched functions only see settled state: a cycle checks them after its tasks and watchers, and ends with the first handler or task that one of them starts. The next check goes on from there, so one that keeps changing its own condition leaves the others their turn.
 - A `DigitalIn` in one of them gets an edge interrupt. Writes to state that both cores use wake the executors of both. In Bun, `@0xp/panio/std` checks conditions once everything has settled after a state change, and every millisecond.
+
+### Persistent state
+
+`PANIO_USE_PERSIST` adds `runtime/persist/panio_persist.c` and one core 0 task. A setter on either core starts a two-second deadline. The task compares a snapshot with the last save and skips unchanged values. `deepSleep` finishes pending writes. Boot restores state and watcher baselines before module statements. A failed write logs once, leaves RAM intact and retries on the next change.
+
+Each record has a format and length word, a wrapping sequence number, CRC-32 and pairs of 32-bit words. FNV-1a identifies each typed field path and each string literal by text. Other values use the numeric bits. The newest valid record stays intact until another is complete. SRAM accounting includes the record, rounded to pages on RP2, and runtime and HAL overhead.
+
+Use this for settings. AVR EEPROM allows 100,000 writes per cell. RP2 and ESP32 flash typically allow 100,000 erases per sector, depending on the chip.
+
+- AVR alternates EEPROM halves. The executor checks readiness between changed bytes and commits the format byte last. UPDI erases only flash pages in the image so EEPROM survives programming.
+- RP2 appends 256 B pages in two 4 KiB sectors below BTstack and the RP2350-E10 reserved block. `flash_safe_execute` masks interrupts and locks out the other core in RAM. A busy DMA read from flash defers the write. Only these builds reduce the linker region and app flash limit by 16 KiB on RP2040 or 20 KiB on RP2350.
+- ESP32 alternates two NVS blobs in the final 32 KiB. Only these builds shorten the factory partition and add the `panio` partition. Boot skips unreadable blobs and recreates the partition if NVS reports no free pages or an incompatible version. The merged image overwrites default NVS at `0x9000`.
 
 ### Deep sleep and wake
 
@@ -447,7 +459,9 @@ The controller defaults to a `stepped` clock (`advance`, `advanceUs`). A `realti
 | `sim.injectUdp`, `sim.udpSent` | Wi-Fi boards. Inject datagrams and inspect sent packets.                                          |
 | `sim.wake(reason?)`            | All boards. Wake a sleeping board manually. Omitting the reason selects `"reset"`.                |
 
-`deepSleep` throws `SimDeepSleepError` to end a simulated boot. The external clock keeps running. The test harness can advance time or drive the wake pin, then run the next boot. Card files, virtual BLE peers, audio inputs and recordings survive sleep.
+`deepSleep` throws `SimDeepSleepError` to end a simulated boot. The external clock keeps running. The test harness can advance time or drive the wake pin, then run the next boot. Card files, saved settings, virtual BLE peers, audio inputs and recordings survive sleep.
+
+`new Program` reads saved settings from the same virtual board. `panio-sim` keeps them per board across worker reloads while the project runs. JavaScript can check names and primitive types. TypeScript erases numeric widths and literal union members.
 
 - `setPin`, `releasePin`, `pulsePin`, `setAdc` and `injectUartRx` drive inputs. `attachI2c`, `attachSpi`, `attachHx711` and `attachLd2410c` wire [device models](spec-v0.md#device-drivers) explicitly.
 - `configureWifi` sets IP, RSSI, join failures and `allowRealFetch`. `setWifiRoute` matches outgoing HTTP by longest URL prefix. Unmatched requests fail with `dns_failed` unless real fetch is enabled. `dropWifi` and `stopWifiAp` control the station and AP separately.

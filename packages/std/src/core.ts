@@ -13,6 +13,7 @@ import {
   us,
 } from "@0xp/panio/hal";
 
+import { persist } from "./persist.ts";
 import type {
   ArrayWatchCall,
   ChangeListener,
@@ -312,7 +313,18 @@ async function runJobs(): Promise<void> {
 }
 
 /** Reports changes by the name of the field in `state`, also for those of arrays and nested fields. */
-function reactive<S extends object>(state: S, onChange: ChangeListener): S {
+function reactive<S extends object>(
+  session: ProgramSession,
+  initial: S,
+  keys: readonly string[] | undefined,
+  markDirty: ChangeListener,
+): S {
+  const state = keys?.length ? structuredClone(initial) : initial;
+  const changed = persist(session, state, keys);
+  const onChange: ChangeListener = (key) => {
+    changed?.(key);
+    markDirty(key);
+  };
   return reactiveGroup({ root: state, onChange, parts: new WeakMap() }, state, onChange);
 }
 
@@ -408,9 +420,10 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
 
   constructor(board: B, config?: ProgramConfig<S, D>) {
     this.board = board;
-    this.state = reactive(config?.state ?? Object.create(null), (key) => this.#markDirty(key));
-    this.devices = config?.devices ?? Object.create(null);
     this.#session = { hal: board.hal, running: true };
+    const initial: S = config?.state ?? Object.create(null);
+    this.state = reactive(this.#session, initial, config?.persist, (key) => this.#markDirty(key));
+    this.devices = config?.devices ?? Object.create(null);
     activeSession = this.#session;
     for (const device of this.#halDevices()) {
       device.attachHal(board.hal);

@@ -737,7 +737,10 @@ export function analyzeUsage(analysis: Analysis, model: ProgramModel): Ownership
   const core1 = roots.filter(({ core }) => core === 1).flatMap((root) => root.usages);
   checkCore1Texts(analysis, model, core1);
   return {
-    sharedState: new Set(core1.flatMap(({ state }) => [...state.keys()])),
+    sharedState: new Set([
+      ...core1.flatMap(({ state }) => [...state.keys()]),
+      ...(core1.length ? model.persist.keys() : []),
+    ]),
     core1Devices: checkDevices(analysis, roots),
     passedArrays: new Set(
       roots.flatMap(({ usages: used }) =>

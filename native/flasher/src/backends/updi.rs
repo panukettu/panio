@@ -16,11 +16,12 @@ const FLASH_BYTES: u32 = 0xC000;
 /// Flash position in the UPDI data space.
 const FLASH_BASE: u16 = 0x4000;
 const EEPROM_PAGE_BYTES: u8 = 64;
+const ERASE_APP_PAGE: u8 = 0x04;
 
 /// Target access through a programmer; addresses are relative to the start of flash.
 trait UpdiTool {
     fn enter_programming(&mut self) -> Result<(), Error>;
-    fn erase_chip(&mut self) -> Result<(), Error>;
+    fn erase_page(&mut self, address: u32) -> Result<(), Error>;
     fn write_page(&mut self, page: &Page) -> Result<(), Error>;
     fn read(&mut self, address: u32, length: usize) -> Result<Vec<u8>, Error>;
     /// Leaves programming mode, which restarts the target.
@@ -65,9 +66,12 @@ fn program(
     verify: bool,
     reporter: &mut Reporter,
 ) -> Result<(), Error> {
-    reporter.progress(Stage::Erase, "erasing chip", 0, 1);
-    tool.erase_chip()?;
-    reporter.progress(Stage::Erase, "erasing chip", 1, 1);
+    // Chip erase also clears EEPROM unless the board has the EESAVE fuse set.
+    for (index, page) in pages.iter().enumerate() {
+        reporter.progress(Stage::Erase, "erasing flash", index, pages.len());
+        tool.erase_page(page.address)?;
+    }
+    reporter.progress(Stage::Erase, "erasing flash", 1, 1);
     for (index, page) in pages.iter().enumerate() {
         reporter.progress(Stage::Write, "writing flash", index, pages.len());
         tool.write_page(page)?;

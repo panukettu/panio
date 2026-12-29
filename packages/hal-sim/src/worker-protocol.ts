@@ -1,4 +1,4 @@
-import type { BleValue, HttpMethod } from "@0xp/panio/hal";
+import type { BleValue, HttpMethod, SavedState } from "@0xp/panio/hal";
 
 import { type BoardId, isBoardId } from "#boards";
 
@@ -137,6 +137,7 @@ export interface StartRequest
     Required<Pick<SimRunnerOptions, "projectRoot" | "clock" | "autoDevices">>,
     Pick<SimProjectOptions, "board" | "entry"> {
   readonly type: "start";
+  readonly saved: ReadonlyMap<BoardId, SavedState>;
   readonly wifiRoutes: readonly WifiRoute[];
   readonly http: VirtualHttpPorts;
   /** Simulated without the app when the config has become invalid. */
@@ -184,7 +185,14 @@ export interface ShutDownMessage {
   readonly type: "shut_down";
 }
 
+export interface SavedMessage {
+  readonly type: "saved";
+  readonly boardId: BoardId;
+  readonly values: SavedState;
+}
+
 export type WorkerMessage =
+  | SavedMessage
   | ConfiguredMessage
   | BootedMessage
   | StartFailedMessage

@@ -804,7 +804,10 @@ export interface AudioHal {
   readonly write: (slot: u8, samples: Int16Array) => Promise<Result<void, HalError>>;
 }
 
+export type SavedState = ReadonlyMap<string, boolean | number | string>;
+
 export interface Hal {
+  readonly persist?: { values: SavedState; flush?: () => void };
   readonly clock: ClockHal;
   readonly gpio: GpioHal;
   readonly pwm: PwmHal;

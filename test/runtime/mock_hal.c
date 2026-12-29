@@ -1512,3 +1512,33 @@ panio_err_t panio_hal_audio_write_async(uint8_t slot, const int16_t *samples, ui
                      task_id);
 }
 #endif
+
+#if defined(PANIO_USE_PERSIST) && PANIO_USE_PERSIST && defined(PANIO_HOST_TEST)
+#include <avr/eeprom.h>
+uint8_t eeprom[E2END + 1];
+uint8_t cuts[128][E2END + 1] = {{0}};
+unsigned writes;
+static unsigned busy;
+
+uint32_t eeprom_read_dword(const uint32_t *address) {
+  uint32_t word;
+  memcpy(&word, eeprom + (uintptr_t)address, sizeof word);
+  return word;
+}
+
+bool eeprom_is_ready(void) {
+  if (!busy) return true;
+  busy--;
+  return false;
+}
+
+void eeprom_update_byte(uint8_t *address, uint8_t value) {
+  require(!busy, "write before the EEPROM is ready");
+  uint8_t *cell = eeprom + (uintptr_t)address;
+  if (*cell == value) return;
+  *cell = value;
+  busy = 3;
+  require(writes < 128, "too many writes");
+  memcpy(cuts[writes++], eeprom, sizeof eeprom);
+}
+#endif

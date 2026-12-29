@@ -222,8 +222,9 @@ function partitionEntry({ label, type, subtype, offset, bytes }: Partition): Byt
   return entry;
 }
 
-/** NVS and PHY data where ESP-IDF expects them, and one application that fills the flash. */
-export function buildPartitionTable(flashBytes: number): Bytes {
+/** The merged image overwrites default NVS. Settings live beyond the application. */
+export function buildPartitionTable(flashBytes: number, reserved = 0): Bytes {
+  const offset = flashBytes - reserved;
   const entries = concat([
     partitionEntry({ label: "nvs", type: 1, subtype: 2, offset: 0x90_00, bytes: 0x60_00 }),
     partitionEntry({ label: "phy_init", type: 1, subtype: 1, offset: 0xf0_00, bytes: 0x10_00 }),
@@ -232,8 +233,11 @@ export function buildPartitionTable(flashBytes: number): Bytes {
       type: 0,
       subtype: 0,
       offset: APPLICATION_OFFSET,
-      bytes: flashBytes - APPLICATION_OFFSET,
+      bytes: offset - APPLICATION_OFFSET,
     }),
+    ...(reserved
+      ? [partitionEntry({ label: "panio", type: 1, subtype: 2, offset, bytes: reserved })]
+      : []),
   ]);
   const digestEntry = new Uint8Array(32).fill(ERASED);
   digestEntry.set([0xeb, 0xeb]);

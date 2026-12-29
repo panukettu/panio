@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use hidapi::{HidApi, HidDevice};
 
-use super::{UpdiTool, EEPROM_PAGE_BYTES, FLASH_BASE, FLASH_BYTES};
+use super::{UpdiTool, EEPROM_PAGE_BYTES, ERASE_APP_PAGE, FLASH_BASE, FLASH_BYTES};
 use crate::backends::AVR_PAGE_BYTES;
 use crate::detect::MEDBG;
 use crate::error::Error;
@@ -34,7 +34,6 @@ const STATUS_MASK: u8 = 0xE0;
 const STATUS_OK: u8 = 0x80;
 const RESPONSE_DATA: u8 = 0x84;
 
-const ERASE_CHIP: u8 = 0x00;
 const MEMORY_FLASH_PAGE: u8 = 0xB0;
 
 /// `(context, parameter, value)` triples that select UPDI programming of an AVR.
@@ -170,8 +169,10 @@ impl<H: PacketLink> UpdiTool for Medbg<H> {
         self.command(&[SCOPE_AVR, ENTER_PROGMODE, 0]).map(drop)
     }
 
-    fn erase_chip(&mut self) -> Result<(), Error> {
-        self.command(&[SCOPE_AVR, ERASE_MEMORY, 0, ERASE_CHIP, 0, 0, 0, 0]).map(drop)
+    fn erase_page(&mut self, address: u32) -> Result<(), Error> {
+        let mut command = vec![SCOPE_AVR, ERASE_MEMORY, 0, ERASE_APP_PAGE];
+        command.extend(address.to_le_bytes());
+        self.command(&command).map(drop)
     }
 
     fn write_page(&mut self, page: &Page) -> Result<(), Error> {
@@ -270,10 +271,13 @@ mod tests {
                 (SCOPE_AVR, SET_PARAMETER) => self.parameters.push(command[3..].to_vec()),
                 (SCOPE_AVR, ENTER_PROGMODE) => self.programming = true,
                 (SCOPE_AVR, LEAVE_PROGMODE) => self.programming = false,
-                (SCOPE_AVR, ERASE_MEMORY) if self.programming => self.flash.fill(0xFF),
+                (SCOPE_AVR, ERASE_MEMORY) if self.programming && command[3] == 0x04 => {
+                    self.flash[field(4)..][..AVR_PAGE_BYTES].fill(0xFF);
+                }
                 (SCOPE_AVR, WRITE_MEMORY) if self.programming => {
                     let (address, length) = (field(4), field(8));
                     assert_eq!(command.len(), 13 + length);
+                    assert!(self.flash[address..][..length].iter().all(|&b| b == 0xFF));
                     self.flash[address..address + length].copy_from_slice(&command[13..]);
                 }
                 (SCOPE_AVR, READ_MEMORY) if self.programming => {
@@ -313,13 +317,16 @@ mod tests {
             flash: vec![0; FLASH_BYTES as usize],
             programming: false,
         });
-        let page = Page { address: 0x0200, data: (0..128).collect() };
+        let pages = [0, 0x0200, 0xBF80].map(|address| Page { address, data: (0..128).collect() });
         tool.enter_programming().unwrap();
-        program(&mut tool, std::slice::from_ref(&page), true, &mut Reporter::new(|_| {})).unwrap();
+        program(&mut tool, &pages, true, &mut Reporter::new(|_| {})).unwrap();
         tool.sign_off().unwrap();
 
-        assert_eq!(tool.link.flash[0x0200..0x0280], page.data);
-        assert_eq!(tool.link.flash[0x0280], 0xFF);
+        for page in pages {
+            let at = page.address as usize;
+            assert_eq!(tool.link.flash[at..at + 128], page.data);
+        }
+        assert_eq!(tool.link.flash[0x0280], 0);
         assert!(!tool.link.programming);
         assert_eq!(tool.link.parameters[..3], [[0, 0, 1, 5], [0, 1, 1, 1], [1, 0, 1, 8]]);
         assert_eq!(tool.link.parameters[3][..3], [CONTEXT_DEVICE, 0, 48]);

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serialport::{ClearBuffer, SerialPort};
 
-use super::{UpdiTool, EEPROM_PAGE_BYTES, FLASH_BASE};
+use super::{UpdiTool, EEPROM_PAGE_BYTES, ERASE_APP_PAGE, FLASH_BASE};
 use crate::backends::{read_reply, AVR_PAGE_BYTES};
 use crate::error::Error;
 use crate::hex::Page;
@@ -31,7 +31,6 @@ const RESPONSE_MEMORY: u8 = 0x82;
 const RESPONSE_SIGN_ON: u8 = 0x86;
 
 const PARAMETER_BAUD: u8 = 0x05;
-const ERASE_CHIP: u8 = 0x00;
 const MEMORY_FLASH: u8 = 0xC0;
 
 const DESCRIPTOR_BYTES: usize = 298;
@@ -136,8 +135,10 @@ impl<L: Read + Write> UpdiTool for Jtag2Updi<L> {
         self.command(&[ENTER_PROGMODE], RESPONSE_OK).map(drop)
     }
 
-    fn erase_chip(&mut self) -> Result<(), Error> {
-        self.command(&[ERASE, ERASE_CHIP, 0, 0, 0, 0], RESPONSE_OK).map(drop)
+    fn erase_page(&mut self, address: u32) -> Result<(), Error> {
+        let mut command = vec![ERASE, ERASE_APP_PAGE];
+        command.extend((u32::from(FLASH_BASE) + address).to_le_bytes());
+        self.command(&command, RESPONSE_OK).map(drop)
     }
 
     fn write_page(&mut self, page: &Page) -> Result<(), Error> {
@@ -206,8 +207,12 @@ mod tests {
                 }
                 ENTER_PROGMODE => self.programming = true,
                 SIGN_OFF => self.programming = false,
-                ERASE if self.programming => self.memory[0x4000..].fill(0xFF),
+                ERASE if self.programming && body[1] == 0x04 => {
+                    let start = usize::from(u16::from_le_bytes([body[2], body[3]]));
+                    self.memory[start..][..self.page_bytes].fill(0xFF);
+                }
                 WRITE_MEMORY if self.programming && length() == self.page_bytes => {
+                    assert!(self.memory[address()..][..length()].iter().all(|&b| b == 0xFF));
                     self.memory[address()..][..length()].copy_from_slice(&body[10..]);
                 }
                 READ_MEMORY if self.programming => {
@@ -255,13 +260,17 @@ mod tests {
             output: VecDeque::from(vec![0x00, 0x55]),
         };
         let mut tool = Jtag2Updi { link, sequence: 0 };
-        let page = Page { address: 0x0200, data: (0..128).collect() };
+        let pages = [0, 0x0200, 0xBF80].map(|address| Page { address, data: (0..128).collect() });
         tool.enter_programming().unwrap();
-        program(&mut tool, std::slice::from_ref(&page), true, &mut Reporter::new(|_| {})).unwrap();
+        program(&mut tool, &pages, true, &mut Reporter::new(|_| {})).unwrap();
         tool.sign_off().unwrap();
 
-        assert_eq!(tool.link.memory[0x4200..0x4280], page.data);
-        assert_eq!(tool.link.memory[0x4280], 0xFF);
+        for page in pages {
+            let at = 0x4000 + page.address as usize;
+            assert_eq!(tool.link.memory[at..at + 128], page.data);
+        }
+        assert_eq!(tool.link.memory[0x4280], 0);
+        assert_eq!(tool.link.memory[0x1400..0x1500], [0; 256]);
         assert!(!tool.link.programming);
     }
 }

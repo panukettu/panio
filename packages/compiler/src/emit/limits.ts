@@ -93,7 +93,10 @@ function usageOf(codegen: Codegen, handlers: readonly Handler[]): ExecutorSizing
   const watched = registrations.flatMap((entry) => (entry.kind === "watch" ? [entry.field] : []));
   return {
     tasks: Math.max(
-      core0.tasks + handlers.filter(isCore0Task).length + connections,
+      core0.tasks +
+        handlers.filter(isCore0Task).length +
+        connections +
+        Number(codegen.model.persist.size > 0),
       core1.tasks + countOf(registrations, "spawn1"),
     ),
     watchers: new Set(watched).size,

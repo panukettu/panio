@@ -1,12 +1,14 @@
 export {
   BOARDS,
   BOARD_IDS,
+  applicationFlashBytes,
   getBoard,
   getPinById,
   getPinByName,
   isBoardId,
   isDualCore,
   listBoards,
+  persistFlashBytes,
 } from "./registry.ts";
 export type {
   BoardId,

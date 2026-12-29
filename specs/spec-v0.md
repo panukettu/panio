@@ -168,7 +168,7 @@ program.spawn(async () => {
 });
 ```
 
-On RP2 and dual-core Xtensa boards, `.panio/board.d.ts` also exposes `program.spawn1(async () => { ... })`.
+Add `persist: ["blinking"]` alongside `state` to remember the button setting across boots. On RP2 and dual-core Xtensa boards, `.panio/board.d.ts` also exposes `program.spawn1(async () => { ... })`.
 
 ### VS Code Integration (v0)
 
@@ -217,7 +217,7 @@ On RP2 and dual-core Xtensa boards, `.panio/board.d.ts` also exposes `program.sp
 
 - Typechecking & subset enforcement with source-mapped error diagnostics.
 - Warnings for programs that compile but are likely wrong on the device, such as an ignored `init()` result, an input without `pull` or a loop that blocks other tasks (`specs/architecture.md` §3).
-- Declarative `new Program(board, { state, devices })` lowers to flat state, one dirty bit per watched field and static devices. The compiler checks pin collisions, bus wiring, I2C addresses and cross-core peripheral ownership.
+- Declarative `new Program(board, { state, persist, devices })` lowers to flat state, one dirty bit per watched field and static devices. The compiler checks pin collisions, bus wiring, I2C addresses and cross-core peripheral ownership.
 - The compiler checks `Servo`, `Buzzer`, `Motor` and `Led.setBrightness` against `board.pwm`. Missing PWM outputs, incompatible frequencies, channel or prescaler conflicts and exhausted LEDC resources give `PWM_CONFLICT`.
 - Sized primitives (`u8`..`i32`, `f32`, `bool`), duration and frequency helpers (`us`, `ms`, `sec`, `hz`), structs with optional fields (`?:`), discriminated unions narrowed by `if` and `switch`, `Result<T, E>` and flash-resident string literals.
 - `Channel<T, N>` supports `send`, `recv`, `trySend`, `tryRecv`, `length`, `isFull()` and `isEmpty()`. The three queries use `panio_channel_len`.
@@ -225,6 +225,10 @@ On RP2 and dual-core Xtensa boards, `.panio/board.d.ts` also exposes `program.sp
 - Arrays support `T[]`, constant-length `new Uint8Array(length)` buffers, `for...of` and spread. Constant `readonly` literals stay in flash. Optional values support `??` and `?.`, including on array reads.
 - `push`, `pop`, `shift`, `unshift`, `splice` and `xs.length = 0` change length. The compiler infers capacity from loops, length checks and calls. Without a heap, unbounded growth gives `ARRAY_UNBOUNDED`. Exceeding static capacity at runtime logs the source location and calls `panio_hal_reset()`.
 - `program.state` holds booleans, numbers, strings, arrays and nested objects of these.
+- Optional `persist` lists distinct top-level state keys. An object includes all its leaves. Only booleans, numbers and unions of string literals can be saved. Two copies must fit (14 leaves on Uno v2, 62 on Nano and Micro, 510 on RP2 and ESP32).
+- Boot restores the newest complete save before user code, without firing `watch`. After a firmware update, fields match by path and type regardless of order. Missing fields, changed types and removed literal values start at their initial value.
+- Changes on either core save together two seconds after the first unsaved change. Reverting all changes skips the write. `deepSleep` flushes pending changes. Use this for settings. Continuous changes can wear out AVR EEPROM (100,000 writes per cell) or RP2 and ESP32 flash (typically 100,000 erases per sector, depending on the chip).
+- On RP2, once both sectors fill, one in 16 single-page saves erases a sector. Both cores and all interrupts pause for the erase (45 ms typical, 400 ms maximum on the [W25Q16JV](https://mm.digikey.com/Volume0/opasdata/d220001/medias/docus/6661/W25Q16JV.pdf)). `Uart` input can overrun its buffer and BLE links can time out.
 - Arrays work as parameters and in `program.state` with `program.watch(...)`. Read methods include `at`, `forEach`, `find`, `findIndex`, `some`, `every`, `includes`, `indexOf` and `reduce`. Callbacks can be inline or named.
 - `map`, `filter`, `slice`, `concat` and functions can return new arrays in caller-provided storage. `fill`, `reverse` and `sort` with a comparator mutate the array. Static state replacement reports `ARRAY_REPLACED` if an alias can still use the old value.
 - `memory.heap` enables growth without a compile-time bound, `let` and conditional arrays, functions that choose between arrays, and state replacements that keep the old array alive. Arrays have at most 32,767 elements, including on the heap.

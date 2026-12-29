@@ -513,6 +513,50 @@ async function matchedStrings(
   }
   const [element] =
     method === "filter" && type.isTypeReference() ? await checker.getTypeArguments(type) : [type];
+  return stringLiterals(element);
+}
+
+async function programStrings(checker: Checker, nodes: readonly Node[], types: readonly Type[]) {
+  const settings = new Map<string, readonly string[]>();
+  const instances = nodes.flatMap((node, i) => (isNewExpression(node) ? (types[i] ?? []) : []));
+  const symbols = await Promise.all(instances.map(async (type) => type.getSymbol()));
+  const program = instances[symbols.findIndex((symbol) => symbol?.name === "Program")];
+  const state = program && (await checker.getTypeOfPropertyOfType(program, "state"));
+  if (state) {
+    await stateStrings(checker, state, settings);
+  }
+  return settings;
+}
+
+/** Use the instantiated Program.state type, even when the initializer is narrower. */
+async function stateStrings(
+  checker: Checker,
+  state: Type,
+  result: Map<string, readonly string[]>,
+  prefix = "",
+  parents: readonly number[] = [],
+): Promise<void> {
+  if (!state.isObjectType() || parents.includes(state.id) || !(await isPlainRecord(state))) {
+    return;
+  }
+  const fields = await state.getProperties();
+  const types = await checker.getTypeOfSymbol(fields);
+  await Promise.all(
+    types.map(async (type, index) => {
+      const name = prefix + fields[index]?.name;
+      if (type.isObjectType()) {
+        await stateStrings(checker, type, result, `${name}.`, [...parents, state.id]);
+      } else {
+        const literals = await stringLiterals(type);
+        if (literals.length) {
+          result.set(name, literals);
+        }
+      }
+    }),
+  );
+}
+
+async function stringLiterals(element: Type | undefined): Promise<readonly string[]> {
   const members = element?.isUnionType() ? await element.getTypes() : [element];
   return members.flatMap((member) =>
     member?.isLiteralType() && typeof member.value === "string" ? [member.value] : [],
@@ -578,7 +622,9 @@ async function omittableFields(
 async function nodeFacts(
   conversion: Conversion,
   nodes: readonly Node[],
-): Promise<Pick<TypeFacts, "ofNode" | "matchedStrings" | "omittable" | "routeParams">> {
+): Promise<
+  Pick<TypeFacts, "ofNode" | "stateStrings" | "matchedStrings" | "omittable" | "routeParams">
+> {
   const names = nodes.flatMap((node) => [typedName(node) ?? [], typedValues(node)].flat());
   const types = await conversion.checker.getTypeAtLocation(names);
   const matches = new Map<Node, readonly string[]>();
@@ -599,7 +645,14 @@ async function nodeFacts(
   );
   const ofNode = new Map(names.map((name, index) => [name, facts[index] ?? VOID]));
   const omittable = await omittableFields(names, types);
-  return { ofNode, matchedStrings: matches, omittable, routeParams: withoutGaps(contexts) };
+  const settings = await programStrings(conversion.checker, names, types);
+  return {
+    ofNode,
+    stateStrings: settings,
+    matchedStrings: matches,
+    omittable,
+    routeParams: withoutGaps(contexts),
+  };
 }
 
 function callReceiver(node: Node): Node | undefined {

@@ -116,8 +116,9 @@ export interface BoardFlags {
   readonly link: readonly string[];
 }
 
-/** Radio stacks and servers to compile and link. What is left out costs neither flash nor SRAM. */
+/** Optional modules to compile and link. What is left out costs neither flash nor SRAM. */
 export interface BuildFeatures {
+  readonly persist?: boolean;
   readonly wifi?: boolean;
   readonly ble?: boolean;
   readonly udp?: boolean;
@@ -179,6 +180,7 @@ export interface FirmwareSize {
 
 /** Sizes are zero for host builds, whose executables are not firmware images. */
 export interface BuildResult extends FirmwareSize {
+  readonly flashLimitBytes?: number;
   readonly elfPath: string;
   readonly artifactPath: string;
   readonly artifactFormat: ArtifactFormat;
