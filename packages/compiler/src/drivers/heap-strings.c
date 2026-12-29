@@ -80,9 +80,28 @@ static void panio_text_build(panio_text_t *text, const char *file, uint16_t line
 
 /* @snippet panio_text_finish */
 static panio_string_t panio_text_finish(panio_text_t *text) {
-  if (text->len == 0) return (panio_string_t){PANIO_STR(""), 0, 0};
+  if (text->len == 0) {
+    panio_heap_free(text->chars);
+    return (panio_string_t){PANIO_STR(""), 0, 0};
+  }
   char *chars = panio_heap_realloc(text->chars, text->len + 1u, text->file, text->line);
   return panio_string_of(chars, PANIO_STR_HEAP);
+}
+
+/* @snippet panio_text_resume */
+/* Goes on with the string in the slot, and takes over its characters if nothing else holds them. */
+static void panio_text_resume(panio_text_t *text, panio_string_t *slot, const char *file,
+                              uint16_t line) {
+  panio_text_build(text, file, line);
+  char *chars = (char *)(uintptr_t)slot->chars;
+  if ((slot->flags & PANIO_STR_HEAP) == 0 || panio_heap_rc(chars) != 1) {
+    panio_text_string(text, *slot);
+    return;
+  }
+  text->chars = chars;
+  text->len = (uint16_t)strlen(chars);
+  text->cap = text->len + 1u;
+  *slot = (panio_string_t){PANIO_STR(""), 0, 0};
 }
 
 /* @snippet panio_string_copy */

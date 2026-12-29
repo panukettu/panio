@@ -1644,6 +1644,35 @@ test.each(["req.path", "wrap(req).text"])(
   60_000,
 );
 
+test("a text that starts with a NUL is given back after something is added to it", async () => {
+  const projectRoot = await createProject({
+    "panio.config.ts": HEAP_FILES["panio.config.ts"] ?? "",
+    "src/main.ts": `import { board } from "@0xp/panio/board";
+      import { HttpServer, Program, Wifi, log } from "@0xp/panio/std";
+      const server = new HttpServer(board.wifi, { port: 0 });
+      const wifi = new Wifi(board.wifi);
+      export const program = new Program(board, { devices: { server, wifi } });
+      program.spawn(async () => {
+        await wifi.startAp("keeper");
+        await server.start();
+        log(\`port \${server.port()}\`);
+      });`,
+    "src/api/add.ts": `${HTTP}
+      export function POST(req: Request) {
+        let text: string = req.text();
+        text += "";
+        return Response.text(text);
+      }`,
+    "probe.c": HEAP_PROBE,
+  });
+  const server = await runC11(projectRoot, [path.join(projectRoot, "probe.c")]);
+  const url = await serverUrl(server, 1);
+  const { status } = await fetch(`${url}/api/add`, { method: "POST", body: "\0text" });
+  expect(status).toBe(200);
+  expect(await server.stop()).toBe(0);
+  await rm(projectRoot, { recursive: true });
+}, 60_000);
+
 test("a heap that only holds what clients send gives it back, also when that does not fit", async () => {
   const projectRoot = await createProject({
     "panio.config.ts": `import { defineConfig } from "@0xp/panio";

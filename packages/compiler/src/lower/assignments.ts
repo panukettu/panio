@@ -1,6 +1,7 @@
 import {
   type BinaryExpression,
   type ElementAccessExpression,
+  type Identifier,
   type Node,
   type PropertyAccessExpression,
   SyntaxKind,
@@ -17,8 +18,8 @@ import { arraySource, assignedLength } from "../analysis/arrays.ts";
 import { evaluate } from "../analysis/constants.ts";
 import { isHeldRead } from "../analysis/held.ts";
 import { assignedPointer, replacedArray, resolveRef } from "../analysis/refs.ts";
-import { containsAwait, containsCall, unwrap } from "../ast.ts";
-import { cIdentifier, valueType, isString } from "../ctypes.ts";
+import { containsAwait, containsCall, descendants, unwrap } from "../ast.ts";
+import { cIdentifier, valueType, isScalar, isString } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { CType, Expr, FunctionScope } from "../types.ts";
 import { arrayView, elementTarget } from "./elements.ts";
@@ -37,7 +38,7 @@ import { checkOperandOrder } from "./order.ts";
 import { assignPointer } from "./pointers.ts";
 import { lowerArrayEffect, replaceArray } from "./results.ts";
 import { isUnshared } from "./sharing.ts";
-import { buildText, storedParts, textParts, valuePart } from "./text.ts";
+import { buildText, resumeText, storedParts, textParts, valuePart } from "./text.ts";
 import {
   INVALID,
   capture,
@@ -57,6 +58,8 @@ interface Place {
   /** The current value; read like any expression when absent. */
   readonly current?: Expr;
   readonly isInside?: string;
+  /** The C variable, if it is one of the function. */
+  readonly variable?: string;
 }
 
 const COMPOUND: Partial<Record<SyntaxKind, SyntaxKind>> = {
@@ -127,7 +130,7 @@ function localPlace(scope: FunctionScope, target: Node): Place | undefined {
   const { project } = scope.codegen.analysis;
   const binding = isIdentifier(target) ? resolveBinding(project, target) : undefined;
   const local = binding?.kind === "declaration" ? scope.locals.get(binding.node) : undefined;
-  return local && { type: local.type, store: storeIn(scope, target, local) };
+  return local && { type: local.type, store: storeIn(scope, target, local), variable: local.code };
 }
 
 function storeIn(
@@ -218,6 +221,18 @@ function placeOf(scope: FunctionScope, node: Node): Place | undefined {
   return place;
 }
 
+function variableOf({ codegen }: FunctionScope, name: Identifier): Node | undefined {
+  const binding = resolveBinding(codegen.analysis.project, name);
+  return binding?.kind === "declaration" ? binding.node : undefined;
+}
+
+/** Whether `source` can read the variable that `target` is. */
+function readsVariable(scope: FunctionScope, target: Identifier, source: Node): boolean {
+  const variable = variableOf(scope, target);
+  const names = [source, ...descendants(source)].filter(isIdentifier);
+  return names.some((name) => variableOf(scope, name) === variable);
+}
+
 function appendText(
   scope: FunctionScope,
   place: Place,
@@ -227,6 +242,13 @@ function appendText(
 ): void {
   const parts =
     place.isInside === undefined ? textParts(scope, source) : storedParts(scope, source);
+  const name = unwrap(target);
+  const { type, variable } = place;
+  const isOwned = isScalar(type, "text") && isIdentifier(name);
+  if (variable !== undefined && isOwned && !readsVariable(scope, name, source)) {
+    resumeText(scope, source, parts, variable);
+    return;
+  }
   const first = valuePart(scope, target, left);
   const built = capture(scope, () => buildText(scope, source, [first, ...parts]));
   store(scope, place, coerce(scope, target, built.value, place.type), built.setup);

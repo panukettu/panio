@@ -376,20 +376,42 @@ function format(
   return ["panio_text_t text;", begin, ...formatText(codegen, parts)];
 }
 
-/** Builds a string on the heap, which is as long as it has to be. */
+/** Stores a string on the heap, which is as long as it has to be, once `begin` has set it up. */
+function finishText(
+  { codegen, lines }: FunctionScope,
+  begin: string,
+  parts: readonly TextPart[],
+  place: string,
+): void {
+  const finish = `${use(codegen, "panio_text_finish")}(&text)`;
+  lines.push(
+    "{",
+    "panio_text_t text;",
+    begin,
+    ...formatText(codegen, parts),
+    `${moveValue(codegen, place, TEXT, finish)};`,
+    "}",
+  );
+}
+
 export function buildText(scope: FunctionScope, node: Node, parts: readonly TextPart[]): Expr {
   const { codegen } = scope;
   const made = defineOwned(scope, "statement", { name: "text", type: TEXT, isCounted: true });
-  const finish = `${use(codegen, "panio_text_finish")}(&text)`;
-  scope.lines.push(
-    "{",
-    "panio_text_t text;",
-    `${use(codegen, "panio_text_build")}(&text, ${heapPlace(codegen, node)});`,
-    ...parts.flatMap((part) => appendPart(codegen, part)),
-    `${moveValue(codegen, made, TEXT, finish)};`,
-    "}",
-  );
+  const begin = `${use(codegen, "panio_text_build")}(&text, ${heapPlace(codegen, node)});`;
+  finishText(scope, begin, parts, made);
   return { code: made, type: TEXT };
+}
+
+/** Adds to the string in a variable, which the parts do not read. */
+export function resumeText(
+  scope: FunctionScope,
+  node: Node,
+  parts: readonly TextPart[],
+  variable: string,
+): void {
+  const { codegen } = scope;
+  const args = `&text, &${variable}, ${heapPlace(codegen, node)}`;
+  finishText(scope, `${use(codegen, "panio_text_resume")}(${args});`, parts, variable);
 }
 
 /** A template, or strings that are added up, for a place that keeps the result. */

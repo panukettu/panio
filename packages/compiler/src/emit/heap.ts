@@ -152,6 +152,7 @@ function regionOf({ bytes }: HeapPlan): StaticObject {
 /** What puts texts, messages and the bytes for the HAL on the heap. */
 const COPIERS = new Set([
   "panio_text_build",
+  "panio_text_resume",
   "panio_string_copy",
   "panio_slice_copy",
   "panio_http_json_text",

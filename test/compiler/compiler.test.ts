@@ -3099,6 +3099,27 @@ describe("generated C11", () => {
     expect(stdout).toBe(`1${separator}2`);
   });
 
+  test("adds to a string without room for a copy of it, unless something else holds it", async () => {
+    const app = `${PRELUDE}
+      const program = new Program(board, { state: { kept: "" as string } });
+      program.spawn(async () => {
+        let text = "";
+        for (let i = 0; i < 60; i++) text += \`\${i % 10}23456789\`;
+        log(\`\${text.length} \`);
+        text = "é";
+        text += \`\${text.length}\`;
+        const before = text;
+        text += "b";
+        program.state.kept = text;
+        text += "c";
+        text += text;
+        log(\`\${before} \${program.state.kept} \${text}\`);
+        program.state.kept = "";
+      });`;
+    const { stdout } = await executeOnHeap("array-heap", "pico", { "main.ts": app }, 900);
+    expect(stdout).toBe("540 é1 é1b é1bcé1bc");
+  });
+
   /** Ends the line after each call, as the HALs do. */
   function endLines(source: string): string {
     const include = '#include "panio_gen.h"';
