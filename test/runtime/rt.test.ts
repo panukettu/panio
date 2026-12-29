@@ -141,6 +141,7 @@ const SINGLE_CORE_TESTS = [
   "fits_avr_sram",
 ];
 const DUAL_CORE_TESTS = [
+  "worker_events_cross_cores_in_order",
   "dirty_bit_crosses_cores",
   "channel_streams_across_cores",
   "channel_len_is_exact_at_both_ends_across_cores",

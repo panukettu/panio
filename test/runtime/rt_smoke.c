@@ -736,6 +736,34 @@ static void test_ble_advertises_and_exchanges_values(void) {
 #if PANIO_CORES > 1
 #define STREAM_LEN 50000
 
+/* ESP32 workers can post to an executor running on the other CPU. */
+static void post_edges(void) {
+  mock_core = 0;
+  for (uint16_t i = 0; i < STREAM_LEN; i++) {
+    panio_isr_event_t edge = {.type = PANIO_EVENT_GPIO_EDGE, .id = 5, .arg0 = i};
+    while (!panio_rt_isr_push(edge)) {}
+  }
+}
+
+static void check_edge(const panio_isr_event_t *event, void *ctx) {
+  uint16_t *received = ctx;
+  CHECK(event->arg0 == *received);
+  ++*received;
+}
+
+static void test_worker_events_cross_cores_in_order(void) {
+  boot(0);
+  uint16_t received;
+  panio_rt_on_event(&rt, PANIO_EVENT_GPIO_EDGE, 5, check_edge, &received);
+  for (int pass = 0; pass < 16; pass++) {
+    received = 0;
+    panio_hal_core1_launch(post_edges);
+    while (received < STREAM_LEN) panio_rt_step(&rt);
+    mock_core1_join();
+    CHECK(received == STREAM_LEN);
+  }
+}
+
 /* Capacity 1: every item needs a wake from the other core, so a single lost one hangs the stream. */
 PANIO_CHANNEL_DECL(handoff, uint16_t, 1);
 
@@ -884,6 +912,7 @@ int main(void) {
   RUN(ble_advertises_and_exchanges_values);
 #endif
 #if PANIO_CORES > 1
+  RUN(worker_events_cross_cores_in_order);
   RUN(dirty_bit_crosses_cores);
   RUN(channel_streams_across_cores);
   RUN(channel_len_is_exact_at_both_ends_across_cores);

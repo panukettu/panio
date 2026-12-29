@@ -155,7 +155,7 @@ bool panio_rt_isr_push(panio_isr_event_t event) {
   /* A lost wake would hang its task forever, so other events leave one slot per task free. */
   uint8_t limit = event.type == PANIO_EVENT_TASK_WAKE ? PANIO_ISR_RING_CAP
                                                       : PANIO_ISR_RING_CAP - PANIO_MAX_TASKS;
-  /* Masking keeps nested ISR priorities a single producer; the consumer never locks. */
+  /* The HAL serializes producers. The indices publish events and freed slots across cores. */
   uint32_t irq = panio_hal_irq_save();
   uint8_t head = rt->isr_head;
   bool accepted = (uint8_t)(head - rt->isr_tail) < limit;

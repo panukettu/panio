@@ -93,8 +93,8 @@ struct panio_rt {
   panio_listener_t listeners[PANIO_MAX_EVENTS];
   panio_timer_t timers[PANIO_MAX_TIMERS];
   volatile panio_isr_event_t isr_ring[PANIO_ISR_RING_CAP];
-  volatile uint8_t isr_head;
-  volatile uint8_t isr_tail;
+  PANIO_SHARED volatile uint8_t isr_head;
+  PANIO_SHARED volatile uint8_t isr_tail;
   uint8_t watcher_count;
   uint8_t listener_count;
   uint8_t timer_count;
