@@ -8,7 +8,14 @@ import * as std from "@0xp/panio/std";
 import manifest from "../../package.json";
 
 const ROOT = path.join(import.meta.dir, "../..");
-const INTERNAL_MODULES = ["drivers/bme280-compensation", "font-5x7", "index", "types"];
+const INTERNAL_MODULES = [
+  "drivers/bme280-compensation",
+  "font-5x7",
+  "index",
+  "persist",
+  "types",
+  "utf8",
+];
 
 /** What apps get from each subpath; other values that the module exports are for its siblings. */
 const STD_MODULES: readonly (readonly [string, readonly string[]])[] = [
