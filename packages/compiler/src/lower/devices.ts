@@ -13,6 +13,7 @@ import { unwrap } from "../ast.ts";
 import { I32, U16, VOID, isScalar } from "../ctypes.ts";
 import { canvasMethod, canvasOf, defaultInk, deviceMethod } from "../drivers/methods.ts";
 import { isAudioDevice } from "../drivers/signal-methods.ts";
+import { labelDriver } from "../labels.ts";
 import type {
   CanvasInfo,
   Device,
@@ -150,6 +151,9 @@ export function deviceSpec(
   const device = deviceAt(scope, owner) ?? serverAt(scope, owner);
   const { structs } = scope.codegen.analysis.project;
   const spec = device && deviceMethod(structs, device, name);
+  if (device && spec) {
+    labelDriver(scope.codegen, device, spec.fn);
+  }
   return device && spec && [device, spec];
 }
 
@@ -271,9 +275,12 @@ export function lowerDeviceCall(
 function lowerCanvasText(
   scope: FunctionScope,
   call: CallExpression,
-  canvas: string,
+  device: Device,
   info: CanvasInfo,
 ): Expr {
+  const canvas = `&${device.cName}.canvas`;
+  labelDriver(scope.codegen, device, "panio_canvas_text");
+  labelDriver(scope.codegen, device, "panio_canvas_text_ram");
   const [x = call, y = call, content = call, color] = call.arguments;
   checkOperandOrder(scope, call, [...call.arguments]);
   const left = lowerAs(scope, x, I32);
@@ -309,9 +316,11 @@ function lowerBlit(scope: FunctionScope, call: CallExpression, canvas: string): 
 function lowerShape(
   scope: FunctionScope,
   call: CallExpression,
-  canvas: string,
+  device: Device,
   spec: MethodSpec,
 ): Expr {
+  const canvas = `&${device.cName}.canvas`;
+  labelDriver(scope.codegen, device, spec.fn);
   const args = [canvas, ...methodArguments(scope, call, canvas, spec)];
   return { code: `${use(scope.codegen, spec.fn)}(${args.join(", ")})`, type: spec.returns };
 }
@@ -327,13 +336,13 @@ export function lowerCanvasCall(
   if (device === undefined || info === undefined) {
     return unknownMethod(scope, call);
   }
-  const canvas = `&${device.cName}.canvas`;
   if (name === "text") {
-    return lowerCanvasText(scope, call, canvas, info);
+    return lowerCanvasText(scope, call, device, info);
   }
   if (name === "blit") {
-    return lowerBlit(scope, call, canvas);
+    labelDriver(scope.codegen, device, "panio_canvas_blit");
+    return lowerBlit(scope, call, `&${device.cName}.canvas`);
   }
   const spec = canvasMethod(info, name);
-  return spec === undefined ? unknownMethod(scope, call) : lowerShape(scope, call, canvas, spec);
+  return spec === undefined ? unknownMethod(scope, call) : lowerShape(scope, call, device, spec);
 }

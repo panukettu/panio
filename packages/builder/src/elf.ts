@@ -4,13 +4,16 @@ import type { Bytes, Elf32, LoadedSection, MemoryChunk, SectionSize } from "./ty
 
 const ELF_MAGIC = 0x46_4c_45_7f;
 const PT_LOAD = 1;
+const SHT_SYMTAB = 2;
 const SHT_NOBITS = 8;
 const SHF_WRITE = 1;
 const SHF_ALLOC = 2;
+const decoder = new TextDecoder();
+export const STRING_SECTION = /\.str1\.\d+$/u;
 
 const EM_ARM = 40;
 export const EM_AVR = 83;
-const EM_XTENSA = 94;
+export const EM_XTENSA = 94;
 const EM_RISCV = 243;
 
 type Range = readonly [first: number, end: number];
@@ -43,6 +46,7 @@ interface SectionHeader {
   readonly address: number;
   readonly offset: number;
   readonly bytes: number;
+  readonly link: number;
 }
 
 function viewOf(bytes: Bytes): DataView<ArrayBuffer> {
@@ -50,24 +54,79 @@ function viewOf(bytes: Bytes): DataView<ArrayBuffer> {
 }
 
 function readName(file: Bytes, start: number): string {
-  return new TextDecoder().decode(file.subarray(start, file.indexOf(0, start)));
+  return decoder.decode(file.subarray(start, file.indexOf(0, start)));
 }
 
-/** Only sections that occupy memory on the target. */
 function readSections(file: Bytes, view: DataView): SectionHeader[] {
   const table = view.getUint32(32, true);
   const entrySize = view.getUint16(46, true);
   const names = view.getUint32(table + view.getUint16(50, true) * entrySize + 16, true);
-  return Array.from({ length: view.getUint16(48, true) }, (_, index) => table + index * entrySize)
-    .map((at) => ({
-      name: readName(file, names + view.getUint32(at, true)),
-      type: view.getUint32(at + 4, true),
-      flags: view.getUint32(at + 8, true),
-      address: view.getUint32(at + 12, true),
-      offset: view.getUint32(at + 16, true),
-      bytes: view.getUint32(at + 20, true),
-    }))
-    .filter(({ flags, bytes }) => (flags & SHF_ALLOC) !== 0 && bytes > 0);
+  return Array.from(
+    { length: view.getUint16(48, true) },
+    (_, index) => table + index * entrySize,
+  ).map((at) => ({
+    name: readName(file, names + view.getUint32(at, true)),
+    type: view.getUint32(at + 4, true),
+    flags: view.getUint32(at + 8, true),
+    address: view.getUint32(at + 12, true),
+    offset: view.getUint32(at + 16, true),
+    bytes: view.getUint32(at + 20, true),
+    link: view.getUint32(at + 24, true),
+  }));
+}
+
+export interface ElfSymbol {
+  readonly isFunction: boolean;
+  readonly name: string;
+  readonly address: number;
+  readonly bytes: number;
+  readonly section: string;
+}
+
+export function stringSections(file: Bytes): LoadedSection[] {
+  const headers = readSections(file, viewOf(file));
+  return loadedSections(
+    file,
+    headers.filter(({ name }) => STRING_SECTION.test(name)),
+  );
+}
+
+/** ARM function pointers have the Thumb bit set. */
+function symbolAddress(view: DataView, at: number, machine: number): number {
+  const value = view.getUint32(at + 4, true);
+  const isFunction = (view.getUint8(at + 12) & 15) === 2;
+  return machine === EM_ARM && isFunction ? value - (value % 2) : value;
+}
+
+function symbolTable(sections: readonly SectionHeader[]) {
+  const table = sections.find(({ type }) => type === SHT_SYMTAB);
+  const names = table && sections[table.link]?.offset;
+  return table && names !== undefined ? { ...table, names } : undefined;
+}
+
+/** Pop the largest symbol at the lowest address first, including local symbols. */
+export function readSymbols(file: Bytes, machine: number): ElfSymbol[] {
+  const view = viewOf(file);
+  const sections = readSections(file, view);
+  const table = symbolTable(sections);
+  if (!table) {
+    return [];
+  }
+  const symbols: ElfSymbol[] = [];
+  for (let at = table.offset; at < table.offset + table.bytes; at += 16) {
+    const section = sections[view.getUint16(at + 14, true)];
+    const bytes = view.getUint32(at + 8, true);
+    if (bytes && section && section.flags & SHF_ALLOC) {
+      symbols.push({
+        name: readName(file, table.names + view.getUint32(at, true)),
+        isFunction: (view.getUint8(at + 12) & 15) === 2,
+        address: symbolAddress(view, at, machine),
+        bytes,
+        section: section.name,
+      });
+    }
+  }
+  return symbols.toSorted((a, b) => b.address - a.address || a.bytes - b.bytes);
 }
 
 function sramRanges(machine: number, arch?: McuArch): readonly Range[] | undefined {
@@ -150,7 +209,9 @@ export function parseElf32(file: Bytes, arch?: McuArch): Elf32 {
     throw new Error("not a 32-bit little-endian ELF file");
   }
   const machine = view.getUint16(18, true);
-  const headers = readSections(file, view);
+  const headers = readSections(file, view).filter(
+    ({ flags, bytes }) => (flags & SHF_ALLOC) !== 0 && bytes > 0,
+  );
   const sections = measure(headers, machine, arch);
   return {
     machine,

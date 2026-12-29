@@ -13,6 +13,7 @@ import {
   listPorts,
   listProjectBoards,
   monitor,
+  size,
 } from "@0xp/panio";
 
 import { formatBoard, formatBoardList } from "./boards.ts";
@@ -107,6 +108,20 @@ async function runDoctor(context: CommandContext): Promise<number> {
   }
 }
 
+async function runSize({ options, onEvent, json }: CommandContext) {
+  const result = await size(options, (event) => {
+    if (
+      !json ||
+      event.type === "size" ||
+      event.type === "error" ||
+      (event.type === "diagnostics" && event.diagnostics.some((d) => d.severity === "error"))
+    ) {
+      onEvent(event);
+    }
+  });
+  return exitCode(result);
+}
+
 const HANDLERS: Readonly<Record<CommandName, CommandHandler>> = {
   init: async (context) => runInitCommand(context, INIT_EXIT_CODES),
   boards: async (context) => printBoards(context),
@@ -115,6 +130,7 @@ const HANDLERS: Readonly<Record<CommandName, CommandHandler>> = {
     printAnalysis(await check(options, onEvent), output),
   build: async ({ options, onEvent, output }) =>
     printAnalysis(await build(options, onEvent), output),
+  size: runSize,
   flash: async ({ options, onEvent }) => exitCode(await flash(options, onEvent)),
   monitor: runMonitor,
   dev: async ({ options, onEvent }) => {

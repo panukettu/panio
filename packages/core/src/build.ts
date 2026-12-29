@@ -7,6 +7,8 @@ import {
   CommandError,
   MissingPackageError,
   buildFirmware,
+  buildForSize,
+  type LinkedFirmware,
   defaultSearch,
 } from "#builder";
 import { type CompileOutput, type Diagnostic, compileProject } from "#compiler";
@@ -27,6 +29,7 @@ import type {
   CoreFailure,
   CoreResult,
   EventSink,
+  McuBuildOptions,
   Project,
 } from "./types.ts";
 
@@ -46,11 +49,11 @@ function outputDir({ root, board }: Project): string {
 }
 
 function builderOptions(
-  { project, options, onEvent }: BuildJob,
+  { project, options, onEvent }: Omit<BuildJob, "sources">,
   { features }: CompileOutput,
+  outDir = outputDir(project),
 ): BuilderOptions {
   const { id } = project.board;
-  const outDir = outputDir(project);
   const common = {
     board: id,
     features,
@@ -74,9 +77,9 @@ function toolchainFailure(error: unknown): CoreFailure | undefined {
     : undefined;
 }
 
-async function runToolchain(options: BuilderOptions): Promise<CoreResult<BuildResult>> {
+async function runToolchain<T>(build: Promise<T>): Promise<CoreResult<T>> {
   try {
-    return { ok: true, value: await buildFirmware(options) };
+    return { ok: true, value: await build };
   } catch (error) {
     const failure = toolchainFailure(error);
     if (failure === undefined) {
@@ -117,7 +120,7 @@ async function makeFirmware(
 ): Promise<CoreResult<BuildResult>> {
   const { project, onEvent } = job;
   await writeSources(outputDir(project), output);
-  const firmware = await runToolchain(builderOptions(job, output));
+  const firmware = await runToolchain(buildFirmware(builderOptions(job, output)));
   if (!firmware.ok) {
     emitFailure(firmware, onEvent);
     return firmware;
@@ -150,6 +153,34 @@ export async function build(
   return firmware.ok
     ? { ok: true, ...analysis, firmware: firmware.value }
     : { ...firmware, ...analysis };
+}
+
+interface SizeBuild {
+  readonly linked: LinkedFirmware;
+  readonly labels: CompileOutput["labels"];
+}
+
+export async function measureProject(
+  project: Project,
+  options: McuBuildOptions,
+  onEvent: EventSink,
+): Promise<CoreResult<SizeBuild>> {
+  const dir = path.join(outputDir(project), "size");
+  await writeBoardDts(project.root, project.board, onEvent);
+  const result = await compileProject(await compilerOptions(project, { includeBytes: true }));
+  onEvent({ type: "diagnostics", diagnostics: result.diagnostics });
+  if (!result.output) {
+    return compileFailure(result.diagnostics);
+  }
+  await writeSources(dir, result.output);
+  const firmware = await runToolchain(
+    buildForSize(builderOptions({ project, options, onEvent }, result.output, dir)),
+  );
+  if (!firmware.ok) {
+    emitFailure(firmware, onEvent);
+    return firmware;
+  }
+  return { ok: true, value: { linked: firmware.value, labels: result.output.labels } };
 }
 
 /** Path of the board's artifact, unless there is none or the project changed since. */

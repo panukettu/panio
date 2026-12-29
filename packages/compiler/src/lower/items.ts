@@ -45,7 +45,7 @@ export type Item =
 /** Where `node` is in the source, as arguments for the function that reports a missing slot. */
 function sourcePlace(codegen: Codegen, node: Node, lastLine = Infinity): string {
   const { file, line } = positionOf(codegen.analysis.project.root, node);
-  return `${namedText(codegen, file)}, ${Math.min(line, lastLine)}`;
+  return `${namedText(codegen, file, node)}, ${Math.min(line, lastLine)}`;
 }
 
 /** The same for the allocator, which keeps lines in 16 bits. */

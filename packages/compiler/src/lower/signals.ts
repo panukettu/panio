@@ -2,6 +2,7 @@ import type { CallExpression, Node } from "typescript/ast";
 
 import { BOOL, I16, U16, U32 } from "../ctypes.ts";
 import { audioOp, pulseRxOp, pulseTxOp } from "../drivers/signal-structs.ts";
+import { labelDriver } from "../labels.ts";
 import type {
   ArrayView,
   AudioDevice,
@@ -126,12 +127,15 @@ export function awaitPulses(
   checkOperandOrder(scope, call, [...call.arguments].flatMap(optionValues));
   switch (name) {
     case "tx": {
+      labelDriver(scope.codegen, device, "panio_pulse_tx");
       return awaitPulseTx(scope, call, device);
     }
     case "rx": {
+      labelDriver(scope.codegen, device, "panio_pulse_rx");
       return awaitPulseRx(scope, call, device, { args: call.arguments });
     }
     case "txRx": {
+      labelDriver(scope.codegen, device, "panio_pulse_rx");
       const [pulses = call, ...args] = call.arguments;
       return awaitPulseRx(scope, call, device, { pulses, args });
     }
@@ -144,9 +148,10 @@ export function awaitPulses(
 /* ---- Audio ---- */
 
 /** `open` gives a `Result` without waiting. */
-export function openAudio(scope: FunctionScope, { cName }: AudioDevice): Expr {
+export function openAudio(scope: FunctionScope, device: AudioDevice): Expr {
   const open = use(scope.codegen, "panio_audio_open");
-  return checkedCall(scope, (error) => `${open}(&${cName}, ${error})`);
+  labelDriver(scope.codegen, device, open);
+  return checkedCall(scope, (error) => `${open}(&${device.cName}, ${error})`);
 }
 
 function awaitRecording(scope: FunctionScope, call: CallExpression, cName: string): Expr {
@@ -181,13 +186,15 @@ function awaitPlayback(scope: FunctionScope, call: CallExpression, cName: string
 export function awaitAudio(
   scope: FunctionScope,
   call: CallExpression,
-  { kind, cName }: AudioDevice,
+  device: AudioDevice,
   name: string,
 ): Expr | undefined {
   if (name !== "read" && name !== "write") {
     return undefined;
   }
-  return kind === "AudioInput"
-    ? awaitRecording(scope, call, cName)
-    : awaitPlayback(scope, call, cName);
+  const input = device.kind === "AudioInput";
+  labelDriver(scope.codegen, device, input ? "panio_audio_read" : "panio_audio_write");
+  return input
+    ? awaitRecording(scope, call, device.cName)
+    : awaitPlayback(scope, call, device.cName);
 }

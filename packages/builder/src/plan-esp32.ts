@@ -182,6 +182,19 @@ const LX6_WIFI: ComponentSet = {
   libraries: [...WIFI.libraries, "rtc", "btdm_app"],
 };
 
+export function idfLibrary(component: string) {
+  if (component === "lwip") {
+    return "lwip";
+  }
+  if (RADIO.libraries.includes(component)) {
+    return "radio";
+  }
+  if (BLE.libraries.includes(component)) {
+    return "ble";
+  }
+  return WIFI.libraries.includes(component) ? "wifi" : "sdk";
+}
+
 /** Start-up hooks requested by name for components that are not linked, and by Arduino. */
 const UNUSED_ROOTS =
   /^(?:_Z5setupv|_Z4loopv|nvs_sec_provider_\w+|esp_system_include_coredump_init|__ubsan_include|__cx\w+_dummy)$/u;

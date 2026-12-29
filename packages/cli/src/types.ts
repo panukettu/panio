@@ -60,6 +60,7 @@ export type CommandName =
   | "ports"
   | "check"
   | "build"
+  | "size"
   | "flash"
   | "monitor"
   | "dev"

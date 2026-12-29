@@ -7,6 +7,7 @@ import {
   type HttpReport,
   type MemoryReport,
   type SerialDataEvent,
+  type SizeReport,
   describeBoard,
 } from "@0xp/panio";
 
@@ -78,6 +79,42 @@ function formatUsage(id: BoardId, { flashBytes, flashLimitBytes, sramBytes }: Bu
   ]);
 }
 
+function formatSize(
+  { groups, items, flashBytes, sramBytes, flashLimit, sramLimit }: SizeReport,
+  { cwd, projectRoot }: EventView,
+): Lines {
+  const rows = groups.map((group) => [
+    group.name,
+    `${group.flashBytes} B`,
+    formatPercent(group.flashPct),
+    `${group.sramBytes} B`,
+    formatPercent(group.sramPct),
+  ]);
+  const entries = items.map((item) => {
+    const { source } = item;
+    const location = source
+      ? `${displayPath(cwd, path.join(projectRoot, source.file))}:${source.line}:${source.col}`
+      : "";
+    return [item.name, `${item.flashBytes} B`, `${item.sramBytes} B`, item.group, location];
+  });
+  return [
+    ...formatTable([
+      ["GROUP", "FLASH", "SHARE", "SRAM", "SHARE"],
+      ...rows,
+      ["Total", `${flashBytes} B`, "", `${sramBytes} B`, ""],
+      [
+        "Limit",
+        `${flashLimit} B`,
+        formatPercent((100 * flashBytes) / flashLimit),
+        `${sramLimit} B`,
+        formatPercent((100 * sramBytes) / sramLimit),
+      ],
+    ]),
+    "",
+    ...formatTable([["ITEM", "FLASH", "SRAM", "GROUP", "SOURCE"], ...entries]),
+  ];
+}
+
 /** In UTC. */
 function formatSerialData({ timestampMs, line }: SerialDataEvent): string {
   return `[${new Date(timestampMs).toISOString().slice(11, 23)}] ${line}`;
@@ -118,6 +155,7 @@ const FORMATTERS: EventFormatters<ReportEventMap> = {
   memory_report: ({ report }) => formatMemory(report),
   build_event: ({ event }, view) => formatWith(BUILD_FORMATTERS, event, view),
   build_complete: ({ board, result }) => formatUsage(board, result),
+  size: ({ report }, view) => formatSize(report, view),
   flash_progress: ({ event: { stage, percent } }, { progress }) => progress(stage, percent),
   flash_complete: ({ event: { bytes, port, durationMs } }) => [
     `flashed ${formatBytes(bytes)} to ${port} in ${(durationMs / 1000).toFixed(1)} s`,

@@ -264,12 +264,19 @@ export type OptionalFeature =
 export type Features = Readonly<Record<RadioKind | "http" | "ws" | "udp", boolean>> &
   Readonly<Partial<Record<OptionalFeature, true>>>;
 
+export interface SymbolLabel {
+  readonly group: "project" | "web" | "runtime" | "persist" | ProgramDevice["kind"];
+  readonly name: string;
+  readonly source?: Pick<Diagnostic, "file" | "line" | "col">;
+}
+
 export interface CompileOutput {
   /** `app.c` */
   readonly source: string;
   /** `panio_gen.h` */
   readonly header: string;
   readonly features: Features;
+  readonly labels: Readonly<Record<string, SymbolLabel>>;
 }
 
 export interface CompileResult extends CheckResult {
@@ -1907,6 +1914,7 @@ export interface Codegen {
   readonly watchedValues: Map<ValueRegistration, string>;
   /** Driver functions referenced by generated code. */
   readonly snippets: Set<string>;
+  readonly labels: Map<string, SymbolLabel>;
   readonly cNames: Set<string>;
 }
 
@@ -2080,6 +2088,7 @@ export interface MethodSpec {
 
 export interface CSnippet {
   readonly name: string;
+  readonly driver?: ProgramDevice["kind"] | "runtime";
   readonly code: string;
 }
 

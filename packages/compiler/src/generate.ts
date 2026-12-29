@@ -82,6 +82,7 @@ function createCodegen(input: Input): Codegen {
     json: new Map(),
     watchedValues: new Map(),
     snippets: new Set(),
+    labels: new Map(),
     cNames: new Set(),
   };
 }

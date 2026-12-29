@@ -70,6 +70,7 @@ export type PanioEvent =
   | { readonly type: "memory_report"; readonly board: BoardId; readonly report: MemoryReport }
   | { readonly type: "build_event"; readonly board: BoardId; readonly event: BuildEvent }
   | { readonly type: "build_complete"; readonly board: BoardId; readonly result: BuildResult }
+  | { readonly type: "size"; readonly board: BoardId; readonly report: SizeReport }
   | {
       readonly type: "flash_progress";
       readonly board: BoardId;
@@ -186,6 +187,34 @@ export interface CoreBuildFailure extends CheckResult, CoreFailure {
 }
 
 export type CoreBuildResult = CoreBuildSuccess | CoreBuildFailure;
+
+interface SizeBytes {
+  readonly flashBytes: number;
+  readonly sramBytes: number;
+}
+
+export interface SizeGroup extends SizeBytes {
+  readonly name: string;
+  readonly flashPct: number;
+  readonly sramPct: number;
+}
+
+export interface SizeItem extends SizeBytes {
+  readonly group: string;
+  readonly name: string;
+  readonly source?: Pick<Diagnostic, "file" | "line" | "col">;
+}
+
+export interface SizeReport extends SizeBytes {
+  readonly flashLimit: number;
+  readonly sramLimit: number;
+  readonly groups: readonly SizeGroup[];
+  readonly items: readonly SizeItem[];
+}
+
+export type CoreSizeResult =
+  | { readonly ok: true; readonly board: BoardId; readonly report: SizeReport }
+  | CoreFailure;
 
 export interface FlashOptions extends BaseBuildOptions {
   /** Default: the only connected candidate. */

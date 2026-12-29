@@ -7,6 +7,7 @@ import { applicationFlashBytes, getBoard } from "#boards";
 import { defaultSearch } from "./cache.ts";
 import { parseElf32 } from "./elf.ts";
 import { requireRadios } from "./flags.ts";
+import { inspectFirmware } from "./map.ts";
 import { planAvr } from "./plan-avr.ts";
 import { planEsp32 } from "./plan-esp32.ts";
 import { planHost } from "./plan-host.ts";
@@ -26,6 +27,7 @@ const HASH_DIGITS = 12;
 const NO_SIZE: FirmwareSize = { flashBytes: 0, sramBytes: 0, sections: [] };
 
 interface Job {
+  readonly measuring: boolean;
   readonly options: BuildOptions;
   readonly plan: BuildPlan;
   readonly cacheDir: string;
@@ -111,14 +113,19 @@ async function ensureHalArchive(job: Job): Promise<{ archive: string; hit: boole
 
 /* ---- Application ---- */
 
-async function compileApp({ options, plan, outDir, emit }: Job): Promise<string> {
+async function compileApp({ options, plan, outDir, emit, measuring }: Job): Promise<string> {
   const { appSource, includeDirs = [] } = options;
   const object = path.join(outDir, `${path.basename(appSource, path.extname(appSource))}.o`);
   const includes = [path.dirname(path.resolve(appSource)), ...includeDirs].map(
     (path) => `-I${path}`,
   );
   emit({ type: "compile_start", file: appSource });
-  await run([plan.compiler, ...plan.appFlags, ...includes, "-c", appSource, "-o", object]);
+  const args = [plan.compiler, ...plan.appFlags, ...includes, "-c", appSource];
+  const builds = [run([...args, "-o", object])];
+  if (measuring) {
+    builds.push(run([...args, "-gdwarf-4", "-o", `${object}.debug`]));
+  }
+  await Promise.all(builds);
   return object;
 }
 
@@ -130,7 +137,16 @@ async function link(job: Job, appObject: string, archive: string): Promise<strin
   );
   emit({ type: "link_start", output });
   const linkArguments = await plan.linkArguments({ appObject, archive, output, outDir });
-  await run([plan.compiler, ...linkArguments]);
+  if (job.measuring) {
+    const args = linkArguments.filter((arg) => arg !== "-Wl,--strip-debug");
+    const debug = args.map((arg) => (arg === appObject || arg === output ? `${arg}.debug` : arg));
+    await Promise.all([
+      run([plan.compiler, ...args, "-Xlinker", `-Map=${output}.map`]),
+      run([plan.compiler, ...debug]),
+    ]);
+  } else {
+    await run([plan.compiler, ...linkArguments]);
+  }
   return output;
 }
 
@@ -153,7 +169,7 @@ async function produceArtifact(job: Job, elfPath: string): Promise<Artifact> {
   return { path: artifact, size };
 }
 
-async function prepare(options: BuildOptions): Promise<Job> {
+async function prepare(options: BuildOptions, measuring: boolean): Promise<Job> {
   const { board, features = {}, search = defaultSearch() } = options;
   requireRadios(getBoard(board), features);
   const runtimeDir = options.runtimeDir ?? (await resolveRuntimeDir(search.cacheDir));
@@ -161,6 +177,7 @@ async function prepare(options: BuildOptions): Promise<Job> {
   await mkdir(outDir, { recursive: true });
   return {
     options,
+    measuring,
     plan: await planFor(options, { board, features, runtimeDir, search }),
     cacheDir: search.cacheDir,
     outDir,
@@ -170,8 +187,19 @@ async function prepare(options: BuildOptions): Promise<Job> {
 
 /** Compiles `app.c` and links it with the board's cached HAL archive, building that if needed. */
 export async function buildFirmware(options: BuildOptions): Promise<BuildResult> {
-  const startedAt = performance.now();
-  const job = await prepare(options);
+  const start = performance.now();
+  return makeFirmware(await prepare(options, false), start);
+}
+
+export async function buildForSize(options: BuildOptions) {
+  const job = await prepare(options, true);
+  const { elfPath, flashLimitBytes } = await makeFirmware(job, performance.now());
+  const board = getBoard(options.board);
+  return inspectFirmware(elfPath, job.plan.compiler, board, options.features, flashLimitBytes);
+}
+
+async function makeFirmware(job: Job, startedAt: number): Promise<BuildResult> {
+  const { options } = job;
   const [appObject, { archive, hit }] = await Promise.all([compileApp(job), ensureHalArchive(job)]);
   const elfPath = await link(job, appObject, archive);
   const { path: artifactPath, size } = await produceArtifact(job, elfPath);

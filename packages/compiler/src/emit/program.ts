@@ -13,6 +13,7 @@ import { canvasOf } from "../drivers/methods.ts";
 import { isAudioDevice, isPulseDevice } from "../drivers/signal-methods.ts";
 import { selectSnippets } from "../drivers/snippets.ts";
 import { SSD1306_MIN_TX } from "../drivers/structs.ts";
+import { functionSymbol, labelSnippets, programLabels } from "../labels.ts";
 import { inputsOf } from "../lower/functions.ts";
 import { LIBM_FUNCTIONS } from "../lower/math.ts";
 import { sharedElement } from "../lower/pointers.ts";
@@ -77,7 +78,7 @@ function wordsOf(lines: Iterable<string>): ReadonlySet<string> {
 
 function signatureOf({ unit }: LoweredFunction): string {
   if (unit.suspends) {
-    return `static panio_poll_t poll_${unit.cName}(void *raw, const panio_ctx_t *ctx)`;
+    return `static panio_poll_t ${functionSymbol(unit)}(void *raw, const panio_ctx_t *ctx)`;
   }
   const inputs = inputsOf(unit).map(({ type, name }) => declare(type, name));
   const params = inputs.join(", ") || "void";
@@ -471,6 +472,7 @@ function emitSource(codegen: Codegen, parts: SourceParts): string {
   const { prototypes, statics, code, helpers, used } = parts;
   const needed = wordsOf(helpers.map((helper) => helper.code));
   const snippets = selectSnippets([...codegen.snippets, ...needed], buildsStrings(codegen));
+  labelSnippets(codegen, snippets);
   internDriverSymbols(codegen, snippets);
   const rts = hasCore1(codegen) ? ["g_rt0", "g_rt1"] : ["g_rt0"];
   const isAvr = codegen.analysis.project.board.hal === "avr";
@@ -527,6 +529,7 @@ export function emitProgram(codegen: Codegen, parts: ProgramParts): GeneratedPro
       used,
     }),
     header: emitHeader(codegen, statics, used, parts),
+    labels: programLabels(codegen, statics),
     features,
     outline: outlineProgram(codegen, parts.usage, features),
     statics,

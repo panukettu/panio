@@ -1,6 +1,7 @@
 export { generateBoardDts } from "./board-dts.ts";
 export { checkProject, compileProject } from "./compile.ts";
 export { solveLengths } from "./analysis/length-solver.ts";
+export { stringLiteral } from "./lower/values.ts";
 export type {
   ArrayReport,
   ArrayStorage,
@@ -24,4 +25,5 @@ export type {
   ProgramReport,
   ProjectOptions,
   Severity,
+  SymbolLabel,
 } from "./types.ts";

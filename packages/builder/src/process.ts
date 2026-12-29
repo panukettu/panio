@@ -13,8 +13,12 @@ export class CommandError extends Error {
 }
 
 /** Runs a tool to completion and returns its stdout. */
-export async function run(command: readonly string[]): Promise<string> {
-  const child = Bun.spawn([...command], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+export async function run(command: readonly string[], input?: string): Promise<string> {
+  const child = Bun.spawn([...command], {
+    stdin: input === undefined ? "ignore" : new Blob([input]),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),

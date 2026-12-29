@@ -11,6 +11,7 @@ import {
   isManaged,
   isScalar,
 } from "../ctypes.ts";
+import { labelHandlers } from "../labels.ts";
 import { staticConstant } from "../lower/arrays.ts";
 import { headerPointer } from "../lower/elements.ts";
 import { createScope, inputsOf } from "../lower/functions.ts";
@@ -757,9 +758,22 @@ export function emitHandlers(codegen: Codegen, handlers: readonly Handler[]): re
   const subscribers = handlers.flatMap(subscriberOf);
   const devices = [...codegen.model.devices.values()];
   return [
-    ...handlers.flatMap((handler) => handlerUnits(codegen, handler)),
-    ...[...watched].flatMap(([field, group]) => (field ? [watcher(codegen, field, group)] : [])),
-    ...devices.flatMap((device) => eventUnits(codegen, device, subscribers)),
-    ...conditionUnits(codegen, handlers),
+    ...handlers.flatMap((handler) =>
+      labelHandlers(codegen, [handler], handlerUnits(codegen, handler)),
+    ),
+    ...[...watched].flatMap(([field, group]) =>
+      field ? labelHandlers(codegen, group, [watcher(codegen, field, group)]) : [],
+    ),
+    ...devices.flatMap((device) => {
+      const owners = subscribers
+        .filter(({ origin }) => origin.device === device)
+        .map((s) => s.handler);
+      return labelHandlers(codegen, owners, eventUnits(codegen, device, subscribers));
+    }),
+    ...labelHandlers(
+      codegen,
+      handlers.filter(({ condition }) => condition),
+      conditionUnits(codegen, handlers),
+    ),
   ];
 }

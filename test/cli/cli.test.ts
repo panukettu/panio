@@ -130,6 +130,7 @@ describe("command line", () => {
       "ports",
       "check",
       "build",
+      "size",
       "flash",
       "monitor",
       "dev",
@@ -150,6 +151,7 @@ describe("command line", () => {
     [[], "missing command"],
     [["upload"], `unknown command "upload"`],
     [["build", "--fast"], "Unknown option '--fast'"],
+    [["size", "--force"], `"size" does not accept --force`],
     [["build", "--port", "/dev/x"], `"build" does not accept --port`],
     [["check", "pico"], `"check" does not accept the argument "pico"`],
     [["init", "my-app", "extra"], `"init" does not accept the argument "extra"`],
@@ -528,7 +530,7 @@ export default defineConfig({ board: "picow", entry: "src/app.ts" });`,
     expect(stdout.trimEnd().split("\n").at(-1)).toStartWith("src/main.ts:13:25: error");
   });
 
-  test.each(["check", "build", "flash", "monitor", "dev"])(
+  test.each(["check", "build", "size", "flash", "monitor", "dev"])(
     "%s reports a missing and an invalid config",
     async (command) => {
       const cwd = await createDir();
@@ -617,6 +619,82 @@ describe("build", () => {
     const { code, stderr } = await run(["build"], { cwd, search: NO_TOOLCHAINS });
     expect(code).toBe(1);
     expect(stderr).toMatch(/^error: avr-gcc \S+ is not installed\n$/u);
+  });
+});
+
+describe("size", () => {
+  testOnNano(
+    "shows warnings and over-capacity usage while JSON stays one event",
+    async () => {
+      const cwd = await createProject("arduino-nano");
+      const logs = Array.from({ length: 80 }, (_, i) => `log("${"a".repeat(430)}${i}");`).join(
+        "\n",
+      );
+      await Bun.write(
+        path.join(cwd, "src/main.ts"),
+        `import { board } from "@0xp/panio/board";
+import { Program, log, ms } from "@0xp/panio/std";
+const p = new Program(board, {state:{n:0}});
+p.every(ms(10),()=>{ ${logs} while(true){ p.state.n+=1; } });`,
+      );
+      const text = await run(["size"], { cwd });
+      expect(text.code).toBe(0);
+      expect(text.stderr + text.stdout).toContain("BLOCKING_LOOP");
+      expect(text.stdout).not.toContain("SRAM estimate");
+      expect(text.stdout).toMatch(/^Limit +32768 B +1[1-9]\d\.\d%/mu);
+      const json = await run(["size", "--json"], { cwd });
+      expect(json.stderr).toBe("");
+      expect(records(json.stdout)).toMatchObject([
+        { type: "size", report: { flashLimit: 32768, sramLimit: 2048 } },
+      ]);
+    },
+    60000,
+  );
+
+  testOnNano(
+    "prints two tables or one JSON event, including on the first build",
+    async () => {
+      const cwd = await createProject("pico");
+      const args = ["size", "--board", "arduino-nano", "--dir", cwd];
+      const json = await run(["--json", ...args]);
+      expect(json).toMatchObject({ code: 0, stderr: "" });
+      expect(records(json.stdout)).toMatchObject([
+        {
+          type: "size",
+          board: "arduino-nano",
+          report: {
+            groups: expect.arrayContaining([expect.objectContaining({ name: "Your code" })]),
+            items: expect.arrayContaining([
+              expect.objectContaining({
+                name: "every handler",
+                source: { file: "src/main.ts", line: 12, col: 1 },
+              }),
+            ]),
+          },
+        },
+      ]);
+      const text = await run(args, { cwd });
+      expect(text).toMatchObject({ code: 0, stderr: "" });
+      expect(text.stdout).toContain("compiling app.c");
+      expect(text.stdout).toMatch(/^Limit +32768 B/mu);
+      expect(text.stdout).toMatch(/^GROUP +FLASH +SHARE +SRAM +SHARE/mu);
+      expect(text.stdout).toMatch(/^Your code +\d+ B +[\d.]+% +\d+ B +[\d.]+%$/mu);
+      expect(text.stdout).toMatch(/^ITEM +FLASH +SRAM +GROUP +SOURCE$/mu);
+      expect(text.stdout).toMatch(/^every handler +.*src\/main.ts:12:1$/mu);
+      expect(text.stdout).not.toMatch(/tick_|notify_|fn_|poll_task_/u);
+      await breakSource(cwd);
+      const failure = await run([...args, "--json"]);
+      expect(failure.code).toBe(1);
+      expect(typesOf(failure.stdout)).toEqual(["diagnostics"]);
+    },
+    60_000,
+  );
+
+  test("reports a missing toolchain once", async () => {
+    const cwd = await createProject("arduino-nano");
+    const failure = await run(["size", "--json"], { cwd, search: NO_TOOLCHAINS });
+    expect(failure.code).toBe(1);
+    expect(records(failure.stdout)).toMatchObject([{ type: "error", code: "TOOLCHAIN_MISSING" }]);
   });
 });
 

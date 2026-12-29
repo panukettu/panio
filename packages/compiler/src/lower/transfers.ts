@@ -5,6 +5,7 @@ import { unwrap } from "../ast.ts";
 import { U16, U8, VOID, arrayPointer, resultOf } from "../ctypes.ts";
 import { i2cDevOp, spiDevOp } from "../drivers/structs.ts";
 import { at24c32Op, ds1307RamOp } from "../drivers/wave-structs.ts";
+import { labelDriver } from "../labels.ts";
 import type {
   ArrayView,
   Device,
@@ -198,11 +199,15 @@ export function awaitTransfer(
   device: Device,
 ): Expr | undefined {
   const spec = TRANSFERS[`${device.kind}.${transfer.method}`];
-  return spec && runTransfer(scope, transfer, device, spec);
+  if (!spec) {
+    return undefined;
+  }
+  labelDriver(scope.codegen, device, spec.fn);
+  return runTransfer(scope, transfer, device, spec);
 }
 
 /** A shift register moves its bytes right away, so nothing has to wait for them. */
-export function lowerShift(scope: FunctionScope, transfer: BusTransfer, { cName }: Device): Expr {
+export function lowerShift(scope: FunctionScope, transfer: BusTransfer, device: Device): Expr {
   const { codegen, lines } = scope;
   const views = lowerViews(scope, transfer);
   const { tx, rx } = views ?? {};
@@ -211,7 +216,8 @@ export function lowerShift(scope: FunctionScope, transfer: BusTransfer, { cName 
     return INVALID;
   }
   const fn = use(codegen, tx ? "panio_shift_out_write" : "panio_shift_in_read");
-  const args = [`&${cName}`, dataOf(view), lengthOf(view), ...(tx ? [isInFlash(tx)] : [])];
+  labelDriver(codegen, device, fn);
+  const args = [`&${device.cName}`, dataOf(view), lengthOf(view), ...(tx ? [isInFlash(tx)] : [])];
   lines.push(`${fn}(${args.join(", ")});`);
   markFilled(scope, { ...views }, `${lengthOf(view)} != 0`);
   return { code: "", type: VOID };

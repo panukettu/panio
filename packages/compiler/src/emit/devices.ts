@@ -45,6 +45,7 @@ import {
   wifiStruct,
 } from "../drivers/structs.ts";
 import { type WaveDevice, isWaveDevice } from "../drivers/wave-methods.ts";
+import { labelDeviceObjects, labelDriver } from "../labels.ts";
 import { textBuffer } from "../lower/radios.ts";
 import { floatLiteral, stringLiteral, use } from "../lower/values.ts";
 import type {
@@ -609,6 +610,7 @@ function attach(codegen: Codegen, device: Device): readonly string[] {
     return UNATTACHED.has(device.kind) ? [] : [`(void)&${device.cName};`];
   }
   const args = [`&${device.cName}`, ...attachOption(device)].join(", ");
+  labelDriver(codegen, device, fn);
   return [`${use(codegen, fn)}(${args});`, ...wakeUp(codegen, device)];
 }
 
@@ -642,7 +644,9 @@ function initDevices(codegen: Codegen, devices: readonly Device[]): CodeUnit["in
 export function emitDevices(codegen: Codegen): CodeUnit {
   const devices = [...codegen.model.devices.values()];
   return {
-    statics: devices.flatMap((device) => objectsOf(codegen, device)),
+    statics: devices.flatMap((device) =>
+      labelDeviceObjects(codegen, device, objectsOf(codegen, device)),
+    ),
     prototypes: [],
     functions: [],
     init: initDevices(codegen, devices),

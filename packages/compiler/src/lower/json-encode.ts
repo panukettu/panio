@@ -24,6 +24,7 @@ import {
   optionalPlace,
   typeName,
 } from "../ctypes.ts";
+import { labelJson } from "../labels.ts";
 import type {
   CType,
   Captured,
@@ -180,6 +181,7 @@ function encoderOf(codegen: Codegen, type: CType): string {
   const body = ["if (w->overflow) return;", ...encoderBody(codegen, type)];
   const name = uniqueName(codegen, "panio_json_encode", describeType(type));
   const signature = `static void ${name}(panio_json_writer_t *w, ${declare(type, "v")})`;
+  labelJson(codegen, name, type);
   codegen.json.set(key, { name, signature, body });
   return name;
 }

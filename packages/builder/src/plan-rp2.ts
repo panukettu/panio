@@ -165,6 +165,21 @@ const BLE_SOURCES = [
 
 const WIFI_INCLUDES = ["lib/lwip/src/include"] as const;
 
+const LWIP_FILES = new Set(
+  WIFI_SOURCES.filter((file) => file.includes("lwip")).map((file) => path.basename(file)),
+);
+const BLE_FILES = new Set([...BLE_SOURCES.map((file) => path.basename(file)), "gatt_client.c"]);
+
+export function picoLibrary(file: string) {
+  if (LWIP_FILES.has(file)) {
+    return "lwip";
+  }
+  if (BLE_FILES.has(file)) {
+    return "ble";
+  }
+  return file.startsWith("cyw43_") ? "wifi" : "sdk";
+}
+
 const BLE_INCLUDES = [
   "src/rp2_common/pico_cyw43_driver/cybt_shared_bus",
   "lib/btstack/src",

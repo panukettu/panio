@@ -133,7 +133,7 @@ function measure(analysis: Analysis, model: ProgramModel, generated: GeneratedPr
   checkFlash(analysis, model, outline.http?.assetBytes);
   return {
     reports: { memory, report: reportProgram(outline, memory) },
-    output: { source, header, features },
+    output: { source, header, features, labels: generated.labels },
   };
 }
 

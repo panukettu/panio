@@ -14,6 +14,7 @@ import {
   isSlice,
   spell,
 } from "../ctypes.ts";
+import { labelJson } from "../labels.ts";
 import type {
   CType,
   Codegen,
@@ -132,6 +133,7 @@ interface Reader {
 function addReader(codegen: Codegen, { type, out = type, body, ...reader }: Reader): string {
   const name = uniqueName(codegen, "panio_json_decode", describeType(type));
   const signature = `static bool ${name}(${INPUT}, ${declare(out, "*out")})`;
+  labelJson(codegen, name, type);
   codegen.json.set(reader.key ?? name, { name, signature, body: ["(void)conn;", ...body] });
   return name;
 }
@@ -346,6 +348,7 @@ function requestReader(codegen: Codegen, schema: JsonSchema, type: StructType): 
   const body = resultBody(codegen, schema, type);
   const name = uniqueName(codegen, "panio_json_read", describeType(schema.type));
   const signature = `static ${type.name} ${name}(panio_http_conn_t *conn)`;
+  labelJson(codegen, name, schema.type);
   codegen.json.set(key, { name, signature, body });
   return name;
 }

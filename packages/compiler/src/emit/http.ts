@@ -9,6 +9,7 @@ import {
   httpConnection,
   httpServer,
 } from "../drivers/structs.ts";
+import { labelDeviceObjects, labelDriver, labelRoutes } from "../labels.ts";
 import { inputsOf } from "../lower/functions.ts";
 import { stringLiteral, use } from "../lower/values.ts";
 import type {
@@ -143,7 +144,7 @@ function assetRow(asset: HttpAsset, index: number, data: string): string {
 /** C has no empty arrays. */
 function assetData(name: string, asset: HttpAsset): StaticObject {
   const type: CType = { kind: "array", element: U8, length: Math.max(1, assetSize(asset)) };
-  return flashObject(name, type, `{${asset.bytes?.join(",") || 0}}`);
+  return { ...flashObject(name, type, `{${asset.bytes?.join(",") || 0}}`), label: asset.file };
 }
 
 function assetObjects(model: RouteModel): readonly StaticObject[] {
@@ -305,7 +306,10 @@ function serverObjects(
       type: { kind: "array", element: connection, length: maxConnections },
       label: `${label} connections`,
     },
-    flashObject("http_app", app, appSettings(http, server, handlers)),
+    {
+      ...flashObject("http_app", app, appSettings(http, server, handlers)),
+      label: `${name} settings`,
+    },
     {
       name: cName,
       category: "devices",
@@ -324,11 +328,14 @@ export function emitHttp(codegen: Codegen, handlers: readonly RouteHandler[]): C
     return EMPTY;
   }
   const serve = `return ${use(codegen, "panio_http_serve")}(&${server.cName}, raw, ctx);`;
+  const tables = [...routeObjects(http, handlers), ...assetObjects(http)];
+  labelRoutes(codegen, handlers, tables);
+  labelDriver(codegen, server, "panio_http_serve");
+  labelDriver(codegen, server, "poll_http");
   return {
     statics: [
-      ...routeObjects(http, handlers),
-      ...assetObjects(http),
-      ...serverObjects(codegen, server, handlers),
+      ...tables,
+      ...labelDeviceObjects(codegen, server, serverObjects(codegen, server, handlers)),
     ],
     prototypes: [...(handlers.length === 0 ? [] : [`static ${RUN};`]), `static ${POLL};`],
     functions: [

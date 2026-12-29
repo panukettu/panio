@@ -1,5 +1,7 @@
 import { recordBytes } from "../analysis/persist.ts";
+import { configValue } from "../analysis/refs.ts";
 import { U32, spell } from "../ctypes.ts";
+import { projectLabel } from "../labels.ts";
 import { symbolName } from "../lower/values.ts";
 import type { CodeUnit, Codegen, PersistedField, StaticObject } from "../types.ts";
 import { defineFunction } from "./format.ts";
@@ -48,6 +50,10 @@ function restore(codegen: Codegen, { field, symbols }: PersistedField, index: nu
 
 export function emitPersist(codegen: Codegen): CodeUnit {
   const fields = [...codegen.model.persist.values()];
+  const node = configValue(codegen.analysis, codegen.model.node, "persist") ?? codegen.model.node;
+  const label = { ...projectLabel(codegen, node, "program.persist"), group: "persist" } as const;
+  codegen.labels.set("g_persist", label);
+  codegen.labels.set("panio_persist_capture", label);
   const bytes = recordBytes(fields.length);
   const pages = Math.ceil(bytes / 256);
   const length = codegen.analysis.project.board.hal === "rp2" ? pages * 64 : bytes / 4;

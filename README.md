@@ -38,6 +38,7 @@ The optional [VS Code extension](editors/vscode/) checks on save, ranks pins by 
 | `panio init [name]` | Create a project (`--board`, `--template`) |
 | `panio check`       | Check types, SRAM and HTTP resources       |
 | `panio build`       | Compile the firmware                       |
+| `panio size`        | Show flash and SRAM by group and item      |
 | `panio flash`       | Build and flash                            |
 | `panio monitor`     | Stream the serial log                      |
 | `panio dev`         | Rebuild, flash and monitor on save         |
@@ -45,6 +46,8 @@ The optional [VS Code extension](editors/vscode/) checks on save, ranks pins by 
 | `panio ports`       | List serial ports and UF2 volumes          |
 | `panio doctor`      | Check toolchains or fetch with `--install` |
 | `panio-sim [dir]`   | Run on a virtual board in the browser      |
+
+`panio size [--board <id>] [--dir <path>]` makes a fresh build and shows what your code, drivers, web files, runtime and SDK use. It ranks items by the larger fraction of the board’s flash or SRAM limit, with source locations for project code. Initialized data counts in both memories.
 
 ## Boards
 

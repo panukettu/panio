@@ -8,6 +8,7 @@ export { flash } from "./flash.ts";
 export { initProject } from "./init.ts";
 export { monitor } from "./monitor.ts";
 export { listPorts } from "./ports.ts";
+export { size } from "./size.ts";
 export {
   DEFAULT_TEMPLATE,
   TEMPLATES,
@@ -34,6 +35,7 @@ export type {
   CoreFlashSuccess,
   CoreMonitorHandle,
   CoreMonitorResult,
+  CoreSizeResult,
   DevOptions,
   DevStage,
   DoctorOptions,
@@ -54,6 +56,9 @@ export type {
   ResolvedApiConfig,
   ResolvedPanioConfig,
   SerialConfig,
+  SizeGroup,
+  SizeItem,
+  SizeReport,
   TemplateId,
   TemplateInfo,
 } from "./types.ts";

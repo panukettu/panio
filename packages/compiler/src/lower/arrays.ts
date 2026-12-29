@@ -51,6 +51,7 @@ import {
   valueType,
   isString,
 } from "../ctypes.ts";
+import { projectLabel } from "../labels.ts";
 import type {
   Analysis,
   ArrayInstance,
@@ -158,9 +159,13 @@ export function elementType(scope: FunctionScope, node: ArrayNode): CType | unde
 /* ---- Values that exist before the program starts ---- */
 
 /** `PSTR` only works inside functions, so static data points to texts with a name of their own. */
-export function namedText({ texts }: Codegen, literal: string): string {
+export function namedText(codegen: Codegen, literal: string, node: Node): string {
+  const { texts, labels } = codegen;
   const name = texts.get(literal) ?? `text_${texts.size}`;
   texts.set(literal, name);
+  if (!labels.has(name)) {
+    labels.set(name, projectLabel(codegen, node, "string literal"));
+  }
   return name;
 }
 
@@ -205,7 +210,7 @@ export function staticConstant(
   if (typeof value !== "string" || !isString(type)) {
     return coerce(scope, node, constantExpr(scope, value), type);
   }
-  const name = namedText(scope.codegen, value);
+  const name = namedText(scope.codegen, value, node);
   if (isSlice(type)) {
     return `{${name}, ${new TextEncoder().encode(value).length}}`;
   }

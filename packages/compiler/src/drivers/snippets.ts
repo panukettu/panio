@@ -77,13 +77,14 @@ export function splitSnippets(source: string): readonly CSnippet[] {
   );
 }
 
+/** Some calls are lowered separately, without a MethodSpec. */
+function driverSnippets(source: string, driver: Required<CSnippet>["driver"]): readonly CSnippet[] {
+  return splitSnippets(source).map((snippet) => ({ ...snippet, driver }));
+}
+
 /** Files are ordered so that every snippet comes after the ones it uses. */
 const SNIPPETS: readonly CSnippet[] = [
-  math,
-  text,
-  strings,
-  slices,
-  array,
+  ...[math, text, strings, slices, array].flatMap((file) => driverSnippets(file, "runtime")),
   canvas,
   jpeg,
   sleep,
@@ -92,8 +93,8 @@ const SNIPPETS: readonly CSnippet[] = [
   button,
   neopixel,
   analog,
-  utf8,
-  uart,
+  driverSnippets(utf8, "runtime"),
+  driverSnippets(uart, "Uart"),
   motor,
   buzzer,
   encoder,
@@ -134,23 +135,23 @@ const SNIPPETS: readonly CSnippet[] = [
   ap33772s,
   fusb302,
   chargers,
-  hal,
+  driverSnippets(hal, "runtime"),
   stepper,
-  camera,
-  sd,
+  driverSnippets(camera, "Camera"),
+  driverSnippets(sd, "SdCard"),
   wifi,
-  udp,
-  http,
-  ws,
-  ble,
-  bleCentral,
+  driverSnippets(udp, "UdpSocket"),
+  driverSnippets(http, "HttpServer"),
+  driverSnippets(ws, "HttpServer"),
+  driverSnippets(ble, "Ble"),
+  driverSnippets(bleCentral, "BleCentral"),
   pulse,
   audio,
-].flatMap(splitSnippets);
+].flatMap((file) => (typeof file === "string" ? splitSnippets(file) : file));
 
 /** Programs that build strings and keep them have other versions of some of the helpers. */
 const STRING_SNIPPETS: readonly CSnippet[] = [math, text, strings, slices, heapStrings].flatMap(
-  splitSnippets,
+  (file) => driverSnippets(file, "runtime"),
 );
 
 function withStrings(): readonly CSnippet[] {
@@ -162,7 +163,7 @@ function withStrings(): readonly CSnippet[] {
 /** Literals are matched too, because `//` inside of one starts no comment. */
 const TEXT = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\*[\s\S]*?\*\/|\/\/[^\n]*/gu;
 
-function identifiers(code: string): readonly string[] {
+export function identifiers(code: string): readonly string[] {
   return code.replaceAll(TEXT, " ").match(/\w+/gu) ?? [];
 }
 

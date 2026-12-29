@@ -24,6 +24,7 @@ export const COMMANDS: Readonly<Record<CommandName, CommandSpec>> = {
   ports: { summary: "List the connected ports, or those of one board", flags: ["board"] },
   check: { summary: "Report errors and the SRAM estimate", flags: ["board", "dir"] },
   build: { summary: "Compile the firmware", flags: ["board", "dir"] },
+  size: { summary: "Show flash and SRAM by group and largest item", flags: ["board", "dir"] },
   flash: {
     summary: "Flash the firmware, after a build if it is out of date",
     flags: ["board", "port", "dir", "force"],
