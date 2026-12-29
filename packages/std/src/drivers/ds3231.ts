@@ -27,6 +27,7 @@ export interface Ds3231Time {
 
 const STATUS = 0x0f;
 const OSF = 0x80;
+const ALARM_FLAGS = 0x03;
 
 function daysInMonth(year: number, month: number): number {
   if (month === 2) {
@@ -164,7 +165,11 @@ export class DS3231 implements HalDevice {
       return err("bus_error");
     }
     return status.ok
-      ? hal.i2c.write(this.#bus, this.#address, Uint8Array.of(STATUS, status.value & ~OSF))
+      ? hal.i2c.write(
+          this.#bus,
+          this.#address,
+          Uint8Array.of(STATUS, (status.value & ~OSF) | ALARM_FLAGS),
+        )
       : status;
   }
 

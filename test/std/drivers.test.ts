@@ -117,7 +117,7 @@ test.each([
 
 test("DS3231 refuses lost time, sets a 24h date with weekday, clears only OSF", async () => {
   const mock = new MockHal();
-  mock.i2cRegisters[0x0f] = 0x8b;
+  mock.i2cRegisters[0x0f] = 0x88;
   const clock = new DS3231(i2c0, wiring);
   clock.attachHal(mock.hal);
   expect(await clock.read()).toEqual(err("time_lost"));

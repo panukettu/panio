@@ -1069,6 +1069,53 @@ describe("BME280", () => {
     expect(await sensor.init()).toEqual(err("nack"));
     program.stop();
   });
+
+  test("keeps calibration across a failed reinit and resets it on attach, detach, or mid-init detach", async () => {
+    const { mock, program, sensor } = attach(BOSCH);
+    const first = sensor.init();
+    await mock.advance(20);
+    expect(await first).toEqual(ok(undefined));
+
+    const second = sensor.init();
+    expect((await sensor.read()).ok).toBe(true);
+    await mock.advance(20);
+    expect(await second).toEqual(ok(undefined));
+
+    mock.i2cRegisters[0xd0] = 0x58;
+    expect(await sensor.init()).toEqual(err("wrong_chip_id"));
+    expect((await sensor.read()).ok).toBe(true);
+    mock.i2cRegisters[0xd0] = 0x60;
+
+    // Detach alone clears calibration.
+    sensor.detachHal();
+    expect(await sensor.read()).toEqual(err("not_initialized"));
+
+    // Attach alone (without detach) clears calibration.
+    sensor.attachHal(mock.hal);
+    const reinit = sensor.init();
+    await mock.advance(20);
+    expect(await reinit).toEqual(ok(undefined));
+    sensor.attachHal(mock.hal);
+    expect(await sensor.read()).toEqual(err("not_initialized"));
+
+    // Detach during the 10 ms wait fails init with bus_error and does not mark initialized.
+    const duringDetach = sensor.init();
+    await mock.advance(5);
+    sensor.detachHal();
+    await mock.advance(10);
+    expect(await duringDetach).toEqual(err("bus_error"));
+    expect(await sensor.read()).toEqual(err("not_initialized"));
+
+    // Reattach during the 10 ms wait fails the stale init and leaves the new session uninitialized.
+    sensor.attachHal(mock.hal);
+    const duringReattach = sensor.init();
+    await mock.advance(5);
+    sensor.attachHal(boot().mock.hal);
+    await mock.advance(10);
+    expect(await duringReattach).toEqual(err("bus_error"));
+    expect(await sensor.read()).toEqual(err("not_initialized"));
+    program.stop();
+  });
 });
 
 /** The same board without radios, like every wired board. */

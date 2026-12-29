@@ -55,26 +55,37 @@ export class BME280 implements HalDevice {
 
   attachHal(hal: Hal): void {
     this.#hal = hal;
+    this.#calibration = undefined;
     hal.i2c.configure(this.#bus, this.#config);
   }
 
   detachHal(): void {
     this.#hal = undefined;
+    this.#calibration = undefined;
   }
 
   async init(): Promise<Result<void, Bme280Error>> {
+    const hal = this.#hal;
     const identified = await this.#identify();
     if (!identified.ok) {
       return identified;
     }
     const calibration = await this.#readCalibration();
-    if (!calibration.ok) {
-      return calibration;
-    }
+    return calibration.ok ? this.#finishInit(hal, calibration.value) : calibration;
+  }
+
+  async #finishInit(
+    hal: Hal | undefined,
+    calibration: Bme280Calibration,
+  ): Promise<Result<void, Bme280Error>> {
     const started = await this.#startSampling();
-    if (started.ok) {
-      this.#calibration = calibration.value;
+    if (!started.ok) {
+      return started;
     }
+    if (this.#hal !== hal) {
+      return err("bus_error");
+    }
+    this.#calibration = calibration;
     return started;
   }
 
