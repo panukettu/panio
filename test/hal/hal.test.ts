@@ -152,8 +152,21 @@ describe("Channel", () => {
     const channel = new Channel<string, 1>(1);
     const pending = channel.recv();
     expect(channel.trySend("first")).toBe(true);
+    expect(channel.length).toBe(1);
+    expect(channel.trySend("second")).toBe(false);
+    expect(await pending).toBe("first");
+    expect(channel.length).toBe(0);
     expect(channel.trySend("second")).toBe(true);
-    expect([await pending, await channel.recv()]).toEqual(["first", "second"]);
+    expect(await channel.recv()).toBe("second");
+  });
+
+  test("keeps an item in the ring until a waiting receiver wakes", async () => {
+    const channel = new Channel<number, 2>(2);
+    const pending = channel.recv();
+    await channel.send(42);
+    expect(channel.length).toBe(1);
+    expect(await pending).toBe(42);
+    expect(channel.length).toBe(0);
   });
 
   test("carries payload-free signals", async () => {

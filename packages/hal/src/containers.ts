@@ -95,11 +95,16 @@ export class FixedString<N extends number> {
   }
 }
 
+async function defer(run: () => void): Promise<void> {
+  await Promise.resolve();
+  run();
+}
+
 export class Channel<T, N extends number> {
   readonly capacity: N;
   readonly #ring: (Slot<T> | undefined)[] = [];
   readonly #senders: PendingSend<T>[] = [];
-  readonly #receivers: ((item: T) => void)[] = [];
+  readonly #receivers: (() => void)[] = [];
   #head = 0;
   #length = 0;
 
@@ -120,11 +125,6 @@ export class Channel<T, N extends number> {
   }
 
   trySend(item: T): boolean {
-    const receive = this.#receivers.shift();
-    if (receive !== undefined) {
-      receive(item);
-      return true;
-    }
     if (this.isFull()) {
       return false;
     }
@@ -146,18 +146,21 @@ export class Channel<T, N extends number> {
   }
 
   async recv(): Promise<T> {
-    const slot = this.#dequeue();
-    if (slot !== undefined) {
-      return slot.item;
+    for (;;) {
+      const slot = this.#dequeue();
+      if (slot !== undefined) {
+        return slot.item;
+      }
+      await new Promise<void>((resolve) => {
+        this.#receivers.push(resolve);
+      });
     }
-    return new Promise<T>((resolve) => {
-      this.#receivers.push(resolve);
-    });
   }
 
   #enqueue(item: T): void {
     this.#ring[(this.#head + this.#length) % this.capacity] = { item };
     this.#length += 1;
+    this.#wakeReceiver();
   }
 
   #dequeue(): Slot<T> | undefined {
@@ -177,6 +180,13 @@ export class Channel<T, N extends number> {
     if (sender !== undefined) {
       this.#enqueue(sender.item);
       sender.resolve();
+    }
+  }
+
+  #wakeReceiver(): void {
+    const wake = this.#receivers.shift();
+    if (wake !== undefined) {
+      void defer(wake);
     }
   }
 }
