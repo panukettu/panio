@@ -9,7 +9,7 @@ const { toolchains } = await doctor({ boards: ["arduino-nano"] });
 const avr = toolchains[0]?.installed?.root;
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
-import { ADXL345, type Ds1307Time, AP33772S, AT24C32, BM8563, BMP085, DS1307, DigitalIn, DigitalOut, FT6336U, FUSB302, ILI9341, ILI9486, IP2363, IP2366, IP2368, IP2369, ITG3205, MAX7219, MLX90393, MMC5603, MPU6500, MPU6886, MPU9250, MPU9255, Program, QMC5883L, RC522, SSD1680, ST7735S, SW2303, ShiftIn, ShiftOut, XPT2046, hz, log, ms, rgb565, sleep } from "@0xp/panio/std";
+import { ADXL345, type Ds1307Time, AP33772S, AT24C32, BM8563, BMP085, DS1307, DigitalIn, DigitalOut, FT6336U, FUSB302, ILI9341, ILI9486, IP2363, IP2366, IP2368, IP2369, ITG3205, MAX7219, MLX90393, MMC5603, MPU6500, MPU6886, MPU9250, MPU9255, NeoPixel, Program, QMC5883L, RC522, SSD1680, ST7735S, SW2303, ShiftIn, ShiftOut, XPT2046, hz, log, ms, rgb565, sleep } from "@0xp/panio/std";
 import type { u16, u8 } from "@0xp/panio/hal";
 `;
 
@@ -333,6 +333,39 @@ test.each(DECLARED)(
   },
   15_000,
 );
+
+/** The HAL of a pico sends one strip at a time, here for 2 ms, and prints its pin and its green. */
+const ONE_STRIP = `__extension__ ({
+  static uint32_t until;
+  panio_err_t err = PANIO_ERR_BUSY;
+  (void)(len);
+  if (panio_hal_now_ms() >= until) {
+    until = panio_hal_now_ms() + 2;
+    err = PANIO_OK;
+    __builtin_printf("%u:%u ", pin, buf[1]);
+    panio_rt_isr_push((panio_isr_event_t){.type = PANIO_EVENT_TASK_WAKE, .id = task});
+  }
+  err;
+})`.replaceAll("\n", " ");
+
+test("shows two strips one after the other when both are due at once", async () => {
+  const strips = ["GP2", "GP3"].map((pin) => `new NeoPixel(board.pins.${pin}, 2)`);
+  const tasks = strips.map(
+    (_, index) => `p.every(ms(20), async () => {
+      const strip = p.devices.d${index};
+      strip.fill(0, ${index + 5}, 0);
+      await strip.show();
+    });`,
+  );
+  const output = await execute({
+    board: "pico",
+    source: program(...strips) + tasks.join("\n"),
+    harness: "test/compiler/arrays.c",
+    spies: ["neopixel_write_async"],
+    defines: { "spy_neopixel_write_async(pin, buf, len, order, task)": ONE_STRIP },
+  });
+  expect(output).toStartWith("2:5 3:6 2:5 3:6 ");
+}, 15_000);
 
 /** The pins of an arduino-nano for those of the pico. */
 const NANO_PINS: Readonly<Record<string, string>> = {

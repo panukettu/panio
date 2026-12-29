@@ -160,7 +160,7 @@ export const BME280 = struct("bme280", {
   rx: bytes(33),
 });
 
-export const NEOPIXEL_OP = struct("neopixel_op", { started: BOOL });
+export const NEOPIXEL_OP = struct("neopixel_op", { started: BOOL, retries: U8 });
 
 export function ssd1306Op(structs: StructRegistry): StructType {
   const result = resultOf(structs, VOID);

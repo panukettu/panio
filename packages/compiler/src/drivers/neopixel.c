@@ -42,12 +42,18 @@ static void panio_neopixel_clear(panio_neopixel_t *strip) {
 }
 
 /* @snippet panio_neopixel_show */
+/* The HAL sends one strip at a time, so the others wait for their turn. */
 static panio_poll_t panio_neopixel_show(panio_neopixel_t *strip, panio_neopixel_op_t *op,
                                         const panio_ctx_t *ctx) {
   if (op->started) return PANIO_POLL_READY;
-  op->started = true;
   uint16_t len = (uint16_t)(strip->count * strip->channels);
   panio_err_t err = panio_hal_neopixel_write_async(
       strip->pin, strip->pixels, len, (panio_neopixel_order_t)strip->order, ctx->task_id);
+  if (err == PANIO_ERR_BUSY && op->retries < 100) {
+    op->retries++;
+    panio_rt_sleep_ms(ctx->rt, ctx->task_id, 1);
+    return PANIO_POLL_PENDING;
+  }
+  op->started = true;
   return err == PANIO_OK ? PANIO_POLL_PENDING : PANIO_POLL_READY;
 }
