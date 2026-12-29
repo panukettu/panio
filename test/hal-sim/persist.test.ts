@@ -6,10 +6,15 @@ import { join } from "node:path";
 import { SimDeepSleepError, createSimBoard, startSimProject } from "@0xp/panio/hal-sim";
 import { Program, deepSleep, ms } from "@0xp/panio/std";
 
-test("reusing the boot configuration discards unsaved edits", async () => {
+test("reusing the boot configuration isolates settings and keeps other state references", async () => {
   const { board, sim } = createSimBoard("pico");
-  const config = { state: { led: { on: false } }, persist: ["led"] as const };
+  const state = { led: { on: false }, cache: new Map(), bytes: new Uint8Array(1), read: () => 1 };
+  const config = { state, persist: ["led"] as const };
   const first = new Program(board, config);
+  expect(first.state.cache).toBe(state.cache);
+  expect(first.state.read).toBe(state.read);
+  first.state.bytes[0] = 7;
+  expect(state.bytes[0]).toBe(7);
   first.state.led.on = true;
   first.stop();
   const next = new Program(board, config);
@@ -31,10 +36,13 @@ test("the first change starts the save timer and a new boot drops later edits", 
   first.state.level = 9;
   first.state.ticks++;
   first.stop();
+  const initial = { level: 2, ticks: 0, led: { color: 3, isOn: false } };
   const next = new Program(board, {
-    state: { level: 2, ticks: 0, led: { color: 3, isOn: false } },
+    state: initial,
     persist: ["level", "led"],
   });
+  expect(initial.level).toBe(2);
+  expect(initial.led.isOn).toBe(false);
   expect(next.state).toEqual({ level: 8, ticks: 0, led: { color: 3, isOn: true } });
   const changes: number[] = [];
   next.watch("level", (_, prev) => {

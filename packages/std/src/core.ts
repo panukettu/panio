@@ -319,7 +319,7 @@ function reactive<S extends object>(
   keys: readonly string[] | undefined,
   markDirty: ChangeListener,
 ): S {
-  const state = keys?.length ? structuredClone(initial) : initial;
+  const state = keys?.length ? { ...initial } : initial;
   const changed = persist(session, state, keys);
   const onChange: ChangeListener = (key) => {
     changed?.(key);

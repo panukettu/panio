@@ -11,7 +11,9 @@ interface Setting {
 function fields(group: object, key: string, path: string): Setting[] {
   const part: unknown = Reflect.get(group, key);
   if (typeof part === "object" && part !== null) {
-    return Object.keys(part).flatMap((name) => fields(part, name, `${path}.${name}`));
+    const copy = { ...part };
+    Reflect.set(group, key, copy);
+    return Object.keys(copy).flatMap((name) => fields(copy, name, `${path}.${name}`));
   }
   return [{ group, key, path }];
 }
