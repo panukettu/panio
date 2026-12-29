@@ -139,8 +139,8 @@ const BASELINE: Partial<Record<BoardId, Readonly<Record<"wired" | "wifi", Bytes>
   "esp32-c5": { wired: [192_442, 60_236], wifi: [884_422, 121_878] },
   esp32: { wired: [188_691, 71_515], wifi: [787_039, 116_943] },
   "m5stickc-plus2": { wired: [194_803, 71_563], wifi: [793_143, 116_975] },
-  picow: { wired: [20_412, 7604], wifi: [300_880, 41_964] },
-  pico2w: { wired: [20_168, 7160], wifi: [298_056, 41_136] },
+  picow: { wired: [20_412, 7248], wifi: [300_880, 41_608] },
+  pico2w: { wired: [20_168, 6804], wifi: [298_056, 40_780] },
 };
 
 /** What the fixes in the HALs may add to `BASELINE`. */

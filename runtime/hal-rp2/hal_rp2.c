@@ -156,11 +156,11 @@ static void begin(operation_t *op, uint8_t task_id, panio_err_t *out_err) {
 
 enum { DEADLINE_EXECUTOR, DEADLINE_I2C0, DEADLINE_I2C1, DEADLINE_NEOPIXEL, DEADLINES };
 
+/* Register callbacks with deadlines so unused drivers can be discarded at link time. */
+typedef void (*deadline_cb_t)(uint slot);
 static uint64_t deadlines[CORES][DEADLINES]; /* us since boot, 0 = none */
+static deadline_cb_t deadline_callbacks[CORES][DEADLINES];
 static uint core_alarm[CORES];
-
-static void i2c_timed_out(uint bus);
-static void neopixel_latched(void);
 
 static void program_alarm(void) {
   const uint64_t *due = deadlines[get_core_num()];
@@ -174,22 +174,25 @@ static void program_alarm(void) {
     hardware_alarm_force_irq(alarm);
 }
 
-static void set_deadline(uint slot, uint64_t due_us) {
+static void set_deadline(uint slot, uint64_t due_us, deadline_cb_t callback) {
   uint32_t irq = save_and_disable_interrupts();
-  deadlines[get_core_num()][slot] = due_us;
+  uint core = get_core_num();
+  deadlines[core][slot] = due_us;
+  deadline_callbacks[core][slot] = callback;
   program_alarm();
   restore_interrupts(irq);
 }
 
 static void on_alarm(uint alarm) {
   (void)alarm;
-  uint64_t *due = deadlines[get_core_num()];
+  uint core = get_core_num();
+  uint64_t *due = deadlines[core];
   uint64_t now = time_us_64();
   for (uint i = 0; i < DEADLINES; i++) {
     if (due[i] == 0 || due[i] > now) continue;
     due[i] = 0;
-    if (i == DEADLINE_I2C0 || i == DEADLINE_I2C1) i2c_timed_out(i - DEADLINE_I2C0);
-    if (i == DEADLINE_NEOPIXEL) neopixel_latched();
+    deadline_cb_t callback = deadline_callbacks[core][i];
+    if (callback) callback(i);
   }
   program_alarm();
 }
@@ -206,7 +209,7 @@ uint32_t panio_hal_now_us(void) { return time_us_32(); }
 void panio_hal_arm_alarm_ms(uint32_t target_ms) {
   uint64_t now_ms = time_us_64() / 1000;
   int32_t delay_ms = (int32_t)(target_ms - (uint32_t)now_ms);
-  set_deadline(DEADLINE_EXECUTOR, delay_ms > 0 ? (now_ms + (uint32_t)delay_ms) * 1000 : 1);
+  set_deadline(DEADLINE_EXECUTOR, delay_ms > 0 ? (now_ms + (uint32_t)delay_ms) * 1000 : 1, NULL);
 }
 
 /* WFI also wakes for interrupts that PRIMASK keeps pending. */
@@ -443,11 +446,12 @@ static i2c_transfer_t i2c_transfers[BUSES];
 
 static void i2c_finish(uint bus, panio_err_t err) {
   i2c_get_hw(i2c_get_instance(bus))->intr_mask = 0;
-  set_deadline(DEADLINE_I2C0 + bus, 0);
+  set_deadline(DEADLINE_I2C0 + bus, 0, NULL);
   complete(&i2c_transfers[bus].op, err);
 }
 
-static void i2c_timed_out(uint bus) {
+static void i2c_timed_out(uint slot) {
+  uint bus = slot - DEADLINE_I2C0;
   if (i2c_transfers[bus].op.owner == 0) return;
   i2c_init(i2c_get_instance(bus), i2c_transfers[bus].freq_hz);
   i2c_finish(bus, PANIO_ERR_TIMEOUT);
@@ -555,7 +559,8 @@ panio_err_t panio_hal_i2c_write_read_async(uint8_t bus, uint8_t addr, const uint
   begin(&transfer->op, task_id, out_err);
 
   uint64_t bus_time_us = (transfer->total + 2) * UINT64_C(9000000) / transfer->freq_hz;
-  set_deadline(DEADLINE_I2C0 + bus, time_us_64() + 2 * bus_time_us + I2C_TIMEOUT_MARGIN_US);
+  uint64_t deadline = time_us_64() + 2 * bus_time_us + I2C_TIMEOUT_MARGIN_US;
+  set_deadline(DEADLINE_I2C0 + bus, deadline, i2c_timed_out);
   hw->enable = 0;
   hw->tar = addr;
   hw->enable = 1;
@@ -785,6 +790,7 @@ static struct {
 } neopixel;
 
 static void neopixel_send_chunk(void);
+static void neopixel_latched(uint slot);
 
 static void neopixel_dma_done(uint8_t ch, void *ctx) {
   (void)ch, (void)ctx;
@@ -839,7 +845,7 @@ static void neopixel_send_chunk(void) {
   }
   if (count == 0) {
     uint32_t queued_us = 9 * neopixel.stride * 8 * 1000000 / NEOPIXEL_BIT_HZ;
-    set_deadline(DEADLINE_NEOPIXEL, time_us_64() + queued_us + NEOPIXEL_LATCH_US);
+    set_deadline(DEADLINE_NEOPIXEL, time_us_64() + queued_us + NEOPIXEL_LATCH_US, neopixel_latched);
     return;
   }
   dma_channel_config config = dma_channel_get_default_config(neopixel.channel);
@@ -848,7 +854,8 @@ static void neopixel_send_chunk(void) {
                         count, true);
 }
 
-static void neopixel_latched(void) {
+static void neopixel_latched(uint slot) {
+  (void)slot;
   dma_irqn_set_channel_enabled(get_core_num(), neopixel.channel, false);
   complete(&neopixel.op, PANIO_OK);
 }
