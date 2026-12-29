@@ -53,14 +53,19 @@ Classic ESP32 GPIO34–39, where exposed, are `inputOnly` and `noPull`. Use exte
 my-project/
 ├── package.json
 ├── panio.config.ts        # or panio.config.json
-├── tsconfig.json          # extends @0xp/panio/tsconfig.base.json
+├── tsconfig.json          # extends @0xp/panio/tsconfig.base.json, which excludes src/web
 ├── .panio/
 │   └── board.d.ts         # auto-generated from active board in panio.config
 ├── src/
 │   ├── main.ts
 │   ├── api/hello/route.ts   # api
 │   ├── api/status/route.ts  # web-server
-│   └── public/index.html    # web-server
+│   ├── api/led/route.ts     # web-ui
+│   ├── shared/types.ts      # web-ui: types for the firmware and the page
+│   └── web/                 # code for the browser
+│       ├── index.html       # web-server, web-ui
+│       ├── main.tsx         # web-ui, with style.css and tsconfig.json
+│       └── public/          # optional, served as it is
 └── test/
     └── main.test.ts       # example simulator test run with `bun test`
 ```
@@ -83,17 +88,23 @@ The heap is off by default. Set `memory.heap` to a positive integer in bytes to 
 
 ### File-based web server
 
-Create a project with `panio init my-web --board picow --template web-server`. The starter exports `program` from `src/main.ts`, starts a SoftAP and serves `src/public/index.html` at `/`. In `src/api/status/route.ts`, `GET` returns the LED state and `POST` toggles it. `test/main.test.ts` fetches the page and exercises both handlers against the live simulator.
+Create a project with `panio init my-web --board picow --template web-server`. The starter exports `program` from `src/main.ts`, starts a SoftAP and serves `src/web/index.html` at `/`. In `src/api/status/route.ts`, `GET` returns the LED state and `POST` toggles it. `test/main.test.ts` fetches the page and exercises both handlers against the live simulator.
 
 The `api` template starts the same SoftAP without an LED or static files. `GET` in `src/api/hello/route.ts` returns `{"message":"Hello world!"}`, the starter logs the URL of that route and the test fetches it.
 
-The optional `api` object controls discovery. Both directories must be under `src/` and cannot overlap.
+The `web-ui` template blinks the LED, and its Preact page follows the LED live and switches the blinking on and off. In `src/api/led/route.ts`, `GET` sends a `LedState` as a server-sent event at every change and at least every 10 s, so that the connection of a closed page is freed. `PUT` takes a `BlinkRequest`. Both types are in `src/shared/types.ts`. Every open page keeps a connection, so `maxConnections` is 8. `preact` is a dependency of the project, not of `@0xp/panio`. The page is the same on every board, so it has no brightness control: the LED of the CYW43 boards is on the radio chip and has no PWM.
 
-| Key          | Default        | Meaning                                                        |
-| ------------ | -------------- | -------------------------------------------------------------- |
-| `api.path`   | `"src/api"`    | Route modules                                                  |
-| `api.static` | `"src/public"` | Files served from `/`                                          |
-| `api.prefix` | `"/api"`       | Slash-prefixed path without a trailing slash, or `""` for root |
+These optional keys control discovery. Both directories must be under `src/` and cannot overlap.
+
+| Key          | Default     | Meaning                                                        |
+| ------------ | ----------- | -------------------------------------------------------------- |
+| `web`        | `"src/web"` | Pages for the browser, and files served as they are            |
+| `api.path`   | `"src/api"` | Route modules                                                  |
+| `api.prefix` | `"/api"`    | Slash-prefixed path without a trailing slash, or `""` for root |
+
+Every `*.html` in the `web` folder outside its `public/` is a page. Bun bundles and minifies the pages with the scripts, styles, images and npm packages that they use. Other files in the folder are not served. `<web>/public/**` is served from `/` without changes. Links that start with `/` are left for the server to answer. Scripts written inside a page stay as they are, so they can only import URLs, public files and names in an import map. Load everything else with `<script type="module" src="./app.ts">`.
+
+The firmware and the browser code have separate types. `tsconfig.base.json` excludes `src/web`, and `src/web/tsconfig.json` of the `web-ui` template extends `@0xp/panio/tsconfig.web.json`, which adds DOM types, JSX and types for imported images, fonts and CSS modules, so `tsc -p .` checks the firmware and `tsc -p src/web` the page. `panio check`, `build`, `size` and `flash` check both. Without a `src/web/tsconfig.json`, they check the page with the options of the firmware plus DOM types and JSX for React. `init` writes the exclusion for another configured `web` folder to a new `tsconfig.json`. An existing one needs `"exclude": ["src/<folder>"]`.
 
 Builds store each file in flash, using gzip only when smaller. `index.html` also serves its directory URL. `api.gzip` and `api.maxAssetBytes` are not config options. The compiler checks the combined asset size against application flash.
 
@@ -175,7 +186,7 @@ Add `persist: ["blinking"]` alongside `state` to remember the button setting acr
 - TypeScript uses `tsconfig.json` and `.panio/board.d.ts` for pin completion, capability errors, hover docs and go-to-definition. `panio init`, `check` and `build` refresh the board declarations.
 - `panio check` and `panio build` emit clickable `file:line:col` diagnostics.
 - The optional extension in `editors/vscode/` checks on save by default, shows diagnostics and SRAM use, and provides board and port pickers, tasks, build, flash, monitor, dev and simulator commands.
-- Its native VS Code providers (compatible with TypeScript 7) rank pins by bus signal, add board/bus/pin/primitive hovers, and report unsupported syntax while typing. `bun run build:vscode` builds it from the repository root.
+- Its native VS Code providers (compatible with TypeScript 7) rank pins by bus signal, add board/bus/pin/primitive hovers, and report unsupported syntax while typing. They leave the `web` folder to TypeScript, and saving any of its files runs a check. `bun run build:vscode` builds it from the repository root.
 
 ### Core API (`@0xp/panio`)
 
@@ -189,7 +200,7 @@ Add `persist: ["blinking"]` alongside `state` to remember the button setting acr
 
 | Command                                                  | Behavior                                                                                                              |
 | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `panio init [name] [--board <id>] [--template <id>]`     | Creates a project (§3), keeps existing files and installs `@0xp/panio`.                                               |
+| `panio init [name] [--board <id>] [--template <id>]`     | Creates a project (§3), keeps existing files and installs its packages.                                               |
 | `panio boards [id]`                                      | Lists boards or shows the pins and buses of one board.                                                                |
 | `panio ports [--board <id>]`                             | Lists serial ports and UF2 volumes with board hints. Works outside a project.                                         |
 | `panio check [--board <id>]`                             | Checks types and the TS subset, refreshes board declarations and reports SRAM, arrays and HTTP resources without GCC. |
@@ -200,7 +211,7 @@ Add `persist: ["blinking"]` alongside `state` to remember the button setting acr
 | `panio dev [--board <id>] [--port <p>]`                  | Watches `src/` and config, rebuilds, flashes and monitors.                                                            |
 | `panio doctor [--board <id>] [--install]`                | Checks GCC, SDKs and the flasher for configured boards, or all boards outside a project.                              |
 
-`init` prompts for missing choices when interactive. Defaults are `pico` and `blinker`. Templates are `empty`, `blinker`, `button`, `ssd1306`, `st7789`, `api` and `web-server` (the last two need Wi-Fi). The `ssd1306` template uses `OLED_SDA` and `OLED_SCL` for the 72×40 panel on `esp32-c3-oled`.
+`init` prompts for missing choices when interactive. Defaults are `pico` and `blinker`. Templates are `empty`, `blinker`, `button`, `ssd1306`, `st7789`, `api`, `web-server` and `web-ui` (the last three need Wi-Fi). The `ssd1306` template uses `OLED_SDA` and `OLED_SCL` for the 72×40 panel on `esp32-c3-oled`.
 
 `doctor --install` requires a project or `--board`. It downloads missing toolchains and SDKs. The flasher installs separately.
 

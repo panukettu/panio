@@ -6,7 +6,7 @@ import { ConfigError } from "./config.ts";
 import { discardEvent, emitFailure, forwardSerial, onAbort } from "./events.ts";
 import { flashFirmware } from "./flash.ts";
 import { pickSerialPort } from "./monitor.ts";
-import { fingerprint, openProject } from "./project.ts";
+import { openProject, savedFingerprint } from "./project.ts";
 import { SourceWatcher } from "./source-watcher.ts";
 import type {
   CoreDevHandle,
@@ -81,7 +81,7 @@ class DevSession {
   }
 
   async #update(): Promise<void> {
-    const sources = await fingerprint(this.#options.projectRoot);
+    const sources = await savedFingerprint(this.#options.projectRoot);
     if (sources === this.#running) {
       return;
     }

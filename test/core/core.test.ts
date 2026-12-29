@@ -30,8 +30,9 @@ import { startSimProject } from "@0xp/panio/hal-sim";
 import { Canvas } from "@0xp/panio/std/gfx";
 
 import { buildFirmware } from "#builder";
+import * as web from "#web";
 
-import { linkBuildPackages, linkPanio } from "../link-panio.ts";
+import { linkBuildPackages, linkPanio, linkPreact } from "../link-panio.ts";
 import { RADIO_APP } from "../radio-app.ts";
 
 const ROOT = path.join(import.meta.dir, "../..");
@@ -148,9 +149,9 @@ async function commandNames(root: string): Promise<unknown[]> {
   return (await sentCommands(root)).map(({ cmd }) => cmd);
 }
 
-function typecheck(root: string) {
+function typecheck(root: string, project = ".") {
   const tsc = path.join(ROOT, "node_modules/typescript/bin/tsc");
-  const { exitCode, stdout } = Bun.spawnSync([tsc, "--noEmit"], { cwd: root });
+  const { exitCode, stdout } = Bun.spawnSync([tsc, "--noEmit", "-p", project], { cwd: root });
   return { exitCode, stdout: stdout.toString() };
 }
 
@@ -163,7 +164,8 @@ describe("loadConfig", () => {
       board: "arduino-nano",
       entry: "src/main.ts",
       serial: { baud: 115_200 },
-      api: { path: "src/api", static: "src/public", prefix: "/api" },
+      web: "src/web",
+      api: { path: "src/api", prefix: "/api" },
       targets: ["arduino-nano"],
     });
 
@@ -178,7 +180,8 @@ describe("loadConfig", () => {
       board: "pico",
       entry: "src/app.ts",
       serial: { baud: 115_200 },
-      api: { path: "src/api", static: "src/public", prefix: "/api" },
+      web: "src/web",
+      api: { path: "src/api", prefix: "/api" },
       targets: ["pico", "esp32-c3"],
     });
   });
@@ -194,11 +197,14 @@ describe("loadConfig", () => {
     const root = await createProject({
       "panio.config.ts": configFor(
         "picow",
-        `api: { path: "src/routes/", static: "src//www/site", prefix: "" }`,
+        `web: "src//www/site/", api: { path: "src/routes/", prefix: "" }`,
       ),
     });
-    const { api } = await loadConfig(root);
-    expect(api).toEqual({ path: "src/routes", static: "src/www/site", prefix: "" });
+    const { api, web } = await loadConfig(root);
+    expect({ api, web }).toEqual({
+      api: { path: "src/routes", prefix: "" },
+      web: "src/www/site",
+    });
   });
 
   test.each([
@@ -209,16 +215,17 @@ describe("loadConfig", () => {
     { entry: "src/lib/.ts" },
     { api: null },
     { api: { path: null } },
-    { api: { static: null } },
+    { web: null },
     { api: { prefix: null } },
     { api: { path: "./src/routes" } },
     { api: { path: "src/./routes" } },
     { api: { path: "src/routes\\other" } },
-    { api: { static: "src/www\\other" } },
+    { web: "src/www\\other" },
     { api: { prefix: "/v1/./api" } },
     { api: { prefix: "/api/.." } },
-    { api: { static: "src/API" } },
-    { api: { path: "src/Public/routes" } },
+    { web: "src/API" },
+    { api: { path: "src/Web/routes" } },
+    { entry: "src/Web/main.ts" },
   ])("rejects invalid project paths and API values %j", async (fields) => {
     const root = await createProject({
       "panio.config.json": JSON.stringify({ board: "pico", ...fields }),
@@ -240,13 +247,23 @@ describe("loadConfig", () => {
     ["routes in src/ itself", `{ "board": "pico", "api": { "path": "src/" } }`, `"api.path" is`],
     [
       "files behind ..",
-      `{ "board": "pico", "api": { "static": "src/a/../www" } }`,
-      `"api.static" is "src/a/../www", expected a directory under src/`,
+      `{ "board": "pico", "web": "src/a/../www" }`,
+      `"web" is "src/a/../www", expected a directory under src/`,
     ],
     [
-      "files among the routes",
-      `{ "board": "pico", "api": { "static": "src/api/files" } }`,
-      `"api.path" and "api.static" overlap: src/api and src/api/files`,
+      "pages among the routes",
+      `{ "board": "pico", "web": "src/api/pages" }`,
+      `"api.path" and "web" overlap: src/api and src/api/pages`,
+    ],
+    [
+      "an entry among the pages",
+      `{ "board": "pico", "entry": "src/web/main.ts" }`,
+      `"entry" and "web" overlap: src/web/main.ts and src/web`,
+    ],
+    [
+      "the folder that static files had",
+      `{ "board": "pico", "web": "src/ui", "api": { "static": "src/www" } }`,
+      `"api.static" was removed, move its files to src/ui/public`,
     ],
     [
       "a prefix that ends with a slash",
@@ -344,6 +361,7 @@ describe("initProject", () => {
     "template %s typechecks, checks, and passes its generated test",
     async (template) => {
       const root = await createProject();
+      await linkPreact(root);
       const board = supportsTemplate(template, describeBoard("pico")) ? "pico" : "picow";
       await initProject({ projectRoot: root, board, template });
       await expectStarterPasses(root, board);
@@ -363,15 +381,15 @@ describe("initProject", () => {
   });
 
   test.each(["picow", "esp32-c6"] as const)("web-server starter serves on %s", async (board) => {
-    const root = await createProject({ "src/public/index.html": "mine" });
+    const root = await createProject({ "src/web/index.html": "mine" });
     const { files } = await initProject({ projectRoot: root, board, template: "web-server" });
     expect(files.slice(3)).toEqual([
       { path: path.join(root, "src/main.ts"), created: true },
       { path: path.join(root, "test/main.test.ts"), created: true },
       { path: path.join(root, "src/api/status/route.ts"), created: true },
-      { path: path.join(root, "src/public/index.html"), created: false },
+      { path: path.join(root, "src/web/index.html"), created: false },
     ]);
-    expect(await Bun.file(path.join(root, "src/public/index.html")).text()).toBe("mine");
+    expect(await Bun.file(path.join(root, "src/web/index.html")).text()).toBe("mine");
     expect(typecheck(root)).toEqual({ exitCode: 0, stdout: "" });
     const { diagnostics, memory, report } = await check({ projectRoot: root });
     expect(diagnostics).toEqual([]);
@@ -382,15 +400,16 @@ describe("initProject", () => {
 
   test.each<[TemplateId, string, string]>([
     ["api", "hello", "src/app/index.ts"],
-    ["web-server", "status", "src/web/index.html"],
+    ["web-server", "status", "src/site/index.html"],
+    ["web-ui", "led", "src/site/main.tsx"],
   ])("%s starter follows the configured layout", async (template, route, linkingFile) => {
     const root = await createProject({
       "panio.config.ts": configFor(
         "picow",
-        `entry: "src/app/index.ts",
-        api: { path: "src/routes", static: "src/web", prefix: "/v1" }`,
+        `entry: "src/app/index.ts", web: "src/site", api: { path: "src/routes", prefix: "/v1" }`,
       ),
     });
+    await linkPreact(root);
     await initProject({ projectRoot: root, template });
     expect(await Bun.file(path.join(root, `src/routes/${route}/route.ts`)).exists()).toBe(true);
     const text = await Bun.file(path.join(root, linkingFile)).text();
@@ -398,6 +417,40 @@ describe("initProject", () => {
     expect(text).not.toContain(`/api/${route}`);
     await expectStarterPasses(root, "picow");
   });
+
+  test.each(["src/web", "src/site"])("web-ui starter keeps types apart: %s", async (web) => {
+    const root = await createProject({
+      "panio.config.json": JSON.stringify({ board: "picow", web }),
+    });
+    await linkPreact(root);
+    await initProject({ projectRoot: root, template: "web-ui" });
+    expect(typecheck(root)).toEqual({ exitCode: 0, stdout: "" });
+    expect(typecheck(root, web)).toEqual({ exitCode: 0, stdout: "" });
+
+    await write(root, {
+      "src/leak.ts": "document.title = `x`;",
+      [`${web}/leak.ts`]: `import { board } from "@0xp/panio/board";\nboard.pins.LED;`,
+    });
+    expect(typecheck(root).stdout).toMatch(/^src\/leak\.ts\(1,1\): error TS\d+: .*\n$/u);
+    expect(typecheck(root, web).stdout).toMatch(/^[^\n]+\/leak\.ts\(1,\d+\): .*\n$/u);
+  });
+
+  for (const board of ["picow", "esp32-c3"] as const) {
+    testOn(board)(
+      `web-ui starter builds its page into the firmware on ${board}`,
+      async () => {
+        const projectRoot = await createProject();
+        await linkPreact(projectRoot);
+        await initProject({ projectRoot, board, template: "web-ui" });
+        await expectStarterPasses(projectRoot, board);
+        expect(typecheck(projectRoot, "src/web")).toEqual({ exitCode: 0, stdout: "" });
+        const result = await build({ projectRoot });
+        if (!result.ok) throw new Error(result.message);
+        expect(result.report?.http).toMatchObject({ routes: 1, assets: 4 });
+      },
+      120_000,
+    );
+  }
 
   test("web-server starter logs access point failure and leaves HTTP stopped", async () => {
     const projectRoot = await createProject();
@@ -417,6 +470,7 @@ describe("initProject", () => {
   test.each<[TemplateId, string, Files]>([
     ["api", "requested", {}],
     ["web-server", "requested", {}],
+    ["web-ui", "requested", {}],
     ["web-server", "configured", { "panio.config.json": `{ "board": "pico" }` }],
     ["web-server", "hoisted", { "panio.config.ts": configFor("pico") }],
   ])("%s starter leaves no files behind without Wi-Fi: %s board", async (template, kind, files) => {
@@ -594,6 +648,41 @@ describe("initProject", () => {
     });
   });
 
+  test.each([
+    [undefined, ["bun", "add", "@0xp/panio"]],
+    [{}, ["bun", "add", "@0xp/panio", "preact@^11.3.0"]],
+    [{ dependencies: { "@0xp/panio": "^0.5.0" } }, ["bun", "add", "preact@^11.3.0"]],
+    [
+      { dependencies: { "@0xp/panio": "*" }, devDependencies: { preact: "10" } },
+      ["bun", "install"],
+    ],
+    [
+      { dependencies: { "@0xp/panio": "*" }, optionalDependencies: { preact: "10" } },
+      ["bun", "install"],
+    ],
+    [{ name: "preact", dependencies: { "@0xp/panio": "*" } }, ["bun", "add", "preact@^11.3.0"]],
+  ])(
+    "web-ui starter installs Preact unless package.json names it: %j",
+    async (manifest, command) => {
+      const before = manifest && JSON.stringify(manifest);
+      const root = await createProject(before === undefined ? {} : { "package.json": before });
+      const commands: (readonly string[])[] = [];
+      await initProject({
+        projectRoot: root,
+        board: "picow",
+        template: "web-ui",
+        installPackages: async (request) => void commands.push(request.command),
+      });
+      expect(commands).toEqual([command]);
+      const after = Bun.file(path.join(root, "package.json"));
+      if (before === undefined) {
+        expect(await after.json()).toMatchObject({ dependencies: { preact: "^11.3.0" } });
+      } else {
+        expect(await after.text()).toBe(before);
+      }
+    },
+  );
+
   test("keeps existing files and the configured board", async () => {
     const source = "// mine\n";
     const root = await createProject({
@@ -737,7 +826,7 @@ describe("build", () => {
   );
 
   test("edits under .well-known change the firmware fingerprint", async () => {
-    const asset = "src/public/.well-known/service";
+    const asset = "src/web/public/.well-known/service";
     const projectRoot = await createProject({
       "panio.config.ts": configFor("picow"),
       "src/main.ts": slice("GP15"),
@@ -1083,7 +1172,7 @@ testOn("arduino-nano")(
     expect(await flashAgain()).toBe(false);
     await write(root, { "src/unrelated.ts": "export const x = 1;\n" });
     expect(await flashAgain()).toBe(true);
-    await write(root, { "src/public/index.html": "<h1>panio</h1>" });
+    await write(root, { "src/web/public/index.html": "<h1>panio</h1>" });
     expect(await flashAgain()).toBe(true);
     expect(await flashAgain()).toBe(false);
     await rm(artifactPath);
@@ -1092,6 +1181,35 @@ testOn("arduino-nano")(
     const missing = await flash({ ...options, port: "/dev/missing" }, onEvent);
     expect(missing).toMatchObject({ ok: false, code: "PORT_NOT_FOUND" });
     expect(events.at(-1)).toMatchObject({ type: "error", code: "PORT_NOT_FOUND" });
+  },
+  60_000,
+);
+
+testOn("picow")(
+  "flash builds again after a package that a page uses has changed",
+  async () => {
+    const projectRoot = await createProject();
+    await initProject({ projectRoot, board: "picow", template: "api", installPackages: false });
+    const greeter = "node_modules/greeter/index.js";
+    await write(projectRoot, {
+      "node_modules/greeter/package.json": `{ "name": "greeter", "main": "index.js" }`,
+      [greeter]: `export const greeting = "one";`,
+      "node_modules/greeter/index.d.ts": "export const greeting: string;",
+      "src/web/index.html": `<script type="module" src="./main.ts"></script>`,
+      "src/web/main.ts": `import { greeting } from "greeter"; document.title = greeting;`,
+    });
+    const flashAgain = async () => {
+      const result = await flash({ projectRoot, flasherOptions: fakeFlasher(projectRoot) });
+      if (!result.ok) throw new Error(result.message);
+      return result.rebuilt;
+    };
+    expect(await flashAgain()).toBe(true);
+    expect(await flashAgain()).toBe(false);
+    await write(projectRoot, { [greeter]: `export const greeting = "two";` });
+    expect(await flashAgain()).toBe(true);
+    expect(await flashAgain()).toBe(false);
+    await write(projectRoot, { "src/web/main.ts": "document.title = 'three';" });
+    expect(await flashAgain()).toBe(true);
   },
   60_000,
 );
@@ -1232,6 +1350,37 @@ describe("dev", () => {
         { cmd: "monitor", port: "/dev/auto" },
         { cmd: "stop" },
       ]);
+    },
+    60_000,
+  );
+
+  testOn("arduino-nano")(
+    "rebuilds after edits of a page, and keeps the firmware through a broken one",
+    async () => {
+      using bundled = spyOn(web, "bundleWeb");
+      const { root, stages, reached, all } = await startDev("arduino-nano", "D2");
+      await reached("1 watching");
+      await write(root, {
+        "src/web/index.html": `<script type="module" src="./main.ts"></script>`,
+        "src/web/main.ts": "document.title = 'one';",
+      });
+      await reached("2 watching");
+      expect(stages().slice(4)).toEqual([
+        "2 rebuilding",
+        "2 flashing",
+        "2 monitoring",
+        "2 watching",
+      ]);
+      await write(root, { "src/web/main.ts": `import "./more.ts";` });
+      await reached("3 watching");
+      expect(stages().slice(8)).toEqual(["3 rebuilding", "3 error", "3 watching"]);
+      expect(all("diagnostics").at(-1)?.diagnostics).toContainEqual(
+        expect.objectContaining({ file: "src/web/main.ts", code: "WEB_BUNDLE" }),
+      );
+      await write(root, { "src/web/more.ts": "document.title = 'two';" });
+      await reached("4 watching");
+      expect(stages()).toContain("4 flashing");
+      expect(bundled).toHaveBeenCalledTimes(4);
     },
     60_000,
   );

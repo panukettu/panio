@@ -2,6 +2,7 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 
 import { BOARD_IDS, type BoardId, isBoardId } from "#boards";
+import { publicDirectory } from "#web";
 
 import type { MemoryConfig, ResolvedApiConfig, ResolvedPanioConfig } from "./define-config.ts";
 import type { ConfigErrorCode } from "./types.ts";
@@ -10,7 +11,8 @@ type Fields = Readonly<Record<string, unknown>>;
 
 const CONFIG_FILES = ["panio.config.ts", "panio.config.json"] as const;
 const DEFAULT_BAUD = 115_200;
-const DEFAULT_API: ResolvedApiConfig = { path: "src/api", static: "src/public", prefix: "/api" };
+const DEFAULT_API: ResolvedApiConfig = { path: "src/api", prefix: "/api" };
+const DEFAULT_WEB = "src/web";
 const URL_PREFIX = /^(?:\/[\w.~-]+)*$/u;
 const DOT_SEGMENT = /\/\.{1,2}(?:\/|$)/u;
 
@@ -116,23 +118,39 @@ function toPrefix(value: unknown): string {
   return value;
 }
 
-function toApi(value: unknown = {}): ResolvedApiConfig {
+function toApi(value: unknown, web: string): ResolvedApiConfig {
   if (!isFields(value)) {
     throw new TypeError(`"api" must be an object`);
   }
-  const {
-    path: routePath = DEFAULT_API.path,
-    static: staticPath = DEFAULT_API.static,
-    prefix = DEFAULT_API.prefix,
-  } = value;
-  const routes = toSourceDirectory(routePath, "api.path");
-  const files = toSourceDirectory(staticPath, "api.static");
-  const routeRoot = `${routes.toLowerCase()}/`;
-  const staticRoot = `${files.toLowerCase()}/`;
-  if (routeRoot.startsWith(staticRoot) || staticRoot.startsWith(routeRoot)) {
-    throw new TypeError(`"api.path" and "api.static" overlap: ${routes} and ${files}`);
+  if (value["static"] !== undefined) {
+    throw new TypeError(`"api.static" was removed, move its files to ${publicDirectory(web)}`);
   }
-  return { path: routes, static: files, prefix: toPrefix(prefix) };
+  const { path: routes = DEFAULT_API.path, prefix = DEFAULT_API.prefix } = value;
+  return { path: toSourceDirectory(routes, "api.path"), prefix: toPrefix(prefix) };
+}
+
+/** Ignores case, like the file systems of macOS and Windows. */
+function isWithin(directory: string, file: string): boolean {
+  return `${file}/`.toLowerCase().startsWith(`${directory}/`.toLowerCase());
+}
+
+type SourcePaths = Pick<ResolvedPanioConfig, "entry" | "api" | "web">;
+
+/** The device and the browser do not run the same sources. */
+function requireApart({ entry, api, web }: SourcePaths): void {
+  if (isWithin(web, api.path) || isWithin(api.path, web)) {
+    throw new TypeError(`"api.path" and "web" overlap: ${api.path} and ${web}`);
+  }
+  if (isWithin(web, entry)) {
+    throw new TypeError(`"entry" and "web" overlap: ${entry} and ${web}`);
+  }
+}
+
+function toSourcePaths({ entry, api = {}, web = DEFAULT_WEB }: Fields): SourcePaths {
+  const directory = toSourceDirectory(web, "web");
+  const paths = { entry: toEntry(entry), api: toApi(api, directory), web: directory };
+  requireApart(paths);
+  return paths;
 }
 
 function resolveConfig(value: unknown): ResolvedPanioConfig {
@@ -143,10 +161,9 @@ function resolveConfig(value: unknown): ResolvedPanioConfig {
   const { memory } = value;
   return {
     board,
-    entry: toEntry(value["entry"]),
+    ...toSourcePaths(value),
     serial: toSerial(value["serial"] ?? {}),
     ...(memory !== undefined && { memory: toMemory(memory) }),
-    api: toApi(value["api"]),
     targets: [...new Set([board, ...toTargets(value["targets"] ?? [])])],
   };
 }

@@ -3,9 +3,11 @@ import path from "node:path";
 
 import { createRouteTable } from "@0xp/panio/hal";
 
-import { BOARD_IDS, type BoardId, isBoardId } from "#boards";
+import { BOARD_IDS, type BoardId, getBoard, isBoardId } from "#boards";
+import { publicDirectory } from "#web";
 
 import { HTTP_METHODS } from "./http-server.ts";
+import { IGNORED_FILES } from "./site-files.ts";
 import type {
   HttpRouteHandlers,
   HttpSite,
@@ -18,7 +20,9 @@ import { type Fields, errorMessage, isFields } from "./worker-protocol.ts";
 const CONFIG_FILES = ["panio.config.ts", "panio.config.json"] as const;
 const DEFAULT_ENTRY = "src/main.ts";
 const DEFAULT_ROUTES_DIR = "src/api";
-const DEFAULT_ASSETS_DIR = "src/public";
+const DEFAULT_WEB_DIR = "src/web";
+/** Where public files were before there was a folder for pages. */
+const FORMER_PUBLIC_DIR = "src/public";
 const DEFAULT_PREFIX = "/api";
 const URL_PREFIX = /^(?:\/[\w.~-]+)*$/u;
 const DOT_SEGMENT = /\/\.{1,2}(?:\/|$)/u;
@@ -57,6 +61,11 @@ function toBoardId(value: unknown): BoardId {
   return value;
 }
 
+/** Without it, there is no HTTP server that could serve a site. */
+export function hasWifi(boardId: BoardId): boolean {
+  return getBoard(boardId).wireless.includes("wifi");
+}
+
 function isSourcePath(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -90,31 +99,71 @@ function toPrefix(value: unknown): string {
   return value;
 }
 
+type SourceField = readonly [name: string, place: string];
+
 /** Ignores case, like the file systems of macOS and Windows. */
-function requireApart(routes: string, assets: string): void {
-  const [routeRoot, assetRoot] = [`${routes}/`.toLowerCase(), `${assets}/`.toLowerCase()];
-  if (routeRoot.startsWith(assetRoot) || assetRoot.startsWith(routeRoot)) {
-    throw new TypeError(`"api.path" and "api.static" overlap: ${routes} and ${assets}`);
+function requireApart([name, place]: SourceField, web: string): void {
+  const [first, second] = [`${place}/`.toLowerCase(), `${web}/`.toLowerCase()];
+  if (first.startsWith(second) || second.startsWith(first)) {
+    throw new TypeError(`"${name}" and "web" overlap: ${place} and ${web}`);
   }
 }
 
+function toWeb({ web = DEFAULT_WEB_DIR, api }: Fields): string {
+  const directory = toSourceDirectory(web, "web");
+  if (isFields(api) && api["static"] !== undefined) {
+    throw new TypeError(
+      `"api.static" was removed, move its files to ${publicDirectory(directory)}`,
+    );
+  }
+  return directory;
+}
+
 /** Takes what `loadConfig` of `@0xp/panio` takes. */
-function toApi(root: string, value: unknown = {}): SimApi {
+function toApi(root: string, web: string, value: unknown = {}): SimApi {
   if (!isFields(value)) {
     throw new TypeError(`"api" must be an object`);
   }
-  const {
-    path: routePath = DEFAULT_ROUTES_DIR,
-    static: staticPath = DEFAULT_ASSETS_DIR,
-    prefix = DEFAULT_PREFIX,
-  } = value;
+  const { path: routePath = DEFAULT_ROUTES_DIR, prefix = DEFAULT_PREFIX } = value;
   const routes = toSourceDirectory(routePath, "api.path");
-  const assets = toSourceDirectory(staticPath, "api.static");
-  requireApart(routes, assets);
+  requireApart(["api.path", routes], web);
+  return { routesDir: path.join(root, routes), prefix: toPrefix(prefix) };
+}
+
+async function holdsFiles(directory: string): Promise<boolean> {
+  if (!statSync(directory, { throwIfNoEntry: false })?.isDirectory()) {
+    return false;
+  }
+  const files = await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: directory, dot: true }));
+  return files.some((file) => !IGNORED_FILES.includes(path.basename(file)));
+}
+
+function toRelative(root: string, file: string): string {
+  return path.relative(root, file).replaceAll(path.sep, "/");
+}
+
+async function requireMoved(root: string, { webDir, api }: SimProject): Promise<void> {
+  const former = path.join(root, FORMER_PUBLIC_DIR);
+  const isUsed = [webDir, api.routesDir].some((directory) =>
+    `${directory}${path.sep}`.startsWith(former + path.sep),
+  );
+  if (!isUsed && (await holdsFiles(former))) {
+    const target = publicDirectory(toRelative(root, webDir));
+    throw new Error(`${FORMER_PUBLIC_DIR} is not served, move its files to ${target}`);
+  }
+}
+
+type ProjectChoice = Pick<SimProjectOptions, "board" | "entry">;
+
+function toProject(root: string, config: Fields, { board, entry }: ProjectChoice): SimProject {
+  const web = toWeb(config);
+  const main = path.resolve(root, entry ?? toEntry(config["entry"]));
+  requireApart(["entry", toRelative(root, main)], web);
   return {
-    routesDir: path.join(root, routes),
-    assetsDir: path.join(root, assets),
-    prefix: toPrefix(prefix),
+    boardId: board ?? toBoardId(config["board"]),
+    entry: main,
+    api: toApi(root, web, config["api"]),
+    webDir: path.join(root, web),
   };
 }
 
@@ -124,22 +173,19 @@ function toApi(root: string, value: unknown = {}): SimApi {
  */
 export async function resolveProject(
   projectRoot: string,
-  { board, entry }: Pick<SimProjectOptions, "board" | "entry">,
+  choice: ProjectChoice,
 ): Promise<SimProject> {
   const root = path.resolve(projectRoot);
   if (!existsSync(root)) {
     throw new Error(`${root} does not exist`);
   }
   const file = await findConfig(root);
-  if (file === undefined && board === undefined) {
+  if (file === undefined && choice.board === undefined) {
     throw new Error(`no ${CONFIG_FILES.join(" or ")} in ${root}`);
   }
-  const config = file === undefined ? {} : await readConfig(file);
-  return {
-    boardId: board ?? toBoardId(config["board"]),
-    entry: path.resolve(root, entry ?? toEntry(config["entry"])),
-    api: toApi(root, config["api"]),
-  };
+  const project = toProject(root, file === undefined ? {} : await readConfig(file), choice);
+  await requireMoved(root, project);
+  return project;
 }
 
 /** `createRouteTable` knows which files are ignored: those that it neither serves nor rejects. */
@@ -178,9 +224,9 @@ async function importHandlers(file: string): Promise<HttpRouteHandlers> {
  * because a loading app has room for one error.
  */
 export async function loadHttpSite(
-  { routesDir, assetsDir, prefix }: SimApi,
+  { routesDir, prefix }: SimApi,
   onError: (problems: string) => void,
-): Promise<HttpSite> {
+): Promise<Pick<HttpSite, "routes" | "handlers">> {
   const handlers = new Map<string, HttpRouteHandlers>();
   const problems: string[] = [];
   for (const file of await listRouteFiles(routesDir, prefix)) {
@@ -195,5 +241,5 @@ export async function loadHttpSite(
   if (problems.length > 0) {
     onError(problems.join("\n"));
   }
-  return { routes, handlers, assetsDir };
+  return { routes, handlers };
 }

@@ -31,6 +31,8 @@ import type {
   WsSocket,
 } from "@0xp/panio/hal";
 
+import type { WebFile } from "#web";
+
 import type { VirtualAudio } from "./audio.ts";
 import type { VirtualBleCentral } from "./ble-central.ts";
 import type { VirtualCamera } from "./camera.ts";
@@ -39,6 +41,7 @@ import type { Bm8563State } from "./devices/bm8563.ts";
 import type { Ds1307State } from "./devices/ds1307.ts";
 import type { Mlx90393State } from "./devices/mlx90393.ts";
 import type { Mmc5603State } from "./devices/mmc5603.ts";
+import type { LiveReload } from "./live-reload.ts";
 import type { VirtualPulse } from "./pulse.ts";
 import type { VirtualSdCard } from "./sd.ts";
 import type { VirtualStepper } from "./stepper.ts";
@@ -390,7 +393,21 @@ export interface HttpSite {
   /** By `file` of the route. */
   readonly handlers: ReadonlyMap<string, HttpRouteHandlers>;
   /** Absolute path. Its files are read for every request. */
-  readonly assetsDir?: string;
+  readonly publicDir?: string;
+  /** Asked for every request that no route matches. */
+  readonly pages?: () => SitePages;
+  /** Absent unless open pages are to load again after a change. */
+  readonly liveReload?: LiveReload;
+}
+
+/** What Bun has made of the pages of a project. */
+export interface SitePages {
+  /** None if there is an `error`. */
+  readonly files: readonly WebFile[];
+  /** Every problem with its place, one per line. */
+  readonly error?: string;
+  /** Another one after each change of the pages or public files. */
+  readonly version: number;
 }
 
 export interface VirtualHttpPorts {
@@ -700,14 +717,14 @@ export interface SimProject {
   /** Absolute path of the entry module. */
   readonly entry: string;
   readonly api: SimApi;
+  /** Absolute path of `web`. */
+  readonly webDir: string;
 }
 
 /** `api` of the config. */
 export interface SimApi {
   /** Absolute path of `api.path`. */
   readonly routesDir: string;
-  /** Absolute path of `api.static`. */
-  readonly assetsDir: string;
   readonly prefix: string;
 }
 
@@ -726,10 +743,12 @@ export interface SimRunnerOptions extends SimProjectOptions {
   /** Attach virtual displays and sensors when the app first talks to them. Defaults to `true`. */
   readonly autoDevices?: boolean;
   /**
-   * Restart the app when its sources or the config change, and report changes of the static assets,
-   * which need no restart. Defaults to `true`.
+   * Restart the app when its sources or the config change, and bundle the pages again when theirs
+   * do, which needs no restart. Defaults to `true`.
    */
   readonly watch?: boolean;
+  /** Add a script to pages that loads them again after a change. Defaults to `false`. */
+  readonly liveReload?: boolean;
   /**
    * Port of the host for the HTTP server of the app; 0 picks a free one. Defaults to the port that
    * the app asks for or, in place of one below 1024, to 8080 or a free one.

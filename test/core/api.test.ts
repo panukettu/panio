@@ -73,10 +73,10 @@ test("typechecks unsaved routes without a directory on disk", async () => {
 });
 
 test("uses the configured directories and prefix to warn when a route shadows a file", async () => {
-  const api = { path: "src/routes", static: "src/site", prefix: "/v1" };
+  const api = { path: "src/routes", prefix: "/v1" };
   await write({
-    "panio.config.json": JSON.stringify({ board: "picow", api }),
-    "src/site/v1/blog/index.html": "Blog",
+    "panio.config.json": JSON.stringify({ board: "picow", web: "src/site", api }),
+    "src/site/public/v1/blog/index.html": "Blog",
     "src/api/ignored.ts": "broken",
   });
   const file = "src/routes/blog/route.ts";
@@ -93,12 +93,12 @@ test("uses the configured directories and prefix to warn when a route shadows a 
 
 test("check passes static metadata, including dotfiles and both index URLs", async () => {
   await write({
-    "src/public/index.html": "home",
-    "src/public/sub/index.html": "sub",
-    "src/public/.well-known/data.json": "{}",
-    "src/public/asset.bin": "☀",
-    "src/public/.DS_Store": "ignored",
-    "src/public/sub/Thumbs.db": "ignored",
+    "src/web/public/index.html": "home",
+    "src/web/public/sub/index.html": "sub",
+    "src/web/public/.well-known/data.json": "{}",
+    "src/web/public/asset.bin": "☀",
+    "src/web/public/.DS_Store": "ignored",
+    "src/web/public/sub/Thumbs.db": "ignored",
   });
   using observed = spyOn(compiler, "checkProject");
   const result = await check({ projectRoot });
@@ -116,7 +116,7 @@ test("check passes static metadata, including dotfiles and both index URLs", asy
     "/sub/index.html",
   ]);
   expect(assets.find(({ urlPath }) => urlPath === "/asset.bin")).toEqual({
-    file: "src/public/asset.bin",
+    file: "src/web/public/asset.bin",
     contentType: "application/octet-stream",
     rawBytes: 3,
     urlPath: "/asset.bin",
@@ -129,15 +129,15 @@ test("check passes static metadata, including dotfiles and both index URLs", asy
 test("check overlays new, edited and empty static files and groups shadow warnings", async () => {
   await write({
     "src/api/[file].ts": GET,
-    "src/public/api/edit": "old",
-    "src/public/api/empty": "old",
+    "src/web/public/api/edit": "old",
+    "src/web/public/api/empty": "old",
   });
   const virtualFiles = {
-    "src/public/api/new": "new",
-    "src/public/api/edit": "☀☀",
-    "src/public/api/empty": "",
-    "src/public-other/wrong": "ignored",
-    "src/public/../wrong": "ignored",
+    "src/web/public/api/new": "new",
+    "src/web/public/api/edit": "☀☀",
+    "src/web/public/api/empty": "",
+    "src/web/public-other/wrong": "ignored",
+    "src/web/public/../wrong": "ignored",
   };
   using observed = spyOn(compiler, "checkProject");
   const { diagnostics } = await check({ projectRoot, virtualFiles });
@@ -156,7 +156,7 @@ test("check overlays new, edited and empty static files and groups shadow warnin
 test("match literal route segments against encoded URLs", async () => {
   const names = ["100%", "hello#world", "a%20b"];
   for (const name of names) {
-    await write({ [`src/api/${name}.ts`]: GET, [`src/public/api/${name}`]: name });
+    await write({ [`src/api/${name}.ts`]: GET, [`src/web/public/api/${name}`]: name });
   }
   const { diagnostics } = await check({ projectRoot });
   for (const name of names) {
@@ -171,10 +171,10 @@ test("match literal route segments against encoded URLs", async () => {
 });
 
 test.skipIf(path.sep !== "/")("keep literal backslashes inside POSIX filenames", async () => {
-  const file = String.raw`src/public/api/..\other.txt`;
+  const file = String.raw`src/web/public/api/..\other.txt`;
   await write({
     [file]: "inside",
-    "src/public/api/..%5Cother.txt": "encoded",
+    "src/web/public/api/..%5Cother.txt": "encoded",
     "src/api/..\\other.txt.ts": GET,
     "src/api/..%5Cother.txt.ts": GET,
     "src/other.ts": "broken",
@@ -193,7 +193,7 @@ test.skipIf(path.sep !== "/")("keep literal backslashes inside POSIX filenames",
 test.skipIf(path.sep !== "/")(
   "a static overlay cannot shadow an unrelated source file",
   async () => {
-    const virtualFiles = { "src/public/..\\main.ts": "this is static content" };
+    const virtualFiles = { "src/web/public/..\\main.ts": "this is static content" };
     const { ok } = await check({ projectRoot, virtualFiles });
     expect(ok).toBe(true);
   },
@@ -219,8 +219,8 @@ async function buildSite(virtualFiles?: Readonly<Record<string, string>>) {
 test("build uses gzip only for smaller representations and keeps identity bytes intact", async () => {
   const html = "<h1>Panio</h1>".repeat(100);
   await write({
-    "src/public/index.html": html,
-    "src/public/app.js": "a()",
+    "src/web/public/index.html": html,
+    "src/web/public/app.js": "a()",
     "src/api/health.ts": GET,
   });
   const { routeFiles, page, script } = await buildSite();
@@ -243,8 +243,8 @@ test("build uses gzip only for smaller representations and keeps identity bytes 
 }, 30_000);
 
 test("build uses overlay bytes for compression, ETags and empty files", async () => {
-  const home = "src/public/index.html";
-  const script = "src/public/app.js";
+  const home = "src/web/public/index.html";
+  const script = "src/web/public/app.js";
   await write({ [home]: "saved", [script]: "a()" });
   const before = await buildSite();
   const html = "☀".repeat(100);
@@ -260,10 +260,11 @@ test("hash both symlinked API directories and load a directly imported route onc
     "src/main.ts": `${MAIN} import "../endpoints/page.ts";`,
     "endpoints/page.ts": `${GET} import { program } from "../src/main.ts"; program.spawn(async () => {});`,
     "site/index.html": "home",
+    "src/web/tsconfig.json": "{}",
   });
   await Promise.all([
     symlink("../endpoints", path.join(projectRoot, "src/api")),
-    symlink("../site", path.join(projectRoot, "src/public")),
+    symlink("../../site", path.join(projectRoot, "src/web/public")),
   ]);
   const result = await check({ projectRoot });
   expect(result.diagnostics.filter(({ severity }) => severity === "error")).toEqual([]);
@@ -289,7 +290,7 @@ test("resolve an imported unsaved route under a linked directory", async () => {
 });
 
 test("editing HTML changes the ETag and firmware fingerprint even at the same length", async () => {
-  const home = "src/public/index.html";
+  const home = "src/web/public/index.html";
   await write({ [home]: "Panio" });
   const before = await buildSite();
   await write({ [home]: "PANIO" });

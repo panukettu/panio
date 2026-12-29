@@ -17,7 +17,7 @@ function toDocument(
   projects: Projects,
   document: vscode.TextDocument,
 ): LanguageDocument | undefined {
-  const root = projects.containing(document.fileName);
+  const root = projects.containingFirmware(document.fileName);
   if (root === undefined) {
     return undefined;
   }
@@ -74,7 +74,7 @@ export class LiveDiagnostics {
   }
 
   inspect(document: vscode.TextDocument): void {
-    const root = this.#projects.containing(document.fileName);
+    const root = this.#projects.containingFirmware(document.fileName);
     if (root === undefined || !isLiveEnabled(document.uri)) {
       this.#collection.delete(document.uri);
       return;

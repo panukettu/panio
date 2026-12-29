@@ -46,6 +46,21 @@ program.every(ms(20), async () => {
 });
 `;
 
+const SERVER_APP = `import { board } from "@0xp/panio/board";
+import { Program } from "@0xp/panio/std/core";
+import { HttpServer } from "@0xp/panio/std/http";
+import { Wifi } from "@0xp/panio/std/wifi";
+
+const program = new Program(board, {
+  devices: { wifi: new Wifi(board.wifi), server: new HttpServer(board.wifi) },
+});
+const { wifi, server } = program.devices;
+program.spawn(async () => {
+  await wifi.startAp("panio-setup", "password");
+  await server.start();
+});
+`;
+
 const { boards } = await doctor({ projectRoot: ROOT, boards: ["arduino-nano", "esp32-c3"] });
 const [isNanoReady, isC3Ready] = boards.map(({ ready }) => ready);
 
@@ -108,8 +123,8 @@ async function panio(...args: readonly string[]) {
 }
 
 /** Resolves once the workbench is up. */
-async function spawnSim(projectRoot: string) {
-  const child = spawnBinary("panio-sim", [projectRoot, "--port", "0"]);
+async function spawnSim(projectRoot: string, ...flags: readonly string[]) {
+  const child = spawnBinary("panio-sim", [projectRoot, "--port", "0", ...flags]);
   const reader = child.stdout.pipeThrough(new TextDecoderStream()).getReader();
   let output = "";
   let url: string | undefined;
@@ -288,6 +303,42 @@ describe("panio-sim", () => {
     child.kill("SIGINT");
     expect(await child.exited).toBe(0);
   }, 30_000);
+
+  test("bundles pages with packages of the project, and again after each change", async () => {
+    const root = path.join(workDir, "pages");
+    await Bun.write(path.join(root, "panio.config.ts"), configFor("picow"));
+    await Bun.write(path.join(root, "src/main.ts"), SERVER_APP);
+    const tsconfig = { compilerOptions: { jsx: "react-jsx", jsxImportSource: "dom" } };
+    await Bun.write(path.join(root, "src/web/tsconfig.json"), JSON.stringify(tsconfig));
+    const main = path.join(root, "src/web/main.tsx");
+    await Bun.write(main, `console.log(<h1>one</h1>);`);
+    await Bun.write(
+      path.join(root, "src/web/index.html"),
+      `<h1>Home</h1><script type="module" src="./main.tsx"></script>`,
+    );
+    const { child, url } = await spawnSim(root, "--http-port", "0");
+    const until = listen(url);
+    expect(await until(({ type }) => type === "app_error")).toMatchObject({
+      source: "web",
+      message: expect.stringContaining(`${main}:1:`),
+    });
+
+    const dom = path.join(root, "node_modules/dom");
+    await Bun.write(path.join(dom, "index.js"), `export const jsx = (...node) => ["made", node];`);
+    await Bun.write(path.join(dom, "package.json"), `{ "exports": { "./*": "./index.js" } }`);
+    await Bun.write(path.join(root, "package.json"), `{ "dependencies": { "dom": "1.0.0" } }`);
+    await until(({ type }) => type === "assets_changed");
+    const snapshot = (await (await fetch(`${url}/api/snapshot`)).json()) as SimSnapshot;
+    const site = snapshot.httpServer?.url;
+    const page = await fetch(`${site}/`);
+    expect(page.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(await page.text()).toContain('src="/index.js"');
+    const script = await (await fetch(`${site}/index.js`)).text();
+    expect(script).toContain('"made"');
+    expect(script).toContain('"one"');
+    child.kill("SIGINT");
+    expect(await child.exited).toBe(0);
+  }, 10_000);
 
   test("gives a project without node_modules virtual radios", async () => {
     const root = path.join(workDir, "bare-radio");

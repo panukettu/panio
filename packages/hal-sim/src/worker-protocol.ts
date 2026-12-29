@@ -2,6 +2,7 @@ import type { BleValue, HttpMethod, SavedState } from "@0xp/panio/hal";
 
 import { type BoardId, isBoardId } from "#boards";
 
+import type { PagesUpdate } from "./page-bundler.ts";
 import type {
   BoardInfo,
   EnvironmentReading,
@@ -92,8 +93,11 @@ export type SimCommand<Type extends CommandType = CommandType> = {
 
 export interface AppErrorMessage {
   readonly type: "app_error";
-  /** `app` errors last until the next reload; `command` errors concern one rejected command. */
-  readonly source: "app" | "command";
+  /**
+   * `app` errors last until the next reload, and `web` errors, of the pages, also until the next
+   * `assets_changed`. `command` errors concern one rejected command.
+   */
+  readonly source: "app" | "web" | "command";
   readonly message: string;
 }
 
@@ -108,8 +112,8 @@ interface ReloadedMessage {
   readonly boardId: BoardId;
 }
 
-/** Static assets have changed on disk. The next requests get the new ones without a restart. */
-interface AssetsChangedMessage {
+/** Pages or public files have changed. The next requests get the new ones without a restart. */
+export interface AssetsChangedMessage {
   readonly type: "assets_changed";
   /** URL paths. */
   readonly paths: readonly string[];
@@ -134,7 +138,7 @@ export type ServerMessage = RunnerMessage | BoardsMessage;
 
 export interface StartRequest
   extends
-    Required<Pick<SimRunnerOptions, "projectRoot" | "clock" | "autoDevices">>,
+    Required<Pick<SimRunnerOptions, "projectRoot" | "clock" | "autoDevices" | "liveReload">>,
     Pick<SimProjectOptions, "board" | "entry"> {
   readonly type: "start";
   readonly saved: ReadonlyMap<BoardId, SavedState>;
@@ -154,8 +158,13 @@ interface ShutDownRequest {
   readonly type: "shutDown";
 }
 
+/** Sent after `configured` and after each change. */
+export interface PagesMessage extends PagesUpdate {
+  readonly type: "pages";
+}
+
 export type HostMessage = StartRequest | SnapshotRequest | SimCommand<WorkerCommandType>;
-export type WorkerRequest = HostMessage | ShutDownRequest;
+export type WorkerRequest = HostMessage | PagesMessage | ShutDownRequest;
 
 /** The board exists and takes commands; the app is about to be imported. */
 interface ConfiguredMessage {
@@ -199,6 +208,7 @@ export type WorkerMessage =
   | SnapshotResponse
   | ShutDownMessage
   | AppErrorMessage
+  | AssetsChangedMessage
   | JsonSimEvent;
 
 export function toJsonEvent(event: SimEvent): JsonSimEvent {

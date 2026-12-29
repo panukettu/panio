@@ -34,9 +34,14 @@ export function paramNames({ segments }: ApiRoute): readonly string[] {
   return segments.flatMap((segment) => (segment.kind === "param" ? [segment.name] : []));
 }
 
+/** The same for two URLs of one file. Checks have no bytes. */
+function contentOf({ bytes, file }: HttpAsset): unknown {
+  return bytes ?? file;
+}
+
 /** The files behind the URLs; two of them can lead to one. */
 export function assetFiles({ assets }: RouteModel): readonly HttpAsset[] {
-  return [...new Map(assets.map((asset) => [asset.file, asset])).values()];
+  return [...new Map(assets.map((asset) => [contentOf(asset), asset])).values()];
 }
 
 /** Checks do not read the files, so they count what a build would compress. */
@@ -149,9 +154,9 @@ function assetData(name: string, asset: HttpAsset): StaticObject {
 
 function assetObjects(model: RouteModel): readonly StaticObject[] {
   const files = assetFiles(model);
-  const names = new Map(files.map(({ file }, index) => [file, `asset_${index}`]));
+  const names = new Map(files.map((asset, index) => [contentOf(asset), `asset_${index}`]));
   const rows = model.assets.map((asset, index) =>
-    assetRow(asset, index, names.get(asset.file) ?? ""),
+    assetRow(asset, index, names.get(contentOf(asset)) ?? ""),
   );
   return [
     ...files.map((asset, index) => assetData(`asset_${index}`, asset)),

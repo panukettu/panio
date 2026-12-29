@@ -4,7 +4,7 @@ import * as vscode from "vscode";
 
 import type { BoardId } from "#boards";
 
-import { activeBoard, findConfigFile } from "../shared/config-reader.ts";
+import { activeBoard, findConfigFile, isWebFile } from "../shared/config-reader.ts";
 import { currentHost } from "./binary.ts";
 import type { ProjectFiles, Target } from "./types.ts";
 
@@ -48,6 +48,16 @@ export class Projects {
   /** The innermost project around `file`. */
   containing(file: string): string | undefined {
     return this.#roots.findLast((root) => isInside(root, file));
+  }
+
+  isWeb(root: string, file: string): boolean {
+    return isWebFile(root, file, this.#host.readText);
+  }
+
+  /** The innermost project around `file`, unless the file is for the browser. */
+  containingFirmware(file: string): string | undefined {
+    const root = this.containing(file);
+    return root === undefined || this.isWeb(root, file) ? undefined : root;
   }
 
   /** The project in `folder` that was edited last. */

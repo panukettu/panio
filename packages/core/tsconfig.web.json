@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ESNext", "DOM", "DOM.Iterable"],
+    "customConditions": [],
+    "jsx": "react-jsx",
+    "noUncheckedSideEffectImports": false
+  },
+  "files": ["./web-assets.d.ts"],
+  "include": ["${configDir}"],
+  "exclude": ["${configDir}/public"]
+}

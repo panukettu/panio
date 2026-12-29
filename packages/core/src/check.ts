@@ -1,7 +1,7 @@
 import { checkProject } from "#compiler";
 
 import { discardEvent } from "./events.ts";
-import { compilerOptions, emitAnalysis, openProject, writeBoardDts } from "./project.ts";
+import { analyze, emitAnalysis, openProject, writeBoardDts } from "./project.ts";
 import type { CheckOptions, CoreCheckResult, EventSink } from "./types.ts";
 
 export async function check(
@@ -10,7 +10,7 @@ export async function check(
 ): Promise<CoreCheckResult> {
   const project = await openProject(options);
   await writeBoardDts(project.root, project.board, onEvent);
-  const result = await checkProject(await compilerOptions(project, options));
+  const result = await analyze(project, options, checkProject);
   emitAnalysis(project, result, onEvent);
   const ok = result.diagnostics.every(({ severity }) => severity !== "error");
   return { ok, board: project.board.id, ...result };

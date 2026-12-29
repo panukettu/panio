@@ -23,7 +23,7 @@ Runs a panio project on a virtual board and serves a live workbench for it.
   --port <n>         Port of the workbench, ${DEFAULT_PORT} by default, 0 for a free one
   --http-port <n>    Port of this machine for the HTTP server of the app, 0 for a free one.
                      By default the one the app asks for or, if below 1024, ${DEFAULT_HTTP_PORT}
-  --no-watch         Do not restart the app when its sources change
+  --no-watch         Do not follow changes of the app and its pages
   --no-auto-devices  Do not attach virtual displays and sensors
   --headless         Print the serial log without serving the workbench
   -h, --help         Show the usage
@@ -122,6 +122,7 @@ function parseCommandLine(argv: readonly string[], cwd: string): SimCliRequest {
       ...toPorts(values.port, values["http-port"]),
       ...(values.entry !== undefined && { entry: values.entry }),
       watch: !values["no-watch"],
+      liveReload: !values["no-watch"],
       autoDevices: !values["no-auto-devices"],
     },
   };

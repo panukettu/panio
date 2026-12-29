@@ -150,6 +150,8 @@ class Ide {
   readonly taskEnded = new EventEmitter<{ execution: { task: vscode.Task } }>();
   readonly settingsChanged = new EventEmitter<{ affectsConfiguration: () => boolean }>();
   taskProvider: vscode.TaskProvider | undefined;
+  completions: vscode.CompletionItemProvider | undefined;
+  hovers: vscode.HoverProvider | undefined;
 
   constructor(readonly root: string) {}
 
@@ -259,8 +261,14 @@ mock.module("vscode", () => ({
   },
   env: { openExternal: async (uri: Uri) => ide.opened.push(uri.fsPath) },
   languages: {
-    registerCompletionItemProvider: () => disposable,
-    registerHoverProvider: () => disposable,
+    registerCompletionItemProvider: (_: unknown, provider: vscode.CompletionItemProvider) => {
+      ide.completions = provider;
+      return disposable;
+    },
+    registerHoverProvider: (_: unknown, provider: vscode.HoverProvider) => {
+      ide.hovers = provider;
+      return disposable;
+    },
     onDidChangeDiagnostics: (listener: (event: { uris: Uri[] }) => void) =>
       ide.diagnosticsChanged.event(listener),
     getDiagnostics: ({ fsPath }: Uri) => [
@@ -669,6 +677,58 @@ test("live diagnostics run while typing and can be turned off", async () => {
   ide.settings["liveDiagnostics"] = false;
   ide.settingsChanged.fire({ affectsConfiguration: () => true });
   expect(ide.problemsIn("src/main.ts")).toEqual([]);
+});
+
+/** What the editor offers and shows at the end of `text`. */
+function assistance(file: string, text: string) {
+  const fileName = path.join(ide.root, file);
+  const document = {
+    uri: new Uri(fileName),
+    fileName,
+    getText: () => text,
+    offsetAt: () => text.length,
+    positionAt: (offset: number) => offset,
+  } as unknown as vscode.TextDocument;
+  const [position, token] = [{} as vscode.Position, {} as vscode.CancellationToken];
+  const context = {} as vscode.CompletionContext;
+  return {
+    completions: ide.completions?.provideCompletionItems(document, position, token, context),
+    hover: ide.hovers?.provideHover(document, position, token),
+  };
+}
+
+test.each(["src/web", "src/site"])("browser code in %s is not firmware", async (web) => {
+  const config = `export default { board: "pico"${web === "src/web" ? "" : `, web: "${web}"`} };`;
+  await openWithFakeCli({ "panio.config.ts": config });
+  const page = `class Page { title = document.title; }
+export default <p>{new Map().size}</p>;`;
+  ide.openText("src/page.ts", page);
+  expect(ide.problemsIn("src/page.ts")).not.toEqual([]);
+  for (const file of ["main.tsx", "page.ts", "style.css", "index.html", "public/app.js"]) {
+    ide.openText(`${web}/${file}`, page);
+    expect(ide.problemsIn(`${web}/${file}`)).toEqual([]);
+  }
+
+  const pin = `import { board } from "@0xp/panio/board";\nboard.pins.LED`;
+  const device = assistance("src/main.ts", pin);
+  expect(device.completions).not.toBeUndefined();
+  expect(device.hover).not.toBeUndefined();
+  expect(assistance(`${web}/util.ts`, pin)).toEqual({ completions: undefined, hover: undefined });
+});
+
+test("saving any file of the web folder runs a check, other pages do not", async () => {
+  const calls = await openWithFakeCli();
+  const checks = async () => (await calls("check")).length;
+  let before = await checks();
+  for (const file of ["main.tsx", "style.css", "index.html", "tsconfig.json"]) {
+    ide.save(`src/web/${file}`);
+    while ((await checks()) === before) await Bun.sleep(5);
+    before = await checks();
+  }
+  ide.save("docs/index.html");
+  ide.save("src/notes.css");
+  await Bun.sleep(500);
+  expect(await checks()).toBe(before);
 });
 
 /* ---- Hardware ---- */

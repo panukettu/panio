@@ -4,7 +4,9 @@ import type { SavedState } from "@0xp/panio/hal";
 
 import type { BoardId } from "#boards";
 
+import { PageBundler, type PagesUpdate } from "./page-bundler.ts";
 import { ProjectWatcher } from "./project-watcher.ts";
+import { hasWifi } from "./project.ts";
 import type {
   JsonSimEvent,
   SimProject,
@@ -15,12 +17,15 @@ import type {
 } from "./types.ts";
 import type {
   AppErrorMessage,
+  AssetsChangedMessage,
+  PagesMessage,
   RunnerListener,
   RunnerMessage,
   SavedMessage,
   ShutDownMessage,
   SimCommand,
   SnapshotResponse,
+  StartRequest,
   WorkerMessage,
   WorkerRequest,
 } from "./worker-protocol.ts";
@@ -34,12 +39,19 @@ const BOOT_OVERDUE = `the app has been loading for ${BOOT_DEADLINE_MS} ms: does 
 
 interface Boot {
   readonly settle: (failure?: Error) => void;
-  readonly deadline: Timer;
+  /** Stopped while the app waits for its pages. */
+  deadline: Timer;
 }
 
 interface SnapshotRequest {
   readonly resolve: (snapshot: SimSnapshot) => void;
   readonly reject: (error: Error) => void;
+}
+
+/** Does nothing if the worker has been replaced in the meantime. */
+function sendPages(worker: Worker | undefined, update: PagesUpdate): void {
+  const message: PagesMessage = { type: "pages", ...update };
+  worker?.postMessage(message, []);
 }
 
 /** Runs an unmodified Panio project in a worker, which every reload replaces. */
@@ -72,12 +84,17 @@ export class SimRunner {
   #hasStarted = false;
   #stopped = false;
   #appError: AppErrorMessage | undefined;
+  #webError: AppErrorMessage | undefined;
+  readonly #bundler: PageBundler;
+  /** Of the public files that have changed together with the app, for the next pages. */
+  readonly #publicPaths: string[] = [];
   #watcher: ProjectWatcher | undefined;
 
   constructor(options: SimRunnerOptions = {}) {
     this.#options = options;
     this.#projectRoot = path.resolve(options.projectRoot ?? ".");
     this.#board = options.board;
+    this.#bundler = new PageBundler(this.#projectRoot);
     if (options.onMessage !== undefined) {
       this.#listeners.add(options.onMessage);
     }
@@ -91,6 +108,11 @@ export class SimRunner {
   /** The latest error of the running app. */
   get appError(): AppErrorMessage | undefined {
     return this.#appError;
+  }
+
+  /** The latest error of the app and that of its pages, as long as they last. */
+  get errors(): readonly AppErrorMessage[] {
+    return [this.#appError, this.#webError].filter((error) => error !== undefined);
   }
 
   /** Streams every later message; `snapshot` has the state so far. */
@@ -184,15 +206,19 @@ export class SimRunner {
   /** Resolves once the app is loaded, or to the reason why there is no board. */
   async #startWorker(): Promise<Error | undefined> {
     this.#appError = undefined;
+    this.#webError = undefined;
     this.#worker = this.#spawn();
     this.#postStart();
     for (const requestId of this.#requests.keys()) {
       this.#post({ type: "snapshot", requestId });
     }
     return new Promise((settle) => {
-      const deadline = setTimeout(() => this.#onOverdue(), BOOT_DEADLINE_MS);
-      this.#boot = { settle, deadline };
+      this.#boot = { settle, deadline: this.#startDeadline() };
     });
+  }
+
+  #startDeadline(): Timer {
+    return setTimeout(() => this.#onOverdue(), BOOT_DEADLINE_MS);
   }
 
   #spawn(): Worker {
@@ -260,21 +286,28 @@ export class SimRunner {
   }
 
   #postStart(): void {
-    const { entry, clock = "realtime", autoDevices = true } = this.#options;
-    const board = this.#board;
-    const fallbackBoard = this.#project && (board ?? this.#project.boardId);
+    const { entry, clock = "realtime", autoDevices = true, liveReload = false } = this.#options;
     this.#post({
       type: "start",
       saved: this.#saved,
       projectRoot: this.#projectRoot,
       clock,
       autoDevices,
+      liveReload,
       wifiRoutes: [...this.#wifiRoutes.values()],
       http: this.#httpPorts(),
-      ...(board !== undefined && { board }),
       ...(entry !== undefined && { entry }),
-      ...(fallbackBoard !== undefined && { fallbackBoard }),
+      ...this.#boards(),
     });
+  }
+
+  #boards(): Pick<StartRequest, "board" | "fallbackBoard"> {
+    const board = this.#board;
+    const fallbackBoard = this.#project && (board ?? this.#project.boardId);
+    return {
+      ...(board !== undefined && { board }),
+      ...(fallbackBoard !== undefined && { fallbackBoard }),
+    };
   }
 
   #receive(message: WorkerMessage): void {
@@ -305,7 +338,7 @@ export class SimRunner {
     }
   }
 
-  #onEvent(message: JsonSimEvent | ShutDownMessage | SavedMessage): void {
+  #onEvent(message: JsonSimEvent | AssetsChangedMessage | ShutDownMessage | SavedMessage): void {
     if (message.type === "saved") {
       this.#saved.set(message.boardId, message.values);
       return;
@@ -313,6 +346,9 @@ export class SimRunner {
     if (message.type === "shut_down") {
       this.#onShutDown?.();
       return;
+    }
+    if (message.type === "assets_changed") {
+      this.#webError = undefined;
     }
     if (message.type === "http_server" && message.running) {
       this.#httpPort = message.port;
@@ -326,26 +362,45 @@ export class SimRunner {
   }
 
   #configure(project: SimProject): void {
-    const { entry, api } = project;
-    const hasMoved =
-      !Bun.deepEquals(project.api, this.#project?.api) || entry !== this.#project?.entry;
+    const previous = this.#project && { ...this.#project, boardId: project.boardId };
     this.#project = project;
-    if (hasMoved && this.#options.watch !== false && !this.#stopped) {
+    if (this.#options.watch !== false && !this.#stopped && !Bun.deepEquals(project, previous)) {
       this.#watcher?.close();
       this.#watcher = new ProjectWatcher({
         projectRoot: this.#projectRoot,
-        entry,
-        api,
-        onAssets: (files) => this.#onAssets(files, api.assetsDir),
-        onChange: () => void this.reload(),
+        project,
+        onPages: (publicPaths) => void this.#updatePages(publicPaths),
+        onChange: (publicPaths) => {
+          this.#publicPaths.push(...publicPaths);
+          void this.reload();
+        },
         onError: ({ message }) => this.#onError({ type: "app_error", source: "command", message }),
       });
     }
+    if (hasWifi(project.boardId)) {
+      void this.#sendFirstPages(project);
+    }
   }
 
-  #onAssets(files: readonly string[], assetsDir: string): void {
-    const paths = files.map((file) => file.slice(assetsDir.length).replaceAll("\\", "/"));
-    this.#emit({ type: "assets_changed", paths });
+  /** The app cannot finish loading before that, however long it takes. */
+  async #sendFirstPages({ webDir }: SimProject): Promise<void> {
+    const [worker, boot] = [this.#worker, this.#boot];
+    clearTimeout(boot?.deadline);
+    sendPages(worker, await this.#bundler.update(webDir, this.#publicPaths.splice(0)));
+    if (boot !== undefined && boot === this.#boot) {
+      boot.deadline = this.#startDeadline();
+    }
+  }
+
+  async #updatePages(publicPaths: readonly string[]): Promise<void> {
+    if (this.#project === undefined || !hasWifi(this.#project.boardId)) {
+      return;
+    }
+    const worker = this.#worker;
+    const update = await this.#bundler.update(this.#project.webDir, publicPaths);
+    if (update.paths.length > 0 || update.pages.error !== undefined) {
+      sendPages(worker, update);
+    }
   }
 
   #onBooted(snapshot: SimSnapshot): void {
@@ -360,8 +415,8 @@ export class SimRunner {
     if (this.#hasStarted) {
       this.#emit({ type: "reloaded", boardId: snapshot.board.id });
     }
-    if (this.#appError !== undefined) {
-      this.#emit(this.#appError);
+    for (const error of this.errors) {
+      this.#emit(error);
     }
     if (this.#hasStarted) {
       this.#emit({ type: "snapshot", snapshot });
@@ -386,6 +441,8 @@ export class SimRunner {
   #onError(error: AppErrorMessage): void {
     if (error.source === "app") {
       this.#appError = error;
+    } else if (error.source === "web") {
+      this.#webError = error;
     }
     if (error.source === "command" || this.#boot === undefined) {
       this.#emit(error);

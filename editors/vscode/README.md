@@ -7,7 +7,8 @@ Pin-aware TypeScript completions, instant diagnostics, build, flash, serial moni
 - Pin completion ranked by bus signal (`i2c`, `spi`, `uart`, `pwm`, `adc`)
 - Board, bus, pin, and sized-primitive hover documentation
 - Live diagnostics for unsupported firmware syntax while typing
-- Check-on-save with SRAM usage in the status bar
+- Code for the browser in `src/web` (or the `web` folder of the config) is left to TypeScript
+- Check-on-save with SRAM usage in the status bar, also for pages and styles
 - Board and port pickers, tasks, build, flash, monitor, dev, and simulator commands
 
 ## Requirements

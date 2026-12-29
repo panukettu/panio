@@ -16,7 +16,7 @@ import { resolveTsserverPath } from "./tsgo.ts";
 import type { ProjectOptions, Session } from "./types.ts";
 
 /** Mirrors `@0xp/panio/tsconfig.base.json`, so the editor and `panio check` agree. */
-const COMPILER_OPTIONS = {
+export const COMPILER_OPTIONS = {
   lib: ["lib.esnext.d.ts"],
   target: ScriptTarget.ESNext,
   module: ModuleKind.Preserve,
@@ -39,8 +39,9 @@ function hasLiteralBackslash(file: string): boolean {
   return path.sep === "/" && file.includes("\\");
 }
 
-function virtualSources(
-  { projectRoot, virtualFiles = {} }: ProjectOptions,
+/** Unsaved files under the names by which TypeScript finds them, and links to those. */
+export function virtualSources(
+  { projectRoot, virtualFiles = {} }: Pick<ProjectOptions, "projectRoot" | "virtualFiles">,
   routes: ReadonlyMap<string, string>,
 ) {
   const files = new Map<string, string>();
@@ -58,6 +59,12 @@ function virtualSources(
   return { files, links };
 }
 
+/** Lies over the files on disk. */
+export function sourceLayer({ files, links }: ReturnType<typeof virtualSources>) {
+  const symlinks = Object.fromEntries([...links].map(([file, target]) => [file, { target }]));
+  return createFileSystemLayer([...files], { symlinks });
+}
+
 async function fileLayer(
   options: ProjectOptions,
   boardDts: string,
@@ -70,8 +77,7 @@ async function fileLayer(
     }
   }
   files.set(boardDts, generateBoardDts(options.board));
-  const symlinks = Object.fromEntries([...links].map(([file, target]) => [file, { target }]));
-  return createFileSystemLayer([...files], { symlinks });
+  return sourceLayer({ files, links });
 }
 
 async function analyzeSnapshot<T>(
@@ -110,18 +116,26 @@ function hasCaseSensitiveFiles(directory: string): boolean {
     : !existsSync(flipped);
 }
 
-/** Runs `use` against a typechecked program; the compiler process ends with the call. */
+/** Starts a compiler process, which ends with the call. */
+export async function withCompiler<T>(
+  projectRoot: string,
+  use: (api: API) => Promise<T>,
+): Promise<T> {
+  const api = new API({
+    tsserverPath: await resolveTsserverPath(),
+    useCaseSensitiveFileNames: hasCaseSensitiveFiles(projectRoot),
+  });
+  try {
+    return await use(api);
+  } finally {
+    await api.close();
+  }
+}
+
+/** Runs `use` against a typechecked program. */
 export async function withSession<T>(
   options: ProjectOptions,
   use: (session: Session) => Promise<T>,
 ): Promise<T> {
-  const api = new API({
-    tsserverPath: await resolveTsserverPath(),
-    useCaseSensitiveFileNames: hasCaseSensitiveFiles(options.projectRoot),
-  });
-  try {
-    return await analyzeSnapshot(api, options, use);
-  } finally {
-    await api.close();
-  }
+  return withCompiler(options.projectRoot, async (api) => analyzeSnapshot(api, options, use));
 }

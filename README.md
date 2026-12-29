@@ -109,7 +109,30 @@ Open the HTTP server URL printed by the simulator. The app runs on a separate po
 
 For a JSON API without a page, use `--template api`. Its only route answers `GET /api/hello` with `{"message":"Hello world!"}`.
 
-Add handlers under `src/api/` and static files under `src/public/`. The [web server reference](specs/spec-v0.md#file-based-web-server) covers typed JSON, streaming, server-sent events and WebSockets.
+Add handlers under `src/api/` and pages under `src/web/`. `panio check` typechecks both. The [web server reference](specs/spec-v0.md#file-based-web-server) covers typed JSON, streaming, server-sent events and WebSockets.
+
+### Web UI
+
+The `web-ui` template is a [Preact](https://preactjs.com) page that follows a blinking LED live over server-sent events from `GET /api/led` and switches the blinking with `PUT /api/led`.
+
+```sh
+bunx @0xp/panio@latest init my-ui --board picow --template web-ui
+```
+
+```
+src/
+├── main.ts             # firmware
+├── api/led/route.ts    # firmware
+├── shared/types.ts     # types for both sides
+└── web/                # browser
+    ├── index.html      # every .html outside public/ is a page
+    ├── main.tsx
+    ├── style.css
+    ├── tsconfig.json   # DOM types and JSX
+    └── public/         # optional, served as it is at /
+```
+
+Bun bundles the pages with everything they import, including npm packages, and the result is stored in flash. The page of the template takes about 6 KB there. Set `web` in `panio.config.ts` to use another folder, and exclude that folder in `tsconfig.json`.
 
 ## Library
 

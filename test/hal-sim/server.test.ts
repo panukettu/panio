@@ -521,6 +521,22 @@ describe("reloads", () => {
     await client.until("reloaded", ({ boardId }) => boardId === "picow");
   });
 
+  test("tell every client about pages that cannot be bundled, next to an error of the app", async () => {
+    const root = await createProject(`${versionApp("alive")}throw new Error("app");`);
+    await Bun.write(path.join(root, "src/web/index.html"), `<script src="./gone.ts"></script>`);
+    const server = await serve(root, { board: "picow" });
+    expect(server.runner.errors).toMatchObject([{ message: expect.stringContaining("app") }]);
+    await Bun.write(path.join(root, "src/main.ts"), versionApp("fixed"));
+    const client = await connect(server);
+    const { message } = await client.until("app_error", ({ source }) => source === "web");
+    expect(message).toStartWith(path.join(root, "src/web/index.html:1:"));
+    const latecomer = await connect(server);
+    await latecomer.until("app_error", ({ source }) => source === "web");
+    await rm(path.join(root, "src/web/index.html"));
+    await client.until("assets_changed", ({ paths }) => paths.includes("/"));
+    expect(server.runner.errors).toEqual([]);
+  });
+
   test("bring back an app that has exited", async () => {
     const root = await createProject("setTimeout(() => process.exit(3), 20);");
     const server = await serve(root, { watch: false });

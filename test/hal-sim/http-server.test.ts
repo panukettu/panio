@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, jest, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { type Socket, connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -12,6 +12,8 @@ import {
   runSimCli,
   startSimProject,
 } from "@0xp/panio/hal-sim";
+
+import { bundleWeb } from "#web";
 
 type Files = Readonly<Record<string, string>>;
 
@@ -388,18 +390,18 @@ export async function WS(socket: WsSocket) { ${wait} await socket.send("late"); 
 describe("static assets", () => {
   test("stay inside their directory, and directories stand for their index.html", async () => {
     const { projectRoot, url } = await run({
-      "src/public/sub/index.html": "sub",
-      "src/public/sub/.DS_Store": "finder",
-      "src/public/Thumbs.db": "explorer",
-      "src/public/.well-known/panio.txt": "known",
-      "src/public/app.WASM": "wasm",
-      "src/public/data.bin": "bin",
+      "src/web/public/sub/index.html": "sub",
+      "src/web/public/sub/.DS_Store": "finder",
+      "src/web/public/Thumbs.db": "explorer",
+      "src/web/public/.well-known/panio.txt": "known",
+      "src/web/public/app.WASM": "wasm",
+      "src/web/public/data.bin": "bin",
       "secret/index.html": "secret",
     });
-    const assetsDir = path.join(projectRoot, "src/public");
-    await symlink(path.join(projectRoot, "secret"), path.join(assetsDir, "outside"));
-    await symlink("../main.ts", path.join(assetsDir, "main.txt"));
-    await symlink("sub/index.html", path.join(assetsDir, "inside.html"));
+    const publicDir = path.join(projectRoot, "src/web/public");
+    await symlink(path.join(projectRoot, "secret"), path.join(publicDir, "outside"));
+    await symlink("../main.ts", path.join(publicDir, "main.txt"));
+    await symlink("sub/index.html", path.join(publicDir, "inside.html"));
     const read = async (target: string) => {
       const response = await fetch(url + target);
       return response.ok
@@ -409,11 +411,11 @@ describe("static assets", () => {
     const html = "text/html; charset=utf-8";
     expect(await read("/sub")).toEqual([html, "sub"]);
     expect(await read("/sub/")).toEqual([html, "sub"]);
-    expect(await read("/inside.html")).toEqual([html, "sub"]);
     expect(await read("/.well-known/panio.txt")).toEqual(["text/plain; charset=utf-8", "known"]);
     expect(await read("/app.WASM")).toEqual(["application/wasm", "wasm"]);
     expect(await read("/data.bin")).toEqual(["application/octet-stream", "bin"]);
     for (const hidden of [
+      "/inside.html",
       "/outside",
       "/outside/index.html",
       "/main.txt",
@@ -428,7 +430,7 @@ describe("static assets", () => {
     expect(anyCopy.status).toBe(304);
 
     const { board, sim } = createSimBoard("picow", {
-      http: { site: () => ({ routes: [], handlers: new Map(), assetsDir: `${assetsDir}/` }) },
+      http: { site: () => ({ routes: [], handlers: new Map(), publicDir: `${publicDir}/` }) },
     });
     cleanups.push(async () => sim.dispose());
     await board.hal.wifi?.startAp("panio");
@@ -440,16 +442,16 @@ describe("static assets", () => {
 
   test("are watched in the directories that are served", async () => {
     const files = {
-      "src/public/.well-known/panio.txt": "one",
+      "src/web/public/.well-known/panio.txt": "one",
       "src/api/.well-known/info.ts": textRoute("one"),
     };
     const { projectRoot, url, messages } = await run(files, { watch: true });
     const write = async (name: string, text: string) =>
       Bun.write(path.join(projectRoot, "src", name), text);
-    await mkdir(path.join(projectRoot, "src/public/new"));
-    await write("public/.DS_Store", "finder");
-    await write("public/new/page.html", "new");
-    await write("public/.well-known/panio.txt", "two");
+    await mkdir(path.join(projectRoot, "src/web/public/new"));
+    await write("web/public/.DS_Store", "finder");
+    await write("web/public/new/page.html", "new");
+    await write("web/public/.well-known/panio.txt", "two");
     const changed = () =>
       messages.flatMap((message) => (message.type === "assets_changed" ? message.paths : []));
     await until(() => new Set(changed()).size >= 2);
@@ -468,9 +470,9 @@ describe("static assets", () => {
     const { url, projectRoot, messages } = await run(
       {
         "src/api/hello.ts": textRoute("route"),
-        "src/public/index.html": "<h1>one</h1>",
-        "src/public/css/app.css": "body {}",
-        "src/public/api/hello": "asset",
+        "src/web/public/index.html": "<h1>one</h1>",
+        "src/web/public/css/app.css": "body {}",
+        "src/web/public/api/hello": "asset",
       },
       { watch: true },
     );
@@ -489,11 +491,235 @@ describe("static assets", () => {
     const revalidate = async () => fetch(url, { headers: { "if-none-match": `"x", W/${etag}` } });
     const unchanged = await revalidate();
     expect([unchanged.status, await unchanged.text()]).toEqual([304, ""]);
-    await Bun.write(path.join(projectRoot, "src/public/index.html"), "<h1>two</h1>");
+    await Bun.write(path.join(projectRoot, "src/web/public/index.html"), "<h1>two</h1>");
     expect(await (await revalidate()).text()).toBe("<h1>two</h1>");
     await until(() => messages.some(({ type }) => type === "assets_changed"));
     expect(messages).toContainEqual({ type: "assets_changed", paths: ["/index.html"] });
     expect(messages.map(({ type }) => type)).not.toContain("reloaded");
+  });
+});
+
+const DOM = `export const jsx = (tag: string, { children }: { children: string }) =>
+  Object.assign(document.createElement(tag), { textContent: children });`;
+
+const PAGES = {
+  "node_modules/dom/package.json": `{ "exports": { "./jsx-runtime": "./index.ts" } }`,
+  "node_modules/dom/index.ts": DOM,
+  "src/shared/types.ts": `export const STEP = "forty two";`,
+  "src/shared/base.css": `p { color: red }`,
+  "src/web/tsconfig.json": `{ "compilerOptions": { "jsx": "react-jsx", "jsxImportSource": "dom" } }`,
+  "src/web/index.html": `<title>one</title><link rel="stylesheet" href="./style.css"><script type="module" src="./main.tsx"></script>`,
+  "src/web/about/index.html": "<h1>About</h1>",
+  "src/web/main.tsx": `import { STEP } from "../shared/types.ts"; document.body.append(<h1>{STEP}</h1>);`,
+  "src/web/style.css": `@import "../shared/base.css"; h1 { color: teal }`,
+  "src/web/public/logo.txt": "logo",
+  "src/api/count.ts": `${IMPORTS}
+import { program } from "../main.ts";
+export function GET() { return Response.text(String(program.state.count += 1)); }
+`,
+};
+
+const TEXT = "text/plain; charset=utf-8";
+const HTML = "text/html; charset=utf-8";
+
+async function read(url: string): Promise<string> {
+  return (await fetch(url)).text();
+}
+
+describe("pages", () => {
+  /** Edits a project that is watched, and waits for what comes of it. */
+  async function runWatched(files: Files, options: SimRunnerOptions = {}) {
+    const sim = await run(files, { watch: true, ...options });
+    let seen = sim.messages.length;
+    const edit = async (name: string, text: string | undefined, type: RunnerMessage["type"]) => {
+      seen = sim.messages.length;
+      const file = path.join(sim.projectRoot, name);
+      await (text === undefined ? rm(file) : Bun.write(file, text));
+      await until(() => sim.messages.slice(seen).some((message) => message.type === type));
+      return sim.messages.slice(seen).find((message) => message.type === type);
+    };
+    return { ...sim, edit };
+  }
+
+  test("are served like public files, byte for byte as they were bundled", async () => {
+    const { url, projectRoot, errors } = await run({
+      ...PAGES,
+      "src/api/about.ts": textRoute("route"),
+      "src/web/api/about/index.html": "<h1>page</h1>",
+    });
+    const { files } = await bundleWeb({ projectRoot, directory: "src/web" });
+    expect(files.length).toBeGreaterThan(4);
+    const textOf = (name: string) =>
+      new TextDecoder().decode(files.find((file) => file.name === name)?.bytes);
+    for (const [target, name, type] of [
+      ["/", "index.html", HTML],
+      ["/index.html", "index.html", HTML],
+      ["/about", "about/index.html", HTML],
+      ["/about/", "about/index.html", HTML],
+      ["/about/index.html", "about/index.html", HTML],
+      ["/index.js", "index.js", "text/javascript; charset=utf-8"],
+      ["/index.css", "index.css", "text/css; charset=utf-8"],
+    ] as const) {
+      const response = await fetch(url + target);
+      expect([target, response.headers.get("content-type")]).toEqual([target, type]);
+      expect(await response.text()).toBe(textOf(name));
+      const etag = response.headers.get("etag") ?? "";
+      const again = await fetch(url + target, { headers: { "if-none-match": etag } });
+      expect([again.status, again.headers.get("etag"), await again.text()]).toEqual([
+        304,
+        etag,
+        "",
+      ]);
+      const head = await fetch(url + target, { method: "HEAD" });
+      expect(head.headers.get("content-length")).toBe(`${Buffer.byteLength(textOf(name))}`);
+    }
+    expect(await read(`${url}/logo.txt`)).toBe("logo");
+    expect(await read(`${url}/api/about`)).toBe("route");
+    expect((await fetch(url, { method: "POST" })).headers.get("allow")).toBe("GET, HEAD");
+    for (const missing of ["/main.tsx", "/index.html/", "/public/logo.txt", "/about.html"]) {
+      expect([missing, (await fetch(url + missing)).status]).toEqual([missing, 404]);
+    }
+    expect(errors()).toEqual([]);
+  });
+
+  test("follow edits without a restart, and with one if the app may use the file too", async () => {
+    const { url, messages, edit } = await runWatched(PAGES);
+    expect(await read(`${url}/api/count`)).toBe("8");
+    const main = PAGES["src/web/main.tsx"].replace("{STEP}", "{STEP + ' more'}");
+    expect(await edit("src/web/main.tsx", main, "assets_changed")).toMatchObject({
+      paths: ["/index.js"],
+    });
+    expect(await read(`${url}/index.js`)).toContain(" more");
+    await edit("src/web/more/index.html", "<h1>More</h1>", "assets_changed");
+    expect(await read(`${url}/more`)).toContain("<h1>More</h1>");
+    await edit("src/web/more/index.html", undefined, "assets_changed");
+    expect((await fetch(`${url}/more`)).status).toBe(404);
+    await edit("src/shared/base.css", "p { margin: 7px }", "assets_changed");
+    expect(await read(`${url}/index.css`)).toContain("margin:7px");
+    expect(messages.map(({ type }) => type)).not.toContain("reloaded");
+    expect(await read(`${url}/api/count`)).toBe("9");
+
+    await edit("src/shared/types.ts", `export const STEP = "forty three";`, "reloaded");
+    expect(await read(`${url}/index.js`)).toContain("forty three");
+    expect(await read(`${url}/api/count`)).toBe("8");
+  });
+
+  test("that cannot be bundled say why while the app goes on, and recover", async () => {
+    const broken = { ...PAGES, "src/web/main.tsx": `\nimport "late";` };
+    const { url, projectRoot, runner, messages, errors, edit } = await runWatched(broken);
+    const place = `${path.join(projectRoot, "src/web/main.tsx")}:2:8: Could not resolve: "late"`;
+    expect(errors()).toEqual([expect.stringContaining(place)]);
+    expect(runner.errors).toMatchObject([{ source: "web" }]);
+    for (const target of ["/", "/about", "/logo.txt"]) {
+      const response = await fetch(url + target);
+      expect([response.status, response.headers.get("content-type")]).toEqual([500, TEXT]);
+      expect(await response.text()).toContain(place);
+    }
+    expect(await read(`${url}/api/count`)).toBe("8");
+
+    await Bun.write(path.join(projectRoot, "node_modules/late/index.js"), `console.log("late")`);
+    await edit("package.json", `{ "dependencies": { "late": "1.0.0" } }`, "assets_changed");
+    expect(await read(`${url}/index.js`)).toContain("late");
+    expect(runner.errors).toEqual([]);
+
+    const failure = await edit("src/web/main.tsx", "const = 1;", "app_error");
+    expect(failure).toMatchObject({ message: expect.stringContaining("src/web/main.tsx:1:7: ") });
+    expect((await fetch(url)).status).toBe(500);
+    await edit("src/web/main.tsx", "document.title = 'back'", "assets_changed");
+    expect((await fetch(url)).status).toBe(200);
+    expect(messages.map(({ type }) => type)).not.toContain("reloaded");
+    expect(await read(`${url}/api/count`)).toBe("9");
+  });
+
+  test("and public files cannot share a URL", async () => {
+    const other = { "src/web/public/INDEX.CSS": "in another case" };
+    const files = { ...PAGES, ...other, "src/web/public/about": "file" };
+    const { url, errors, edit } = await runWatched(files);
+    expect(errors()).toEqual([
+      expect.stringMatching(
+        /src\/web\/public\/about:1:1: src\/web\/about\/index\.html .* \/about$/u,
+      ),
+    ]);
+    expect((await fetch(`${url}/about`)).status).toBe(500);
+    await edit("src/web/public/about", undefined, "assets_changed");
+    expect(await read(`${url}/about`)).toContain("<h1>About</h1>");
+    const clash = await edit("src/web/public/index.js", "old", "app_error");
+    expect(clash).toMatchObject({
+      message: expect.stringMatching(
+        /src\/web\/public\/index\.js:1:1: src\/web\/index\.js .* \/index\.js$/u,
+      ),
+    });
+  });
+
+  test("load again after a restart that came with a public file", async () => {
+    const { url, projectRoot, edit } = await runWatched(PAGES, { liveReload: true });
+    const page = await read(url);
+    await edit("src/main.ts", `${serverApp()}// edited`, "reloaded");
+    expect(await read(url)).toBe(page);
+    await Bun.write(path.join(projectRoot, "src/web/public/logo.txt"), "new");
+    await edit("src/main.ts", serverApp(), "reloaded");
+    expect(await read(url)).not.toBe(page);
+  });
+
+  test("may take longer to bundle than an app may take to load", async () => {
+    const gate = path.join(workDir, crypto.randomUUID());
+    const macro = `export async function wait() {
+  await Bun.write("${gate}.reached", "");
+  while (!(await Bun.file("${gate}").exists())) await Bun.sleep(2);
+  return "bundled at last";
+}`;
+    const main = `import { wait } from "./macro.ts" with { type: "macro" }; document.title = wait();`;
+    const files = { ...PAGES, "src/web/macro.ts": macro, "src/web/main.tsx": main };
+    jest.useFakeTimers();
+    const started = run(files);
+    /* `Bun.sleep` waits for ever with fake timers. */
+    while (!(await Bun.file(`${gate}.reached`).exists())) {
+      await new Promise((resolve) => void setImmediate(resolve));
+    }
+    jest.advanceTimersByTime(20_000);
+    jest.useRealTimers();
+    await Bun.write(gate, "");
+    const { url, errors } = await started;
+    expect(errors()).toEqual([]);
+    expect(await read(`${url}/index.js`)).toContain("bundled at last");
+  });
+
+  test("load again in the browser after a change when the CLI watches them", async () => {
+    const root = await createProject({ ...PAGES, "src/web/public/plain.html": "<p>plain</p>" });
+    const cli = new AbortController();
+    let output = "";
+    const print = (text: string) => void (output += text);
+    const exited = runSimCli([root, "--headless", "--http-port", "0"], {
+      stdout: print,
+      stderr: print,
+      signal: cli.signal,
+    });
+    cleanups.push(async () => {
+      cli.abort();
+      await exited;
+    });
+    await until(() => output.includes("HTTP server: "));
+    const [url = ""] = /http:\S+/u.exec(output) ?? [];
+    const versionOf = (page: string) => /<script>.*"(\d+)".*<\/script>$/u.exec(page)?.[1];
+    const version = versionOf(await read(url));
+    expect(version).toBeDefined();
+    expect(versionOf(await read(`${url}/plain.html`))).toBe(version);
+    expect(await read(`${url}/index.js`)).not.toContain("EventSource");
+
+    const [source = ""] = /new EventSource\("([^"]+)"\)/u.exec(await read(url))?.slice(1) ?? [];
+    const { body } = await fetch(url + source);
+    const reader = body?.pipeThrough(new TextDecoderStream()).getReader();
+    cleanups.push(async () => reader?.cancel());
+    expect((await reader?.read())?.value).toEndWith(`data: ${version}\n\n`);
+    await Bun.write(path.join(root, "src/web/main.tsx"), "const = 1;");
+    const event = (await reader?.read())?.value;
+    const failure = await fetch(url);
+    expect([failure.status, failure.headers.get("content-type")]).toEqual([500, HTML]);
+    const failed = await failure.text();
+    expect(failed).toContain("src/web/main.tsx:1:7: ");
+    expect(event).toEndWith(`data: ${versionOf(failed)}\n\n`);
+    expect(versionOf(failed)).not.toBe(version);
+    expect(output).toContain("src/web/main.tsx:1:7: ");
   });
 });
 
@@ -848,13 +1074,17 @@ log("top level " + isStarted.ok);
 test.each([
   [{ api: null }, `"api" must be an object`],
   [{ api: { path: null } }, `"api.path" is null`],
-  [{ api: { static: null } }, `"api.static" is null`],
+  [{ web: null }, `"web" is null`],
   [{ api: { prefix: null } }, `"api.prefix" is null`],
   [{ api: { prefix: "/api/.." } }, `"api.prefix" is "/api/.."`],
   [{ api: { path: "src\\\\api" } }, `"api.path" is`],
-  [{ api: { static: "src/a/../public" } }, `"api.static" is`],
-  [{ api: { static: "/src/public" } }, `"api.static" is`],
-  [{ api: { static: "src/API/files" } }, `"api.path" and "api.static" overlap`],
+  [{ web: "src/a/../web" }, `"web" is`],
+  [{ web: "/src/web" }, `"web" is`],
+  [{ web: "src/" }, `"web" is "src/", expected a directory under src/`],
+  [{ web: "src/API/pages" }, `"api.path" and "web" overlap`],
+  [{ entry: "src/Web/main.ts" }, `"entry" and "web" overlap`],
+  [{ api: { static: "src/files" } }, `"api.static" was removed, move its files to src/web/public`],
+  [{ web: "src/ui", api: { static: "src/files" } }, "move its files to src/ui/public"],
   [{ entry: null }, `"entry" is null`],
 ])("a project with %j is turned down like by the compiler", async (fields, problem) => {
   const root = await mkdtemp(path.join(workDir, "config-"));
@@ -863,8 +1093,18 @@ test.each([
   await expect(startSimProject({ projectRoot: root, watch: false })).rejects.toThrow(problem);
 });
 
+test("files in the old place of the public ones are not lost silently", async () => {
+  const start = async (files: Files) =>
+    startSimProject({ projectRoot: await createProject(files), httpPort: 0, watch: false });
+  await expect(start({ "src/public/css/app.css": "body {}" })).rejects.toThrow(
+    "src/public is not served, move its files to src/web/public",
+  );
+  const runner = await start({ "src/public/.DS_Store": "finder" });
+  await runner.stop();
+});
+
 test("a file in place of the routes is no route", async () => {
-  const { url, errors } = await run({ "src/api": "", "src/public/index.html": "home" });
+  const { url, errors } = await run({ "src/api": "", "src/web/public/index.html": "home" });
   expect(await (await fetch(url)).text()).toBe("home");
   expect(errors()).toEqual([]);
 });

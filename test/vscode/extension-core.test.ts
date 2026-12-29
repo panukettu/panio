@@ -11,7 +11,11 @@ import { toProblems, withoutShown } from "../../editors/vscode/src/extension/pro
 import { decodeBoard, decodeEvent } from "../../editors/vscode/src/extension/protocol.ts";
 import { readRecords, runProcess } from "../../editors/vscode/src/extension/runner.ts";
 import type { BinaryName, Diagnostic } from "../../editors/vscode/src/extension/types.ts";
-import { activeBoard, configuredBoard } from "../../editors/vscode/src/shared/config-reader.ts";
+import {
+  activeBoard,
+  configuredBoard,
+  isWebFile,
+} from "../../editors/vscode/src/shared/config-reader.ts";
 
 type Files = Readonly<Record<string, string>>;
 
@@ -262,14 +266,32 @@ describe("config", () => {
     expect(activeBoard("/app", read(files))).toBe("esp32-c3");
   });
 
+  test.each([
+    [`export default { board: "picow" };`, "src/web"],
+    [`export default { board: "picow", web: "src/site" };`, "src/site"],
+    [`{ "board": "picow", "web": "src//site/" }`, "src/site"],
+    [
+      `export default { board: "picow", /* web: "src/old", */ web: 'src/pages/ui' };`,
+      "src/pages/ui",
+    ],
+    [`export default { board: "picow", web: process.env.WEB };`, "src/web"],
+  ])("knows the files for the browser: %s", (config, folder) => {
+    const isWeb = (file: string) =>
+      isWebFile("/app", path.join("/app", file), read({ "panio.config.ts": config }));
+    expect(isWeb(`${folder}/main.tsx`)).toBe(true);
+    expect(isWeb(`${folder}/public/app.js`)).toBe(true);
+    expect(isWeb(`${folder}.ts`)).toBe(false);
+    expect(isWeb(`${folder}-old/main.ts`)).toBe(false);
+    expect(isWeb("src/main.ts")).toBe(false);
+  });
+
   test("has a schema with every board", () => {
     expect(schema.definitions.board.enum.toSorted()).toEqual(BOARD_IDS.toSorted());
   });
 
-  test("the schema restricts entry modules and API directories to paths under src/", () => {
-    const { entry, api } = schema.properties;
-    const { path, static: assets } = api.properties;
-    for (const field of [entry, path, assets]) {
+  test("the schema restricts the entry, the routes and the pages to paths under src/", () => {
+    const { entry, api, web } = schema.properties;
+    for (const field of [entry, api.properties.path, web]) {
       const pattern = new RegExp(field.pattern, "u");
       for (const invalid of ["app.ts", "src/a/../b.ts", "src/./b.ts", "src/a\\b.ts"]) {
         expect(invalid).not.toMatch(pattern);
@@ -278,7 +300,8 @@ describe("config", () => {
     }
     expect("src/lib/.ts").not.toMatch(new RegExp(entry.pattern, "u"));
     expect("src/lib/main.ts").toMatch(new RegExp(entry.pattern, "u"));
-    expect("src//www/.well-known/").toMatch(new RegExp(assets.pattern, "u"));
+    expect("src//www/.well-known/").toMatch(new RegExp(web.pattern, "u"));
+    expect(Object.keys(api.properties)).toEqual(["path", "prefix"]);
   });
 
   test("the schema allows dots within API prefix segments", () => {

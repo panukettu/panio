@@ -50,8 +50,8 @@ function sendError(client: Client, error: unknown): void {
 async function welcome(client: Client, runner: SimRunner): Promise<void> {
   send(client, { type: "boards", boards: BOARD_INFOS });
   client.subscribe(TOPIC);
-  if (runner.appError !== undefined) {
-    send(client, runner.appError);
+  for (const error of runner.errors) {
+    send(client, error);
   }
   try {
     send(client, { type: "snapshot", snapshot: await runner.snapshot() });

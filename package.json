@@ -14,6 +14,8 @@
   "files": [
     "packages/*/src/**",
     "packages/core/tsconfig.base.json",
+    "packages/core/tsconfig.web.json",
+    "packages/core/web-assets.d.ts",
     "packages/hal-sim/ui",
     "runtime"
   ],
@@ -23,7 +25,8 @@
     "#builder": "./packages/builder/src/index.ts",
     "#cli": "./packages/cli/src/index.ts",
     "#compiler": "./packages/compiler/src/index.ts",
-    "#flasher": "./packages/flasher/src/index.ts"
+    "#flasher": "./packages/flasher/src/index.ts",
+    "#web": "./packages/web/src/index.ts"
   },
   "exports": {
     ".": {
@@ -91,6 +94,7 @@
     "./std/drivers/fusb302": "./packages/std/src/drivers/fusb302.ts",
     "./std/drivers/chargers": "./packages/std/src/drivers/chargers.ts",
     "./tsconfig.base.json": "./packages/core/tsconfig.base.json",
+    "./tsconfig.web.json": "./packages/core/tsconfig.web.json",
     "./package.json": "./package.json"
   },
   "publishConfig": {
@@ -119,6 +123,7 @@
     "oxfmt": "^0.84.0",
     "oxlint": "^1.99.0",
     "oxlint-tsgolint": "^7.1.2000",
+    "preact": "^11.3.0",
     "ts5": "npm:typescript@^5.8.3"
   },
   "engines": {

@@ -424,7 +424,7 @@ describe("init and check", () => {
   });
 
   test.each<[BoardId, readonly string[]]>([
-    ["picow", ["api", "web-server"]],
+    ["picow", ["api", "web-server", "web-ui"]],
     ["pico", []],
   ])("offers the Wi-Fi templates interactively on %s: %p", async (board, wifiTemplates) => {
     const cwd = await createDir();
@@ -462,27 +462,31 @@ describe("init and check", () => {
     },
   );
 
-  test.each(["api", "web-server"])("--template %s offers only Wi-Fi boards", async (template) => {
-    const cwd = await createDir();
-    const wifi = listProjectBoards().filter(({ wireless }) => wireless.includes("wifi"));
-    const offered: string[] = [];
-    const selected: string[] = [];
-    const result = await run(["init", "--template", template], {
-      cwd,
-      prompt: {
-        text: async () => ".",
-        multiSelect: async (_, choices, initial = []) => {
-          offered.push(...choices.map(({ value }) => value));
-          selected.push(...initial);
-          return initial;
+  test.each(["api", "web-server", "web-ui"])(
+    "--template %s offers only Wi-Fi boards",
+    async (template) => {
+      const cwd = await createDir();
+      const wifi = listProjectBoards().filter(({ wireless }) => wireless.includes("wifi"));
+      const offered: string[] = [];
+      const selected: string[] = [];
+      const result = await run(["init", "--template", template], {
+        cwd,
+        installPackages: async () => undefined,
+        prompt: {
+          text: async () => ".",
+          multiSelect: async (_, choices, initial = []) => {
+            offered.push(...choices.map(({ value }) => value));
+            selected.push(...initial);
+            return initial;
+          },
+          select: async () => undefined,
         },
-        select: async () => undefined,
-      },
-    });
-    expect(offered).toEqual(wifi.map(({ id }) => id));
-    expect(selected).toEqual(offered.slice(0, 1));
-    expect(result).toMatchObject({ code: 0, stderr: "" });
-  });
+      });
+      expect(offered).toEqual(wifi.map(({ id }) => id));
+      expect(selected).toEqual(offered.slice(0, 1));
+      expect(result).toMatchObject({ code: 0, stderr: "" });
+    },
+  );
 
   test("init can install the package needed to load an existing TypeScript config", async () => {
     const cwd = await mkdtemp(path.join(workDir, "uninstalled-"));
@@ -565,7 +569,7 @@ async function createHttpProject(): Promise<string> {
 
 test("check and build summarize HTTP routes, assets and server limits", async () => {
   const cwd = await createHttpProject();
-  const index = path.join(cwd, "src/public/index.html");
+  const index = path.join(cwd, "src/web/public/index.html");
   await Bun.write(index, "a".repeat(1536));
 
   const checked = await run(["check"], { cwd });

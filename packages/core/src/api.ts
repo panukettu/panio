@@ -3,8 +3,10 @@ import path from "node:path";
 
 import { createRouteTable } from "@0xp/panio/hal";
 
-import type { ProjectOptions } from "#compiler";
+import type { Diagnostic, ProjectOptions } from "#compiler";
+import { PUBLIC_DIRECTORY, type WebFile, type WebProblem, bundleWeb, publicDirectory } from "#web";
 
+import { ConfigError } from "./config.ts";
 import type { Project } from "./types.ts";
 
 type HttpInput = NonNullable<ProjectOptions["http"]>;
@@ -14,6 +16,28 @@ export interface DiscoveryOptions {
   readonly virtualFiles?: ProjectOptions["virtualFiles"];
   readonly includeBytes?: boolean;
 }
+
+interface Discovery {
+  readonly http: HttpInput;
+  readonly problems: readonly Diagnostic[];
+}
+
+/** A file to serve. */
+interface Content {
+  /** Relative to the root of the server. */
+  readonly name: string;
+  readonly file: string;
+  readonly rawBytes: number;
+  /** Only builds need them. */
+  readonly bytes?: Uint8Array<ArrayBuffer>;
+}
+
+const FORMER_PUBLIC = "src/public";
+const SCRIPT = /\.[jt]sx?$/u;
+const IGNORED_SCRIPT = new RegExp(
+  String.raw`^${PUBLIC_DIRECTORY}/|(?:^|/)(?:node_modules|\.[^/]+)/|\.(?:test|spec)\.[jt]sx?$`,
+  "u",
+);
 
 const MIME: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8",
@@ -44,7 +68,7 @@ async function diskNames(directory: string, pattern: string): Promise<string[]> 
     .map((name) => name.replaceAll(path.sep, "/"));
 }
 
-async function filesUnder(
+export async function filesUnder(
   root: string,
   directory: string,
   pattern: string,
@@ -91,37 +115,109 @@ async function assetBytes(
   return includeBytes ? source.bytes() : undefined;
 }
 
-async function readAsset(
-  { root, config: { api } }: Project,
-  name: string,
-  { includeBytes, virtualFiles }: DiscoveryOptions,
-): Promise<Asset[]> {
-  const file = path.posix.join(api.static, name);
-  const source = Bun.file(path.join(root, file));
+function assetsOf({ name, file, rawBytes, bytes }: Content): Asset[] {
   const contentType = MIME[path.posix.extname(name).toLowerCase()] ?? "application/octet-stream";
-  const raw = await assetBytes(source, virtualFiles?.[file], includeBytes);
-  const rawBytes = raw?.length ?? source.size;
-  const asset = { file, contentType, rawBytes, ...(includeBytes && raw && representation(raw)) };
+  const asset = { file, contentType, rawBytes, ...(bytes && representation(bytes)) };
   return urlPaths(name).map((urlPath) => ({ ...asset, urlPath }));
 }
 
-async function staticAssets(project: Project, options: DiscoveryOptions): Promise<Asset[]> {
-  const files = await filesUnder(project.root, project.config.api.static, "**/*", options);
-  const names = files.filter(
-    (name) => ![".DS_Store", "Thumbs.db"].includes(path.posix.basename(name)),
-  );
+async function publicNames(
+  root: string,
+  directory: string,
+  options: DiscoveryOptions,
+): Promise<string[]> {
+  const names = await filesUnder(root, directory, "**/*", options);
+  return names.filter((name) => ![".DS_Store", "Thumbs.db"].includes(path.posix.basename(name)));
+}
+
+async function publicAssets(
+  { root, config: { web } }: Project,
+  options: DiscoveryOptions,
+): Promise<Asset[]> {
+  const { includeBytes, virtualFiles } = options;
+  const directory = publicDirectory(web);
   const assets: Asset[] = [];
-  for (const name of names) {
-    assets.push(...(await readAsset(project, name, options)));
+  for (const name of await publicNames(root, directory, options)) {
+    const file = path.posix.join(directory, name);
+    const source = Bun.file(path.join(root, file));
+    const raw = await assetBytes(source, virtualFiles?.[file], includeBytes);
+    const rawBytes = raw?.length ?? source.size;
+    assets.push(...assetsOf({ name, file, rawBytes, ...(includeBytes && raw && { bytes: raw }) }));
   }
   return assets;
 }
 
-export async function discoverApi(project: Project, options: DiscoveryOptions): Promise<HttpInput> {
-  const { api } = project.config;
-  const [files, assets] = await Promise.all([
-    filesUnder(project.root, api.path, "**/*.ts", options),
-    staticAssets(project, options),
+/** In a fixed order, so that the same sources make the same firmware. */
+function bundledAssets(
+  files: readonly WebFile[],
+  directory: string,
+  { includeBytes }: DiscoveryOptions,
+): Asset[] {
+  const ordered = files.toSorted((a, b) => a.name.localeCompare(b.name));
+  return ordered.flatMap(({ name, bytes }) => {
+    const file = `${directory}/${name}`;
+    return assetsOf({ name, file, rawBytes: bytes.length, ...(includeBytes && { bytes }) });
+  });
+}
+
+function bundleDiagnostic({ file, line, col, message }: WebProblem): Diagnostic {
+  return { file, line, col, code: "WEB_BUNDLE", severity: "error", message };
+}
+
+function urlConflicts(bundled: readonly Asset[], served: readonly Asset[]): Diagnostic[] {
+  const pages = new Map(bundled.map(({ urlPath, file }) => [urlPath, file]));
+  const taken = served.filter(({ urlPath }) => pages.has(urlPath));
+  const byFile = Map.groupBy(taken, ({ file }) => file);
+  return Array.from(byFile, ([file, assets]): Diagnostic => {
+    const urls = assets.map(({ urlPath }) => urlPath);
+    const names = [...new Set([file, ...urls.map((url) => pages.get(url))])].join(" and ");
+    const message = `${names} are both served at ${urls.join(", ")}`;
+    return { file, line: 1, col: 1, code: "ROUTE_CONFLICT", severity: "error", message };
+  });
+}
+
+/** The browser code in the folder of the pages, without its tests. */
+export async function webScripts(
+  { root, config: { web } }: Project,
+  options: DiscoveryOptions,
+): Promise<string[]> {
+  const names = await filesUnder(root, web, "**/*.{ts,tsx,js,jsx}", options);
+  return names
+    .filter((name) => SCRIPT.test(name) && !IGNORED_SCRIPT.test(name))
+    .map((name) => path.posix.join(web, name));
+}
+
+/** Files that were served before there was a folder for pages would be gone without a word. */
+async function requireMoved(
+  { root, config: { api, web } }: Project,
+  options: DiscoveryOptions,
+): Promise<void> {
+  const isUsed = [api.path, web].some((name) => `${name}/`.startsWith(`${FORMER_PUBLIC}/`));
+  const left = isUsed ? [] : await publicNames(root, FORMER_PUBLIC, options);
+  if (left.length > 0) {
+    const message = `${FORMER_PUBLIC} is not served, move its files to ${publicDirectory(web)}`;
+    throw new ConfigError("CONFIG_INVALID", message);
+  }
+}
+
+/** Bundles the pages, so it should run once per check or build. */
+export async function discoverApi(project: Project, options: DiscoveryOptions): Promise<Discovery> {
+  const { root, config } = project;
+  const { api, web } = config;
+  const { virtualFiles = {} } = options;
+  await requireMoved(project, options);
+  const [files, served, bundle] = await Promise.all([
+    filesUnder(root, api.path, "**/*.ts", options),
+    publicAssets(project, options),
+    bundleWeb({ projectRoot: root, directory: web, virtualFiles }),
   ]);
-  return { prefix: api.prefix, routeFiles: files.filter(isRouteCandidate), assets };
+  const bundled = bundledAssets(bundle.files, web, options);
+  return {
+    http: {
+      prefix: api.prefix,
+      routeFiles: files.filter(isRouteCandidate),
+      assets: [...bundled, ...served],
+    },
+    problems: [...bundle.problems.map(bundleDiagnostic), ...urlConflicts(bundled, served)],
+  };
 }

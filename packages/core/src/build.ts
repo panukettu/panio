@@ -15,13 +15,7 @@ import {
 import { type CompileOutput, type Diagnostic, type SymbolLabels, compileProject } from "#compiler";
 
 import { discardEvent, emitFailure } from "./events.ts";
-import {
-  compilerOptions,
-  emitAnalysis,
-  fingerprint,
-  openProject,
-  writeBoardDts,
-} from "./project.ts";
+import { analyze, emitAnalysis, fingerprint, openProject, writeBoardDts } from "./project.ts";
 import type {
   BuildManifest,
   BuildOptions,
@@ -160,13 +154,11 @@ export async function build(
   onEvent: EventSink = discardEvent,
 ): Promise<CoreBuildResult> {
   const project = await openProject(options);
-  const input = await compilerOptions(project, {
-    includeBytes: true,
-    virtualFiles: options.virtualFiles,
-  });
-  const sources = await fingerprint(project.root, input);
+  const { virtualFiles } = options;
+  const sources = await fingerprint({ ...project, virtualFiles });
   await writeBoardDts(project.root, project.board, onEvent);
-  const { output, labels: _, ...result } = await compileProject(input);
+  const input = { includeBytes: true, virtualFiles };
+  const { output, labels: _, ...result } = await analyze(project, input, compileProject);
   emitAnalysis(project, result, onEvent);
   const analysis = { ...result, board: project.board.id };
   const firmware =
@@ -190,7 +182,7 @@ export async function measureProject(
 ): Promise<CoreResult<SizeBuild>> {
   const dir = path.join(outputDir(project), "size");
   await writeBoardDts(project.root, project.board, onEvent);
-  const result = await compileProject(await compilerOptions(project, { includeBytes: true }));
+  const result = await analyze(project, { includeBytes: true }, compileProject);
   onEvent({ type: "diagnostics", diagnostics: result.diagnostics });
   if (!result.output) {
     return compileFailure(result.diagnostics);
@@ -229,11 +221,10 @@ export async function findFreshArtifact(
   if (!manifest) {
     return undefined;
   }
-  const input = await compilerOptions(project, { includeBytes: true });
-  if (manifest.fingerprint !== (await fingerprint(project.root, input))) {
+  if (manifest.fingerprint !== (await fingerprint(project))) {
     return undefined;
   }
-  const { output } = await compileProject(input);
+  const { output } = await analyze(project, { includeBytes: true }, compileProject);
   if (!output) {
     return undefined;
   }

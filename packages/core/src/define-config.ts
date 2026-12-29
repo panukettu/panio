@@ -10,12 +10,10 @@ export interface MemoryConfig {
   readonly heap?: number;
 }
 
-/** Where the web server finds its routes and files. */
+/** Where the web server finds its routes. */
 export interface ApiConfig {
   /** Directory of the route modules, under `src/`. Default: `"src/api"`. */
   readonly path?: string;
-  /** Directory of the static files, under `src/`. Default: `"src/public"`. */
-  readonly static?: string;
   /** URL path that the routes start with, or `""`. Default: `"/api"`. */
   readonly prefix?: string;
 }
@@ -30,6 +28,11 @@ export interface PanioConfig {
   /** Without a `heap`, every array has to have a size at compile time. */
   readonly memory?: MemoryConfig;
   readonly api?: ApiConfig;
+  /**
+   * Directory of the pages for the browser, under `src/`, which Bun bundles. The files in its
+   * `public` folder are served as they are. Default: `"src/web"`.
+   */
+  readonly web?: string;
   /** Other boards the project is built for. */
   readonly targets?: readonly BoardId[];
 }
@@ -40,6 +43,7 @@ export interface ResolvedPanioConfig {
   readonly serial: Required<SerialConfig>;
   readonly memory?: MemoryConfig;
   readonly api: ResolvedApiConfig;
+  readonly web: string;
   /** Every configured board, `board` first. */
   readonly targets: readonly BoardId[];
 }

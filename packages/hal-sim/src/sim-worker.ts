@@ -1,13 +1,15 @@
-import { getBoard } from "#boards";
+import { publicDirectory } from "#web";
 
 import { AutoDevices } from "./auto-devices.ts";
 import { EMPTY_SITE } from "./http-server.ts";
-import { loadHttpSite, resolveProject } from "./project.ts";
+import { LiveReload } from "./live-reload.ts";
+import { hasWifi, loadHttpSite, resolveProject } from "./project.ts";
 import { resolvePackagesDir } from "./sim-packages.ts";
 import { type SimController, createSimBoard } from "./sim.ts";
-import type { HttpSite, SimBoard, SimProject } from "./types.ts";
+import type { HttpSite, SimBoard, SimProject, SitePages } from "./types.ts";
 import {
   type HostMessage,
+  type PagesMessage,
   type SimCommand,
   type StartRequest,
   type WorkerCommandType,
@@ -73,6 +75,14 @@ let simulated: Promise<Simulated> | undefined;
 /** Resolves to `false` on failure. Set before the app can start its HTTP server. */
 let entryLoaded: Promise<boolean> | undefined;
 let appSite: Promise<HttpSite> | undefined;
+let pages: SitePages = { files: [], version: 0 };
+let onPages: (() => void) | undefined;
+const firstPages = new Promise<void>((resolve) => {
+  onPages = resolve;
+});
+/** Set once the site is loaded, which reports the first pages itself. */
+let isSiteLoaded = false;
+let liveReload: LiveReload | undefined;
 
 function post(message: WorkerMessage): void {
   globalThis.postMessage(message, []);
@@ -187,9 +197,31 @@ async function loadEntry({ entry }: SimProject): Promise<boolean> {
   }
 }
 
-async function loadSite({ api }: SimProject): Promise<HttpSite> {
+function reportPages(paths: readonly string[]): void {
+  if (pages.error !== undefined) {
+    post({ type: "app_error", source: "web", message: pages.error });
+  } else if (paths.length > 0) {
+    post({ type: "assets_changed", paths });
+  }
+}
+
+function receivePages(message: PagesMessage): void {
+  ({ pages } = message);
+  liveReload?.announce(pages.version);
+  onPages?.();
+  if (isSiteLoaded) {
+    reportPages(message.paths);
+  }
+}
+
+async function loadSite({ api, webDir }: SimProject): Promise<HttpSite> {
   try {
-    return await loadHttpSite(api, reportAppError);
+    const site = await loadHttpSite(api, reportAppError);
+    await firstPages;
+    reportPages([]);
+    isSiteLoaded = true;
+    const publicDir = publicDirectory(webDir);
+    return { ...site, publicDir, pages: () => pages, ...(liveReload && { liveReload }) };
   } catch (error) {
     reportAppError(error);
     return EMPTY_SITE;
@@ -209,12 +241,13 @@ async function getAppSite(project: SimProject): Promise<HttpSite> {
 async function loadApp(project: SimProject): Promise<void> {
   entryLoaded = loadEntry(project);
   await entryLoaded;
-  if (getBoard(project.boardId).wireless.includes("wifi")) {
+  if (hasWifi(project.boardId)) {
     await getAppSite(project);
   }
 }
 
 async function start(request: StartRequest): Promise<void> {
+  liveReload = request.liveReload ? new LiveReload() : undefined;
   simulated = simulate(request);
   try {
     const { sim, project } = await simulated;
@@ -290,6 +323,8 @@ process.on("uncaughtException", reportAppError);
 globalThis.addEventListener("message", ({ data }: MessageEvent<WorkerRequest>) => {
   if (data.type === "shutDown") {
     void shutDown();
+  } else if (data.type === "pages") {
+    receivePages(data);
   } else {
     inbox.push(data);
     void drain();

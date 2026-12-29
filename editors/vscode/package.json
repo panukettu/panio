@@ -42,12 +42,12 @@
         "panio.checkOnSave": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Run `panio check` when a TypeScript file of a panio project is saved."
+          "markdownDescription": "Run `panio check` when a TypeScript file or a file of the web folder of a panio project is saved."
         },
         "panio.liveDiagnostics": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Report syntax that panio cannot compile while typing."
+          "markdownDescription": "Report syntax that panio cannot compile while typing, except in the web folder."
         }
       }
     },

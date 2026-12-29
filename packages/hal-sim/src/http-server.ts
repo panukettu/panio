@@ -1,7 +1,3 @@
-import type { Stats } from "node:fs";
-import { realpath, stat } from "node:fs/promises";
-import path from "node:path";
-
 import {
   type Duration,
   type HttpServerConfig,
@@ -23,6 +19,8 @@ import {
   ok,
 } from "@0xp/panio/hal";
 
+import { LIVE_RELOAD_PATH, type LiveReload } from "./live-reload.ts";
+import { type SiteFile, findFile } from "./site-files.ts";
 import type {
   HttpExchange,
   HttpHost,
@@ -51,27 +49,8 @@ const WS_INTERNAL_ERROR = 1011;
 const WS_FRAME_HEADER_BYTES = 6;
 const MIN_INBOX_BYTES = 4096;
 export const EMPTY_SITE: HttpSite = { routes: [], handlers: new Map() };
+const HTML = "text/html; charset=utf-8";
 const SSE_HEADERS = { "content-type": "text/event-stream", "cache-control": "no-cache" };
-const IGNORED_ASSETS: readonly string[] = [".DS_Store", "Thumbs.db"];
-
-/** The types that the firmware sends. */
-const MIME: Readonly<Record<string, string>> = {
-  ".html": "text/html; charset=utf-8",
-  ".htm": "text/html; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".mjs": "text/javascript; charset=utf-8",
-  ".json": "application/json",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".ico": "image/x-icon",
-  ".txt": "text/plain; charset=utf-8",
-  ".wasm": "application/wasm",
-  ".woff2": "font/woff2",
-};
 
 export const HTTP_METHODS = [
   "GET",
@@ -107,12 +86,6 @@ type BodyReader = Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel
 interface QueuedMessage {
   readonly message: WsMessage;
   readonly bytes: number;
-}
-
-interface AssetEntry {
-  /** Without links. */
-  readonly file: string;
-  readonly stats: Stats;
 }
 
 /** What a running server reports to its owner. */
@@ -578,75 +551,41 @@ function isUpgrade(request: Request): boolean {
   );
 }
 
-function decodePath(pathname: string): string | undefined {
-  try {
-    return decodeURIComponent(pathname);
-  } catch {
-    return undefined;
-  }
-}
-
-/** Follows links, but not out of `root`, which has none itself. */
-async function openEntry(root: string, name: string): Promise<AssetEntry | undefined> {
-  try {
-    const file = await realpath(path.join(root, name));
-    const isInside = file === root || file.startsWith(root + path.sep);
-    return isInside ? { file, stats: await stat(file) } : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-async function resolveLinks(directory: string): Promise<string | undefined> {
-  try {
-    return await realpath(directory);
-  } catch {
-    return undefined;
-  }
-}
-
-/** A directory stands for its `index.html`. */
-async function findAsset(assetsDir: string, pathname: string): Promise<string | undefined> {
-  const name = decodePath(pathname);
-  const root = await resolveLinks(assetsDir);
-  if (name === undefined || root === undefined) {
-    return undefined;
-  }
-  const entry = await openEntry(root, name);
-  const asset = entry?.stats.isDirectory()
-    ? await openEntry(root, path.join(name, "index.html"))
-    : entry;
-  if (asset === undefined || IGNORED_ASSETS.includes(path.basename(asset.file))) {
-    return undefined;
-  }
-  return asset.stats.isFile() ? asset.file : undefined;
-}
-
 function hasCopy(request: Request, etag: string): boolean {
   const known = listHeader(request, "if-none-match").map((tag) => tag.replace(/^W\//u, ""));
   return known.includes("*") || known.includes(etag);
 }
 
-async function serveAsset(
-  request: Request,
-  pathname: string,
-  assetsDir: string | undefined,
-): Promise<Response> {
-  const file = assetsDir === undefined ? undefined : await findAsset(assetsDir, pathname);
+async function serveFile(request: Request, pathname: string, site: HttpSite): Promise<Response> {
+  const file = await findFile(site, pathname);
   if (file === undefined) {
-    throw new HttpError(404, `neither a route nor a static asset is at ${pathname}`);
+    throw new HttpError(404, `neither a route nor a file is at ${pathname}`);
   }
   if (request.method !== "GET" && request.method !== "HEAD") {
     throw notAllowed(request.method, ["GET", "HEAD"]);
   }
-  const bytes = await Bun.file(file).bytes();
+  const isPage = file.contentType === HTML && site.liveReload !== undefined;
+  return sendFile(request, isPage ? { ...file, bytes: site.liveReload.extend(file.bytes) } : file);
+}
+
+function sendFile(request: Request, { bytes, contentType }: SiteFile): Response {
   const etag = `"${Bun.hash(bytes).toString(16)}"`;
   const headers = { etag, "cache-control": "no-cache" };
   if (hasCopy(request, etag)) {
     return new Response(null, { status: 304, headers });
   }
-  const type = MIME[path.extname(file).toLowerCase()] ?? "application/octet-stream";
-  return new Response(bytes, { headers: { ...headers, "content-type": type } });
+  return new Response(bytes, { headers: { ...headers, "content-type": contentType } });
+}
+
+/** A browser gets a page that loads again once the problem is solved. */
+function failPages(error: string, liveReload: LiveReload | undefined): Answer {
+  const failure = toFailure(new HttpError(500, error));
+  if (liveReload === undefined) {
+    return failure;
+  }
+  const page = liveReload.extend(encode(`<pre>${Bun.escapeHTML(error)}</pre>`));
+  const init = { status: failure.status, headers: { "content-type": HTML } };
+  return { ...failure, response: new Response(page, init) };
 }
 
 /** A server that is bound to a port of the host, with the limits of the firmware. */
@@ -701,6 +640,10 @@ class HttpSession {
 
   async #serve(request: Request): Promise<Response | undefined> {
     const url = new URL(request.url);
+    const { liveReload } = this.#site;
+    if (liveReload !== undefined && url.pathname === LIVE_RELOAD_PATH) {
+      return liveReload.connect(request);
+    }
     const { status, response, error } = await this.#admit(request, url);
     this.#observer.onExchange({
       method: request.method,
@@ -754,11 +697,19 @@ class HttpSession {
       throw new HttpError(501, "the board needs a content-length and reads no chunked bodies");
     }
     const match = matchRoute(this.#site.routes, url.pathname);
-    if (match === undefined) {
-      const response = await serveAsset(request, url.pathname, this.#site.assetsDir);
-      return { status: response.status, response };
+    return match === undefined
+      ? this.#serveFile(request, url.pathname)
+      : this.#call(request, url, match);
+  }
+
+  async #serveFile(request: Request, pathname: string): Promise<Answer> {
+    const { pages, liveReload } = this.#site;
+    const error = pages?.().error;
+    if (error !== undefined) {
+      return failPages(error, liveReload);
     }
-    return this.#call(request, url, match);
+    const response = await serveFile(request, pathname, this.#site);
+    return { status: response.status, response };
   }
 
   async #call(request: Request, url: URL, { route, params }: RouteMatch): Promise<Answer> {
@@ -865,7 +816,7 @@ function describeRoutes({ routes, handlers }: HttpSite): readonly HttpRouteInfo[
   });
 }
 
-/** Serves the routes and assets of an app on a real port of the host. */
+/** Serves the routes and files of an app on a real port of the host. */
 export class VirtualHttpServer {
   readonly hal: HttpServerHal;
   readonly #host: HttpHost;

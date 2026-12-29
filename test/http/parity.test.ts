@@ -1,9 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, symlink } from "node:fs/promises";
 import path from "node:path";
 
 import { build, doctor } from "@0xp/panio";
 import { startSimProject } from "@0xp/panio/hal-sim";
+
+import { type WebFile, bundleWeb } from "#web";
 
 const HTTP = `import { Response, type Request, type RouteContext } from "@0xp/panio/std/http";\n`;
 const PAGE = `<!doctype html><title>Panio</title>${"<p>Served from flash</p>".repeat(60)}`;
@@ -475,10 +477,24 @@ const FILES: Files = {
     }`,
   ...JSON_FILES,
   ...STREAM_FILES,
-  "src/public/index.html": PAGE,
-  "src/public/app.css": "body { color: teal }",
-  "src/public/sub/index.html": "<h1>Sub</h1>",
+  "src/web/public/index.html": PAGE,
+  "src/web/public/app.css": "body { color: teal }",
+  "src/web/public/sub/index.html": "<h1>Sub</h1>",
+  "src/shared/names.ts": `export const NAME = "Panel";`,
+  "src/web/panel/index.html": `<!doctype html><link rel="stylesheet" href="./style.css">
+    <a href="/api/ping">ping</a><script type="module" src="./panel.ts"></script>`,
+  "src/web/panel/panel.ts": `import { NAME } from "../../shared/names.ts";
+    document.title = NAME + ": π";`,
+  "src/web/panel/style.css": "a { color: teal }",
 };
+
+/** What both serve of the pages above. */
+async function bundlePages(): Promise<readonly WebFile[]> {
+  const projectRoot = await createProject(FILES);
+  const { files } = await bundleWeb({ projectRoot, directory: "src/web" });
+  await rm(projectRoot, { recursive: true });
+  return files;
+}
 
 /** Keeps texts of a request, which takes a heap. */
 const HEAP_FILES: Files = {
@@ -545,6 +561,8 @@ interface Exchange {
 
 const TEXT = "text/plain; charset=utf-8";
 const HTML = "text/html; charset=utf-8";
+const CSS = "text/css; charset=utf-8";
+const SCRIPT = "text/javascript; charset=utf-8";
 
 const EXCHANGES: readonly Exchange[] = [
   {
@@ -694,12 +712,15 @@ const EXCHANGES: readonly Exchange[] = [
     name: "a style sheet",
     path: "/app.css",
     status: 200,
-    headers: { "content-type": "text/css; charset=utf-8" },
+    headers: { "content-type": CSS },
     body: "body { color: teal }",
   },
   { name: "the page of a directory", path: "/sub", status: 200, body: "<h1>Sub</h1>" },
   { name: "a directory with a slash", path: "/sub/", status: 200, body: "<h1>Sub</h1>" },
   { name: "a file with a slash", path: "/app.css/", status: 404 },
+  { name: "a file in another case", path: "/APP.CSS", status: 404 },
+  { name: "the page of a directory in another case", path: "/SUB", status: 404 },
+  { name: "a link to a file", path: "/link.css", status: 404 },
   {
     name: "HEAD for a file",
     path: "/app.css",
@@ -724,6 +745,16 @@ const EXCHANGES: readonly Exchange[] = [
     body: "",
   },
 ];
+
+const BUNDLED: readonly Exchange[] = (await bundlePages()).map(({ name, bytes }) => ({
+  name: `the bundled ${name}`,
+  path: `/${name.replace(/\/index\.html$/u, "")}`,
+  status: 200,
+  headers: {
+    "content-type": { ".html": HTML, ".css": CSS, ".js": SCRIPT }[path.extname(name)] ?? "",
+  },
+  body: new TextDecoder().decode(bytes),
+}));
 
 const POST = (body: string): RequestInit => ({ method: "POST", body });
 
@@ -1403,6 +1434,11 @@ function parsed(text: string): unknown {
   }
 }
 
+test("the pages of the project are bundled", () => {
+  const paths = BUNDLED.map(({ path: target }) => target);
+  expect(paths.toSorted()).toEqual(["/panel", "/panel/index.css", "/panel/index.js"]);
+});
+
 /** The simulator listens without a link and answers with 503; the firmware does not start. */
 describe.each([
   {
@@ -1410,21 +1446,28 @@ describe.each([
     start: simulate,
     early: "started",
     files: FILES,
-    exchanges: [...EXCHANGES, ...JSON_EXCHANGES, ...STREAM_EXCHANGES],
+    exchanges: [...EXCHANGES, ...BUNDLED, ...JSON_EXCHANGES, ...STREAM_EXCHANGES],
   },
   {
     name: "C11",
     start: runC11,
     early: "no_wifi",
     files: FILES,
-    exchanges: [...EXCHANGES, ...JSON_EXCHANGES, ...STREAM_EXCHANGES, ...STRICT],
+    exchanges: [...EXCHANGES, ...BUNDLED, ...JSON_EXCHANGES, ...STREAM_EXCHANGES, ...STRICT],
   },
   {
     name: "hal-sim that keeps texts",
     start: simulate,
     early: "started",
     files: HEAP_FILES,
-    exchanges: [...EXCHANGES, ...JSON_EXCHANGES, ...STREAM_EXCHANGES, ...NOTES, ...LISTS],
+    exchanges: [
+      ...EXCHANGES,
+      ...BUNDLED,
+      ...JSON_EXCHANGES,
+      ...STREAM_EXCHANGES,
+      ...NOTES,
+      ...LISTS,
+    ],
   },
   {
     name: "C11 with a heap",
@@ -1432,7 +1475,7 @@ describe.each([
     early: "no_wifi",
     files: HEAP_FILES,
     exchanges: [
-      ...[...EXCHANGES, ...JSON_EXCHANGES, ...STREAM_EXCHANGES, ...STRICT],
+      ...[...EXCHANGES, ...BUNDLED, ...JSON_EXCHANGES, ...STREAM_EXCHANGES, ...STRICT],
       ...[...NOTES, ...LISTS, ...STRICT_LISTS],
     ],
   },
@@ -1443,6 +1486,7 @@ describe.each([
 
   beforeAll(async () => {
     projectRoot = await createProject(files);
+    await symlink("app.css", path.join(projectRoot, "src/web/public/link.css"));
     server = await start(projectRoot);
     url = await serverUrl(server, 1);
   }, 60_000);

@@ -51,7 +51,7 @@ function expectWeb(report: SizeReport, assetBytes: number | undefined) {
   const web = report.groups.find(({ name }) => name === "Web files and routes");
   // The merged SDK string pool can start at the first route's strings.
   expect(web?.flashBytes).toBeLessThan(2048);
-  const page = report.items.find(({ name }) => name === "src/public/index.html");
+  const page = report.items.find(({ name }) => name === "src/web/index.html");
   for (const [method, line] of [
     ["GET", 5],
     ["POST", 9],
@@ -175,7 +175,7 @@ testOn("picow")(
     const initial = await size(options);
     if (!initial.ok) throw new Error(initial.message);
     await addDisplay(options.projectRoot);
-    const asset = "src/public/chart.bin";
+    const asset = "src/web/public/chart.bin";
     const bytes = crypto.getRandomValues(new Uint8Array(8192));
     await Bun.write(path.join(options.projectRoot, asset), bytes);
     const updated = await size(options);

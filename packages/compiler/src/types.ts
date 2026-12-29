@@ -33,10 +33,9 @@ import type { BoardManifest, PwmPin } from "#boards";
 
 /* ---- Public API ---- */
 
-/** Where the route modules and static files are, relative to `projectRoot`, and their URL prefix. */
+/** Where the route modules are, relative to `projectRoot`, and their URL prefix. */
 export interface ApiOptions {
   readonly path: string;
-  readonly static: string;
   readonly prefix: string;
 }
 
@@ -70,6 +69,13 @@ export interface ProjectOptions {
   readonly http?: HttpProjectInput;
   /** File contents by path relative to `projectRoot`; they shadow files on disk. */
   readonly virtualFiles?: Readonly<Record<string, string>>;
+}
+
+export interface WebTypesOptions extends Pick<ProjectOptions, "projectRoot" | "virtualFiles"> {
+  /** The folder of the pages, relative to `projectRoot`. Its `tsconfig.json` is used if there is one. */
+  readonly directory: string;
+  /** The scripts in that folder, relative to `projectRoot`, saved or not. */
+  readonly scripts: readonly string[];
 }
 
 /** An entry of `Bun.embeddedFiles`. */
@@ -133,7 +139,8 @@ export type DiagnosticCode =
   | "SRAM_OVERFLOW"
   | "STATE_TYPE"
   | "UNSUPPORTED"
-  | "WATCH_CYCLE";
+  | "WATCH_CYCLE"
+  | "WEB_BUNDLE";
 
 export interface Diagnostic {
   /** Path relative to `projectRoot`. */

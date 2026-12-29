@@ -18,7 +18,10 @@ const terminals = new Terminals();
 function onSave({ projects, checks }: Services, { uri, fileName }: vscode.TextDocument): void {
   const root = projects.containing(fileName);
   const isEnabled = vscode.workspace.getConfiguration("panio", uri).get("checkOnSave", true);
-  if (root !== undefined && isEnabled && fileName.endsWith(".ts")) {
+  if (root === undefined || !isEnabled) {
+    return;
+  }
+  if (fileName.endsWith(".ts") || projects.isWeb(root, fileName)) {
     checks.schedule(root);
   }
 }

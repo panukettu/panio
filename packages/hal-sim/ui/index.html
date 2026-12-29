@@ -1263,6 +1263,7 @@
       }
 
       function showChangedAssets({ paths }) {
+        hideError("web");
         prependEntry($("http-log"), createTime(currentMs()), `Updated ${paths.join(", ")}`);
       }
 
@@ -1440,24 +1441,34 @@
 
       /* ---- Errors ---- */
 
-      function hideError() {
-        clearTimeout(commandErrorTimer);
-        $("banner").hidden = true;
+      /** An error of the app and one of its pages can last side by side. */
+      const errors = new Map();
+
+      function renderErrors() {
+        const lasting = ["app", "web"].flatMap((source) => errors.get(source) ?? []);
+        const shown = lasting.length > 0 ? lasting : [...errors.values()];
+        $("banner-text").textContent = shown.join("\n");
+        $("banner").classList.toggle("command", lasting.length === 0);
+        $("banner").hidden = shown.length === 0;
+      }
+
+      function hideErrors() {
+        errors.clear();
+        renderErrors();
+      }
+
+      function hideError(source) {
+        errors.delete(source);
+        renderErrors();
       }
 
       function showError({ source, message }) {
-        const banner = $("banner");
-        const isCommand = source === "command";
-        if (isCommand && !banner.hidden && !banner.classList.contains("command")) {
-          return;
+        errors.set(source, message);
+        if (source === "command") {
+          clearTimeout(commandErrorTimer);
+          commandErrorTimer = setTimeout(() => hideError("command"), COMMAND_ERROR_MS);
         }
-        clearTimeout(commandErrorTimer);
-        $("banner-text").textContent = message;
-        banner.classList.toggle("command", isCommand);
-        banner.hidden = false;
-        if (isCommand) {
-          commandErrorTimer = setTimeout(hideError, COMMAND_ERROR_MS);
-        }
+        renderErrors();
       }
 
       /* ---- Messages ---- */
@@ -1553,7 +1564,7 @@
           );
         },
         snapshot: showSnapshot,
-        reloaded: hideError,
+        reloaded: hideErrors,
         app_error: showError,
         clock_state: setClock,
         pin_change: ({ pinId, mode, pull, level }) =>
@@ -1582,7 +1593,7 @@
         const scheme = location.protocol === "https:" ? "wss:" : "ws:";
         socket = new WebSocket(`${scheme}//${location.host}/ws`);
         socket.addEventListener("open", () => {
-          hideError();
+          hideErrors();
           setOnline(true);
         });
         socket.addEventListener("message", ({ data }) => {
@@ -1616,7 +1627,7 @@
       $("pause").addEventListener("click", () => send({ type: clock.paused ? "resume" : "pause" }));
       $("reload").addEventListener("click", () => send({ type: "reload" }));
       $("clear").addEventListener("click", () => $("log").replaceChildren());
-      $("banner-close").addEventListener("click", hideError);
+      $("banner-close").addEventListener("click", hideErrors);
       for (const button of document.querySelectorAll("[data-step]")) {
         button.addEventListener("click", () => {
           if (!clock.paused) {

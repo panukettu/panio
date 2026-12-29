@@ -17,5 +17,6 @@
     "exactOptionalPropertyTypes": true,
     "noImplicitOverride": true
   },
-  "include": ["${configDir}/src", "${configDir}/panio.config.ts", "${configDir}/.panio/board.d.ts"]
+  "include": ["${configDir}/src", "${configDir}/panio.config.ts", "${configDir}/.panio/board.d.ts"],
+  "exclude": ["${configDir}/src/web"]
 }

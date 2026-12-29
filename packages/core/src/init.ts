@@ -9,9 +9,11 @@ import { writeBoardDts } from "./project.ts";
 import {
   DEFAULT_LAYOUT,
   DEFAULT_TEMPLATE,
+  type Dependencies,
   type TemplateFile,
   type TemplateLayout,
   supportsTemplate,
+  templateDependencies,
   templateFiles,
   templateSource,
   templateTestSource,
@@ -27,11 +29,12 @@ import type {
 
 const DEFAULT_BOARD: BoardId = "pico";
 const PACKAGE_NAME = "@0xp/panio";
-const DEPENDENCY_SECTIONS = ["dependencies", "devDependencies", "peerDependencies"] as const;
-const TSCONFIG = `{
-  "extends": "@0xp/panio/tsconfig.base.json"
-}
-`;
+const DEPENDENCY_SECTIONS = [
+  "dependencies",
+  "devDependencies",
+  "optionalDependencies",
+  "peerDependencies",
+] as const;
 
 interface ProjectPlan extends TemplateLayout {
   readonly configFile: string;
@@ -59,13 +62,14 @@ const PACKAGE_SCRIPTS = {
   test: "bun test",
 } as const;
 
-function packageJsonSource(name: string): string {
+function packageJsonSource(name: string, dependencies: Dependencies): string {
   return `${JSON.stringify(
     {
       name: sanitizePackageName(name),
       private: true,
       type: "module",
       scripts: PACKAGE_SCRIPTS,
+      ...(Object.keys(dependencies).length > 0 && { dependencies }),
     },
     null,
     2,
@@ -84,26 +88,43 @@ export default defineConfig({
 `;
 }
 
-function hasPanioDependency(manifest: unknown): boolean {
+/** The base config leaves out the browser code only where it is by default. */
+function tsconfigSource(web: string): string {
+  const config = {
+    extends: "@0xp/panio/tsconfig.base.json",
+    ...(web !== DEFAULT_LAYOUT.web && { exclude: [web] }),
+  };
+  return `${JSON.stringify(config, null, 2)}\n`;
+}
+
+/** Leaves a file that is missing or broken to Bun. */
+async function readManifest(root: string): Promise<unknown> {
+  try {
+    return await Bun.file(path.join(root, "package.json")).json();
+  } catch {
+    return undefined;
+  }
+}
+
+function isDeclared(manifest: unknown, name: string): boolean {
   if (!isRecord(manifest)) {
     return false;
   }
-  if (manifest["name"] === PACKAGE_NAME) {
+  if (name === PACKAGE_NAME && manifest["name"] === name) {
     return true;
   }
   return DEPENDENCY_SECTIONS.some((section) => {
     const entries = manifest[section];
-    return isRecord(entries) && Object.hasOwn(entries, PACKAGE_NAME);
+    return isRecord(entries) && Object.hasOwn(entries, name);
   });
 }
 
-async function installCommand(root: string): Promise<readonly string[]> {
-  try {
-    const manifest: unknown = await Bun.file(path.join(root, "package.json")).json();
-    return hasPanioDependency(manifest) ? ["bun", "install"] : ["bun", "add", PACKAGE_NAME];
-  } catch {
-    return ["bun", "add", PACKAGE_NAME];
-  }
+function installCommand(manifest: unknown, dependencies: Dependencies): readonly string[] {
+  const missing = Object.entries(dependencies)
+    .filter(([name]) => !isDeclared(manifest, name))
+    .map(([name, range]) => `${name}@${range}`);
+  const added = isDeclared(manifest, PACKAGE_NAME) ? missing : [PACKAGE_NAME, ...missing];
+  return added.length === 0 ? ["bun", "install"] : ["bun", "add", ...added];
 }
 
 async function runBunInstall({ projectRoot, command }: PackageInstallRequest): Promise<void> {
@@ -124,22 +145,34 @@ async function runBunInstall({ projectRoot, command }: PackageInstallRequest): P
   }
 }
 
-async function isInstalled(root: string): Promise<boolean> {
-  return Bun.file(path.join(root, "node_modules", PACKAGE_NAME, "package.json")).exists();
+async function isInstalled(root: string, name: string): Promise<boolean> {
+  return Bun.file(path.join(root, "node_modules", name, "package.json")).exists();
+}
+
+/** `@0xp/panio` may also be linked, which `package.json` does not show. */
+async function isReady(
+  root: string,
+  manifest: unknown,
+  dependencies: Dependencies,
+): Promise<boolean> {
+  const names = Object.keys(dependencies);
+  const installed = await Promise.all(
+    [PACKAGE_NAME, ...names].map(async (name) => isInstalled(root, name)),
+  );
+  return installed.every(Boolean) && names.every((name) => isDeclared(manifest, name));
 }
 
 async function ensureInstalled(
   root: string,
-  installer: PackageInstaller | false | undefined,
+  installer: PackageInstaller | undefined,
+  dependencies: Dependencies,
   onEvent: EventSink,
 ): Promise<void> {
-  if (installer === false) {
+  const manifest = await readManifest(root);
+  if (installer === undefined && (await isReady(root, manifest, dependencies))) {
     return;
   }
-  if (installer === undefined && (await isInstalled(root))) {
-    return;
-  }
-  const command = await installCommand(root);
+  const command = installCommand(manifest, dependencies);
   onEvent({ type: "init_install", command });
   await (installer ?? runBunInstall)({ projectRoot: root, command });
 }
@@ -159,8 +192,8 @@ async function locateProject(root: string, board: BoardId): Promise<ProjectPlan>
     const newConfig = path.join(root, "panio.config.ts");
     return { configFile: newConfig, ...DEFAULT_LAYOUT, board: getBoard(board) };
   }
-  const { entry, api, board: configured } = await loadConfig(root);
-  return { configFile, entry, api, board: getBoard(configured) };
+  const { entry, web, api, board: configured } = await loadConfig(root);
+  return { configFile, entry, web, api, board: getBoard(configured) };
 }
 
 async function planProject(
@@ -199,12 +232,16 @@ async function planBeforeInstall(
 
 async function preparePackage(
   root: string,
-  { name = path.basename(root), installPackages }: InitOptions,
+  { name = path.basename(root), template = DEFAULT_TEMPLATE, installPackages }: InitOptions,
   onEvent: EventSink,
 ): Promise<InitFile> {
   await mkdir(root, { recursive: true });
-  const file = await scaffold(path.join(root, "package.json"), packageJsonSource(name), onEvent);
-  await ensureInstalled(root, installPackages, onEvent);
+  const dependencies = templateDependencies(template);
+  const content = packageJsonSource(name, dependencies);
+  const file = await scaffold(path.join(root, "package.json"), content, onEvent);
+  if (installPackages !== false) {
+    await ensureInstalled(root, installPackages, dependencies, onEvent);
+  }
   return file;
 }
 
@@ -214,7 +251,7 @@ function projectFiles(
 ): readonly TemplateFile[] {
   return [
     { path: path.basename(configFile), content: configSource(board, targets) },
-    { path: "tsconfig.json", content: TSCONFIG },
+    { path: "tsconfig.json", content: tsconfigSource(layout.web) },
     { path: layout.entry, content: templateSource(template, board, layout) },
     { path: DEFAULT_TEST, content: templateTestSource(template, board, layout) },
     ...templateFiles(template, board, layout),

@@ -72,7 +72,7 @@
     },
     "api": {
       "type": "object",
-      "description": "Where the web server finds its routes and files",
+      "description": "Where the web server finds its routes",
       "additionalProperties": false,
       "properties": {
         "path": {
@@ -81,12 +81,6 @@
           "pattern": "^src(?:/+(?!\\.{1,2}(?:/|$))[^/\\\\]+)+/*$",
           "default": "src/api"
         },
-        "static": {
-          "type": "string",
-          "description": "Directory of the static files, under src/",
-          "pattern": "^src(?:/+(?!\\.{1,2}(?:/|$))[^/\\\\]+)+/*$",
-          "default": "src/public"
-        },
         "prefix": {
           "type": "string",
           "description": "URL path that the routes start with, or an empty string",
@@ -94,6 +88,12 @@
           "default": "/api"
         }
       }
+    },
+    "web": {
+      "type": "string",
+      "description": "Directory of the pages for the browser, under src/. Bun bundles them, and its public/ is served as it is",
+      "pattern": "^src(?:/+(?!\\.{1,2}(?:/|$))[^/\\\\]+)+/*$",
+      "default": "src/web"
     },
     "targets": {
       "type": "array",

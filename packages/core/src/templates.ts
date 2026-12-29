@@ -3,7 +3,7 @@ import path from "node:path";
 import { type BoardManifest, getPinById } from "#boards";
 
 import { DEFAULT_ENTRY } from "./config.ts";
-import type { ResolvedPanioConfig } from "./define-config.ts";
+import type { ResolvedApiConfig, ResolvedPanioConfig } from "./define-config.ts";
 
 export const TEMPLATE_IDS = [
   "empty",
@@ -13,16 +13,23 @@ export const TEMPLATE_IDS = [
   "st7789",
   "api",
   "web-server",
+  "web-ui",
 ] as const;
 
 export type TemplateId = (typeof TEMPLATE_IDS)[number];
 
-export type TemplateLayout = Pick<ResolvedPanioConfig, "entry" | "api">;
+export interface TemplateLayout extends Pick<ResolvedPanioConfig, "entry" | "web"> {
+  readonly api: Pick<ResolvedApiConfig, "path" | "prefix">;
+}
 
 export const DEFAULT_LAYOUT: TemplateLayout = {
   entry: DEFAULT_ENTRY,
-  api: { path: "src/api", static: "src/public", prefix: "/api" },
+  web: "src/web",
+  api: { path: "src/api", prefix: "/api" },
 };
+
+/** Version ranges by package name, like in `package.json`. */
+export type Dependencies = Readonly<Record<string, string>>;
 
 export interface TemplateInfo {
   readonly id: TemplateId;
@@ -73,11 +80,12 @@ export const TEMPLATES: readonly TemplateInfo[] = [
   { id: "st7789", label: "hello world st7789" },
   { id: "api", label: "hello world api" },
   { id: "web-server", label: "web server" },
+  { id: "web-ui", label: "web ui with preact" },
 ];
 
 export const DEFAULT_TEMPLATE: TemplateId = "blinker";
 
-const WIFI_TEMPLATES: ReadonlySet<TemplateId> = new Set(["api", "web-server"]);
+const WIFI_TEMPLATES: ReadonlySet<TemplateId> = new Set(["api", "web-server", "web-ui"]);
 
 export function isTemplateId(value: string): value is TemplateId {
   return (TEMPLATE_IDS as readonly string[]).includes(value);
@@ -433,12 +441,45 @@ program.watch("ledOn", (ledOn) => {
 ${serveTask(board, "")}`;
 }
 
+function webUiSource(board: BoardManifest): string {
+  return `import { board } from "@0xp/panio/board";
+import { Program, log, ms } from "@0xp/panio/std/core";
+import { HttpServer } from "@0xp/panio/std/http";
+import { Led } from "@0xp/panio/std/led";
+import { Wifi } from "@0xp/panio/std/wifi";
+
+export const program = new Program(board, {
+  state: { ledOn: false, blinking: true },
+  devices: {
+    led: new Led(board.pins.LED),
+    wifi: new Wifi(board.wifi),
+    // Every open page keeps a connection
+    server: new HttpServer(board.wifi, { maxConnections: 8 }),
+  },
+});
+
+program.every(ms(500), () => {
+  if (program.state.blinking) program.state.ledOn = !program.state.ledOn;
+});
+
+program.watch("ledOn", (ledOn) => {
+  if (ledOn) program.devices.led.on();
+  else program.devices.led.off();
+});
+
+${serveTask(board, "")}`;
+}
+
+/** How `file` imports `target`; both are relative to the project. */
+function specifier(file: string, target: string): string {
+  const relative = path.posix.relative(path.posix.dirname(file), target);
+  return JSON.stringify(relative.startsWith(".") ? relative : `./${relative}`);
+}
+
 function statusRoute(routePath: string, entry: string): string {
-  const relative = path.posix.relative(path.posix.dirname(routePath), entry);
-  const specifier = relative.startsWith(".") ? relative : `./${relative}`;
   return `import { Response } from "@0xp/panio/std/http";
 
-import { program } from ${JSON.stringify(specifier)};
+import { program } from ${specifier(routePath, entry)};
 
 export function GET() {
   return Response.json({ ledOn: program.state.ledOn });
@@ -483,12 +524,205 @@ function webServerPage({ name }: BoardManifest, prefix: string): string {
 
 function webServerFiles(
   board: BoardManifest,
-  { entry, api }: TemplateLayout,
+  { entry, web, api }: TemplateLayout,
 ): readonly TemplateFile[] {
   const routePath = `${api.path}/status/route.ts`;
   return [
     { path: routePath, content: statusRoute(routePath, entry) },
-    { path: `${api.static}/index.html`, content: webServerPage(board, api.prefix) },
+    { path: `${web}/index.html`, content: webServerPage(board, api.prefix) },
+  ];
+}
+
+const SHARED_TYPES = "src/shared/types.ts";
+
+function sharedTypes(prefix: string): string {
+  return `/** What \`GET ${prefix}/led\` sends whenever it changes. */
+export interface LedState {
+  readonly on: boolean;
+  readonly blinking: boolean;
+}
+
+/** What \`PUT ${prefix}/led\` takes. */
+export type BlinkRequest = Pick<LedState, "blinking">;
+`;
+}
+
+function ledRoute(routePath: string, entry: string): string {
+  return `import { sec } from "@0xp/panio/std/core";
+import { type Request, Response } from "@0xp/panio/std/http";
+
+import { program } from ${specifier(routePath, entry)};
+import type { BlinkRequest } from ${specifier(routePath, SHARED_TYPES)};
+
+export function GET() {
+  return Response.sse(async (events) => {
+    while (true) {
+      const { ledOn, blinking } = program.state;
+      const sent = await events.send({ data: \`{"on":\${ledOn},"blinking":\${blinking}}\` });
+      if (!sent.ok) return;
+      // The timeout finds out about closed pages while nothing changes
+      await program.until(
+        () => program.state.ledOn !== ledOn || program.state.blinking !== blinking,
+        { timeout: sec(10) },
+      );
+    }
+  });
+}
+
+export function PUT(req: Request) {
+  const wanted = req.json<BlinkRequest>();
+  if (!wanted.ok) return Response.text(wanted.error, { status: 400 });
+  program.state.blinking = wanted.value.blinking;
+  return new Response("", { status: 204 });
+}
+`;
+}
+
+function uiPage({ name }: BoardManifest): string {
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <title>${name}</title>
+    <link rel="stylesheet" href="./style.css" />
+    <script type="module" src="./main.tsx"></script>
+  </head>
+  <body></body>
+</html>
+`;
+}
+
+function uiClient({ web, api }: TemplateLayout): string {
+  return `import { render } from "preact";
+import { useEffect, useState } from "preact/hooks";
+
+import type { BlinkRequest, LedState } from ${specifier(`${web}/main.tsx`, SHARED_TYPES)};
+
+async function setBlinking(wanted: BlinkRequest) {
+  await fetch("${api.prefix}/led", { method: "PUT", body: JSON.stringify(wanted) });
+}
+
+/** Follows the LED. Undefined while there is no connection. */
+function useLed(): LedState | undefined {
+  const [led, setLed] = useState<LedState>();
+  useEffect(() => {
+    const events = new EventSource("${api.prefix}/led");
+    events.onmessage = ({ data }) => setLed(JSON.parse(data));
+    events.onerror = () => setLed(undefined);
+    return () => events.close();
+  }, []);
+  return led;
+}
+`;
+}
+
+function uiApp({ name }: BoardManifest): string {
+  return `
+function Blinker({ on, blinking }: LedState) {
+  return (
+    <>
+      <p class={on ? "led on" : "led"}>LED {on ? "on" : "off"}</p>
+      <button
+        role="switch"
+        aria-checked={blinking}
+        onClick={() => setBlinking({ blinking: !blinking })}
+      >
+        Blink
+      </button>
+    </>
+  );
+}
+
+function App() {
+  const led = useLed();
+  return (
+    <main>
+      <h1>${name}</h1>
+      {led ? <Blinker {...led} /> : <p role="alert">Not connected</p>}
+    </main>
+  );
+}
+
+render(<App />, document.body);
+`;
+}
+
+const UI_STYLE = `:root {
+  color-scheme: light dark;
+  font: 1.25rem system-ui;
+}
+
+main {
+  display: grid;
+  gap: 1.5rem;
+  max-width: 24rem;
+  margin: 10vh auto;
+  padding: 0 1rem;
+}
+
+button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 1rem;
+  border: 1px solid gray;
+  border-radius: 1rem;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+
+button::after {
+  width: 3.5rem;
+  height: 2rem;
+  border-radius: 1rem;
+  background: radial-gradient(circle at 1rem, white 0.7rem, transparent 0.75rem) gray;
+  content: "";
+}
+
+button[aria-checked="true"]::after {
+  background: radial-gradient(circle at 2.5rem, white 0.7rem, transparent 0.75rem) green;
+}
+
+.led::before {
+  display: inline-block;
+  width: 1rem;
+  height: 1rem;
+  margin-right: 0.75rem;
+  border-radius: 50%;
+  background: gray;
+  content: "";
+}
+
+.led.on::before {
+  background: limegreen;
+  box-shadow: 0 0 1rem limegreen;
+}
+
+[role="alert"] {
+  color: light-dark(firebrick, salmon);
+}
+`;
+
+const UI_TSCONFIG = `{
+  "extends": "@0xp/panio/tsconfig.web.json",
+  "compilerOptions": {
+    "jsxImportSource": "preact"
+  }
+}
+`;
+
+function webUiFiles(board: BoardManifest, layout: TemplateLayout): readonly TemplateFile[] {
+  const { entry, web, api } = layout;
+  const routePath = `${api.path}/led/route.ts`;
+  return [
+    { path: routePath, content: ledRoute(routePath, entry) },
+    { path: SHARED_TYPES, content: sharedTypes(api.prefix) },
+    { path: `${web}/index.html`, content: uiPage(board) },
+    { path: `${web}/main.tsx`, content: uiClient(layout) + uiApp(board) },
+    { path: `${web}/style.css`, content: UI_STYLE },
+    { path: `${web}/tsconfig.json`, content: UI_TSCONFIG },
   ];
 }
 
@@ -638,6 +872,26 @@ function webServerTest({ prefix }: TemplateLayout["api"]): string {
   );
 }
 
+function webUiTest({ prefix }: TemplateLayout["api"]): string {
+  return httpTest(
+    "serves the page and follows the LED",
+    `    expect(await (await fetch(url)).text()).toContain("/index.js");
+    expect((await fetch(url + "/index.js")).status).toBe(200);
+
+    const led = url + "${prefix}/led";
+    const events = (await fetch(led)).body!.pipeThrough(new TextDecoderStream()).getReader();
+    const first = await events.read();
+    expect(first.value).toContain('"blinking":true');
+    expect((await events.read()).value).not.toBe(first.value);
+
+    const stopped = await fetch(led, { method: "PUT", body: JSON.stringify({ blinking: false }) });
+    expect(stopped.status).toBe(204);
+    while (!(await events.read()).value?.includes('"blinking":false'));
+
+    expect((await fetch(led, { method: "PUT", body: "off" })).status).toBe(400);`,
+  );
+}
+
 type TemplateGenerator<T> = (board: BoardManifest, layout: TemplateLayout) => T;
 
 const GENERATORS: Readonly<Record<TemplateId, TemplateGenerator<string>>> = {
@@ -648,6 +902,7 @@ const GENERATORS: Readonly<Record<TemplateId, TemplateGenerator<string>>> = {
   st7789: st7789Source,
   api: apiSource,
   "web-server": webServerSource,
+  "web-ui": webUiSource,
 };
 
 const TEST_GENERATORS: Readonly<Record<TemplateId, TemplateGenerator<string>>> = {
@@ -658,11 +913,17 @@ const TEST_GENERATORS: Readonly<Record<TemplateId, TemplateGenerator<string>>> =
   st7789: (board) => displayTest("ST7789", board),
   api: (_, { api }) => apiTest(api),
   "web-server": (_, { api }) => webServerTest(api),
+  "web-ui": (_, { api }) => webUiTest(api),
 };
 
 const FILE_GENERATORS: Partial<Record<TemplateId, TemplateGenerator<readonly TemplateFile[]>>> = {
   api: (_, { api }) => [{ path: `${api.path}/hello/route.ts`, content: HELLO_ROUTE }],
   "web-server": webServerFiles,
+  "web-ui": webUiFiles,
+};
+
+const DEPENDENCIES: Partial<Record<TemplateId, Dependencies>> = {
+  "web-ui": { preact: "^11.3.0" },
 };
 
 export function templateSource(
@@ -688,4 +949,9 @@ export function templateFiles(
   layout = DEFAULT_LAYOUT,
 ): readonly TemplateFile[] {
   return FILE_GENERATORS[template]?.(board, layout) ?? [];
+}
+
+/** What a template needs besides `@0xp/panio`. */
+export function templateDependencies(template: TemplateId): Dependencies {
+  return DEPENDENCIES[template] ?? {};
 }

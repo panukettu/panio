@@ -10,6 +10,7 @@ const ALL_PACKAGES = [
   "core",
   "cli",
   "hal-sim",
+  "web",
 ] as const;
 
 type PackageName = (typeof ALL_PACKAGES)[number];
@@ -477,7 +478,7 @@ export default defineConfig({
     {
       files: ["packages/core/**"],
       rules: allowOnly(
-        ["hal", "boards", "compiler", "builder", "flasher"],
+        ["hal", "boards", "compiler", "builder", "flasher", "web"],
         "packages/core orchestrates lower packages only; it must not import cli, std, desktop, or hal-sim",
         [BUN_FFI],
       ),
@@ -493,9 +494,16 @@ export default defineConfig({
     {
       files: ["packages/hal-sim/**"],
       rules: allowOnly(
-        ["hal", "boards"],
-        "packages/hal-sim implements @0xp/panio/hal virtually: it may import only @0xp/panio/hal and #boards",
+        ["hal", "boards", "web"],
+        "packages/hal-sim implements @0xp/panio/hal virtually: it may import only @0xp/panio/hal, #boards and #web",
       ),
+    },
+    {
+      files: ["packages/web/**"],
+      rules: allowOnly([], "packages/web only bundles browser code: it imports no other packages", [
+        CHILD_PROCESS,
+        BUN_FFI,
+      ]),
     },
     {
       files: ["desktop/**"],
