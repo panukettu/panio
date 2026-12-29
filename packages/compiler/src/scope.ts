@@ -289,8 +289,20 @@ export function findExport(
   return undefined;
 }
 
+/** What each name stands for, by the modules of its project, which are the same for all analyses. */
+const BINDINGS = new WeakMap<Project["modules"], Map<Identifier, Binding | undefined>>();
+
 /** `undefined` for globals such as `Math`. */
 export function resolveBinding(project: Project, id: Identifier): Binding | undefined {
+  const known = BINDINGS.get(project.modules) ?? new Map<Identifier, Binding | undefined>();
+  BINDINGS.set(project.modules, known);
+  if (!known.has(id)) {
+    known.set(id, findBinding(project, id));
+  }
+  return known.get(id);
+}
+
+function findBinding(project: Project, id: Identifier): Binding | undefined {
   const module = moduleOf(project, id);
   if (module === undefined) {
     return undefined;

@@ -169,15 +169,38 @@ export function children(node: Node): readonly Node[] {
   return found;
 }
 
+type Walk = "all" | "own";
+
+function collect(root: Node, walk: Walk, found: Node[]): void {
+  root.forEachChild((child) => {
+    found.push(child);
+    if (walk === "all" || !isFunctionNode(child)) {
+      collect(child, walk, found);
+    }
+  });
+}
+
+/** The tree never changes, so the nodes below another one are only collected once. */
+const COLLECTED = { all: new WeakMap<Node, Node[]>(), own: new WeakMap<Node, Node[]>() };
+
+function collected(root: Node, walk: Walk): readonly Node[] {
+  const known = COLLECTED[walk].get(root);
+  if (known !== undefined) {
+    return known;
+  }
+  const found: Node[] = [];
+  collect(root, walk, found);
+  COLLECTED[walk].set(root, found);
+  return found;
+}
+
 export function descendants(root: Node): readonly Node[] {
-  return children(root).flatMap((child) => [child, ...descendants(child)]);
+  return collected(root, "all");
 }
 
 /** Like `descendants`, but does not look inside nested functions. */
 export function ownDescendants(root: Node): readonly Node[] {
-  return children(root).flatMap((child) =>
-    isFunctionNode(child) ? [child] : [child, ...ownDescendants(child)],
-  );
+  return collected(root, "own");
 }
 
 export function contains(outer: Node, inner: Node): boolean {
