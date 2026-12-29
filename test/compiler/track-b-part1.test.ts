@@ -43,10 +43,56 @@ test.each(["Uint8Array", "Uint16Array", "Int16Array"])(
   15_000,
 );
 
-/* ---- JPEG ---- */
+/* ---- Canvas ---- */
 
 const TFT = `tft: new ST7735S(board.spi0, { ${SPI}, dc: board.pins.GP21, width: 40, height: 24 })`;
 const OLED = `oled: new SSD1306(board.i2c0, { ${I2C}, width: 128, height: 32 })`;
+
+/** Shapes that overlap, cross all edges or are empty, and texts with characters that the font lacks. */
+const DRAWING = `
+  canvas.clear();
+  canvas.fillRect(-3, 2, 20, 11);
+  canvas.fillRect(5, 5, 9, 4, 0);
+  canvas.fillRect(35, 20, 200, 200);
+  canvas.fillRect(3, 3, 0, 5);
+  canvas.fillRect(30, 3, 5, -5);
+  canvas.rect(20, 1, 14, 12);
+  canvas.rect(33, -2, 100, 8);
+  canvas.line(0, 23, 39, 14);
+  canvas.circle(30, 12, 9);
+  canvas.text(1, 14, "1°C 😀!");
+  canvas.text(-4, -3, "clip");
+  canvas.text(36, 19, "edge");`;
+
+test.each([
+  [
+    "mono1",
+    OLED.replace("width: 128, height: 32", "width: 72, height: 40"),
+    new Canvas(72, 40, "mono1"),
+  ],
+  ["rgb565", TFT, new Canvas(40, 24, "rgb565")],
+])(
+  "draws on a %s canvas like the simulator",
+  async (_, devices, canvas) => {
+    new Function("canvas", DRAWING)(canvas);
+    const { width, height } = canvas;
+    const task = `const { canvas } = p.devices.${devices.slice(0, devices.indexOf(":"))};
+      ${DRAWING}
+      for (let y = 0; y < ${height}; y++) {
+        for (let x = 0; x < ${width}; x++) log(canvas.getPixel(x, y) === 0 ? "." : "#");
+        log("\\n");
+      }`;
+    const rows = Array.from({ length: height }, (_row, y) =>
+      Array.from({ length: width }, (_column, x) => (canvas.getPixel(x, y) === 0 ? "." : "#")),
+    );
+    const source = program({ devices, task });
+    expect(await run({ board: "pico", source })).toEqual([...rows.map((row) => row.join("")), ""]);
+  },
+  15_000,
+);
+
+/* ---- JPEG ---- */
+
 const PICTURE = `const PICTURE: readonly u8[] = [${BYTES}];`;
 
 /** What the simulator draws, in lines of bytes as the driver of the display sends them. */

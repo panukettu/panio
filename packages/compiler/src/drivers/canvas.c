@@ -220,8 +220,10 @@ static void panio_canvas_text(const panio_canvas_t *c, int32_t x, int32_t y, con
                               uint16_t color) {
   int32_t left = panio_canvas_i16(x);
   int32_t top = panio_canvas_i16(y);
-  for (char symbol; (symbol = (char)PANIO_READ_U8(flash)) != '\0'; flash++, left += 6) {
-    panio_canvas_glyph(c, left, top, symbol, color);
+  for (uint8_t byte; (byte = PANIO_READ_U8(flash)) != 0; flash++) {
+    if ((byte & 0xC0u) == 0x80u) continue;
+    panio_canvas_glyph(c, left, top, byte, color);
+    left += 6;
   }
 }
 
@@ -230,7 +232,11 @@ static void panio_canvas_text_ram(const panio_canvas_t *c, int32_t x, int32_t y,
                                   uint16_t color) {
   int32_t left = panio_canvas_i16(x);
   int32_t top = panio_canvas_i16(y);
-  for (; *chars != '\0'; chars++, left += 6) panio_canvas_glyph(c, left, top, *chars, color);
+  for (uint8_t byte; (byte = (uint8_t)*chars) != 0; chars++) {
+    if ((byte & 0xC0u) == 0x80u) continue;
+    panio_canvas_glyph(c, left, top, byte, color);
+    left += 6;
+  }
 }
 
 /* @snippet panio_canvas_blit */
