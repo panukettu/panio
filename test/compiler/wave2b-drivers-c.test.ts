@@ -70,7 +70,7 @@ typedef struct {
 typedef struct { uint8_t bus, address, int_pin, chip; bool busy; } panio_ip236x_t;
 typedef struct {
   TRANSFER;
-  uint8_t rx[10];
+  uint8_t tx, rx[10];
   struct {
     bool ok;
     uint8_t error;
@@ -84,7 +84,7 @@ typedef struct {
 typedef struct { uint8_t bus, address; bool busy; } panio_sw2303_t;
 typedef struct {
   TRANSFER;
-  uint8_t rx[4];
+  uint8_t tx, rx[4];
   struct {
     bool ok;
     uint8_t error;

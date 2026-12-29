@@ -30,7 +30,7 @@ static void panio_ip236x_decode(uint8_t chip, panio_ip236x_op_t *op) {
 
 static panio_poll_t panio_ip236x_read(panio_ip236x_t *dev, panio_ip236x_op_t *op,
                                       const panio_ctx_t *ctx) {
-  static const uint8_t regs[] = {0x31, 0x32, 0x50, 0x51, 0x52, 0x53, 0x6e, 0x6f, 0x70, 0x71};
+  static const uint8_t regs[] PANIO_PROGMEM = {0x31, 0x32, 0x50, 0x51, 0x52, 0x53, 0x6e, 0x6f, 0x70, 0x71};
   if (!op->step && dev->busy) {
     panio_rt_sleep_ms(ctx->rt, ctx->task_id, 1);
     return PANIO_POLL_PENDING;
@@ -46,8 +46,9 @@ static panio_poll_t panio_ip236x_read(panio_ip236x_t *dev, panio_ip236x_op_t *op
   }
   uint8_t index = op->step - 2;
   if (op->err == PANIO_OK && index < sizeof regs) {
+    op->tx = PANIO_READ_U8(&regs[index]);
     panio_err_t status = panio_hal_i2c_write_read_async(
-        dev->bus, dev->address, regs + index, 1, op->rx + index, 1, ctx->task_id, &op->err);
+        dev->bus, dev->address, &op->tx, 1, op->rx + index, 1, ctx->task_id, &op->err);
     if (panio_i2c_retry(status, &op->step, &op->retries, &op->err, ctx)) return PANIO_POLL_PENDING;
   }
   dev->busy = false;
@@ -60,14 +61,15 @@ static panio_poll_t panio_ip236x_read(panio_ip236x_t *dev, panio_ip236x_op_t *op
 /* @snippet panio_sw2303_read */
 static panio_poll_t panio_sw2303_read(panio_sw2303_t *dev, panio_sw2303_op_t *op,
                                       const panio_ctx_t *ctx) {
-  static const uint8_t regs[] = {0x01, 0x06, 0x31, 0x33};
+  static const uint8_t regs[] PANIO_PROGMEM = {0x01, 0x06, 0x31, 0x33};
   if (!op->step && dev->busy) {
     panio_rt_sleep_ms(ctx->rt, ctx->task_id, 1);
     return PANIO_POLL_PENDING;
   }
   if (op->err == PANIO_OK && op->step < sizeof regs) {
+    op->tx = PANIO_READ_U8(&regs[op->step]);
     panio_err_t status = panio_hal_i2c_write_read_async(
-        dev->bus, dev->address, regs + op->step, 1, op->rx + op->step, 1, ctx->task_id, &op->err);
+        dev->bus, dev->address, &op->tx, 1, op->rx + op->step, 1, ctx->task_id, &op->err);
     if (status == PANIO_OK) dev->busy = true;
     if (panio_i2c_retry(status, &op->step, &op->retries, &op->err, ctx)) return PANIO_POLL_PENDING;
   }

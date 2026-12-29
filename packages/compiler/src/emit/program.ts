@@ -454,13 +454,25 @@ interface SourceParts {
   readonly used: ReadonlySet<string>;
 }
 
+/**
+ * On AVR, GCC keeps the tables that it makes of a `switch` in RAM, and saves registers in every
+ * function to hold the addresses of texts that a loop uses.
+ */
+const AVR_OPTIONS = [
+  "#ifdef __AVR__",
+  '#pragma GCC optimize("no-tree-switch-conversion", "no-move-loop-invariants")',
+  "#endif",
+];
+
 function emitSource(codegen: Codegen, parts: SourceParts): string {
   const { prototypes, statics, code, helpers, used } = parts;
   const needed = wordsOf(helpers.map((helper) => helper.code));
   const snippets = selectSnippets([...codegen.snippets, ...needed], buildsStrings(codegen));
   internDriverSymbols(codegen, snippets);
   const rts = hasCore1(codegen) ? ["g_rt0", "g_rt1"] : ["g_rt0"];
+  const isAvr = codegen.analysis.project.board.hal === "avr";
   const lines = [
+    ...(isAvr ? AVR_OPTIONS : []),
     '#include "panio_gen.h"',
     "",
     ...driverSwitches(codegen),

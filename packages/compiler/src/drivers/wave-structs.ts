@@ -436,7 +436,7 @@ export function ip236xReading(structs: StructRegistry): StructType {
 
 export function ip236xOp(structs: StructRegistry): StructType {
   const result = resultOf(structs, ip236xReading(structs));
-  return struct("ip236x_op", { ...TRANSFER, rx: bytes(10), result });
+  return struct("ip236x_op", { ...TRANSFER, tx: U8, rx: bytes(10), result });
 }
 
 export const SW2303 = struct("sw2303", { ...ON_I2C, busy: BOOL });
@@ -448,5 +448,5 @@ export function sw2303Reading(structs: StructRegistry): StructType {
 
 export function sw2303Op(structs: StructRegistry): StructType {
   const result = resultOf(structs, sw2303Reading(structs));
-  return struct("sw2303_op", { ...TRANSFER, rx: bytes(4), result });
+  return struct("sw2303_op", { ...TRANSFER, tx: U8, rx: bytes(4), result });
 }

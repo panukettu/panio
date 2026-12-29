@@ -44,13 +44,13 @@ static void panio_bme280_parse(panio_bme280_t *dev) {
 /* Register/value pairs. The chip ignores config writes unless it is asleep. */
 static panio_err_t panio_bme280_sample(panio_bme280_t *dev, panio_bme280_op_t *op,
                                        const panio_ctx_t *ctx) {
-  const uint8_t start[] = {
+  static const uint8_t start[] PANIO_PROGMEM = {
       0xF4, 0x00, /* ctrl_meas: sleep */
       0xF2, 0x01, /* ctrl_hum: humidity x1, latched by the next ctrl_meas write */
       0xF5, 0x40, /* config: 125 ms standby, filter off */
       0xF4, 0x27, /* ctrl_meas: temperature x1, pressure x1, normal mode */
   };
-  memcpy(dev->tx, start, sizeof start);
+  PANIO_READ_FLASH(dev->tx, start, sizeof start);
   return panio_hal_i2c_write_async(dev->bus, dev->address, dev->tx, sizeof start, ctx->task_id,
                                    &op->err);
 }
