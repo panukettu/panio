@@ -149,13 +149,20 @@ const SNIPPETS: readonly CSnippet[] = [
   audio,
 ].flatMap((file) => (typeof file === "string" ? splitSnippets(file) : file));
 
-/** Programs that build strings and keep them have other versions of some of the helpers. */
-const STRING_SNIPPETS: readonly CSnippet[] = [math, text, strings, slices, heapStrings].flatMap(
-  (file) => driverSnippets(file, "runtime"),
-);
+/** What the strings of a program need: `kept` ones count their users, and `heap` ones are built. */
+export type StringUse = "heap" | "kept" | "static";
 
-function withStrings(): readonly CSnippet[] {
-  const versions = new Map(STRING_SNIPPETS.map((snippet) => [snippet.name, snippet]));
+/**
+ * Programs that keep strings have other versions of some of the helpers. A text only grows on the
+ * heap if the program has one.
+ */
+function withStrings(use: StringUse): readonly CSnippet[] {
+  const files = [math, text, strings, slices].flatMap((file) => driverSnippets(file, "runtime"));
+  const names = new Set(files.map(({ name }) => name));
+  const kept = driverSnippets(heapStrings, "runtime").filter(
+    ({ name }) => use === "heap" || !names.has(name),
+  );
+  const versions = new Map([...files, ...kept].map((snippet) => [snippet.name, snippet]));
   const others = SNIPPETS.filter(({ name }) => !versions.has(name));
   return [...versions.values(), ...others];
 }
@@ -168,11 +175,8 @@ export function identifiers(code: string): readonly string[] {
 }
 
 /** The requested snippets plus everything they reference, in definition order. */
-export function selectSnippets(
-  requested: Iterable<string>,
-  hasStrings: boolean,
-): readonly CSnippet[] {
-  const snippets = hasStrings ? withStrings() : SNIPPETS;
+export function selectSnippets(requested: Iterable<string>, use: StringUse): readonly CSnippet[] {
+  const snippets = use === "static" ? SNIPPETS : withStrings(use);
   const wanted = new Set(requested);
   for (const { name, code } of snippets.toReversed()) {
     for (const dependency of wanted.has(name) ? identifiers(code) : []) {

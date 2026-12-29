@@ -11,7 +11,7 @@ import {
 } from "../ctypes.ts";
 import { canvasOf } from "../drivers/methods.ts";
 import { isAudioDevice, isPulseDevice } from "../drivers/signal-methods.ts";
-import { selectSnippets } from "../drivers/snippets.ts";
+import { type StringUse, selectSnippets } from "../drivers/snippets.ts";
 import { SSD1306_MIN_TX } from "../drivers/structs.ts";
 import { functionSymbol, labelSnippets, programLabels } from "../labels.ts";
 import { inputsOf } from "../lower/functions.ts";
@@ -278,6 +278,13 @@ function buildsStrings({ analysis }: Codegen): boolean {
   return analysis.project.facts.text.name === "text";
 }
 
+function stringUse(codegen: Codegen, statics: readonly StaticObject[]): StringUse {
+  if (!buildsStrings(codegen)) {
+    return "static";
+  }
+  return statics.some(({ category }) => category === "heap") ? "heap" : "kept";
+}
+
 function usesHeap(codegen: Codegen, used: ReadonlySet<string>): boolean {
   return codegen.counted.size > 0 || buildsStrings(codegen) || copiesToHeap(used);
 }
@@ -471,7 +478,7 @@ const AVR_OPTIONS = [
 function emitSource(codegen: Codegen, parts: SourceParts): string {
   const { prototypes, statics, code, helpers, used } = parts;
   const needed = wordsOf(helpers.map((helper) => helper.code));
-  const snippets = selectSnippets([...codegen.snippets, ...needed], buildsStrings(codegen));
+  const snippets = selectSnippets([...codegen.snippets, ...needed], stringUse(codegen, statics));
   labelSnippets(codegen, snippets);
   internDriverSymbols(codegen, snippets);
   const rts = hasCore1(codegen) ? ["g_rt0", "g_rt1"] : ["g_rt0"];

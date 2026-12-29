@@ -3198,7 +3198,7 @@ describe("generated C11", () => {
       program.spawn(async () => {
         const { n } = program.state;
         const xs: i32[] = [];
-        for (let i = 0; i < 8; i++) xs.push(i);
+        for (let i = 0; i < n * 4; i++) xs.push(i);
         const a = \`\${PAD}\${n}\`;
         log(\`\${a} \${a} ${part}\`);
         log("end");
@@ -3210,6 +3210,49 @@ describe("generated C11", () => {
     for (const { stdout } of await Promise.all(runs)) {
       expect(stdout).toEndWith("end");
     }
+  });
+
+  test.each([
+    ["arduino-nano", "without a heap", 63, undefined],
+    ["pico", "without a heap", 255, undefined],
+    ["pico", "that takes nothing of a small heap", 255, 300],
+  ] as const)("fills a line of a log on a %s, %s", async (board, _, bytes, heapBytes) => {
+    const cases = ["a", "é", "€", "😀"].map((last) => {
+      const start = "x".repeat(bytes - 6 - Buffer.byteLength(last));
+      return { start, last };
+    });
+    const logs = cases.flatMap(({ start, last }) => [
+      `log(\`${start}\${n}${last}\`);`,
+      `log(\`${start}x\${n}${last}\`);`,
+    ]);
+    const kept = "program.state.kept = `n${n}`; program.state.kept = '';";
+    const app = `${PRELUDE}
+      const program = new Program(board, { state: { n: 123456, kept: "" as string } });
+      program.spawn(async () => {
+        const { n } = program.state;
+        ${heapBytes === undefined ? "" : kept}
+        ${logs.join("\n")}
+      });`;
+    const harness = heapBytes === undefined ? "arrays" : "array-heap";
+    const { stdout } = await execute(harness, board, { "main.ts": app }, [], endLines, heapBytes);
+    const lines = cases.flatMap(({ start, last }) => [
+      `${start}123456${last}`,
+      `${start}x123456`,
+      last,
+    ]);
+    expect(stdout.split("\n")).toEqual([...lines, ""]);
+  });
+
+  test("goes on in the next line if only a function that nothing calls builds strings", async () => {
+    const pad = "x".repeat(254);
+    const app = `${PRELUDE}
+      const program = new Program(board, { state: { n: 12 } });
+      export function name(n: i32): string { return \`n\${n}\`; }
+      program.spawn(async () => { const { n } = program.state; log(\`${pad}\${n}\`); });`;
+    const files = { "main.ts": app };
+    const { stdout, dir } = await execute("arrays", "pico", files, [], endLines, 4096);
+    expect(stdout).toBe(`${pad}1\n2\n`);
+    expect(await Bun.file(join(dir, "app.c")).text()).not.toContain("panio_heap_try_alloc");
   });
 
   test.each([

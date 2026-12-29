@@ -49,9 +49,10 @@ static void panio_text_extend(panio_text_t *text) {
 /* @snippet panio_text_char */
 static void panio_text_char(panio_text_t *text, char symbol) {
 #ifdef PANIO_TEXT_LOGS
-  /* A character takes up to four bytes, all but the first of which start with the bits 10. */
-  bool starts = ((uint8_t)symbol & 0xC0u) != 0x80u;
-  if (text->logs && starts && text->len + 5u > text->cap) panio_text_extend(text);
+  /* The first byte of a character tells how many more there are, which stay in the same line. */
+  uint16_t end = text->len + 2u;
+  for (uint8_t bits = (uint8_t)symbol; bits >= 0xC0u; bits <<= 1) end++;
+  if (text->logs && end > text->cap) panio_text_extend(text);
 #endif
   if (text->len + 1u >= text->cap) {
     if (text->file == NULL) {
