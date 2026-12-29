@@ -257,14 +257,20 @@ static uint8_t clamp(int32_t value) {
   return value > 255 ? 255 : (uint8_t)value;
 }
 
-static void idct(int32_t *block, uint8_t *samples) {
+#ifdef __AVR__
+typedef uint8_t sample_step_t;
+__attribute__((noinline))
+#else
+typedef unsigned sample_step_t;
+#endif
+static void idct(int32_t *block, uint8_t *samples, sample_step_t dx, sample_step_t dy) {
   int32_t row[8];
   for (unsigned i = 0; i < 64; i += 8) {
-    for (unsigned x = 0; x < 8; x++) row[x] = transform(block + i, 1, x, 8);
-    memcpy(block + i, row, sizeof row);
+    memcpy(row, block + i, sizeof row);
+    for (sample_step_t x = 0; x < 8; x += dx) block[i + x] = transform(row, 1, x, 8);
   }
-  for (unsigned y = 0; y < 8; y++) {
-    for (unsigned x = 0; x < 8; x++) {
+  for (sample_step_t y = 0; y < 8; y += dy) {
+    for (sample_step_t x = 0; x < 8; x += dx) {
       samples[y * 8 + x] = clamp(128 + transform(block + x, 8, y, 20));
     }
   }
@@ -316,6 +322,7 @@ static void pixel(const decoder_t *d, const sink_t *s, unsigned u, unsigned v) {
 
 static bool mcu(decoder_t *d, sink_t *s, uint32_t left, uint32_t top) {
   unsigned shift = s->opts.scale_shift;
+  unsigned step = 1u << shift;
   s->x = s->opts.dst_x + (int32_t)(left >> shift);
   s->y = s->opts.dst_y + (int32_t)(top >> shift);
   bool visible = s->x < s->dst->width && s->y < s->dst->height && s->x + (8 * d->h >> shift) > 0 &&
@@ -323,16 +330,18 @@ static bool mcu(decoder_t *d, sink_t *s, uint32_t left, uint32_t top) {
   for (uint8_t i = 0; i < d->count; i++) {
     uint8_t index = d->order[i];
     unsigned blocks = index ? 1 : d->h * d->v;
+    sample_step_t dx = index && d->h == 2 && shift ? step / 2 : step;
+    sample_step_t dy = index && d->v == 2 && shift ? step / 2 : step;
     for (unsigned k = 0; k < blocks; k++) {
       if (!coefficients(d, &d->component[index])) return false;
       if (visible && (!index || !s->dst->mono1)) {
-        idct(d->block, d->samples[index ? 3u + index : k]);
+        idct(d->block, d->samples[index ? 3u + index : k], dx, dy);
       }
     }
   }
   if (!visible) return true;
-  for (unsigned v = 0; v < 8u * d->v && top + v < d->height; v += 1u << shift) {
-    for (unsigned u = 0; u < 8u * d->h && left + u < d->width; u += 1u << shift) {
+  for (unsigned v = 0; v < 8u * d->v && top + v < d->height; v += step) {
+    for (unsigned u = 0; u < 8u * d->h && left + u < d->width; u += step) {
       pixel(d, s, u, v);
     }
   }
