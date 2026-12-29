@@ -1192,17 +1192,69 @@ test.each([
   expect(start).toBeGreaterThanOrEqual(0);
   expect(end).toBeGreaterThan(start);
   const spi = spiSource.slice(start, end);
-  const dir = await mkdtemp(join(tmpdir(), "panio-cs-"));
+  await runPinProbe(PIN_PROBE, pins, gpio, spi);
+});
+
+const ESP32_PINS = String.raw`
+#include <assert.h>
+#define PANIO_ESP32_RGB_LED_PIN 8
+#include "panio_hal.h"
+
+typedef int gpio_num_t, ws2812_t;
+static bool input;
+static unsigned frames;
+#define GPIO_NUM_MAX 49
+#define GPIO_IS_VALID_GPIO(pin) ((pin) < GPIO_NUM_MAX)
+#define panio_esp32_is_gpio GPIO_IS_VALID_GPIO
+#define is_output GPIO_IS_VALID_GPIO
+#define gpio_reset_pin(pin) ((void)(pin))
+#define gpio_set_pull_mode(pin, pull) ((void)(pull))
+#define gpio_pull_of(pull) (pull)
+#define gpio_set_direction(pin, mode) ((void)(pin))
+#define esp_rom_gpio_connect_out_signal(...) ((void)0)
+#define gpio_get_level(pin) input
+#define gpio_set_level(pin, level) ((void)(level))
+#define panio_hal_irq_save() 0
+#define panio_hal_irq_restore(irq) ((void)(irq))
+#define pwm_release(pin) ((void)(pin))
+#define ws2812_open(strip, pin) true
+#define ws2812_send(strip, pixel, len, order) ((void)(pixel), ++frames, true)
+#define rmt_tx_wait_all_done(...) ((void)0)
+#define ws2812_close(strip) ((void)(strip))
+static uint64_t output_levels;
+
+int main(void) {
+  const uint8_t pin = PANIO_ESP32_RGB_LED_PIN;
+  panio_hal_gpio_configure(pin, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
+  panio_hal_gpio_write(pin, true);
+  assert(frames == 2 && panio_hal_gpio_read(pin));
+  panio_hal_gpio_configure(pin, PANIO_GPIO_INPUT, PANIO_GPIO_PULL_NONE);
+  assert(frames == 2 && !panio_hal_gpio_read(pin));
+  input = true;
+  assert(panio_hal_gpio_read(pin));
+}
+`;
+
+test("ESP32 releases the onboard RGB LED when its pin becomes an input", async () => {
+  const hal = await Bun.file(join(ROOT, "runtime/hal-esp32/hal_esp32.c")).text();
+  const rgb = hal.slice(hal.indexOf("typedef void (*pin_action_t)"), hal.indexOf("/* ---- PWM:"));
+  const start = hal.indexOf("#ifdef PANIO_ESP32_RGB_LED_PIN", hal.indexOf("/* ---- GPIO"));
+  const gpio = hal.slice(start, hal.indexOf("static bool edge_level("));
+  await runPinProbe(ESP32_PINS, rgb, gpio);
+});
+
+async function runPinProbe(...parts: string[]): Promise<void> {
+  const dir = await mkdtemp(join(tmpdir(), "panio-pins-"));
   try {
     const file = join(dir, "pins.c");
     const binary = join(dir, "pins");
-    await Bun.write(file, [PIN_PROBE, pins, gpio, spi].join("\n"));
+    await Bun.write(file, parts.join("\n"));
     run(["cc", ...FLAGS, "-Os", file, "-o", binary]);
     run([binary]);
   } finally {
     await rm(dir, { recursive: true });
   }
-});
+}
 
 test.each([
   ["separate SPI buses", []],

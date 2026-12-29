@@ -772,6 +772,17 @@ static void a_disconnect_ends_a_link_that_just_opened(void) {
   expect_end(PANIO_BLE_NOT_CONNECTED);
 }
 
+static void mtu_before_queued_disconnect(void) {
+  begin_connect();
+  run_host();
+  link_event(BLE_GAP_EVENT_CONNECT, 0);
+  panio_hal_ble_disconnect_central();
+  mtu_done(LINK, &found, 256, NULL);
+  expect_end(PANIO_BLE_NOT_CONNECTED);
+  run_host();
+  assert(terminations == 1 && wakes == 0);
+}
+
 static void a_late_mtu_reply_cannot_reopen_a_closing_link(void) {
   begin_connect();
   run_host();
@@ -859,6 +870,7 @@ static const struct { const char *name; void (*run)(void); } scenarios[] = {
     {"a disconnect ends a connect that has not started",
      a_disconnect_ends_a_connect_that_has_not_started},
     {"a disconnect ends a link that just opened", a_disconnect_ends_a_link_that_just_opened},
+    {"an MTU reply cannot override a queued disconnect", mtu_before_queued_disconnect},
     {"a late MTU reply cannot reopen a closing link", a_late_mtu_reply_cannot_reopen_a_closing_link},
     {"a late MTU reply cannot complete a reconnect", a_late_mtu_reply_cannot_complete_a_reconnect},
     {"a repeated attempt forgets the waiting connect",
@@ -1228,6 +1240,7 @@ describe("the ESP32 central on a computer", () => {
     "a procedure begins under the lock",
     "a long value overflows",
     "a disconnect ends a link that just opened",
+    "an MTU reply cannot override a queued disconnect",
     "a late MTU reply cannot reopen a closing link",
     "a late MTU reply cannot complete a reconnect",
     "disconnect wins while the old link drops",
