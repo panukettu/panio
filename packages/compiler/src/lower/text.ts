@@ -1,6 +1,7 @@
 import {
   type CallExpression,
   type Node,
+  SyntaxKind,
   type TemplateExpression,
   isBinaryExpression,
   isCallExpression,
@@ -10,7 +11,7 @@ import {
 
 import { evaluate } from "../analysis/constants.ts";
 import { isConcatenation, isJoin } from "../analysis/texts.ts";
-import { unwrap } from "../ast.ts";
+import { descendants, unwrap } from "../ast.ts";
 import {
   F32,
   STRING,
@@ -37,6 +38,7 @@ import type {
   TextList,
   TextValue,
   Constant,
+  ScalarType,
 } from "../types.ts";
 import { lengthOf, readElement } from "./elements.ts";
 import { lowerExpression, lowerAs } from "./expressions.ts";
@@ -66,6 +68,18 @@ const MAX_DECIMALS = 6;
 /** Bytes of the stack buffer for texts without a length of their own, including the NUL. */
 const STACK_TEXT_BYTES = 64;
 
+/** The largest stack buffer for a message of `log`, including the NUL. */
+const LOG_BYTES = { avr: STACK_TEXT_BYTES, rp2: 256, esp32: 256 };
+
+/** The longest text of each number: `panio_text_f32` cuts off at 4294967040. */
+const NUMBER_BYTES: Partial<Record<ScalarType["name"], number>> = {
+  u32: 10,
+  i32: 11,
+  i33: 11,
+  i64: 20,
+};
+const WHOLE_FLOAT_BYTES = 11;
+
 /** Adds a string that knows whether it is in flash. */
 const STRING_HELPER = "panio_text_string";
 
@@ -73,15 +87,30 @@ const SLICE_HELPER = "panio_text_slice";
 
 export function flashPart(text: string): readonly TextValue[] {
   const args = `PANIO_STR(${stringLiteral(text)})`;
-  return text === "" ? [] : [{ kind: "value", helper: "panio_text_flash", args, isConstant: true }];
+  const { length: bytes } = new TextEncoder().encode(text);
+  return text === ""
+    ? []
+    : [{ kind: "value", helper: "panio_text_flash", args, isConstant: true, bytes }];
+}
+
+function floatPart(code: string, decimals: number, isTrimmed: boolean): TextValue {
+  const bytes = WHOLE_FLOAT_BYTES + (decimals === 0 ? 0 : 1 + decimals);
+  const args = `${code}, ${decimals}, ${isTrimmed}`;
+  return { kind: "value", helper: "panio_text_f32", args, bytes };
 }
 
 function numberPart(expr: Expr): TextValue {
   if (isScalar(expr.type, "f32")) {
-    return { kind: "value", helper: "panio_text_f32", args: `${expr.code}, 3, true` };
+    return floatPart(expr.code, 3, true);
   }
   const size = commonNumber([expr]);
-  return { kind: "value", helper: `panio_text_${size.name}`, args: cast(expr, size) };
+  const bytes = NUMBER_BYTES[size.name];
+  return {
+    kind: "value",
+    helper: `panio_text_${size.name}`,
+    args: cast(expr, size),
+    ...(bytes !== undefined && { bytes }),
+  };
 }
 
 /** Where strings do not say where they are, all of them can be read like flash. */
@@ -104,10 +133,10 @@ export function valuePart(scope: FunctionScope, node: Node, expr: Expr): TextVal
   }
   if (isScalar(type, "symbol")) {
     const args = coerce(scope, node, expr, STRING);
-    return { kind: "value", helper: "panio_text_flash", args };
+    return { kind: "value", helper: "panio_text_flash", args, bytes: "symbol" };
   }
   if (isScalar(type, "bool")) {
-    return { kind: "value", helper: "panio_text_bool", args: code };
+    return { kind: "value", helper: "panio_text_bool", args: code, bytes: "false".length };
   }
   if (intOf(type) === undefined && !isScalar(type, "f32") && expr !== INVALID) {
     fail(scope, node, "only strings, numbers and booleans can be formatted");
@@ -151,11 +180,7 @@ function toFixedPart(scope: FunctionScope, node: Node, late?: LateEffects): Text
   if (digits === undefined || !isNumeric(value.type)) {
     fail(scope, node, `\`toFixed\` takes a constant number of digits in 0..${MAX_DECIMALS}`);
   }
-  return {
-    kind: "value",
-    helper: "panio_text_f32",
-    args: `${cast(value, F32)}, ${digits ?? 0}, false`,
-  };
+  return floatPart(cast(value, F32), digits ?? 0, false);
 }
 
 /** JavaScript would print `undefined` where the device has no text for it. */
@@ -457,68 +482,82 @@ function operandsOf(analysis: Analysis, node: Node): readonly Node[] {
     : [target];
 }
 
-function isLong(part: TextPart): boolean {
-  return part.kind === "list" || part.helper === STRING_HELPER;
-}
-
 /** Evaluates everything before the first piece of the text goes out. */
-export function storedParts(
-  scope: FunctionScope,
-  node: Node,
-  late = lateEffects(scope, operandsOf(scope.codegen.analysis, node)),
-): readonly TextPart[] {
-  const parts = textParts(scope, node, late);
+export function storedParts(scope: FunctionScope, node: Node): readonly TextPart[] {
+  const operands = operandsOf(scope.codegen.analysis, node);
+  const parts = textParts(scope, node, lateEffects(scope, operands));
   scope.lines.push(...parts.flatMap(({ setup }) => setup ?? []));
   return parts.map((part) => ({ ...part, setup: [] }));
 }
 
-/** What would show if the parts of a text that goes out in pieces ran between those. */
-function lateParts(scope: FunctionScope, node: Node): LateEffects | undefined {
-  const { analysis } = scope.codegen;
-  const { ofNode } = analysis.project.facts;
-  const operands = operandsOf(analysis, node);
-  const isInPieces = operands.some((operand) => {
-    const fact = ofNode.get(operand);
-    return isJoin(analysis, operand) || (fact !== undefined && isFlagged(fact));
-  });
-  const late = isInPieces ? lateEffects(scope, operands) : undefined;
-  return late?.isVisible === true ? late : undefined;
+const PLAIN_READS = new Set([
+  SyntaxKind.Identifier,
+  SyntaxKind.PropertyAccessExpression,
+  SyntaxKind.ElementAccessExpression,
+  SyntaxKind.NumericLiteral,
+]);
+
+/** Whether a part does more than to read a value: it could log something itself, or need the heap. */
+function runsCode(operand: Node): boolean {
+  return ![operand, ...descendants(operand)].every(({ kind }) => PLAIN_READS.has(kind));
 }
 
-function logShort(scope: FunctionScope, parts: readonly TextPart[]): void {
-  if (parts.length > 0) {
-    const { code } = printParts(scope, parts, LOG, STACK_TEXT_BYTES);
-    scope.lines.push(...(code === "" ? [] : [`${code};`]));
+/**
+ * A long message goes out in pieces, or grows on the heap, while it is formatted. So everything in it
+ * that runs code comes first.
+ */
+function messageParts(scope: FunctionScope, message: Node): readonly TextPart[] {
+  const operands = operandsOf(scope.codegen.analysis, message);
+  const isWhole = operands.includes(unwrap(message));
+  return !isWhole && operands.some(runsCode)
+    ? storedParts(scope, message)
+    : lowerParts(scope, message);
+}
+
+/** The room for a message, and whether that can be too small. */
+interface LogBuffer {
+  readonly size: number;
+  readonly canFill: boolean;
+}
+
+function logBuffer({ codegen }: FunctionScope, parts: readonly TextPart[]): LogBuffer {
+  const most = LOG_BYTES[codegen.analysis.project.board.hal];
+  let bytes = 1;
+  for (const part of parts) {
+    const size = part.kind === "value" ? part.bytes : undefined;
+    bytes += size === "symbol" ? codegen.symbolBytes : (size ?? most);
   }
+  return { size: Math.min(bytes, most), canFill: bytes > most };
 }
 
-function logLong(scope: FunctionScope, part: TextPart): void {
+/** The HAL ends the line after each call, so a message goes out as a whole. */
+function logBuilt(scope: FunctionScope, parts: readonly TextPart[]): void {
   const { codegen, lines } = scope;
-  lines.push(...(part.setup ?? []));
-  if (part.kind === "value") {
-    lines.push(`${use(codegen, "panio_string_log")}(${part.args});`);
-    return;
-  }
-  const add = (item: TextValue): readonly string[] =>
-    capture(scope, () => logParts(scope, [item])).setup;
-  lines.push(...listLines(part, add));
+  const { size, canFill } = logBuffer(scope, parts);
+  const end = canFill ? `${use(codegen, "panio_text_log")}(&text);` : `${LOG.ram("chars")};`;
+  lines.push(
+    "{",
+    `char chars[${size}];`,
+    "panio_text_t text;",
+    `${use(codegen, "panio_text_begin")}(&text, chars, sizeof chars);`,
+    ...(canFill ? ["text.logs = true;"] : []),
+    ...formatText(codegen, parts),
+    end,
+    "}",
+  );
 }
 
-/** Logs what can be longer than the buffer in pieces, and everything between that at once. */
-function logParts(scope: FunctionScope, parts: readonly TextPart[]): void {
-  const start = parts.findIndex(isLong);
-  const end = start === -1 ? parts.length : start;
-  logShort(scope, parts.slice(0, end));
-  const long = parts[end];
-  if (long !== undefined) {
-    logLong(scope, long);
-    logParts(scope, parts.slice(end + 1));
+/** A string that is there already goes out as it is. */
+function logValue(scope: FunctionScope, part: TextValue): Expr {
+  if (part.helper === "panio_text_flash") {
+    return printWhole(scope, part, LOG);
   }
-}
-
-function onlySlice([part, ...others]: readonly TextPart[]): string | undefined {
-  const isSliceOnly = others.length === 0 && part?.kind === "value" && part.helper === SLICE_HELPER;
-  return isSliceOnly ? part.args : undefined;
+  if (part.helper === STRING_HELPER) {
+    scope.lines.push(...(part.setup ?? []));
+    return { code: `${use(scope.codegen, "panio_string_log")}(${part.args})`, type: VOID };
+  }
+  logBuilt(scope, [part]);
+  return { code: "", type: VOID };
 }
 
 export function lowerLog(
@@ -530,15 +569,11 @@ export function lowerLog(
   if (typeof constant === "string") {
     return { code: `PANIO_LOG_LIT(${stringLiteral(constant)})`, type: VOID };
   }
-  const late = lateParts(scope, message);
-  const parts = late ? storedParts(scope, message, late) : lowerParts(scope, message);
-  const slice = onlySlice(parts);
-  if (slice !== undefined) {
-    return { code: `${use(scope.codegen, "panio_slice_log")}(${slice})`, type: VOID };
+  const parts = messageParts(scope, message);
+  const [first, ...others] = parts;
+  if (first?.kind === "value" && others.length === 0) {
+    return logValue(scope, first);
   }
-  if (parts.some(isLong)) {
-    logParts(scope, parts);
-    return { code: "", type: VOID };
-  }
-  return printParts(scope, parts, LOG, STACK_TEXT_BYTES);
+  logBuilt(scope, parts);
+  return { code: "", type: VOID };
 }

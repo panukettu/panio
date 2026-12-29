@@ -26,17 +26,3 @@ static uint16_t panio_slice_length(panio_http_slice_t slice) {
 static void panio_text_slice(panio_text_t *text, panio_http_slice_t slice) {
   for (uint16_t i = 0; i < slice.len; i++) panio_text_char(text, slice.ptr[i]);
 }
-
-/* @snippet panio_slice_log */
-static void panio_slice_log(panio_http_slice_t slice) {
-  if (slice.len == 0) panio_hal_uart_log("");
-  char chars[64];
-  for (uint16_t at = 0; at < slice.len;) {
-    uint16_t rest = (uint16_t)(slice.len - at);
-    uint16_t size = rest < sizeof chars ? rest : (uint16_t)(sizeof chars - 1);
-    memcpy(chars, slice.ptr + at, size);
-    chars[size] = '\0';
-    panio_hal_uart_log(chars);
-    at = (uint16_t)(at + size);
-  }
-}

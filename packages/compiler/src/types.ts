@@ -1874,6 +1874,8 @@ export interface Codegen {
   /** Fields that need compare-and-set writes, with their dirty bit. */
   readonly watched: ReadonlyMap<string, number>;
   readonly conditions: ConditionReads;
+  /** The room for the longest name of a symbol. */
+  readonly symbolBytes: number;
   readonly units: PerUnit<FunctionUnit>;
   readonly functions: Map<FunctionUnit, LoweredFunction>;
   readonly channels: Map<NewExpression, ChannelInstance>;
@@ -2015,6 +2017,8 @@ export interface TextValue {
   /** Lines that have to run before `args`. */
   readonly setup?: readonly string[];
   readonly isConstant?: true;
+  /** The most that it appends, if that is known; `"symbol"` for the name of any symbol. */
+  readonly bytes?: number | "symbol";
 }
 
 /** The elements of an array, as `join` lists them. */

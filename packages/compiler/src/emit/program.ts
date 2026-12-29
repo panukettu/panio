@@ -216,6 +216,7 @@ function driverSwitches(codegen: Codegen): readonly string[] {
   const formats = new Set(devices.map((device) => canvasOf(device)?.format));
   const switches: readonly (readonly [string, boolean])[] = [
     ["PANIO_LED_PWM", snippets.has("panio_led_set_brightness")],
+    ["PANIO_TEXT_LOGS", snippets.has("panio_text_log")],
     ["PANIO_CANVAS_MONO1", formats.has("mono1")],
     ["PANIO_CANVAS_RGB565", formats.has("rgb565")],
     ...sharedBusSwitches(devices).map((name) => [name, true] as const),

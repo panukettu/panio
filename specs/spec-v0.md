@@ -232,7 +232,7 @@ Add `persist: ["blinking"]` alongside `state` to remember the button setting acr
 - Arrays work as parameters and in `program.state` with `program.watch(...)`. Read methods include `at`, `forEach`, `find`, `findIndex`, `some`, `every`, `includes`, `indexOf` and `reduce`. Callbacks can be inline or named.
 - `map`, `filter`, `slice`, `concat` and functions can return new arrays in caller-provided storage. `fill`, `reverse` and `sort` with a comparator mutate the array. Static state replacement reports `ARRAY_REPLACED` if an alias can still use the old value.
 - `memory.heap` enables growth without a compile-time bound, `let` and conditional arrays, functions that choose between arrays, and state replacements that keep the old array alive. Arrays have at most 32,767 elements, including on the heap.
-- Nested arrays and array fields in structs or unions require `memory.heap`. Runtime strings built with templates, `+`, `+=` or `join` need a heap only when kept. `log` can stream them directly.
+- Nested arrays and array fields in structs or unions require `memory.heap`. Runtime strings built with templates, `+`, `+=` or `join` need a heap only when kept. `log` writes them without one.
 - The compiler uses ring buffers for eligible `shift()` queues, fuses `filter(f).length` into a count, runs `map`, `filter` and `slice` in place on compatible temporaries or uniquely held heap arrays, and pools static local buffers in per-core C `union`s.
 - `Bytes<N>` and `FixedString<N>` typecheck but have no firmware lowering.
 - Static module bundling across `src/` with compiler intrinsics for `@0xp/panio/hal`, `@0xp/panio/std` and its supported subpaths.

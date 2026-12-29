@@ -3082,6 +3082,149 @@ describe("generated C11", () => {
     expect(stdout).toBe(`1${separator}2`);
   });
 
+  /** Ends the line after each call, as the HALs do. */
+  function endLines(source: string): string {
+    const include = '#include "panio_gen.h"';
+    const log = '(panio_hal_uart_log(msg), panio_hal_uart_log("\\n"))';
+    return source.replace(include, `${include}\n#define panio_hal_uart_log(msg) ${log}`);
+  }
+
+  test("logs a message with strings and lists in one line, however long it is", async () => {
+    const dashes = "-".repeat(70);
+    const app = `${PRELUDE}
+      const program = new Program(board, { state: { name: "a" as string, on: true } });
+      program.spawn(async () => {
+        const words = ["x", "y"];
+        program.state.name = \`n\${words.length}\`;
+        const { name } = program.state;
+        const long = [1, 2, 3, 4, 5].map((n) => \`\${n}${dashes}é\`).join("");
+        log(\`<\${name}> \${words.join("|")} \${program.state.on}\`);
+        log(words.join());
+        log(\`\${name}\${long}\${name}\`);
+        words.push(...words, long);
+        log(words.join(" "));
+        program.state.name = "";
+      });`;
+    const checked = "test/compiler/malloc-heap.c";
+    const run = (heapBytes: number, allocator?: string) =>
+      execute("array-heap", "pico", { "main.ts": app }, SANITIZERS, endLines, heapBytes, allocator);
+    const long = [1, 2, 3, 4, 5].map((n) => `${n}${dashes}é`).join("");
+    const lines = ["<n2> x|y true", "x,y", `n2${long}n2`, `x y x y ${long}`, ""];
+    expect((await run(8192, checked)).stdout.split("\n")).toEqual(lines);
+    // The heap has room for the strings, but not for a copy in a message.
+    const full = (await run(1300)).stdout;
+    expect(full.replaceAll("\n", "")).toBe(lines.join(""));
+    expect(full).toStartWith("<n2> x|y true\nx,y\n");
+    expect(full.split("\n").length).toBeGreaterThan(lines.length);
+  });
+
+  test.each([
+    ["a nested template", '${n > 1 ? `${PAD}${n}` : "none"}'],
+    ["a function", "${more(n)}"],
+    ["a function that gives a number", "${more(n).length}"],
+    ["a joined array", "${[...xs, ...xs].map((x) => x + n).join()}"],
+  ])("leaves the heap to %s behind a long string of a message", async (_, part) => {
+    const app = `${PRELUDE}
+      const PAD = "${"abcdefghij".repeat(25)}";
+      const program = new Program(board, { state: { n: 2 } });
+      function more(n: i32): string { return \`\${PAD}\${n}\`; }
+      program.spawn(async () => {
+        const { n } = program.state;
+        const xs: i32[] = [];
+        for (let i = 0; i < 8; i++) xs.push(i);
+        const a = \`\${PAD}\${n}\`;
+        log(\`\${a} \${a} ${part}\`);
+        log("end");
+      });`;
+    const heaps = [900, 1000, 1100];
+    const runs = heaps.map((bytes) =>
+      executeOnHeap("array-heap", "pico", { "main.ts": app }, bytes),
+    );
+    for (const { stdout } of await Promise.all(runs)) {
+      expect(stdout).toEndWith("end");
+    }
+  });
+
+  test.each([
+    ["pico", 250],
+    ["arduino-nano", 60],
+  ] as const)(
+    "sends nothing of a long message on a %s before a later part has logged",
+    async (board, length) => {
+      const start = "x".repeat(length);
+      const app = `${PRELUDE}
+        const program = new Program(board, { state: { n: 123456 } });
+        function bump(): i32 { log("BUMP"); return 7; }
+        program.spawn(async () => {
+          const { n } = program.state;
+          log(\`${start}\${n} \${bump()}\`);
+        });`;
+      const { stdout } = await execute("arrays", board, { "main.ts": app });
+      expect(stdout).toBe(`BUMP${start}123456 7`);
+    },
+  );
+
+  test("logs a symbol that nothing in the program creates", async () => {
+    const app = `${PRELUDE}
+      interface Setup { mode?: "on" | "off" }
+      const program = new Program(board);
+      program.spawn(async () => {
+        const setup: Setup = {};
+        if (setup.mode !== undefined) log(\`mode=\${setup.mode}\`);
+        log("end");
+      });`;
+    expect((await execute("arrays", "pico", { "main.ts": app })).stdout).toBe("end");
+  });
+
+  test("keeps the buffer of a message small when names of symbols are long", async () => {
+    const name = "a".repeat(200);
+    const app = `${PRELUDE}
+      type Mode = "off" | "${name}";
+      const program = new Program(board, { state: { mode: "off" as Mode } });
+      program.spawn(async () => {
+        program.state.mode = "${name}";
+        const { mode } = program.state;
+        log(\`\${mode} \${mode} \${mode}\`);
+      });`;
+    const { stdout, dir } = await execute("arrays", "arduino-nano", { "main.ts": app });
+    expect(stdout).toBe(`${name} ${name} ${name}`);
+    const source = await Bun.file(join(dir, "app.c")).text();
+    expect(source.match(/char chars\[[^\]]*\]/gu)).toContain("char chars[64]");
+  });
+
+  test.each(["pico", "arduino-nano"] as const)(
+    "logs all of a message on a %s without a heap",
+    async (board) => {
+      const app = `${PRELUDE}
+        const program = new Program(board, { state: { n: -123456, name: "a" as "a" | "longer" } });
+        const xs = [1, 20, 300];
+        program.spawn(async () => {
+          const { n } = program.state;
+          log(\`[\${xs.join()}] \${n}\`);
+          log(\`\${n} \${n} \${n} \${n} \${n} \${n} \${n}\`);
+          log(\`\${xs.join("€€€€€€€€€€€€€")}\${n}\`);
+          log(\`\${program.state.name} \${n / 1000}\`);
+        });`;
+      const { stdout } = await execute("arrays", board, { "main.ts": app }, [], endLines);
+      const lines = [
+        "[1,20,300] -123456",
+        Array.from({ length: 7 }, () => "-123456").join(" "),
+        `${[1, 20, 300].join("€€€€€€€€€€€€€")}-123456`,
+        "a -123.456",
+      ];
+      const [first, , , last] = lines;
+      if (board === "pico") {
+        expect(stdout).toBe(`${lines.join("\n")}\n`);
+      } else {
+        expect(stdout.replaceAll("\n", "")).toBe(lines.join(""));
+        expect(stdout).toStartWith(`${first}\n`);
+        expect(stdout).toEndWith(`\n${last}\n`);
+        expect(stdout.split("\n").every((line) => Buffer.byteLength(line) < 64)).toBe(true);
+        expect(stdout).not.toContain("\uFFFD");
+      }
+    },
+  );
+
   test("returns a changed copy of a struct before it gives a local string back", async () => {
     await checkHeapApp(
       `

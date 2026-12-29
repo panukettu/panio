@@ -36,6 +36,7 @@ type Input = Pick<
   | "elements"
   | "inferences"
   | "conditions"
+  | "symbolBytes"
 >;
 
 interface Problem {
@@ -175,21 +176,42 @@ function shareRooms(input: Input): Pass {
   return runPasses({ ...input, pools });
 }
 
-/** Turns an analyzed program into C. The result is only valid when nothing was reported. */
-export function generate(
-  analyzed: Omit<Input, "inferences" | "pools" | "conditions">,
-): GeneratedProgram {
-  const { analysis, model, ownership } = analyzed;
-  const conditions = conditionReads(analysis, model, ownership);
-  const pass = shareRooms({ ...analyzed, conditions, inferences: new Map(), pools: new Map() });
-  const { codegen, handlers, routes, boot, problems } = pass;
-  for (const { symbols } of model.persist.values()) {
+interface Emitted {
+  readonly pass: Pass;
+  readonly program: GeneratedProgram;
+}
+
+function emit(input: Omit<Input, "inferences" | "pools">): Emitted {
+  const pass = shareRooms({ ...input, inferences: new Map(), pools: new Map() });
+  const { codegen, handlers, routes, boot } = pass;
+  for (const { symbols } of input.model.persist.values()) {
     for (const text of symbols.keys()) {
       symbolName(codegen, text);
     }
   }
   const usage = checkLimits(codegen, handlers);
-  const program = emitProgram(codegen, { handlers, routes, boot, usage });
+  return { pass, program: emitProgram(codegen, { handlers, routes, boot, usage }) };
+}
+
+/** Holds the names of all symbols that the drivers have, and of most others. */
+const SYMBOL_BYTES = 16;
+
+/** Which symbols there are is only known in the end, so a longer name takes another round. */
+function emitForSymbols(input: Omit<Input, "inferences" | "pools" | "symbolBytes">): Emitted {
+  const emitted = emit({ ...input, symbolBytes: SYMBOL_BYTES });
+  const names = [...emitted.pass.codegen.symbols.keys()];
+  const symbolBytes = Math.max(0, ...names.map((name) => new TextEncoder().encode(name).length));
+  return symbolBytes > SYMBOL_BYTES ? emit({ ...input, symbolBytes }) : emitted;
+}
+
+/** Turns an analyzed program into C. The result is only valid when nothing was reported. */
+export function generate(
+  analyzed: Omit<Input, "inferences" | "pools" | "conditions" | "symbolBytes">,
+): GeneratedProgram {
+  const { analysis, model, ownership } = analyzed;
+  const conditions = conditionReads(analysis, model, ownership);
+  const { pass, program } = emitForSymbols({ ...analyzed, conditions });
+  const { problems } = pass;
   for (const { node, code, message, severity } of problems) {
     analysis.reporter[severity](node, code, message);
   }

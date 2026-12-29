@@ -7,6 +7,9 @@ typedef struct {
   uint16_t len;
   bool cut;
   bool cut_break;
+#ifdef PANIO_TEXT_LOGS
+  bool logs; /* a message for the log, which goes on in the next line instead of being cut off */
+#endif
 } panio_text_t;
 
 /* @snippet panio_text_begin */
@@ -15,8 +18,21 @@ static void panio_text_begin(panio_text_t *text, char *chars, uint16_t cap) {
   if (cap > 0) chars[0] = '\0';
 }
 
+/* @snippet panio_text_extend */
+#ifdef PANIO_TEXT_LOGS
+static void panio_text_extend(panio_text_t *text) {
+  panio_hal_uart_log(text->chars);
+  text->len = 0;
+}
+#endif
+
 /* @snippet panio_text_char */
 static void panio_text_char(panio_text_t *text, char symbol) {
+#ifdef PANIO_TEXT_LOGS
+  /* A character takes up to four bytes, all but the first of which start with the bits 10. */
+  bool starts = ((uint8_t)symbol & 0xC0u) != 0x80u;
+  if (text->logs && starts && text->len + 5u > text->cap) panio_text_extend(text);
+#endif
   if (text->len + 1u >= text->cap) {
     text->cut = true;
     if (symbol == '\r' || symbol == '\n') text->cut_break = true;
@@ -26,6 +42,9 @@ static void panio_text_char(panio_text_t *text, char symbol) {
   text->len += 1;
   text->chars[text->len] = '\0';
 }
+
+/* @snippet panio_text_log */
+static void panio_text_log(const panio_text_t *text) { panio_hal_uart_log(text->chars); }
 
 /* @snippet panio_text_flash */
 static void panio_text_flash(panio_text_t *text, const char *flash) {

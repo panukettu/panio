@@ -171,8 +171,9 @@ Create a `T[]` with a literal (including spread) or `new Array<T>(length).fill(v
 
 - **Storage** defaults to `const char *`. Programs that keep runtime-built strings use `panio_string_t` with `chars`, `length` and `flags`. Literals stay in flash. Only strings flagged `PANIO_STR_HEAP` participate in reference counting.
 - **AVR programs using `Uart.readLine()`** also need `panio_string_t` to distinguish RAM from flash. In unmanaged mode, `PANIO_STR_RAM` marks a borrowed view of the device’s line buffer, which the next line can overwrite. Converting a device string to a managed string copies the text to the heap.
-- **Built strings** from templates, `+`, `+=` and `join` need `memory.heap` when kept at runtime. Keeping one without a heap gives `DYNAMIC_ALLOC`. Text sent straight to `log` or a device needs no heap. `log` streams the parts of a `join`. Devices use bounded buffers, and `Uart.write()` reports `buffer_overflow` if the message does not fit.
-- **Order**: every part is evaluated once, from left to right. If a later part of a `log` has side effects, all parts are evaluated before the first is written. Without a heap, a `join` of an array that a later part changes is `EVALUATION_ORDER`.
+- **Built strings** from templates, `+`, `+=` and `join` need `memory.heap` when kept at runtime. Keeping one without a heap gives `DYNAMIC_ALLOC`. Text sent straight to `log` or a device needs no heap. Devices use bounded buffers, and `Uart.write()` reports `buffer_overflow` if the message does not fit.
+- **`log`** writes each message as one line, which it formats in a stack buffer as large as its numbers, booleans and constants can get, up to 64 B on AVR and 256 B elsewhere. A longer message, e.g. with a string or a `join`, goes on in the next line. In programs that build and keep strings, it moves to the heap first, as long as that has room.
+- **Order**: every part is evaluated once, from left to right. Everything in a `log` that runs code does so before any of the message is written or takes memory on the heap. Without a heap, a `join` of an array that a later part changes is `EVALUATION_ORDER`.
 - **Operations**: `===`, `!==`, `switch`, `includes` and `indexOf` of a `string[]` compare the text. `length` counts UTF-16 units, as in JavaScript, although the text is stored as UTF-8.
 
 ### Disallowed (Hard Compile Errors with Source Spans)

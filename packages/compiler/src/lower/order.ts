@@ -221,9 +221,8 @@ export function optionValues(options: Node): readonly Node[] {
     : [options];
 }
 
-/** What changes if operands are used one by one, before those behind them run. */
+/** What changes if operands are used after all of them have run. */
 export interface LateEffects {
-  readonly isVisible: boolean;
   /** Operands that one behind them can change. */
   readonly changed: readonly Node[];
 }
@@ -234,8 +233,7 @@ export function lateEffects({ codegen }: FunctionScope, operands: readonly Node[
     const [own, ...later] = effects.slice(index);
     return own !== undefined && later.some((other) => dependsOn(own, other));
   });
-  const isImpure = effects.slice(1).some((effect) => effect.isImpure);
-  return { isVisible: isImpure || changed.length > 0, changed };
+  return { changed };
 }
 
 /** Whether `operand` spreads an array that an operand behind it can change. */

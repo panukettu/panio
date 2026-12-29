@@ -37,6 +37,11 @@ void *panio_heap_alloc(size_t bytes, const char *file, uint16_t line) {
   return block + 1;
 }
 
+/* Like the real one, it has no room without a region. */
+void *panio_heap_try_alloc(size_t bytes) {
+  return is_ready ? panio_heap_alloc(bytes, "", 0) : NULL;
+}
+
 void panio_heap_free(void *ptr) {
   if (ptr == NULL) return;
   used -= block_of(ptr)->bytes;
