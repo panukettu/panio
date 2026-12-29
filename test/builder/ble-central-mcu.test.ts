@@ -327,11 +327,12 @@ enum { LINK = 1, TASK = 3 };
 
 static struct esp_timer timers[2];
 static uint8_t timer_count;
-static struct ble_npl_event *queued;
+static struct ble_npl_event *queued, *second;
 static bool synced = true, connecting_gap, connected_meanwhile;
 static bool host_failed;
 static int host_starts, advertising_changes;
 static int locks, wakes, attempts, cancels, terminations, scans, mtu = 256, terminate_status;
+static void (*preempt)(void);
 static uint8_t owner_before;
 static bool began_locked;
 static ble_gap_event_fn *on_link;
@@ -342,6 +343,11 @@ static uint8_t buf[16];
 static uint16_t len;
 
 uint32_t panio_hal_irq_save(void) {
+  if (preempt) {
+    void (*run)(void) = preempt;
+    preempt = NULL;
+    run();
+  }
   if (locks++ == 0) owner_before = procedure.owner;
   return 0;
 }
@@ -384,7 +390,12 @@ void ble_npl_event_init(struct ble_npl_event *event, void (*run)(struct ble_npl_
 }
 void ble_npl_eventq_put(struct ble_npl_eventq *queue, struct ble_npl_event *event) {
   (void)queue;
-  queued = event;
+  if (event == queued || event == second) return;
+  if (!queued) queued = event;
+  else {
+    assert(!second);
+    second = event;
+  }
 }
 struct ble_npl_eventq *nimble_port_get_dflt_eventq(void) { return NULL; }
 int ble_hs_id_infer_auto(int privacy, uint8_t *out) { return (void)privacy, *out = 0; }
@@ -477,9 +488,12 @@ int ble_gattc_write_no_rsp_flat(uint16_t link, uint16_t handle, const void *data
 }
 
 static void run_host(void) {
-  struct ble_npl_event *event = queued;
-  queued = NULL;
-  if (event != NULL) event->run(event);
+  while (queued) {
+    struct ble_npl_event *event = queued;
+    queued = second;
+    second = NULL;
+    event->run(event);
+  }
 }
 static void link_event(uint8_t type, int status) {
   struct ble_gap_event event = {.type = type, .connect = {status, LINK}};
@@ -556,6 +570,7 @@ static void a_long_value_overflows(void) {
 static void a_connect_waits_for_the_closing_link(void) {
   connect_first();
   panio_hal_ble_disconnect_central();
+  assert(!panio_hal_ble_central_is_connected());
   begin_connect();
   run_host();
   assert(attempts == 1 && wakes == 0);
@@ -573,13 +588,107 @@ static void a_connect_waits_for_the_closing_link(void) {
 static void cancel_waiting_connect(void) {
   connect_first();
   panio_hal_ble_disconnect_central();
+  run_host();
   begin_connect();
   run_host();
   panio_hal_ble_disconnect_central();
+  run_host();
   expect_end(PANIO_BLE_NOT_CONNECTED);
   link_event(BLE_GAP_EVENT_DISCONNECT, 0);
   run_host();
   assert(attempts == 1 && wakes == 0);
+}
+
+static void drop_old_link(void) { link_event(BLE_GAP_EVENT_DISCONNECT, 0); }
+
+static void disconnect_during_retry(void) {
+  connect_first();
+  panio_hal_ble_disconnect_central();
+  run_host();
+  begin_connect();
+  run_host();
+  preempt = drop_old_link;
+  panio_hal_ble_disconnect_central();
+  if (preempt) {
+    preempt = NULL;
+    drop_old_link();
+  }
+  run_host();
+  if (connecting_gap) {
+    assert(cancels == 1 && wakes == 0);
+    link_event(BLE_GAP_EVENT_CONNECT, BLE_HS_EAPP);
+  }
+  expect_end(PANIO_BLE_NOT_CONNECTED);
+  begin_connect();
+  run_host();
+  establish();
+}
+
+static void cancelled_attempt_opens_late(void) {
+  begin_connect();
+  run_host();
+  panio_hal_ble_disconnect_central();
+  run_host();
+  assert(cancels == 1 && wakes == 0);
+  link_event(BLE_GAP_EVENT_CONNECT, 0);
+  assert(terminations == 1 && !panio_hal_ble_central_is_connected());
+  expect_end(PANIO_BLE_NOT_CONNECTED);
+  begin_connect();
+  run_host();
+  drop_old_link();
+  assert(attempts == 2);
+  establish();
+}
+
+static void cancel_before_retry_event(void) {
+  connect_first();
+  panio_hal_ble_disconnect_central();
+  begin_connect();
+  run_host();
+  panio_hal_ble_disconnect_central();
+  link_event(BLE_GAP_EVENT_REATTEMPT_COUNT, 0);
+  run_host();
+  assert(attempts == 1);
+  expect_end(PANIO_BLE_NOT_CONNECTED);
+}
+
+static void cancel_then_connect(void) {
+  connect_first();
+  panio_hal_ble_disconnect_central();
+  run_host();
+  begin_connect();
+  run_host();
+  panio_hal_ble_disconnect_central();
+  run_host();
+  expect_end(PANIO_BLE_NOT_CONNECTED);
+  begin_connect();
+  drop_old_link();
+  assert(!connecting_gap);
+  run_host();
+  assert(attempts == 2 && wakes == 0);
+  establish();
+}
+
+static void replace_connect(void) {
+  panio_hal_ble_disconnect_central();
+  panio_hal_ble_disconnect_central();
+  assert(panio_hal_ble_connect_async(address, 0, 1000, TASK, &err) == PANIO_ERR_BUSY);
+}
+
+static void interrupt_mtu(void) {
+  begin_connect();
+  run_host();
+  link_event(BLE_GAP_EVENT_CONNECT, 0);
+  preempt = replace_connect;
+  mtu_done(LINK, &found, 256, NULL);
+  assert(!preempt);
+  expect_end(PANIO_BLE_OK);
+  run_host();
+  begin_connect();
+  run_host();
+  drop_old_link();
+  assert(attempts == 2);
+  establish();
 }
 
 static void a_repeated_attempt_touches_only_its_connect(void) {
@@ -613,10 +722,12 @@ static void a_repeated_attempt_touches_only_its_connect(void) {
 static void a_failed_termination_keeps_the_link(void) {
   connect_first();
   panio_hal_ble_disconnect_central();
+  run_host();
   assert(!panio_hal_ble_central_is_connected());
   link_event(BLE_GAP_EVENT_TERM_FAILURE, BLE_HS_EAPP);
   assert(panio_hal_ble_central_is_connected() && wakes == 0);
   panio_hal_ble_disconnect_central();
+  run_host();
   assert(terminations == 2);
   begin_connect();
   run_host();
@@ -631,17 +742,19 @@ static void a_disconnect_ends_a_connect_that_has_not_started(void) {
   begin_connect();
   assert(timers[0].running);
   panio_hal_ble_disconnect_central();
+  run_host();
   expect_end(PANIO_BLE_NOT_CONNECTED);
   assert(!timers[0].running);
   synced = true;
   begin_connect();
   panio_hal_ble_disconnect_central();
-  expect_end(PANIO_BLE_NOT_CONNECTED);
   run_host();
+  expect_end(PANIO_BLE_NOT_CONNECTED);
   assert(attempts == 0);
   begin_connect();
   run_host();
   panio_hal_ble_disconnect_central();
+  run_host();
   assert(attempts == 1 && cancels == 1 && wakes == 0);
   link_event(BLE_GAP_EVENT_CONNECT, BLE_HS_EAPP);
   expect_end(PANIO_BLE_NOT_CONNECTED);
@@ -653,20 +766,53 @@ static void a_disconnect_ends_a_link_that_just_opened(void) {
   run_host();
   connected_meanwhile = true;
   panio_hal_ble_disconnect_central();
+  run_host();
   assert(terminations == 1 && wakes == 0 && !panio_hal_ble_central_is_connected());
   mtu_done(LINK, &lost, 0, NULL);
   expect_end(PANIO_BLE_NOT_CONNECTED);
 }
 
+static void a_late_mtu_reply_cannot_reopen_a_closing_link(void) {
+  begin_connect();
+  run_host();
+  link_event(BLE_GAP_EVENT_CONNECT, 0);
+  panio_hal_ble_disconnect_central();
+  run_host();
+  mtu_done(LINK, &found, 256, NULL);
+  expect_end(PANIO_BLE_NOT_CONNECTED);
+  assert(!panio_hal_ble_central_is_connected());
+  link_event(BLE_GAP_EVENT_DISCONNECT, 0);
+  assert(wakes == 0);
+}
+
+static void a_late_mtu_reply_cannot_complete_a_reconnect(void) {
+  begin_connect();
+  run_host();
+  link_event(BLE_GAP_EVENT_CONNECT, 0);
+  panio_hal_ble_disconnect_central();
+  run_host();
+  panio_hal_ble_disconnect_central();
+  run_host();
+  expect_end(PANIO_BLE_NOT_CONNECTED);
+  begin_connect();
+  mtu_done(LINK, &found, 256, NULL);
+  assert(wakes == 0);
+  run_host();
+  link_event(BLE_GAP_EVENT_DISCONNECT, 0);
+  assert(attempts == 2);
+  establish();
+}
+
 static void a_repeated_attempt_forgets_the_waiting_connect(void) {
   connect_first();
   panio_hal_ble_disconnect_central();
+  run_host();
   begin_connect();
   run_host();
   link_event(BLE_GAP_EVENT_REATTEMPT_COUNT, 0);
   panio_hal_ble_disconnect_central();
-  expect_end(PANIO_BLE_NOT_CONNECTED);
   run_host();
+  expect_end(PANIO_BLE_NOT_CONNECTED);
   link_event(BLE_GAP_EVENT_CONNECT, 0);
   link_event(BLE_GAP_EVENT_DISCONNECT, 0);
   assert(attempts == 1 && wakes == 0);
@@ -703,11 +849,18 @@ static const struct { const char *name; void (*run)(void); } scenarios[] = {
     {"a long value overflows", a_long_value_overflows},
     {"a connect waits for the closing link", a_connect_waits_for_the_closing_link},
     {"disconnect cancels a reconnect waiting for the old link", cancel_waiting_connect},
+    {"disconnect wins while the old link drops", disconnect_during_retry},
+    {"a disconnect precedes the retry event", cancel_before_retry_event},
+    {"a cancelled attempt opens late", cancelled_attempt_opens_late},
+    {"a cancelled wait cannot start the next connect twice", cancel_then_connect},
+    {"an interrupted MTU callback cannot complete a new connect", interrupt_mtu},
     {"a repeated attempt touches only its connect", a_repeated_attempt_touches_only_its_connect},
     {"a failed termination keeps the link", a_failed_termination_keeps_the_link},
     {"a disconnect ends a connect that has not started",
      a_disconnect_ends_a_connect_that_has_not_started},
     {"a disconnect ends a link that just opened", a_disconnect_ends_a_link_that_just_opened},
+    {"a late MTU reply cannot reopen a closing link", a_late_mtu_reply_cannot_reopen_a_closing_link},
+    {"a late MTU reply cannot complete a reconnect", a_late_mtu_reply_cannot_complete_a_reconnect},
     {"a repeated attempt forgets the waiting connect",
      a_repeated_attempt_forgets_the_waiting_connect},
     {"a missing UUID is invalid", a_missing_uuid_is_invalid},
@@ -1075,6 +1228,13 @@ describe("the ESP32 central on a computer", () => {
     "a procedure begins under the lock",
     "a long value overflows",
     "a disconnect ends a link that just opened",
+    "a late MTU reply cannot reopen a closing link",
+    "a late MTU reply cannot complete a reconnect",
+    "disconnect wins while the old link drops",
+    "a disconnect precedes the retry event",
+    "a cancelled attempt opens late",
+    "a cancelled wait cannot start the next connect twice",
+    "an interrupted MTU callback cannot complete a new connect",
     "a repeated attempt touches only its connect",
     "a repeated attempt forgets the waiting connect",
   ])("%s", (name) => {

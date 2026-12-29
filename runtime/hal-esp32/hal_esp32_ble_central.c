@@ -8,6 +8,7 @@
 
 #if defined(PANIO_USE_BLE_CENTRAL) && PANIO_USE_BLE_CENTRAL && defined(CONFIG_BT_NIMBLE_ENABLED)
 
+#include <stdatomic.h>
 #include <string.h>
 
 #include "esp_timer.h"
@@ -24,10 +25,12 @@
 #define CHARACTERISTIC_UUID 0x2803
 #define ATT_WRITE_HEADER 3
 
-typedef enum { SCAN, CONNECT, READ, WRITE, SUBSCRIBE } kind_t;
+typedef enum {
+  IDLE, SCAN, READ, WRITE, SUBSCRIBE, CONNECT, WAIT_LINK, RETRY, CONNECTING, CANCELLING, EXCHANGE_MTU
+} kind_t;
 
 typedef struct {
-  volatile uint8_t owner; /* task_id + 1, 0 = idle */
+  _Atomic uint8_t owner; /* task_id + 1, 0 = idle */
   panio_ble_err_t *out_err;
 } waiter_t;
 
@@ -47,7 +50,7 @@ typedef struct {
 } target_t;
 
 static waiter_t procedure;
-static kind_t kind;
+static _Atomic kind_t kind;
 static uint32_t limit_ms; /* scan duration or timeout */
 
 static struct {
@@ -79,9 +82,9 @@ static struct {
 static target_t targets[MAX_TARGETS];
 static uint8_t next_target;
 static ble_addr_t peer;
-static volatile uint16_t link_handle = BLE_HS_CONN_HANDLE_NONE;
-static volatile bool closing;
-static bool waiting_disconnect; /* a connect resumes when the link has closed; host task only */
+static _Atomic uint16_t link_handle = BLE_HS_CONN_HANDLE_NONE;
+static _Atomic bool closing, disconnect_requested;
+static struct ble_npl_event disconnect_event;
 static esp_timer_handle_t sync_timer;
 
 /* ---- Completion ---- */
@@ -90,6 +93,7 @@ static void finish(waiter_t *waiter, panio_ble_err_t err) {
   uint32_t irq = panio_hal_irq_save();
   uint8_t owner = waiter->owner;
   if (owner != 0) *waiter->out_err = err;
+  if (waiter == &procedure) kind = IDLE;
   waiter->owner = 0;
   panio_hal_irq_restore(irq);
   if (owner == 0) return;
@@ -116,7 +120,11 @@ static void finish_on_error(int status) {
   if (status != 0) finish(&procedure, error_of(status));
 }
 
-static bool connecting(void) { return procedure.owner != 0 && kind == CONNECT; }
+static bool connecting(void) {
+  kind_t step = kind;
+  return step == WAIT_LINK || step == RETRY || step == CONNECTING || step == CANCELLING ||
+         step == EXCHANGE_MTU;
+}
 
 static void finish_connect(panio_ble_err_t err) {
   if (connecting()) finish(&procedure, err);
@@ -239,12 +247,12 @@ static void terminate(void) {
   if (ble_gap_terminate(link_handle, BLE_ERR_REM_USER_CONN_TERM) != 0) closing = false;
 }
 
-/* Values beyond 20 bytes need the larger MTU, but a peripheral may refuse it. Without a link here,
- * NimBLE is already connecting again. */
+/* Values beyond 20 bytes need the larger MTU, but a peripheral may refuse it. */
 static int on_mtu(uint16_t link, const struct ble_gatt_error *error, uint16_t mtu, void *context) {
-  (void)link, (void)mtu, (void)context;
-  if (link_handle == BLE_HS_CONN_HANDLE_NONE) return 0;
-  finish_connect(error->status == BLE_HS_ENOTCONN ? PANIO_BLE_NOT_CONNECTED : PANIO_BLE_OK);
+  (void)mtu, (void)context;
+  if (link != link_handle || kind != EXCHANGE_MTU) return 0;
+  bool lost = closing || disconnect_requested || error->status == BLE_HS_ENOTCONN;
+  finish_connect(lost ? PANIO_BLE_NOT_CONNECTED : PANIO_BLE_OK);
   return 0;
 }
 
@@ -254,15 +262,19 @@ static void on_connected(int status, uint16_t handle) {
     finish_connect(PANIO_BLE_NOT_CONNECTED);
     return;
   }
-  closing = !connecting();
+  closing = !connecting() || kind == CANCELLING;
   link_handle = handle;
-  if (closing) terminate();
-  else if (ble_gattc_exchange_mtu(handle, on_mtu, NULL) != 0) finish_connect(PANIO_BLE_OK);
+  if (closing) {
+    terminate();
+    finish_connect(PANIO_BLE_NOT_CONNECTED);
+    return;
+  }
+  kind = EXCHANGE_MTU;
+  if (ble_gattc_exchange_mtu(handle, on_mtu, NULL) != 0) finish_connect(PANIO_BLE_OK);
 }
 
 static void on_terminate_failed(void) {
   closing = false;
-  waiting_disconnect = false;
   finish_connect(PANIO_BLE_IO_ERROR);
 }
 
@@ -282,15 +294,18 @@ static int on_link_event(struct ble_gap_event *event, void *context) {
       break;
     case BLE_GAP_EVENT_DISCONNECT:
       drop_link();
-      if (waiting_disconnect && connecting()) start_connect();
+      if (kind == WAIT_LINK) start_connect();
       break;
     case BLE_GAP_EVENT_TERM_FAILURE:
       on_terminate_failed();
       break;
     case BLE_GAP_EVENT_REATTEMPT_COUNT: /* instead of a disconnect, when no packet ever arrived */
       drop_link();
-      waiting_disconnect = false;
-      if (connecting()) start_in_host();
+      if (kind == CANCELLING) finish_connect(PANIO_BLE_NOT_CONNECTED);
+      else if (connecting()) {
+        kind = RETRY;
+        start_in_host();
+      }
       break;
     case BLE_GAP_EVENT_NOTIFY_RX:
       on_notification(event->notify_rx.attr_handle, event->notify_rx.om);
@@ -305,8 +320,11 @@ static int on_link_event(struct ble_gap_event *event, void *context) {
  * active is NimBLE's own repetition of this one. */
 static void start_connect(void) {
   uint8_t own_type;
-  waiting_disconnect = link_handle != BLE_HS_CONN_HANDLE_NONE && closing;
-  if (waiting_disconnect) return;
+  if (closing) {
+    kind = WAIT_LINK;
+    return;
+  }
+  kind = CONNECTING;
   if (link_handle != BLE_HS_CONN_HANDLE_NONE) {
     finish(&procedure, PANIO_BLE_BUSY);
     return;
@@ -318,28 +336,35 @@ static void start_connect(void) {
   finish_on_error(status);
 }
 
-/* A cancelled attempt ends with its event. Before NimBLE has one, the connect ends here. */
-static void cancel_connect(void) {
-  if (ble_gap_conn_active()) {
-    ble_gap_conn_cancel();
-  } else if (link_handle == BLE_HS_CONN_HANDLE_NONE && connecting()) {
-    esp_timer_stop(sync_timer);
-    finish(&procedure, PANIO_BLE_NOT_CONNECTED);
+/* Active GAP and MTU procedures, including their cancellation, belong to the host task. */
+static void on_disconnect(struct ble_npl_event *event) {
+  (void)event;
+  if (closing || kind == RETRY) finish_connect(PANIO_BLE_NOT_CONNECTED);
+  else {
+    if (link_handle == BLE_HS_CONN_HANDLE_NONE && ble_gap_conn_active()) {
+      ble_gap_conn_cancel();
+      if (kind == CONNECTING) kind = CANCELLING;
+    }
+    if (link_handle != BLE_HS_CONN_HANDLE_NONE && !closing) terminate();
   }
+  disconnect_requested = false;
 }
 
-/* The host task may complete the connection while it is being cancelled. */
 void panio_hal_ble_disconnect_central(void) {
-  if (closing) {
-    finish_connect(PANIO_BLE_NOT_CONNECTED);
-    return;
+  /* Only an unclaimed request can be cancelled before the host runs (including cold boot). */
+  kind_t pending = CONNECT;
+  if (atomic_compare_exchange_strong(&kind, &pending, IDLE)) {
+    esp_timer_stop(sync_timer);
+    finish(&procedure, PANIO_BLE_NOT_CONNECTED);
+    if (closing) return;
   }
-  if (link_handle == BLE_HS_CONN_HANDLE_NONE) cancel_connect();
-  if (link_handle != BLE_HS_CONN_HANDLE_NONE && !closing) terminate();
+  if (!connecting() && link_handle == BLE_HS_CONN_HANDLE_NONE) return;
+  disconnect_requested = true;
+  ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &disconnect_event);
 }
 
 bool panio_hal_ble_central_is_connected(void) {
-  return link_handle != BLE_HS_CONN_HANDLE_NONE && !closing;
+  return link_handle != BLE_HS_CONN_HANDLE_NONE && !closing && !disconnect_requested;
 }
 
 /* ---- Read, write & subscribe ---- */
@@ -503,9 +528,11 @@ static uint16_t polls_left;
 static void on_start(struct ble_npl_event *event) {
   (void)event;
   if (procedure.owner == 0) return;
-  if (kind == SCAN) start_scan();
-  else if (kind == CONNECT) start_connect();
-  else start_gatt();
+  kind_t pending = CONNECT;
+  if (atomic_compare_exchange_strong(&kind, &pending, CONNECTING)) start_connect();
+  else if (pending == RETRY && !disconnect_requested) start_connect();
+  else if (pending == SCAN) start_scan();
+  else if (pending == READ || pending == WRITE || pending == SUBSCRIBE) start_gatt();
 }
 
 /* The events exist only once the peripheral HAL has set NimBLE up. */
@@ -513,6 +540,7 @@ static void start_in_host(void) {
   static bool ready;
   if (!ready) {
     ble_npl_event_init(&start_event, on_start, NULL);
+    ble_npl_event_init(&disconnect_event, on_disconnect, NULL);
     ble_npl_event_init(&expiry_event, on_expiry, NULL);
     ready = true;
   }
