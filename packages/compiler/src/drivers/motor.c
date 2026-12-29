@@ -1,12 +1,17 @@
-/* @snippet panio_servo_write_us */
-static void panio_servo_write_us(panio_servo_t *dev, float us) {
+/* @snippet panio_servo_set_duty */
+static void panio_servo_set_duty(panio_servo_t *dev, uint16_t duty) {
   if (!dev->attached) {
     if (panio_hal_pwm_configure(dev->pin, 50) != PANIO_OK) return;
     dev->attached = true;
   }
+  panio_hal_pwm_set_duty_u16(dev->pin, duty);
+}
+
+/* @snippet panio_servo_write_us */
+static void panio_servo_write_us(panio_servo_t *dev, float us) {
   if (!(us > 0.0f)) us = 0.0f;
   if (us > 20000.0f) us = 20000.0f;
-  panio_hal_pwm_set_duty_u16(dev->pin, (uint16_t)(us / 20000.0f * 65535.0f + 0.5f));
+  panio_servo_set_duty(dev, (uint16_t)(us / 20000.0f * 65535.0f + 0.5f));
 }
 
 /* @snippet panio_servo_write */

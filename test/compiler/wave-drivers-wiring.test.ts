@@ -9,8 +9,8 @@ const { toolchains } = await doctor({ boards: ["arduino-nano"] });
 const avr = toolchains[0]?.installed?.root;
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
-import { ADXL345, type Ds1307Time, AP33772S, AT24C32, BM8563, BMP085, DS1307, DigitalIn, DigitalOut, FT6336U, FUSB302, ILI9341, ILI9486, IP2363, IP2366, IP2368, IP2369, ITG3205, MAX7219, MLX90393, MMC5603, MPU6500, MPU6886, MPU9250, MPU9255, NeoPixel, Program, QMC5883L, RC522, SSD1680, ST7735S, SW2303, ShiftIn, ShiftOut, XPT2046, hz, log, ms, rgb565, sleep } from "@0xp/panio/std";
-import type { u16, u8 } from "@0xp/panio/hal";
+import { ADXL345, type Ds1307Time, AP33772S, AT24C32, BM8563, BMP085, DS1307, DigitalIn, DigitalOut, FT6336U, FUSB302, ILI9341, ILI9486, IP2363, IP2366, IP2368, IP2369, ITG3205, Led, MAX7219, MLX90393, MMC5603, Motor, MPU6500, MPU6886, MPU9250, MPU9255, NeoPixel, Program, QMC5883L, RC522, SSD1680, ST7735S, SW2303, Servo, ShiftIn, ShiftOut, XPT2046, hz, log, ms, rgb565, sleep } from "@0xp/panio/std";
+import type { f32, u16, u8 } from "@0xp/panio/hal";
 `;
 
 const I2C = "sda: board.pins.GP4, scl: board.pins.GP5";
@@ -366,6 +366,50 @@ test("shows two strips one after the other when both are due at once", async () 
   });
   expect(output).toStartWith("2:5 3:6 2:5 3:6 ");
 }, 15_000);
+
+const OUTPUTS: readonly (readonly [device: string, method: string, values: readonly number[]])[] = [
+  ["Led(board.pins.GP2)", "setBrightness", [0, 1e-60, 1e-40, 0.1, 0.333, 1]],
+  ["Led(board.pins.GP2, { activeLow: true })", "setBrightness", [0, 1e-60, 0.25, 0.999, 1]],
+  ["Servo(board.pins.GP2, { minUs: 1000, rangeDeg: 270 })", "write", [-5, 0, 133.3, 270, 400]],
+  [
+    "Motor({ in1: board.pins.GP4, in2: board.pins.GP5, inverted: true })",
+    "drive",
+    [0, 1e-60, 1e-40, 0.3, -0.25, 1, -1],
+  ],
+];
+
+/** What the pins of the first device of a program get. */
+const PIN_SPIES = {
+  "spy_pwm_set_duty_u16(pin, duty)": '__builtin_printf("%u=%u ", pin, (unsigned)(duty))',
+  "spy_gpio_write(pin, level)": '__builtin_printf("%u:%d ", pin, level)',
+};
+
+test.each(OUTPUTS)(
+  "sets a %s with `%s` to the same for a constant as for a variable",
+  async (device, method, values) => {
+    const isOn = device.startsWith("Led") ? "log(`${d.isOn()} `);" : "";
+    const outputs = ["constant", "variable"].map((kind) => {
+      const calls = values.map((value) =>
+        kind === "constant"
+          ? `d.${method}(${value}); ${isOn}`
+          : `p.state.value = ${value}; d.${method}(p.state.value); ${isOn}`,
+      );
+      return execute({
+        board: "pico",
+        source: `${PRELUDE}const p = new Program(board, {
+          state: { value: 0.5 as f32 }, devices: { d: new ${device} },
+        });
+        p.spawn(async () => { const { d } = p.devices; ${calls.join("\n")} });`,
+        harness: "test/compiler/arrays.c",
+        spies: ["pwm_set_duty_u16", "gpio_write"],
+        defines: PIN_SPIES,
+      });
+    });
+    const [constant, variable] = await Promise.all(outputs);
+    expect(constant).toBe(variable ?? "");
+  },
+  15_000,
+);
 
 /** The pins of an arduino-nano for those of the pico. */
 const NANO_PINS: Readonly<Record<string, string>> = {

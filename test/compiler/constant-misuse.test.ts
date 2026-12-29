@@ -5,7 +5,7 @@ import type { Diagnostic } from "#compiler";
 import { compile } from "./c11.ts";
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
-import { Led, Motor, NeoPixel, PCA9685, Program, clamp, log, ms, sleep } from "@0xp/panio/std";
+import { Led, Motor, NeoPixel, PCA9685, Program, Servo, clamp, log, ms, sleep } from "@0xp/panio/std";
 import type { f32, i32 } from "@0xp/panio/hal";
 const COUNT = 8;
 const program = new Program(board, {
@@ -14,10 +14,11 @@ const program = new Program(board, {
     led: new Led(board.pins.LED),
     strip: new NeoPixel(board.pins.GP2, COUNT),
     fan: new Motor({ in1: board.pins.GP10, in2: board.pins.GP11 }),
+    servo: new Servo(board.pins.GP12),
     outputs: new PCA9685(board.i2c0, { sda: board.pins.GP4, scl: board.pins.GP5 }),
   },
 });
-const { led, strip, fan, outputs } = program.devices;
+const { led, strip, fan, servo, outputs } = program.devices;
 const { state } = program;
 `;
 
@@ -61,6 +62,17 @@ const ERRORS: readonly (readonly [string, string])[] = [
       fan.drive(-100); //! NUMBER_RANGE \`speed\` must be in -1..1; -100 acts like -1
       const sent = await outputs.setDuty(0, 50); //! NUMBER_RANGE \`duty\`
       log(sent.ok ? "ok" : sent.error);
+    });`,
+  ],
+  [
+    "pulses that do not fit their type",
+    `program.every(ms(5), () => {
+      servo.writeUs(-5); //! NUMBER_RANGE -5 does not fit \`u16\`
+      servo.writeUs(70000); //! NUMBER_RANGE 70000 does not fit \`u16\`
+      servo.writeUs(1500.5); //! LOSSY_NUMBER
+      servo.writeUs(1 / 0); //! LOSSY_NUMBER
+      servo.writeUs(1500);
+      servo.write(45.5);
     });`,
   ],
   [

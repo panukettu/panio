@@ -20,9 +20,12 @@ import type {
   FunctionScope,
   HttpServerDevice,
   InstanceRef,
+  LedDevice,
   MethodSpec,
+  MotorDevice,
   ParamSpec,
   ProgramDevice,
+  ServoDevice,
 } from "../types.ts";
 import { lowerWait } from "./durations.ts";
 import { lowerAs } from "./expressions.ts";
@@ -150,21 +153,74 @@ export function deviceSpec(
   return device && spec && [device, spec];
 }
 
-/** A constant brightness is a duty that the firmware does not have to compute. */
-function constantBrightness(
+/** A function of the driver, and what it gets after the device. */
+interface OutputCall {
+  readonly fn: string;
+  readonly args: readonly (boolean | string)[];
+}
+
+function dutyOf(level: number): string {
+  return `${Math.round(Math.min(1, Math.max(0, level)) * 0xff_ff)}u`;
+}
+
+function servoOutput(
+  { minUs, maxUs, rangeDeg }: ServoDevice,
+  name: string,
+  value: number,
+): OutputCall | undefined {
+  const turn = Math.min(1, Math.max(0, value / rangeDeg));
+  const us = name === "write" ? minUs + (maxUs - minUs) * turn : value;
+  return name === "write" || name === "writeUs"
+    ? { fn: "panio_servo_set_duty", args: [dutyOf(us / 20_000)] }
+    : undefined;
+}
+
+function motorOutput({ inverted }: MotorDevice, value: number): OutputCall {
+  const speed = inverted ? -value : value;
+  return { fn: "panio_motor_set", args: [speed > 0, speed < 0, dutyOf(Math.abs(speed))] };
+}
+
+function ledOutput({ activeLow, pwmHz }: LedDevice, value: number): OutputCall {
+  const duty = dutyOf(activeLow ? 1 - value : value);
+  return { fn: "panio_led_set_duty", args: [duty, value > 0, `${pwmHz}u`] };
+}
+
+/** What a method that sets a PWM output does for a constant. */
+function constantOutput(device: Device, name: string, value: number): OutputCall | undefined {
+  switch (device.kind) {
+    case "Led": {
+      return name === "setBrightness" ? ledOutput(device, value) : undefined;
+    }
+    case "Motor": {
+      return name === "drive" ? motorOutput(device, value) : undefined;
+    }
+    case "Servo": {
+      return servoOutput(device, name, value);
+    }
+    default: {
+      return undefined;
+    }
+  }
+}
+
+/**
+ * The duty for a constant is computed here, so that a firmware can do without floats. The driver
+ * would get the constant as an `f32`, which can be 0.
+ */
+function lowerConstantOutput(
   { codegen }: FunctionScope,
   device: Device,
-  { arguments: [value] }: CallExpression,
+  name: string,
+  argument: Node | undefined,
 ): Expr | undefined {
-  const brightness = value && evaluate(codegen.analysis, value);
-  if (device.kind !== "Led" || typeof brightness !== "number" || Number.isNaN(brightness)) {
+  const value = argument && evaluate(codegen.analysis, argument);
+  const isNumber = typeof value === "number" && !Number.isNaN(value);
+  const output = isNumber ? constantOutput(device, name, Math.fround(value)) : undefined;
+  if (output === undefined) {
     return undefined;
   }
-  const { cName, activeLow, pwmHz } = device;
-  const level = Math.min(1, Math.max(0, brightness));
-  const duty = Math.round((activeLow ? 1 - level : level) * 0xff_ff);
-  const args = [`&${cName}`, `${duty}u`, `${level > 0}`, `${pwmHz}u`];
-  return { code: `${use(codegen, "panio_led_set_duty")}(${args.join(", ")})`, type: VOID };
+  const args = [`&${device.cName}`, ...output.args];
+  return { code: `${use(codegen, output.fn)}(${args.join(", ")})`, type: VOID };
 }
 
 /** Methods that take more than a function of the driver with the same arguments. */
@@ -194,9 +250,7 @@ export function lowerDeviceCall(
   name: string,
 ): Expr {
   const device = deviceAt(scope, owner);
-  const constant =
-    device && name === "setBrightness" ? constantBrightness(scope, device, call) : undefined;
-  const special = constant ?? (device && specialCall(scope, call, device, name));
+  const special = device && specialCall(scope, call, device, name);
   if (special !== undefined) {
     return special;
   }
@@ -206,7 +260,10 @@ export function lowerDeviceCall(
   }
   const [{ cName }, spec] = found;
   const args = [...deviceArgument(cName, spec), ...methodArguments(scope, call, cName, spec)];
-  return { code: `${use(scope.codegen, spec.fn)}(${args.join(", ")})`, type: spec.returns };
+  const constant = device && lowerConstantOutput(scope, device, name, call.arguments[0]);
+  return (
+    constant ?? { code: `${use(scope.codegen, spec.fn)}(${args.join(", ")})`, type: spec.returns }
+  );
 }
 
 /* ---- Canvas ---- */
