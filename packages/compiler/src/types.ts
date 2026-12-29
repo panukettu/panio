@@ -844,6 +844,12 @@ export interface PersistedField {
   readonly symbols: ReadonlyMap<string, number>;
 }
 
+/** A save waits until the state stays the same for `debounceMs`, but no longer than `limitMs`. */
+export interface SaveDelay {
+  readonly debounceMs: number;
+  readonly limitMs: number;
+}
+
 export type PinRole =
   | "output"
   | "input"
@@ -1560,6 +1566,7 @@ export interface ProgramModel {
   readonly node: NewExpression;
   readonly state: ReadonlyMap<string, StateField>;
   readonly persist: ReadonlyMap<string, PersistedField>;
+  readonly saveDelay: SaveDelay;
   readonly devices: ReadonlyMap<NewExpression, Device>;
   readonly http: RouteModel;
   readonly registrations: readonly Registration[];

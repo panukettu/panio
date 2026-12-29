@@ -83,9 +83,15 @@ const program = new Program(board, {
 
 List top-level state keys. Objects include every field inside them. Booleans, numbers and unions of string literals survive reset, power loss, deep sleep and firmware updates. Here `ticks` starts at zero on every boot. Loading happens before user code and doesn't trigger `watch`.
 
-The first change starts a two-second timer. One save covers all changes since then. `deepSleep` saves immediately. A power cut before a save finishes can lose the latest edits.
+A save waits until no setting has changed for two seconds, but at most 10 minutes after the first unsaved change. One save covers everything since the last one, and unchanged values aren't written. `deepSleep` saves immediately. A power cut before a save finishes can lose the latest edits.
 
-Use this for settings. A busy counter could cause 43,200 saves a day. [AVR EEPROM](https://www.microchip.com/content/dam/mchp/documents/MCU08/ProductDocuments/DataSheets/ATmega4808-09-DataSheet-DS40002173C.pdf) is rated for 100,000 writes per cell. Flash endurance varies by chip, typically 100,000 erases per sector on [RP2](https://mm.digikey.com/Volume0/opasdata/d220001/medias/docus/6661/W25Q16JV.pdf) and [ESP32](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-guides/file-system-considerations.html). RP2 fits 16 small saves per sector. ESP32 NVS spreads writes over eight sectors.
+Both times can be set:
+
+```ts
+persist: { keys: ["brightness", "mode"], debounce: ms(500), limit: sec(60) },
+```
+
+A longer `limit` protects the memory from values that never stop changing. With 10 minutes, those cause 144 saves a day; with two seconds it would be 43,200. [AVR EEPROM](https://www.microchip.com/content/dam/mchp/documents/MCU08/ProductDocuments/DataSheets/ATmega4808-09-DataSheet-DS40002173C.pdf) is rated for 100,000 writes per cell. Flash endurance varies by chip, typically 100,000 erases per sector on [RP2](https://mm.digikey.com/Volume0/opasdata/d220001/medias/docus/6661/W25Q16JV.pdf) and [ESP32](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-guides/file-system-considerations.html). RP2 fits 16 small saves per sector. ESP32 NVS spreads writes over eight sectors.
 
 Once both RP2 sectors fill, one in 16 small saves erases a sector. Both cores and all interrupts pause during the erase (45 ms typical, 400 ms maximum on the W25Q16JV). Incoming `Uart` bytes can be lost and BLE links can drop.
 

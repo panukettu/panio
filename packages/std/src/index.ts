@@ -42,6 +42,7 @@ export type {
   Duration,
   Frequency,
   HalDevice,
+  PersistOptions,
   ProgramConfig,
   Result,
   TaskFn,

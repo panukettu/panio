@@ -1,13 +1,12 @@
 #include "panio_persist.h"
 
-#define SAVE_MS 2000u
 #define FORMAT 0x3150u
 enum { HEADER, SEQUENCE, CHECKSUM, FIRST_FIELD };
 
 static struct {
   panio_rt_t *rt;
   uint32_t *record;
-  uint32_t deadline;
+  uint32_t deadline, limit; /* when to save, and the latest that changes can put that off to */
   uint16_t words, slot;
   uint8_t task;
   bool pending, changed, writing, failed;
@@ -120,13 +119,17 @@ void panio_persist_load(panio_rt_t *rt, uint32_t *buffer, uint16_t fields) {
   store.task = panio_rt_spawn(rt, poll_save, NULL);
 }
 
-void panio_persist_changed(void) {
+/* The task looks at the deadline again when it wakes, so that later changes need not wake it. */
+void panio_persist_touch(uint32_t debounce_ms, uint32_t limit_ms) {
   lock();
+  uint32_t now = panio_hal_now_ms();
   if (!store.pending) {
-    store.deadline = panio_hal_now_ms() + SAVE_MS;
+    store.limit = now + limit_ms;
     store.pending = true;
     panio_rt_wake_task(store.rt, store.task);
   }
+  store.deadline = now + debounce_ms;
+  if ((int32_t)(store.limit - store.deadline) < 0) store.deadline = store.limit;
   unlock();
 }
 

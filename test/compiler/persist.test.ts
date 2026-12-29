@@ -3,13 +3,13 @@ import { expect, test } from "bun:test";
 import { compile, execute } from "./c11.ts";
 
 const IMPORTS = `import { board } from "@0xp/panio/board";
-import { Program, deepSleep, log, ms, sleep } from "@0xp/panio/std";
+import { Program, deepSleep, log, ms, sec, sleep } from "@0xp/panio/std";
 import type { u8, u16, u32, i8, i16, i32, f32 } from "@0xp/panio/hal";
 `;
 
 const SETTINGS = `const p = new Program(board, {
   state: { level: 0, led: { on: false }, mode: "auto" as "auto" | "manual" },
-  persist: ["level", "led", "mode"],
+  persist: { keys: ["level", "led", "mode"], limit: sec(2) },
 });
 const { state } = p;
 log(\`\${state.level} \${state.led.on} \${state.mode} \`);
@@ -157,7 +157,7 @@ test("the Nano memory budget includes the save task, the record and EEPROM progr
   const without = await compile({ board: "arduino-nano", source: source.replace('["x"]', "[]") });
   expect(without.output?.features.persist).toBeUndefined();
   expect(withSettings.report?.tasks).toBe(1);
-  expect(withSettings.memory?.totalSramBytes).toBe((without.memory?.totalSramBytes ?? 0) + 39);
+  expect(withSettings.memory?.totalSramBytes).toBe((without.memory?.totalSramBytes ?? 0) + 43);
 });
 
 test("ESP32 recovers unusable NVS and serializes a concurrent core 1 flush", async () => {

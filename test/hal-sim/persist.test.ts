@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { SimDeepSleepError, createSimBoard, startSimProject } from "@0xp/panio/hal-sim";
-import { Program, deepSleep, ms } from "@0xp/panio/std";
+import { Program, deepSleep, ms, sec } from "@0xp/panio/std";
 
 test("reusing the boot configuration isolates settings and keeps other state references", async () => {
   const { board, sim } = createSimBoard("pico");
@@ -23,7 +23,7 @@ test("reusing the boot configuration isolates settings and keeps other state ref
   await sim.dispose();
 });
 
-test("the first change starts the save timer and a new boot drops later edits", async () => {
+test("a save waits until the changes stop, and a new boot drops later edits", async () => {
   const { board, sim } = createSimBoard("pico");
   const first = new Program(board, {
     state: { led: { isOn: false }, level: 1, ticks: 0 },
@@ -32,6 +32,8 @@ test("the first change starts the save timer and a new boot drops later edits", 
   first.state.led.isOn = true;
   await sim.advance(1999);
   first.state.level = 8;
+  await sim.advance(1999);
+  expect(board.hal.persist?.values.size).toBe(0);
   await sim.advance(1);
   first.state.level = 9;
   first.state.ticks++;
@@ -59,7 +61,8 @@ test("the first change starts the save timer and a new boot drops later edits", 
 
 test("a save includes timer changes due at the same instant", async () => {
   const { board, sim } = createSimBoard("pico");
-  const config = { state: { level: 0 }, persist: ["level"] as const };
+  const persist = { keys: ["level"], limit: sec(2) } as const;
+  const config = { state: { level: 0 }, persist };
   const first = new Program(board, config);
   first.every(ms(500), () => {
     first.state.level++;

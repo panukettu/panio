@@ -43,7 +43,7 @@ import type {
 import { arraySource, isConstantArray } from "./arrays.ts";
 import { evaluate, isStaticVariable } from "./constants.ts";
 import { buildDevice } from "./devices.ts";
-import { persistedFields } from "./persist.ts";
+import { persistedFields, saveDelay } from "./persist.ts";
 import { boundChar, checkSingleRadios, checkSockets } from "./radios.ts";
 import {
   type Entry,
@@ -207,7 +207,7 @@ function stateLiteral(
 function buildState(
   analysis: Analysis,
   program: NewExpression,
-): Pick<ProgramModel, "state" | "persist"> {
+): Pick<ProgramModel, "state" | "persist" | "saveDelay"> {
   const properties = stateLiteral(analysis, program)?.properties ?? [];
   const fields = new Map<string, StateField>();
   const cNames = new Set<string>();
@@ -218,7 +218,11 @@ function buildState(
     }
     fields.set(field.name, { ...field, cName: claimName(cNames, field.cName) });
   }
-  return { state: fields, persist: persistedFields(analysis, program, fields) };
+  return {
+    state: fields,
+    persist: persistedFields(analysis, program, fields),
+    saveDelay: saveDelay(analysis, program),
+  };
 }
 
 /* ---- Devices ---- */

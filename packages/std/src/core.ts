@@ -13,7 +13,7 @@ import {
   us,
 } from "@0xp/panio/hal";
 
-import { persist } from "./persist.ts";
+import { persist, persistOptions } from "./persist.ts";
 import type {
   ArrayWatchCall,
   ChangeListener,
@@ -48,6 +48,7 @@ export type { Duration, Frequency, Result } from "@0xp/panio/hal";
 export type {
   Condition,
   HalDevice,
+  PersistOptions,
   ProgramConfig,
   TaskFn,
   TickHandler,
@@ -316,11 +317,12 @@ async function runJobs(): Promise<void> {
 function reactive<S extends object>(
   session: ProgramSession,
   initial: S,
-  keys: readonly string[] | undefined,
+  settings: ProgramConfig<S, object>["persist"],
   markDirty: ChangeListener,
 ): S {
-  const state = keys?.length ? { ...initial } : initial;
-  const changed = persist(session, state, keys);
+  const options = persistOptions(settings);
+  const state = options.keys.length > 0 ? { ...initial } : initial;
+  const changed = persist(session, state, options);
   const onChange: ChangeListener = (key) => {
     changed?.(key);
     markDirty(key);

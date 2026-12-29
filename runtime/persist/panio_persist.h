@@ -7,10 +7,12 @@ typedef union { float number; uint32_t bits; } panio_persist_bits_t;
 
 void panio_persist_load(panio_rt_t *rt, uint32_t *buffer, uint16_t fields);
 uint32_t panio_persist_get(uint16_t index);
-void panio_persist_changed(void);
+void panio_persist_touch(uint32_t debounce_ms, uint32_t limit_ms);
 void panio_persist_flush(void);
 
-/* Generated from the selected fields. Each call to put supplies one typed path and its value. */
+/* Generated from the selected fields. Each call to put supplies one typed path and its value.
+ * Setters call changed, which calls touch with the delays of the program. */
+void panio_persist_changed(void);
 void panio_persist_capture(void);
 void panio_persist_put(uint16_t index, uint32_t key, uint32_t value);
 

@@ -30,7 +30,7 @@ function persistItems({ hal, mcu }: BoardManifest, { persist }: Features): Memor
     return [];
   }
   const rp2 = mcu === "rp2350" ? 1088 : 448;
-  const bytes = { avr: 19, rp2, esp32: 6144 };
+  const bytes = { avr: 23, rp2, esp32: 6144 };
   return [{ name: "persist runtime and storage", category: "hal", bytes: bytes[hal] }];
 }
 

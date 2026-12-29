@@ -170,6 +170,7 @@ Create a `T[]` with a literal (including spread) or `new Array<T>(length).fill(v
 ### Strings
 
 - **Storage** defaults to `const char *`. Programs that keep runtime-built strings use `panio_string_t` with `chars`, `length` and `flags`. Literals stay in flash. Only strings flagged `PANIO_STR_HEAP` participate in reference counting.
+- **Lines of a UART** share one buffer per device. With `memory.heap`, a program that reads them keeps copies. Without one, keeping a line after the next `readLine()` or in the state is `BORROWED_TEXT`.
 - **AVR programs using `Uart.readLine()`** also need `panio_string_t` to distinguish RAM from flash. In unmanaged mode, `PANIO_STR_RAM` marks a borrowed view of the device’s line buffer, which the next line can overwrite. Converting a device string to a managed string copies the text to the heap.
 - **Built strings** from templates, `+`, `+=` and `join` need `memory.heap` when kept at runtime. Keeping one without a heap gives `DYNAMIC_ALLOC`. `text += part` on a local string adds in place, without a copy, when nothing else holds the string. Text sent straight to `log` or a device needs no heap. Devices use bounded buffers, and `Uart.write()` reports `buffer_overflow` if the message does not fit.
 - **`log`** writes each message as one line, which it formats in a stack buffer as large as its numbers, booleans and constants can get, up to 64 B on AVR and 256 B elsewhere. A longer message, e.g. with a string or a `join`, goes on in the next line. In programs that build and keep strings, it moves to the heap first, as long as that has room.
@@ -265,7 +266,7 @@ boot -> panio_hal_init() -> init devices and tasks -> repeat:
 
 ### Persistent state
 
-`PANIO_USE_PERSIST` adds `runtime/persist/panio_persist.c` and one core 0 task. A setter on either core starts a two-second deadline. The task compares a snapshot with the last save and skips unchanged values. `deepSleep` finishes pending writes. Boot restores state and watcher baselines before module statements. A failed write logs once, leaves RAM intact and retries on the next change.
+`PANIO_USE_PERSIST` adds `runtime/persist/panio_persist.c` and one core 0 task. A setter on either core moves the deadline of the save to `debounce` from now, or to `limit` after the first unsaved change if that comes first. The task sleeps until the deadline that it knows and looks again, so later changes do not wake it. It compares a snapshot with the last save and skips unchanged values. `deepSleep` finishes pending writes. Boot restores state and watcher baselines before module statements. A failed write logs once, leaves RAM intact and retries on the next change.
 
 Each record has a format and length word, a wrapping sequence number, CRC-32 and pairs of 32-bit words. FNV-1a identifies each typed field path and each string literal by text. Other values use the numeric bits. The newest valid record stays intact until another is complete. SRAM accounting includes the record, rounded to pages on RP2, and runtime and HAL overhead.
 

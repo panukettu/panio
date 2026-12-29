@@ -1,6 +1,11 @@
-import { ms, type Hal, type SavedState } from "@0xp/panio/hal";
+import { type ClockHal, type Hal, type SavedState, ms, sec } from "@0xp/panio/hal";
 
-import type { ChangeListener, ProgramSession } from "./types.ts";
+import type { ChangeListener, PersistOptions, ProgramSession } from "./types.ts";
+
+const DEFAULT_DEBOUNCE = sec(2);
+const DEFAULT_LIMIT = sec(600);
+
+type SaveOptions = Required<PersistOptions<string>>;
 
 interface Setting {
   readonly group: object;
@@ -46,34 +51,97 @@ function writer(store: NonNullable<Hal["persist"]>, settings: readonly Setting[]
   };
 }
 
+function isKeyList(
+  settings: readonly string[] | PersistOptions<string>,
+): settings is readonly string[] {
+  return Array.isArray(settings);
+}
+
+export function persistOptions(
+  settings: readonly string[] | PersistOptions<string> = [],
+): SaveOptions {
+  const {
+    keys,
+    debounce = DEFAULT_DEBOUNCE,
+    limit,
+  }: PersistOptions<string> = isKeyList(settings) ? { keys: settings } : settings;
+  if (limit !== undefined && limit.us < debounce.us) {
+    throw new RangeError("the `limit` of `persist` is shorter than its `debounce`");
+  }
+  const longest = debounce.us > DEFAULT_LIMIT.us ? debounce : DEFAULT_LIMIT;
+  return { keys, debounce, limit: limit ?? longest };
+}
+
+/** When the first and the last unsaved change were. */
+class SaveTimer {
+  readonly #clock: ClockHal;
+  readonly #debounceMs: number;
+  readonly #limitMs: number;
+  #firstMs = 0;
+  #lastMs = 0;
+  isPending = false;
+
+  constructor(clock: ClockHal, { debounce, limit }: SaveOptions) {
+    this.#clock = clock;
+    this.#debounceMs = Math.ceil(debounce.us / 1000);
+    this.#limitMs = Math.ceil(limit.us / 1000);
+  }
+
+  /** Gives whether this is the first change since the last save. */
+  touch(): boolean {
+    const isFirst = !this.isPending;
+    this.#lastMs = this.#clock.nowMs();
+    if (isFirst) {
+      this.#firstMs = this.#lastMs;
+      this.isPending = true;
+    }
+    return isFirst;
+  }
+
+  async wait(): Promise<void> {
+    for (let left = this.#left(); this.isPending && left > 0; left = this.#left()) {
+      await this.#clock.sleep(ms(left));
+      await this.#clock.settled();
+    }
+  }
+
+  #left(): number {
+    const now = this.#clock.nowMs();
+    const quiet = (now - this.#lastMs) >>> 0;
+    const waited = (now - this.#firstMs) >>> 0;
+    return Math.min(this.#debounceMs - quiet, this.#limitMs - waited);
+  }
+}
+
 export function persist(
   session: ProgramSession,
   state: object,
-  keys: readonly string[] = [],
+  options: SaveOptions,
 ): ChangeListener | undefined {
   const { persist: store, clock } = session.hal;
   if (!store) {
     return undefined;
   }
   delete store.flush;
+  const { keys } = options;
   if (!keys.length) {
     return undefined;
   }
-  const settings = keys.flatMap((key) => fields(state, key, key));
-  const write = writer(store, settings);
-  let pending = false;
+  const write = writer(
+    store,
+    keys.flatMap((key) => fields(state, key, key)),
+  );
+  const timer = new SaveTimer(clock, options);
   const flush = (): void => {
-    if (pending && session.running && store.flush === flush) {
+    if (timer.isPending && session.running && store.flush === flush) {
       write();
     }
-    pending = false;
+    timer.isPending = false;
   };
   store.flush = flush;
   return async (key) => {
-    if (!pending && typeof key === "string" && keys.includes(key)) {
-      pending = true;
-      await clock.sleep(ms(2000));
-      await clock.settled();
+    if (typeof key === "string" && keys.includes(key) && timer.touch()) {
+      await timer.wait();
       flush();
     }
   };

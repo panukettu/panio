@@ -26,10 +26,22 @@ export interface HalDevice {
   readonly detachHal?: () => void;
 }
 
+/** What is saved, and when. */
+export interface PersistOptions<K extends string> {
+  /** Settings restored at boot. Selecting an object includes all its fields. */
+  readonly keys: readonly K[];
+  /** Saves once nothing has changed for this long: 2 seconds, unless given. */
+  readonly debounce?: Duration;
+  /** The longest that changes can put off a save: 10 minutes, unless given. */
+  readonly limit?: Duration;
+}
+
 export interface ProgramConfig<S extends object, D extends object> {
   readonly state?: S;
   /** Settings restored at boot. Selecting an object includes all its fields. */
-  readonly persist?: readonly (keyof NoInfer<S> & string)[];
+  readonly persist?:
+    | readonly (keyof NoInfer<S> & string)[]
+    | PersistOptions<keyof NoInfer<S> & string>;
   readonly devices?: D;
 }
 

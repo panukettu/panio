@@ -1,9 +1,19 @@
-import { type NewExpression, type Node, isArrayLiteralExpression } from "typescript/ast";
+import {
+  type NewExpression,
+  type Node,
+  type ObjectLiteralExpression,
+  isArrayLiteralExpression,
+} from "typescript/ast";
 
 import { isString } from "../ctypes.ts";
-import type { Analysis, PersistedField, ProgramModel, StateField } from "../types.ts";
+import type { Analysis, PersistedField, ProgramModel, SaveDelay, StateField } from "../types.ts";
 import { evaluate } from "./constants.ts";
-import { configValue, resolveRef } from "./refs.ts";
+import { reportDuration, wholeMs } from "./program.ts";
+import { configValue, entryOf, recordProperty, resolveRef } from "./refs.ts";
+
+/** The same as in `packages/std/src/persist.ts`. */
+const DEFAULT_DEBOUNCE_MS = 2000;
+const DEFAULT_LIMIT_MS = 600_000;
 
 /** FNV-1a over UTF-8. Names and symbol numbers assigned during lowering can change each build. */
 function idOf(text: string): number {
@@ -37,8 +47,25 @@ function checkSize(
   }
 }
 
-function keyList(analysis: Analysis, program: NewExpression): readonly Node[] {
+/** The object in `persist: { keys, debounce, limit }`. */
+function optionsOf(
+  analysis: Analysis,
+  program: NewExpression,
+): ObjectLiteralExpression | undefined {
   const value = configValue(analysis, program, "persist");
+  const ref = value && resolveRef(analysis, value);
+  return ref?.kind === "record" ? ref.node : undefined;
+}
+
+function keyList(analysis: Analysis, program: NewExpression): readonly Node[] {
+  const options = optionsOf(analysis, program);
+  const spread = options?.properties.find((property) => entryOf(property) === undefined);
+  if (spread) {
+    analysis.reporter.error(spread, "PROGRAM_SHAPE", "write the options of `persist` one by one");
+  }
+  const value = options
+    ? recordProperty(options, "keys")
+    : configValue(analysis, program, "persist");
   if (!value) {
     return [];
   }
@@ -71,6 +98,41 @@ function keysOf(analysis: Analysis, program: NewExpression): ReadonlyMap<string,
     }
   }
   return keys;
+}
+
+function delayOf(
+  analysis: Analysis,
+  options: ObjectLiteralExpression | undefined,
+  name: "debounce" | "limit",
+): number | undefined {
+  const node = options && recordProperty(options, name);
+  if (node === undefined) {
+    return undefined;
+  }
+  const value = evaluate(analysis, node);
+  if (typeof value !== "object" || value.kind !== "duration") {
+    const message = `the \`${name}\` of \`persist\` must be constant, such as \`sec(5)\``;
+    analysis.reporter.error(node, "NOT_CONSTANT", message);
+    return undefined;
+  }
+  return value.us <= 0 ? reportDuration(analysis, node) : wholeMs(analysis, node, value.us);
+}
+
+/** How long a save waits for the changes to stop, and how long they can put it off. */
+export function saveDelay(analysis: Analysis, program: NewExpression): SaveDelay {
+  const options = optionsOf(analysis, program);
+  const debounceMs = delayOf(analysis, options, "debounce") ?? DEFAULT_DEBOUNCE_MS;
+  const longestMs = Math.max(DEFAULT_LIMIT_MS, debounceMs);
+  const limitMs = delayOf(analysis, options, "limit") ?? longestMs;
+  if (limitMs < debounceMs) {
+    const message = `the \`limit\` of \`persist\` is shorter than its \`debounce\` of ${debounceMs} ms`;
+    analysis.reporter.error(
+      (options && recordProperty(options, "limit")) ?? program,
+      "DURATION_RANGE",
+      message,
+    );
+  }
+  return { debounceMs, limitMs };
 }
 
 function persistedField(
