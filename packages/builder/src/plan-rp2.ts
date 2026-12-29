@@ -431,18 +431,22 @@ function region(name: string, origin: string, bytes: number): string {
   return `${name} : ORIGIN = ${origin}, LENGTH = ${bytes}\n`;
 }
 
-async function linkRp2(
-  { sdk, chip, board, flags, features }: Rp2Context,
-  { appObject, archive, output, outDir }: LinkInput,
-): Promise<readonly string[]> {
-  const scripts = path.join(outDir, "linker");
-  await Promise.all([
-    Bun.write(
-      path.join(scripts, "pico_flash_region.ld"),
-      region("FLASH(rx)", "0x10000000", applicationFlashBytes(board, features.persist)),
+function linkerFiles({ board, features }: Rp2Context) {
+  return {
+    "linker/pico_flash_region.ld": region(
+      "FLASH(rx)",
+      "0x10000000",
+      applicationFlashBytes(board, features.persist),
     ),
-    Bun.write(path.join(scripts, "pico_psram_region.ld"), region("PSRAM(rwx)", "0x11000000", 0)),
-  ]);
+    "linker/pico_psram_region.ld": region("PSRAM(rwx)", "0x11000000", 0),
+  };
+}
+
+function linkRp2(
+  { sdk, chip, flags }: Rp2Context,
+  { appObject, archive, output, outDir }: LinkInput,
+): readonly string[] {
+  const scripts = path.join(outDir, "linker");
   const platform = path.join(sdk, "src", chip, "pico_platform");
   const standardLink = path.join(sdk, "src", "rp2_common", "pico_standard_link");
   return [
@@ -496,8 +500,9 @@ export async function planRp2({
     archiver: path.join(toolchain, "bin", `${toolPrefix}gcc-ar`),
     appFlags: [...COMMON_FLAGS, ...shared, ...runtimeIncludes(runtimeDir, features)],
     hashedFiles: inputs,
-    hashedText: [version, toolchain, sdk, ...sdkInputs(context)],
+    hashedText: [version, toolchain, SDKS["pico-sdk"].version, sdk, ...sdkInputs(context)],
     halSources: async (workDir) => rp2Sources(context, runtimeDir, workDir),
+    linkerFiles: linkerFiles(context),
     linkArguments: async (input) => linkRp2(context, input),
     artifactFormat: "uf2",
     convert: async (elf) => elfToUf2(elf, chip === "rp2040" ? "rp2040" : "rp2350-arm-s"),

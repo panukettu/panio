@@ -211,6 +211,7 @@ export interface BuildPlan {
   readonly hashedText: readonly string[];
   /** Called on a cache miss only. `workDir` is an empty scratch directory. */
   readonly halSources: (workDir: string) => Promise<readonly SourceGroup[]>;
+  readonly linkerFiles?: Readonly<Record<string, string>>;
   readonly linkArguments: (input: LinkInput) => Promise<readonly string[]>;
   readonly artifactFormat: ArtifactFormat;
   /** Null when the linked executable is the artifact. */

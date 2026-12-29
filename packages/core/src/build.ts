@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { rm } from "node:fs/promises";
 import path from "node:path";
 
@@ -6,7 +7,7 @@ import {
   type BuildResult,
   CommandError,
   MissingPackageError,
-  buildFirmware,
+  prepareFirmware,
   buildForSize,
   type LinkedFirmware,
   defaultSearch,
@@ -77,7 +78,7 @@ function toolchainFailure(error: unknown): CoreFailure | undefined {
     : undefined;
 }
 
-async function runToolchain<T>(build: Promise<T>): Promise<CoreResult<T>> {
+async function runToolchain<T>(build: Promise<T>, onEvent: EventSink): Promise<CoreResult<T>> {
   try {
     return { ok: true, value: await build };
   } catch (error) {
@@ -85,6 +86,7 @@ async function runToolchain<T>(build: Promise<T>): Promise<CoreResult<T>> {
     if (failure === undefined) {
       throw error;
     }
+    emitFailure(failure, onEvent);
     return failure;
   }
 }
@@ -96,14 +98,32 @@ async function writeSources(outDir: string, { source, header }: CompileOutput): 
   await Bun.write(path.join(outDir, "panio_gen.h"), header);
 }
 
+function buildFingerprint({ source, header, features }: CompileOutput, signature: string): string {
+  return createHash("sha256")
+    .update(source)
+    .update("\0")
+    .update(header)
+    .update("\0")
+    .update(JSON.stringify(features))
+    .update(signature)
+    .digest("hex");
+}
+
 async function writeManifest(
   { project, options, sources }: BuildJob,
-  { features }: CompileOutput,
+  output: CompileOutput,
   { artifactPath }: BuildResult,
+  signature: string,
 ): Promise<void> {
   const { target = "mcu" } = options;
   const artifact = path.basename(artifactPath);
-  const manifest: BuildManifest = { fingerprint: sources, target, features, artifact };
+  const manifest: BuildManifest = {
+    fingerprint: sources,
+    buildFingerprint: buildFingerprint(output, signature),
+    target,
+    features: output.features,
+    artifact,
+  };
   const file = path.join(outputDir(project), MANIFEST);
   await Bun.write(file, `${JSON.stringify(manifest, null, 2)}\n`);
 }
@@ -120,13 +140,16 @@ async function makeFirmware(
 ): Promise<CoreResult<BuildResult>> {
   const { project, onEvent } = job;
   await writeSources(outputDir(project), output);
-  const firmware = await runToolchain(buildFirmware(builderOptions(job, output)));
+  const plan = await runToolchain(prepareFirmware(builderOptions(job, output)), onEvent);
+  if (!plan.ok) {
+    return plan;
+  }
+  const firmware = await runToolchain(plan.value.build(), onEvent);
   if (!firmware.ok) {
-    emitFailure(firmware, onEvent);
     return firmware;
   }
   const { value: result } = firmware;
-  await writeManifest(job, output, result);
+  await writeManifest(job, output, result, plan.value.signature);
   onEvent({ type: "build_complete", board: project.board.id, result });
   return firmware;
 }
@@ -175,27 +198,50 @@ export async function measureProject(
   await writeSources(dir, result.output);
   const firmware = await runToolchain(
     buildForSize(builderOptions({ project, options, onEvent }, result.output, dir)),
+    onEvent,
   );
   if (!firmware.ok) {
-    emitFailure(firmware, onEvent);
     return firmware;
   }
   return { ok: true, value: { linked: firmware.value, labels: result.labels } };
 }
 
-/** Path of the board's artifact, unless there is none or the project changed since. */
-export async function findFreshArtifact(project: Project): Promise<string | undefined> {
-  const outDir = outputDir(project);
+async function readManifest(outDir: string): Promise<BuildManifest | undefined> {
   const file = Bun.file(path.join(outDir, MANIFEST));
   if (!(await file.exists())) {
     return undefined;
   }
   const manifest: BuildManifest = await file.json();
+  if (manifest.target !== "mcu" || !manifest.buildFingerprint) {
+    return undefined;
+  }
   const artifact = path.join(outDir, manifest.artifact);
-  const isFresh =
-    manifest.target === "mcu" &&
-    manifest.fingerprint ===
-      (await fingerprint(project.root, await compilerOptions(project, {}))) &&
-    (await Bun.file(artifact).exists());
-  return isFresh ? artifact : undefined;
+  return (await Bun.file(artifact).exists()) ? manifest : undefined;
+}
+
+/** Only reuse artifacts whose project and current build inputs both match. */
+export async function findFreshArtifact(
+  project: Project,
+  options: McuBuildOptions,
+): Promise<string | undefined> {
+  const outDir = outputDir(project);
+  const manifest = await readManifest(outDir);
+  if (!manifest) {
+    return undefined;
+  }
+  const input = await compilerOptions(project, { includeBytes: true });
+  if (manifest.fingerprint !== (await fingerprint(project.root, input))) {
+    return undefined;
+  }
+  const { output } = await compileProject(input);
+  if (!output) {
+    return undefined;
+  }
+  const plan = await runToolchain(
+    prepareFirmware(builderOptions({ project, options, onEvent: discardEvent }, output)),
+    discardEvent,
+  );
+  return plan.ok && manifest.buildFingerprint === buildFingerprint(output, plan.value.signature)
+    ? path.join(outDir, manifest.artifact)
+    : undefined;
 }

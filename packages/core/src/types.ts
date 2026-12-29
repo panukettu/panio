@@ -113,6 +113,7 @@ export interface Project {
 /** `build/<board>/manifest.json`: what the artifact next to it was built from. */
 export interface BuildManifest {
   readonly fingerprint: string;
+  readonly buildFingerprint: string;
   readonly target: BuildTarget;
   readonly features: BuildFeatures;
   /** File name in the directory of the manifest. */

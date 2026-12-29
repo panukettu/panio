@@ -15,7 +15,7 @@ async function prepareFirmware(
 ): Promise<CoreResult<PreparedFirmware>> {
   const project = await openProject(options);
   const { id } = project.board;
-  const fresh = options.forceBuild === true ? undefined : await findFreshArtifact(project);
+  const fresh = options.forceBuild === true ? undefined : await findFreshArtifact(project, options);
   if (fresh !== undefined) {
     return { ok: true, value: { board: id, artifactPath: fresh, rebuilt: false } };
   }

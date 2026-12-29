@@ -1,4 +1,4 @@
-export { buildFirmware, buildForSize } from "./build.ts";
+export { buildFirmware, buildForSize, prepareFirmware } from "./build.ts";
 export { MissingPackageError, defaultSearch, installPackage } from "./cache.ts";
 export { doctor } from "./doctor.ts";
 export { parseElf32 } from "./elf.ts";

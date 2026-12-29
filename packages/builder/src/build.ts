@@ -20,18 +20,19 @@ import type {
   BuildPlan,
   BuildResult,
   FirmwareSize,
+  LinkInput,
   PlanContext,
 } from "./types.ts";
 
 const HASH_DIGITS = 12;
 const NO_SIZE: FirmwareSize = { flashBytes: 0, sramBytes: 0, sections: [] };
 
-interface Job {
+interface Job extends LinkInput {
   readonly measuring: boolean;
   readonly options: BuildOptions;
   readonly plan: BuildPlan;
-  readonly cacheDir: string;
-  readonly outDir: string;
+  readonly compileArgs: readonly string[];
+  readonly linkArgs: readonly string[];
   readonly emit: BuildEventListener;
 }
 
@@ -99,55 +100,56 @@ async function buildHalArchive(job: Job, archive: string): Promise<void> {
   }
 }
 
-async function ensureHalArchive(job: Job): Promise<{ archive: string; hit: boolean }> {
-  const { board } = job.options;
-  const hash = await contentHash(job.plan);
-  const archive = path.join(job.cacheDir, "hal", `libpanio_hal_${board}_${hash}.a`);
+async function ensureHalArchive(job: Job): Promise<boolean> {
+  const {
+    archive,
+    options: { board },
+  } = job;
   const hit = await Bun.file(archive).exists();
   job.emit({ type: hit ? "hal_cache_hit" : "hal_cache_miss", board, archive });
   if (!hit) {
     await buildHalArchive(job, archive);
   }
-  return { archive, hit };
+  return hit;
 }
 
 /* ---- Application ---- */
 
-async function compileApp({ options, plan, outDir, emit, measuring }: Job): Promise<string> {
-  const { appSource, includeDirs = [] } = options;
-  const object = path.join(outDir, `${path.basename(appSource, path.extname(appSource))}.o`);
+function compileArguments({ appSource, includeDirs = [] }: BuildOptions, plan: BuildPlan) {
   const includes = [path.dirname(path.resolve(appSource)), ...includeDirs].map(
     (path) => `-I${path}`,
   );
-  emit({ type: "compile_start", file: appSource });
-  const args = [plan.compiler, ...plan.appFlags, ...includes, "-c", appSource];
-  const builds = [run([...args, "-o", object])];
-  if (measuring) {
-    builds.push(run([...args, "-gdwarf-4", "-o", `${object}.debug`]));
-  }
-  await Promise.all(builds);
-  return object;
+  return [plan.compiler, ...plan.appFlags, ...includes, "-c", appSource];
 }
 
-async function link(job: Job, appObject: string, archive: string): Promise<string> {
-  const { options, outDir, plan, emit } = job;
-  const output = path.join(
-    outDir,
-    options.target === "host" ? options.board : `${options.board}.elf`,
-  );
+async function compileApp({
+  options,
+  compileArgs,
+  appObject,
+  emit,
+  measuring,
+}: Job): Promise<void> {
+  emit({ type: "compile_start", file: options.appSource });
+  const builds = [run([...compileArgs, "-o", appObject])];
+  if (measuring) {
+    builds.push(run([...compileArgs, "-gdwarf-4", "-o", `${appObject}.debug`]));
+  }
+  await Promise.all(builds);
+}
+
+async function link(job: Job): Promise<void> {
+  const { appObject, output, plan, emit, linkArgs } = job;
   emit({ type: "link_start", output });
-  const linkArguments = await plan.linkArguments({ appObject, archive, output, outDir });
   if (job.measuring) {
-    const args = linkArguments.filter((arg) => arg !== "-Wl,--strip-debug");
+    const args = linkArgs.filter((arg) => arg !== "-Wl,--strip-debug");
     const debug = args.map((arg) => (arg === appObject || arg === output ? `${arg}.debug` : arg));
     await Promise.all([
       run([plan.compiler, ...args, "-Xlinker", `-Map=${output}.map`]),
       run([plan.compiler, ...debug]),
     ]);
   } else {
-    await run([plan.compiler, ...linkArguments]);
+    await run([plan.compiler, ...linkArgs]);
   }
-  return output;
 }
 
 interface Artifact {
@@ -174,21 +176,42 @@ async function prepare(options: BuildOptions, measuring: boolean): Promise<Job> 
   requireRadios(getBoard(board), features);
   const runtimeDir = options.runtimeDir ?? (await resolveRuntimeDir(search.cacheDir));
   const outDir = path.resolve(options.outDir);
-  await mkdir(outDir, { recursive: true });
+  const plan = await planFor(options, { board, features, runtimeDir, search });
+  const hash = await contentHash(plan);
+  const input: LinkInput = {
+    outDir,
+    appObject: path.join(outDir, `${path.parse(options.appSource).name}.o`),
+    archive: path.join(search.cacheDir, "hal", `libpanio_hal_${board}_${hash}.a`),
+    output: path.join(outDir, options.target === "host" ? board : `${board}.elf`),
+  };
   return {
+    ...input,
     options,
     measuring,
-    plan: await planFor(options, { board, features, runtimeDir, search }),
-    cacheDir: search.cacheDir,
-    outDir,
+    plan,
+    compileArgs: compileArguments(options, plan),
+    linkArgs: await plan.linkArguments(input),
     emit: (event) => options.onEvent?.(event),
   };
 }
 
+/** The same commands decide freshness and run the build. The archive path contains its content key. */
+export async function prepareFirmware(options: BuildOptions) {
+  const start = performance.now();
+  const job = await prepare(options, false);
+  const signature = JSON.stringify([
+    job.compileArgs,
+    job.linkArgs,
+    job.plan.artifactFormat,
+    job.plan.linkerFiles,
+  ]);
+  return { signature, build: async () => makeFirmware(job, start) };
+}
+
 /** Compiles `app.c` and links it with the board's cached HAL archive, building that if needed. */
 export async function buildFirmware(options: BuildOptions): Promise<BuildResult> {
-  const start = performance.now();
-  return makeFirmware(await prepare(options, false), start);
+  const prepared = await prepareFirmware(options);
+  return prepared.build();
 }
 
 export async function buildForSize(options: BuildOptions) {
@@ -199,9 +222,13 @@ export async function buildForSize(options: BuildOptions) {
 }
 
 async function makeFirmware(job: Job, startedAt: number): Promise<BuildResult> {
-  const { options } = job;
-  const [appObject, { archive, hit }] = await Promise.all([compileApp(job), ensureHalArchive(job)]);
-  const elfPath = await link(job, appObject, archive);
+  const { options, outDir, output: elfPath, archive } = job;
+  await mkdir(outDir, { recursive: true });
+  const files = Object.entries(job.plan.linkerFiles ?? {}).map(async ([name, text]) =>
+    Bun.write(path.join(outDir, name), text),
+  );
+  const [hit] = await Promise.all([ensureHalArchive(job), compileApp(job), ...files]);
+  await link(job);
   const { path: artifactPath, size } = await produceArtifact(job, elfPath);
   const { artifactFormat } = job.plan;
   const { size: bytes } = Bun.file(artifactPath);

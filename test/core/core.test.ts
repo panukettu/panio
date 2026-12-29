@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
-import { chmod, mkdtemp, readdir, realpath, rm, stat, utimes } from "node:fs/promises";
+import { chmod, cp, mkdtemp, readdir, realpath, rm, stat, symlink, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -952,6 +952,80 @@ describe("radios", () => {
 });
 
 /* ---- flash ---- */
+
+/** Load a private copy afresh each time, as after upgrading panio in place. */
+async function flashWithInstalledPackage(root: string) {
+  const script = `
+    import { flash } from "@0xp/panio";
+    const spawn = Bun.spawn;
+    let ranGcc = false;
+    Bun.spawn = (cmd, options) => {
+      if (Array.isArray(cmd) && cmd[0].endsWith("gcc")) ranGcc = true;
+      return spawn(cmd, options);
+    };
+    const result = await flash({projectRoot: process.cwd(), flasherOptions: ${JSON.stringify(fakeFlasher(root))}});
+    if (!result.ok) throw new Error(result.message);
+    if (!result.rebuilt && ranGcc) throw new Error("GCC ran on a cache hit");
+    console.log(result.rebuilt);
+  `;
+  const child = Bun.spawn([process.execPath, "-e", script], { cwd: root, stderr: "inherit" });
+  const result = await child.stdout.text();
+  expect(await child.exited).toBe(0);
+  return result.trim();
+}
+
+testOn("arduino-nano")(
+  "flash notices changes to the installed runtime, generated C and build flags without a project edit",
+  async () => {
+    const root = await mkdtemp(path.join(workDir, "upgrade-"));
+    await write(root, { "panio.config.ts": configFor("arduino-nano"), "src/main.ts": slice("D2") });
+    const pkg = path.join(root, "node_modules/@0xp/panio");
+    for (const entry of ["package.json", "runtime", "packages"]) {
+      await cp(path.join(ROOT, entry), path.join(pkg, entry), { recursive: true });
+    }
+    await symlink(path.join(ROOT, "node_modules"), path.join(pkg, "node_modules"), "junction");
+    expect(await flashWithInstalledPackage(root)).toBe("true");
+    expect(await flashWithInstalledPackage(root)).toBe("false");
+    const plan = "packages/builder/src/plan-avr.ts";
+    const edits = [
+      ["runtime/rt/panio_rt.c", "\n", "\n\n"],
+      [
+        "packages/compiler/src/emit/program.ts",
+        '#include "panio_gen.h"',
+        '#include  "panio_gen.h"',
+      ],
+      [plan, "appFlags: flags", 'appFlags: [...flags, "-DNEW_FLAG"]'],
+      [plan, '"-Wl,--relax"', '"-Wl,--relax,--no-undefined"'],
+    ] as const;
+    for (const [name, before, after] of edits) {
+      const file = path.join(pkg, name);
+      const source = await Bun.file(file).text();
+      expect(source).toContain(before);
+      await Bun.write(file, source.replace(before, after));
+      expect(await flashWithInstalledPackage(root)).toBe("true");
+    }
+    expect(await flashWithInstalledPackage(root)).toBe("false");
+  },
+  60000,
+);
+
+testOn("arduino-nano")(
+  "flash rebuilds a 0.4.1 manifest once",
+  async () => {
+    const root = await createProject({
+      "panio.config.ts": configFor("arduino-nano"),
+      "src/main.ts": slice("D2"),
+    });
+    const options = { projectRoot: root, flasherOptions: fakeFlasher(root) };
+    expect(await build(options)).toMatchObject({ ok: true });
+    const file = path.join(root, "build/arduino-nano/manifest.json");
+    const { fingerprint, target, features, artifact } = await Bun.file(file).json();
+    await Bun.write(file, JSON.stringify({ fingerprint, target, features, artifact }));
+    expect(await flash(options)).toMatchObject({ ok: true, rebuilt: true });
+    expect(await flash(options)).toMatchObject({ ok: true, rebuilt: false });
+  },
+  60000,
+);
 
 testOn("arduino-nano")(
   "flash builds only when the project changed",
