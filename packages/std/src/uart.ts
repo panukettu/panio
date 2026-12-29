@@ -14,7 +14,7 @@ import {
 } from "@0xp/panio/hal";
 
 import type { HalDevice } from "./types.ts";
-import { decodeUtf8Bounded, isScalar, utf8Width } from "./utf8.ts";
+import { decodeUtf8Bounded, encodeUtf8Into } from "./utf8.ts";
 
 export type { UartError } from "@0xp/panio/hal";
 
@@ -77,7 +77,7 @@ export class Uart implements HalDevice {
 
   async write(text: string): Promise<Result<void, UartError | "buffer_overflow">> {
     return this.#run("writes", async ({ uart, tx }) => {
-      const encoded = encodeUtf8(text, tx);
+      const encoded = encodeUtf8Into(text, tx.raw());
       if (!encoded.ok) {
         return encoded;
       }
@@ -189,25 +189,4 @@ function decodeLine(
 ): Result<string, "buffer_overflow"> {
   const end = length > 0 && line.get(length - 1) === CR ? length - 1 : length;
   return decodeUtf8Bounded(line.raw(), end, maxBytes);
-}
-
-const PREFIX = [0, 0, 0xc0, 0xe0, 0xf0];
-const REPLACEMENT = 0xff_fd;
-
-function encodeUtf8(text: string, into: Bytes<number>): Result<Uint8Array, "buffer_overflow"> {
-  let offset = 0;
-  for (const char of text) {
-    const raw = char.codePointAt(0) ?? REPLACEMENT;
-    const code = isScalar(raw) ? raw : REPLACEMENT;
-    const count = utf8Width(code);
-    if (offset + count > into.length) {
-      return err("buffer_overflow");
-    }
-    into.set(offset, (PREFIX[count] ?? 0) | (code >> (6 * (count - 1))));
-    for (let i = 1; i < count; i += 1) {
-      into.set(offset + i, 0x80 | ((code >> (6 * (count - i - 1))) & 0x3f));
-    }
-    offset += count;
-  }
-  return ok(into.raw().subarray(0, offset));
 }

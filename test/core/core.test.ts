@@ -503,6 +503,25 @@ describe("initProject", () => {
     );
   }
 
+  test("every exported std and hal module typechecks with the user tsconfig", async () => {
+    const manifest: { readonly exports: Readonly<Record<string, unknown>> } = await Bun.file(
+      path.join(ROOT, "package.json"),
+    ).json();
+    const specifiers = Object.keys(manifest.exports)
+      .filter((key) => key === "./hal" || key === "./std" || key.startsWith("./std/"))
+      .map((key) => `@0xp/panio${key.slice(1)}`);
+    expect(specifiers.length).toBeGreaterThan(0);
+    const imports = specifiers.map(
+      (specifier, index) => `import * as m${index} from "${specifier}";`,
+    );
+    const uses = specifiers.map((_, index) => `m${index}`).join(", ");
+    const root = await createProject({
+      "tsconfig.json": JSON.stringify({ extends: "@0xp/panio/tsconfig.base.json" }, null, 2),
+      "src/main.ts": `${imports.join("\n")}\nvoid [${uses}];\n`,
+    });
+    expect(typecheck(root)).toEqual({ exitCode: 0, stdout: "" });
+  });
+
   test("templates without large RGB565 framebuffers pass check across families", async () => {
     const boards: readonly BoardId[] = [
       "esp32-c3",

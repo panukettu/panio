@@ -21,7 +21,7 @@ import {
 
 import { DeviceQueue } from "./bus.ts";
 import type { HalDevice } from "./types.ts";
-import { decodeUtf8Bounded } from "./utf8.ts";
+import { decodeUtf8Bounded, encodeUtf8 } from "./utf8.ts";
 
 export type { SdError, SdStat } from "@0xp/panio/hal";
 
@@ -69,7 +69,7 @@ function mmcConfig({ cmd, clk, d0, frequency = hz(20_000_000) }: SdMmcOptions): 
 }
 
 function encode(data: SdData): Uint8Array {
-  return typeof data === "string" ? new TextEncoder().encode(data) : Uint8Array.from(data);
+  return typeof data === "string" ? encodeUtf8(data) : Uint8Array.from(data);
 }
 
 /**

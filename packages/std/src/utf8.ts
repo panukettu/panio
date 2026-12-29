@@ -1,14 +1,60 @@
 import { type Result, err, ok } from "@0xp/panio/hal";
 
+const PREFIX = [0, 0, 0xc0, 0xe0, 0xf0];
 const REPLACEMENT = 0xff_fd;
 const REPLACEMENT_BYTES = 3;
 
-export function isScalar(code: number): boolean {
+function isScalar(code: number): boolean {
   return code <= 0x10_ff_ff && (code < 0xd8_00 || code > 0xdf_ff);
 }
 
-export function utf8Width(code: number): number {
+function utf8Width(code: number): number {
   return 1 + Number(code > 0x7f) + Number(code > 0x7_ff) + Number(code > 0xff_ff);
+}
+
+function scalarCode(char: string): number {
+  const raw = char.codePointAt(0) ?? REPLACEMENT;
+  return isScalar(raw) ? raw : REPLACEMENT;
+}
+
+function writeCodePoint(into: Uint8Array, offset: number, code: number, count: number): void {
+  into[offset] = (PREFIX[count] ?? 0) | (code >> (6 * (count - 1)));
+  for (let i = 1; i < count; i += 1) {
+    into[offset + i] = 0x80 | ((code >> (6 * (count - i - 1))) & 0x3f);
+  }
+}
+
+export function encodeUtf8(text: string): Uint8Array {
+  let length = 0;
+  for (const char of text) {
+    length += utf8Width(scalarCode(char));
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const char of text) {
+    const code = scalarCode(char);
+    const count = utf8Width(code);
+    writeCodePoint(bytes, offset, code, count);
+    offset += count;
+  }
+  return bytes;
+}
+
+export function encodeUtf8Into(
+  text: string,
+  into: Uint8Array,
+): Result<Uint8Array, "buffer_overflow"> {
+  let offset = 0;
+  for (const char of text) {
+    const code = scalarCode(char);
+    const count = utf8Width(code);
+    if (offset + count > into.length) {
+      return err("buffer_overflow");
+    }
+    writeCodePoint(into, offset, code, count);
+    offset += count;
+  }
+  return ok(into.subarray(0, offset));
 }
 
 function sequenceLength(first: number): number {
