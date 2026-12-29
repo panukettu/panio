@@ -8,7 +8,7 @@ import { applicationFlashBytes } from "#boards";
 import {
   checkBorrowed,
   escapingTexts,
-  holdsCharText,
+  holdsReadText,
   isTextJson,
   readsRequest,
   receivesMessage,
@@ -298,7 +298,7 @@ function keepsTexts(analysis: Analysis, nodes: readonly Node[]): boolean {
         receivesMessage(analysis, node),
     ) ||
     escapingTexts(analysis, nodes).length > 0 ||
-    holdsCharText(analysis, nodes)
+    holdsReadText(analysis, nodes)
   );
 }
 

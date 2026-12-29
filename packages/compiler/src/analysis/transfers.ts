@@ -117,6 +117,11 @@ export function textDevice(analysis: Analysis, node: Node): NewExpression | unde
   return keepingDevice(analysis, node, TEXTS);
 }
 
+/** The UART that `node` reads a line of. */
+export function lineDevice(analysis: Analysis, node: Node): NewExpression | undefined {
+  return keepingDevice(analysis, node, { Uart: "readLine" });
+}
+
 /** The BLE radio that `node` scans with, which finds names. */
 export function scanDevice(analysis: Analysis, node: Node): NewExpression | undefined {
   return keepingDevice(analysis, node, { BleCentral: "scan" });

@@ -53,11 +53,11 @@ import {
   holdsBorrowed,
   isBorrowable,
   messageReads,
+  readText,
 } from "./borrowed.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback, ownerFunction } from "./callbacks.ts";
 import { registeredConditions } from "./conditions.ts";
 import { addAll } from "./length-steps.ts";
-import { charText } from "./radios.ts";
 import { arrayName, entryOf, recordProperty, replacedArray, resolveRef } from "./refs.ts";
 import { projectNodes } from "./resizes.ts";
 import { routeHandlers } from "./routes.ts";
@@ -177,7 +177,7 @@ function heldBy({ analysis, all, messagesIn }: Replacements, node: Node): Readon
 
 function reportMessage({ reporter }: Analysis, node: Node): void {
   const message =
-    "the next message, list or text of a characteristic can replace the one that this still uses; use it before that and before any `await` that lets another task read one, or set `memory.heap` in panio.config.ts";
+    "the next message, line, list or text of a characteristic can replace the one that this still uses; use it before that and before any `await` that lets another task read one, or set `memory.heap` in panio.config.ts";
   reporter.error(node, "BORROWED_TEXT", message);
 }
 
@@ -669,7 +669,7 @@ function sharedDevices(
 ): readonly Message[] {
   const read = nodes.flatMap(
     (node) =>
-      listDevice(analysis, node) ?? textDevice(analysis, node) ?? charText(analysis, node) ?? [],
+      listDevice(analysis, node) ?? textDevice(analysis, node) ?? readText(analysis, node) ?? [],
   );
   return [...new Set(read)].filter(
     (device) => tasks.filter((replaced) => replaced.has(device)).length > 1,

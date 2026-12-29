@@ -2313,7 +2313,7 @@ test("reports string elements for channels and arrays holding AVR UART lines", a
     p.spawn(async () => {
       const line = await p.devices.port.readLine();
       if (line.ok) {
-        words[0] = line.value;
+        words[0] = line.value === "on" ? "on" : "off";
         lines.trySend(words[0]!);
       }
     });`;
@@ -4319,7 +4319,7 @@ describe("generated C11", () => {
   });
 
   test("reads lines of a UART from RAM on AVR, with and without a heap", async () => {
-    const app = (afterNext: string) => `import type { Ok } from "@0xp/panio/hal";
+    const app = (last: string, afterNext: string) => `import type { Ok } from "@0xp/panio/hal";
       ${PRELUDE}
       const program = new Program(board, {
         state: { last: "none" as string },
@@ -4344,7 +4344,7 @@ describe("generated C11", () => {
         log(words.includes(line.value) ? " known" : " unknown");
         const longer = line.value.length > 2 ? line.value : " short";
         log(longer);
-        program.state.last = line.value;
+        program.state.last = ${last};
         await port.write(line.value);
         await port.write(\`<\${line.value}>\`);
         log(\` \${((await port.readLine()) as Ok<string>).value} \`);
@@ -4352,13 +4352,16 @@ describe("generated C11", () => {
         log(((await port.readLine()) as Ok<string>).value);
         program.state.last = "";
       });`;
-    const serve = async (afterNext: string, heapBytes?: number) => {
-      const files = { "main.ts": app(afterNext) };
+    const serve = async (last: string, afterNext: string, heapBytes?: number) => {
+      const files = { "main.ts": app(last, afterNext) };
       const flags = [...SANITIZERS, ...AVR_SIZING, "-Wno-array-bounds"];
       return execute("serial", "arduino-uno-v2", files, flags, separateFlash, heapBytes);
     };
     const keep = `const kept = line.value + "! "; await sleep(ms(1)); log(kept);`;
-    const [borrowed, managed] = await Promise.all([serve(""), serve(keep, 512)]);
+    const [borrowed, managed] = await Promise.all([
+      serve('line.value === "ok" ? "ok" : "no"', ""),
+      serve("line.value", keep, 512),
+    ]);
     const expected = "ok <ok> same 2 ok yes known short none->ok no ";
     expect(borrowed.stdout).toBe(`${expected}ok ok->|ok<ok>`);
     expect(managed.stdout).toBe(`${expected}ok! ok ok->|ok<ok>`);
