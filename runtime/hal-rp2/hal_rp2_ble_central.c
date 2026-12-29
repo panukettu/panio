@@ -303,8 +303,8 @@ static void cancel_connect(void) {
 void panio_hal_ble_disconnect_central(void) {
   if (link_handle == HCI_CON_HANDLE_INVALID && procedure.owner == 0) return;
   cyw43_thread_enter();
-  if (link_handle == HCI_CON_HANDLE_INVALID) cancel_connect();
-  else if (!closing) closing = gap_disconnect(link_handle) == ERROR_CODE_SUCCESS;
+  if (link_handle == HCI_CON_HANDLE_INVALID || closing) cancel_connect();
+  else closing = gap_disconnect(link_handle) == ERROR_CODE_SUCCESS;
   cyw43_thread_exit();
 }
 

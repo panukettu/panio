@@ -570,6 +570,18 @@ static void a_connect_waits_for_the_closing_link(void) {
   establish();
 }
 
+static void cancel_waiting_connect(void) {
+  connect_first();
+  panio_hal_ble_disconnect_central();
+  begin_connect();
+  run_host();
+  panio_hal_ble_disconnect_central();
+  expect_end(PANIO_BLE_NOT_CONNECTED);
+  link_event(BLE_GAP_EVENT_DISCONNECT, 0);
+  run_host();
+  assert(attempts == 1 && wakes == 0);
+}
+
 static void a_repeated_attempt_touches_only_its_connect(void) {
   uint8_t count;
   connect_first();
@@ -690,6 +702,7 @@ static const struct { const char *name; void (*run)(void); } scenarios[] = {
     {"a procedure begins under the lock", a_procedure_begins_under_the_lock},
     {"a long value overflows", a_long_value_overflows},
     {"a connect waits for the closing link", a_connect_waits_for_the_closing_link},
+    {"disconnect cancels a reconnect waiting for the old link", cancel_waiting_connect},
     {"a repeated attempt touches only its connect", a_repeated_attempt_touches_only_its_connect},
     {"a failed termination keeps the link", a_failed_termination_keeps_the_link},
     {"a disconnect ends a connect that has not started",
@@ -897,6 +910,17 @@ static void write_bytes(uint16_t size) {
   assert(panio_hal_ble_gatt_write_async("180f", "2a19", data, size, true, TASK, &err) == PANIO_OK);
 }
 
+static void cancel_waiting_connect(void) {
+  connect_first();
+  panio_hal_ble_disconnect_central();
+  begin_connect();
+  panio_hal_ble_disconnect_central();
+  expect_end(PANIO_BLE_NOT_CONNECTED);
+  end_link(ERROR_CODE_SUCCESS);
+  run_deferred();
+  assert(attempts == 1 && wakes == 0);
+}
+
 static void a_rejected_call_starts_no_procedure(void) {
   panio_ble_err_t rejected = PANIO_BLE_OK;
   connect_first();
@@ -985,6 +1009,7 @@ static void a_write_without_a_link_is_not_an_overflow(void) {
 
 static const struct { const char *name; void (*run)(void); } scenarios[] = {
     {"a rejected call starts no procedure", a_rejected_call_starts_no_procedure},
+    {"disconnect cancels a reconnect waiting for the old link", cancel_waiting_connect},
     {"a missing UUID is invalid", a_missing_uuid_is_invalid},
     {"a failed termination keeps the link", a_failed_termination_keeps_the_link},
     {"a disconnect ends a connect that has not started",
@@ -1028,6 +1053,7 @@ function runScenario(binary: string, name: string): void {
 
 const COMMON_SCENARIOS = [
   "a connect waits for the closing link",
+  "disconnect cancels a reconnect waiting for the old link",
   "a failed termination keeps the link",
   "a disconnect ends a connect that has not started",
   "a missing UUID is invalid",

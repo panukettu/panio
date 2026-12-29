@@ -282,7 +282,7 @@ static int on_link_event(struct ble_gap_event *event, void *context) {
       break;
     case BLE_GAP_EVENT_DISCONNECT:
       drop_link();
-      if (waiting_disconnect) start_connect();
+      if (waiting_disconnect && connecting()) start_connect();
       break;
     case BLE_GAP_EVENT_TERM_FAILURE:
       on_terminate_failed();
@@ -330,6 +330,10 @@ static void cancel_connect(void) {
 
 /* The host task may complete the connection while it is being cancelled. */
 void panio_hal_ble_disconnect_central(void) {
+  if (closing) {
+    finish_connect(PANIO_BLE_NOT_CONNECTED);
+    return;
+  }
   if (link_handle == BLE_HS_CONN_HANDLE_NONE) cancel_connect();
   if (link_handle != BLE_HS_CONN_HANDLE_NONE && !closing) terminate();
 }
