@@ -1,16 +1,16 @@
 /* @snippet panio_canvas_plot */
 /* mono1: page-major, LSB on top. rgb565: row-major, big-endian. The caller has clipped x and y. */
-static void panio_canvas_plot(const panio_canvas_t *c, int32_t x, int32_t y, uint16_t color) {
+static void panio_canvas_plot(const panio_canvas_t *c, uint16_t x, uint16_t y, uint16_t color) {
 #ifdef PANIO_CANVAS_MONO1
   if (c->mono1) {
-    uint8_t *cell = &c->data[(size_t)(y >> 3) * (size_t)c->width + (size_t)x];
+    uint8_t *cell = &c->data[(size_t)(y >> 3) * (size_t)c->width + x];
     uint8_t bit = (uint8_t)(1u << (y & 7));
     *cell = (uint8_t)(color != 0 ? *cell | bit : *cell & ~bit);
     return;
   }
 #endif
 #ifdef PANIO_CANVAS_RGB565
-  uint8_t *cell = &c->data[((size_t)y * (size_t)c->width + (size_t)x) * 2];
+  uint8_t *cell = &c->data[((size_t)y * (size_t)c->width + x) * 2];
   cell[0] = (uint8_t)(color >> 8);
   cell[1] = (uint8_t)color;
 #endif
@@ -29,7 +29,7 @@ static bool panio_canvas_contains(const panio_canvas_t *c, int32_t x, int32_t y)
 
 /* @snippet panio_canvas_pixel */
 static void panio_canvas_pixel(const panio_canvas_t *c, int32_t x, int32_t y, uint16_t color) {
-  if (panio_canvas_contains(c, x, y)) panio_canvas_plot(c, x, y, color);
+  if (panio_canvas_contains(c, x, y)) panio_canvas_plot(c, (uint16_t)x, (uint16_t)y, color);
 }
 
 /* @snippet panio_canvas_get_pixel */
@@ -46,6 +46,27 @@ static uint16_t panio_canvas_get_pixel(const panio_canvas_t *c, int32_t x, int32
 #endif
 }
 
+/* @snippet panio_canvas_row */
+/* Colors count pixels from x on, all of which are on the canvas. */
+static void panio_canvas_row(const panio_canvas_t *c, uint16_t x, uint16_t y, uint16_t count,
+                             uint16_t color) {
+#ifdef PANIO_CANVAS_MONO1
+  if (c->mono1) {
+    uint8_t *cell = &c->data[(size_t)(y >> 3) * (size_t)c->width + x];
+    uint8_t bit = (uint8_t)(1u << (y & 7));
+    for (; count > 0; count--, cell++) *cell = (uint8_t)(color != 0 ? *cell | bit : *cell & ~bit);
+    return;
+  }
+#endif
+#ifdef PANIO_CANVAS_RGB565
+  uint8_t *cell = &c->data[((size_t)y * (size_t)c->width + x) * 2];
+  for (; count > 0; count--) {
+    *cell++ = (uint8_t)(color >> 8);
+    *cell++ = (uint8_t)color;
+  }
+#endif
+}
+
 /* @snippet panio_canvas_fill_rect */
 static void panio_canvas_fill_rect(const panio_canvas_t *c, int32_t x, int32_t y, int32_t w,
                                    int32_t h, uint16_t color) {
@@ -53,12 +74,13 @@ static void panio_canvas_fill_rect(const panio_canvas_t *c, int32_t x, int32_t y
   int32_t top = panio_canvas_i16(y);
   int32_t right = left + panio_canvas_i16(w);
   int32_t bottom = top + panio_canvas_i16(h);
+  if (left < 0) left = 0;
+  if (top < 0) top = 0;
   if (right > c->width) right = c->width;
   if (bottom > c->height) bottom = c->height;
-  for (int32_t row = top < 0 ? 0 : top; row < bottom; row++) {
-    for (int32_t column = left < 0 ? 0 : left; column < right; column++) {
-      panio_canvas_plot(c, column, row, color);
-    }
+  if (right <= left) return;
+  for (; top < bottom; top++) {
+    panio_canvas_row(c, (uint16_t)left, (uint16_t)top, (uint16_t)(right - left), color);
   }
 }
 
@@ -129,10 +151,10 @@ static void panio_canvas_rect(const panio_canvas_t *c, int32_t x, int32_t y, int
   int32_t right = left + panio_canvas_i16(w) - 1;
   int32_t bottom = top + panio_canvas_i16(h) - 1;
   if (right < left || bottom < top) return;
-  panio_canvas_line(c, left, top, right, top, color);
-  panio_canvas_line(c, left, bottom, right, bottom, color);
-  panio_canvas_line(c, left, top, left, bottom, color);
-  panio_canvas_line(c, right, top, right, bottom, color);
+  panio_canvas_fill_rect(c, left, top, w, 1, color);
+  panio_canvas_fill_rect(c, left, bottom, w, 1, color);
+  panio_canvas_fill_rect(c, left, top, 1, h, color);
+  panio_canvas_fill_rect(c, right, top, 1, h, color);
 }
 
 /* @snippet panio_canvas_circle */
@@ -202,20 +224,20 @@ static const uint8_t FONT_5X7[475] PANIO_PROGMEM = {
 };
 
 /* @snippet panio_canvas_glyph */
-static void panio_canvas_glyph(const panio_canvas_t *c, int32_t x, int32_t y, char symbol,
+static void panio_canvas_glyph(const panio_canvas_t *c, int32_t x, int32_t y, uint8_t code,
                                uint16_t color) {
-  uint8_t code = (uint8_t)symbol;
   if (code < 0x20 || code > 0x7E) code = '?';
   const uint8_t *columns = &FONT_5X7[(uint16_t)(code - 0x20) * 5u];
-  for (uint8_t column = 0; column < 5; column++) {
-    uint8_t bits = PANIO_READ_U8(&columns[column]);
-    for (uint8_t row = 0; row < 7; row++) {
-      if (bits & (1u << row)) panio_canvas_pixel(c, x + column, y + row, color);
+  for (uint8_t column = 0; column < 5; column++, x++) {
+    int32_t row = y;
+    for (uint8_t bits = PANIO_READ_U8(&columns[column]); bits != 0; bits >>= 1, row++) {
+      if (bits & 1) panio_canvas_pixel(c, x, row, color);
     }
   }
 }
 
 /* @snippet panio_canvas_text */
+/* The first byte of a character draws its glyph, the others of UTF-8 none. */
 static void panio_canvas_text(const panio_canvas_t *c, int32_t x, int32_t y, const char *flash,
                               uint16_t color) {
   int32_t left = panio_canvas_i16(x);
