@@ -760,12 +760,16 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
 
   async #runTimer({ handle, interval, handler }: ProgramTimer): Promise<void> {
     const { clock } = this.board.hal;
-    await clock.sleep(interval);
+    const queue: HandlerQueue = {
+      run: (): void | Promise<void> => (handle.active ? handler() : undefined),
+      limit: MAX_QUEUED_VALUES,
+      outstanding: 0,
+    };
     while (handle.active && this.#session.running) {
-      // Armed before the handler runs, so the handler's own duration does not shift the period.
-      const nextTick = clock.sleep(interval);
-      await this.#run(async () => handler());
-      await nextTick;
+      await clock.sleep(interval);
+      if (handle.active && this.#session.running) {
+        void this.#run(async () => this.#trigger(queue));
+      }
     }
   }
 }

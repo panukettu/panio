@@ -368,6 +368,25 @@ describe("Program", () => {
     program.stop();
   });
 
+  test("every keeps its phase and queues one missed run after an overrun", async () => {
+    const { mock, board } = boot();
+    const program = new Program(board);
+    const ticks: number[] = [];
+    const cancel = program.every(ms(10), async () => {
+      const at = mock.hal.clock.nowMs();
+      ticks.push(at);
+      if (at === 20) {
+        await sleep(ms(35));
+      }
+    });
+    await mock.advance(75);
+    expect(ticks).toEqual([10, 20, 55, 60, 70]);
+    cancel();
+    await mock.advance(30);
+    expect(ticks).toEqual([10, 20, 55, 60, 70]);
+    program.stop();
+  });
+
   test("on delivers events until that handler is cancelled", async () => {
     const { mock, board, pins } = boot();
     const program = new Program(board, { devices: { btn: new Button(pins.GP15) } });
