@@ -10,7 +10,7 @@ import {
 } from "typescript/ast";
 
 import { evaluate } from "../analysis/constants.ts";
-import { isConcatenation, isJoin } from "../analysis/texts.ts";
+import { isConcatenation, isJoin, runsFunction, textOperands } from "../analysis/texts.ts";
 import { descendants, unwrap } from "../ast.ts";
 import {
   F32,
@@ -18,6 +18,7 @@ import {
   VOID,
   intOf,
   isFlagged,
+  isManaged,
   isMaybe,
   isNumeric,
   isScalar,
@@ -28,7 +29,6 @@ import {
   valueType,
 } from "../ctypes.ts";
 import type {
-  Analysis,
   Expr,
   FunctionScope,
   TextPart,
@@ -151,9 +151,17 @@ function digitsOf(scope: FunctionScope, argument: Node | undefined): number | un
   return isValid ? digits : undefined;
 }
 
-/** A value that stays the same whatever runs before it is used. */
-function storedValue(scope: FunctionScope, node: Node): Expr {
+/** A value for later. With a heap, a string that a device keeps is copied if it can change. */
+function lateValue(scope: FunctionScope, node: Node, { changed }: LateEffects): Expr {
+  const { text } = scope.codegen.analysis.project.facts;
   const value = lowerExpression(scope, node);
+  const isKept = isScalar(value.type, "string") && isManaged(text) && changed.includes(node);
+  return isKept ? { code: coerce(scope, node, value, text), type: text } : value;
+}
+
+/** A value that stays the same whatever runs before it is used. */
+function storedValue(scope: FunctionScope, node: Node, late: LateEffects): Expr {
+  const value = lateValue(scope, node, late);
   if (value === INVALID || value.constant !== undefined) {
     return value;
   }
@@ -164,7 +172,7 @@ function storedValue(scope: FunctionScope, node: Node): Expr {
 
 /** Reads a value of a text, whose parts are used one by one or, if `late` is set, all at the end. */
 function readPart(scope: FunctionScope, node: Node, late?: LateEffects): Expr {
-  return late === undefined ? lowerExpression(scope, node) : storedValue(scope, node);
+  return late === undefined ? lowerExpression(scope, node) : storedValue(scope, node, late);
 }
 
 function toFixedPart(scope: FunctionScope, node: Node, late?: LateEffects): TextValue | undefined {
@@ -490,23 +498,9 @@ const LOG: TextSink = {
   ram: (chars) => `panio_hal_uart_log(${chars})`,
 };
 
-/** What a text is made of, in the order in which it runs. */
-function operandsOf(analysis: Analysis, node: Node): readonly Node[] {
-  const target = unwrap(node);
-  if (evaluate(analysis, target) !== undefined) {
-    return [];
-  }
-  if (isTemplateExpression(target)) {
-    return target.templateSpans.flatMap(({ expression }) => operandsOf(analysis, expression));
-  }
-  return isBinaryExpression(target) && isConcatenation(analysis, target)
-    ? [target.left, target.right].flatMap((side) => operandsOf(analysis, side))
-    : [target];
-}
-
 /** Evaluates everything before the first piece of the text goes out. */
 export function storedParts(scope: FunctionScope, node: Node): readonly TextPart[] {
-  const operands = operandsOf(scope.codegen.analysis, node);
+  const operands = textOperands(scope.codegen.analysis, node);
   const parts = textParts(scope, node, lateEffects(scope, operands));
   scope.lines.push(...parts.flatMap(({ setup }) => setup ?? []));
   return parts.map((part) => ({ ...part, setup: [] }));
@@ -519,9 +513,14 @@ const PLAIN_READS = new Set([
   SyntaxKind.NumericLiteral,
 ]);
 
-/** Whether a part does more than to read a value: it could log something itself, or need the heap. */
-function runsCode(operand: Node): boolean {
-  return ![operand, ...descendants(operand)].every(({ kind }) => PLAIN_READS.has(kind));
+/**
+ * Whether a part could log something itself, or need the heap that the message grows on, which takes
+ * a program that keeps strings.
+ */
+function runsCode({ analysis }: Codegen, operand: Node): boolean {
+  return isManaged(analysis.project.facts.text)
+    ? ![operand, ...descendants(operand)].every(({ kind }) => PLAIN_READS.has(kind))
+    : runsFunction(analysis, operand);
 }
 
 /**
@@ -529,9 +528,10 @@ function runsCode(operand: Node): boolean {
  * that runs code comes first.
  */
 function messageParts(scope: FunctionScope, message: Node): readonly TextPart[] {
-  const operands = operandsOf(scope.codegen.analysis, message);
+  const { codegen } = scope;
+  const operands = textOperands(codegen.analysis, message);
   const isWhole = operands.includes(unwrap(message));
-  return !isWhole && operands.some(runsCode)
+  return !isWhole && operands.some((operand) => runsCode(codegen, operand))
     ? storedParts(scope, message)
     : lowerParts(scope, message);
 }

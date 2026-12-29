@@ -3,13 +3,15 @@ import {
   SyntaxKind,
   isBinaryExpression,
   isCallExpression,
+  isIdentifier,
   isNewExpression,
+  isPropertyAccessExpression,
   isPropertyAssignment,
   isTemplateExpression,
   isTemplateSpan,
 } from "typescript/ast";
 
-import { outermost } from "../ast.ts";
+import { descendants, isFunctionNode, outermost, unwrap } from "../ast.ts";
 import { isScalar, isString } from "../ctypes.ts";
 import type { Analysis, TypeFact } from "../types.ts";
 import { arrayCallAt } from "./callbacks.ts";
@@ -38,6 +40,47 @@ export function isConcatenation(
 
 export function isJoin({ project }: Analysis, node: Node): boolean {
   return arrayCallAt(project, node)?.method === "join";
+}
+
+/** What a text is made of, in the order in which it runs. */
+export function textOperands(analysis: Analysis, node: Node): readonly Node[] {
+  const target = unwrap(node);
+  if (evaluate(analysis, target) !== undefined) {
+    return [];
+  }
+  if (isTemplateExpression(target)) {
+    return target.templateSpans.flatMap(({ expression }) => textOperands(analysis, expression));
+  }
+  return isBinaryExpression(target) && isConcatenation(analysis, target)
+    ? [target.left, target.right].flatMap((side) => textOperands(analysis, side))
+    : [target];
+}
+
+/** Whether a function of the program runs in `operand`, which could log something itself. */
+export function runsFunction(analysis: Analysis, operand: Node): boolean {
+  return [operand, ...descendants(operand)].some(
+    (node) =>
+      isFunctionNode(node) ||
+      ((isIdentifier(node) || isPropertyAccessExpression(node)) &&
+        resolveRef(analysis, node)?.kind === "function"),
+  );
+}
+
+function loggedMessage(analysis: Analysis, node: Node): Node | undefined {
+  const callee = isCallExpression(node) ? resolveRef(analysis, node.expression) : undefined;
+  const isLog = callee?.kind === "builtin" && callee.name === "log";
+  return isLog && isCallExpression(node) ? node.arguments[0] : undefined;
+}
+
+/** The parts of a message that all run before the first of them is used, if `node` logs one. */
+export function heldOperands(analysis: Analysis, node: Node): readonly Node[] {
+  const message = loggedMessage(analysis, node);
+  if (message === undefined) {
+    return [];
+  }
+  const operands = textOperands(analysis, message);
+  const isWhole = operands.includes(unwrap(message));
+  return !isWhole && operands.some((operand) => runsFunction(analysis, operand)) ? operands : [];
 }
 
 /** The text that has `node` as one of its parts. */

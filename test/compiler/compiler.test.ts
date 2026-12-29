@@ -3166,6 +3166,25 @@ describe("generated C11", () => {
     expect(full.split("\n").length).toBeGreaterThan(lines.length);
   });
 
+  test("sends a long message of core 1 in pieces, as only core 0 can use the heap", async () => {
+    const pad = "x".repeat(200);
+    const app = `${PRELUDE}
+      const program = new Program(board, { state: { n: 7, kept: "" as string } });
+      program.spawn1(async () => { const { n } = program.state; log(\`${pad}\${n}${pad}\${n}\`); });
+      program.spawn(async () => {
+        program.state.kept = \`${pad}\${program.state.n}\`;
+        log(\`\${program.state.kept}${pad}\`);
+        program.state.kept = "";
+      });`;
+    const flags = [...SANITIZERS, "-DPANIO_CORES=2"];
+    const files = { "main.ts": app };
+    const { stdout } = await execute("array-heap", "pico", files, flags, endLines, 4096);
+    const [first = "", second = "", ...others] = stdout.split("\n");
+    expect(first.length).toBeLessThan(256);
+    expect(first + second).toBe(`${pad}7${pad}7`);
+    expect(others).toEqual([`${pad}7${pad}`, ""]);
+  });
+
   test.each([
     ["a nested template", '${n > 1 ? `${PAD}${n}` : "none"}'],
     ["a function", "${more(n)}"],

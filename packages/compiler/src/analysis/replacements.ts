@@ -62,6 +62,7 @@ import { arrayName, entryOf, recordProperty, replacedArray, resolveRef } from ".
 import { projectNodes } from "./resizes.ts";
 import { routeHandlers } from "./routes.ts";
 import { isInvocation, isLiveCallback, liveBody } from "./streams.ts";
+import { heldOperands } from "./texts.ts";
 import { listDevice, textDevice, transferAt } from "./transfers.ts";
 import { arraysFor, callsAt } from "./usage.ts";
 
@@ -218,13 +219,19 @@ function transferHolds(analysis: Analysis, node: CallExpression): readonly Hold[
   return waits ? [tx, rx].flatMap((array) => (array ? [{ array, during: [node] }] : [])) : [];
 }
 
+/** Each value is used after those that follow have run. */
+function lateHolds(values: readonly Node[]): readonly Hold[] {
+  return values.map((array, index) => ({ array, during: values.slice(index + 1) }));
+}
+
 /** A call needs its receiver after all arguments, and each argument after those that follow. */
 function callHolds(analysis: Analysis, node: CallExpression): readonly Hold[] {
   const values = [...node.arguments, ...omittedDefaults(analysis, node)];
   const receiver = arrayCallAt(analysis.project, node)?.receiver;
   return [
     ...(receiver ? [{ array: receiver, during: values }] : []),
-    ...values.map((array, index) => ({ array, during: values.slice(index + 1) })),
+    ...lateHolds(values),
+    ...lateHolds(heldOperands(analysis, node)),
     ...transferHolds(analysis, node),
   ];
 }

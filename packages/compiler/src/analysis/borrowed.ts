@@ -56,6 +56,7 @@ import { registrationMethod } from "./program.ts";
 import { charText, writtenText } from "./radios.ts";
 import { type Entry, entryOf, propertyKey, resolveRef } from "./refs.ts";
 import { isRouteInput } from "./sockets.ts";
+import { heldOperands } from "./texts.ts";
 import { listDevice, packetSocket, scanDevice, textDevice } from "./transfers.ts";
 import { arraysFor } from "./usage.ts";
 
@@ -596,12 +597,17 @@ function watchedCharTexts(analysis: Analysis, nodes: readonly Node[]): readonly 
 
 /** Whether the text of a characteristic goes anywhere before the program is done with it. */
 export function holdsCharText(analysis: Analysis, nodes: readonly Node[]): boolean {
-  return (
-    nodes.some((node) => charText(analysis, node) !== undefined) &&
-    textFlows(analysis, nodes)
-      .flatMap(({ from, passed }) => [...from, ...[...(passed?.values() ?? [])].flat()])
-      .some(isCharacteristic)
-  );
+  if (!nodes.some((node) => charText(analysis, node) !== undefined)) {
+    return false;
+  }
+  const kept = textFlows(analysis, nodes).flatMap(({ from, passed }) => [
+    ...from,
+    ...[...(passed?.values() ?? [])].flat(),
+  ]);
+  const logged = nodes
+    .flatMap((node) => heldOperands(analysis, node))
+    .flatMap((operand) => sourcesOf(analysis, operand));
+  return [...kept, ...logged].some(isCharacteristic);
 }
 
 /** Finds out which messages an expression has something of. */

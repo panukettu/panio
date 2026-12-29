@@ -4,7 +4,12 @@ import { compile, execute } from "./c11.ts";
 
 const HARNESS = "test/compiler/ble-texts.c";
 
-function app(body: string): string {
+/** Functions that give the text of a characteristic, for which a program with a heap copies it. */
+const HELPERS = `const same = (value: string): string => value;
+const swap = (): string => { note.set("two"); return note.get(); };
+const read = (): string => note.get();`;
+
+function app(body: string, helpers = HELPERS): string {
   return `import { board } from "@0xp/panio/board";
 import { Ble, Channel, Program, log, ms, sleep } from "@0xp/panio/std";
 const text = { uuid: "ff01", type: "text", write: true } as const;
@@ -16,8 +21,7 @@ const program = new Program(board, {
 });
 const { state } = program;
 const { note } = ble.chars;
-const same = (value: string): string => value;
-const read = (): string => note.get();
+${helpers}
 program.spawn(async () => {
   const started = await ble.startAdvertising();
   if (!started.ok) log(started.error);
@@ -72,6 +76,11 @@ const KEPT = [
   [
     "while a condition of the same task reads it",
     task('const a = note.get(); await program.until(() => note.get() === "on"); log(a);'),
+  ],
+  ["in a message while a later part reads it", task("log(`${note.get()} ${swap()}`);")],
+  [
+    "under a name in a message while a later part reads it",
+    task("const a = note.get(); log(`${a} ${swap()}`);"),
   ],
 ] as const;
 
@@ -148,4 +157,47 @@ test("with a heap, a program that builds no strings copies the texts that it kee
     log(first); log(","); log(now); log(" "); log(state.name); log(" ");
   `);
   await execute({ harness: HARNESS, board: "esp32-c3", heapBytes: 4096, source: app(body) });
+});
+
+const PAD = "x".repeat(250);
+
+function logged(source: string, heapBytes?: number): Promise<string> {
+  return execute({
+    harness: "test/compiler/ble-log.c",
+    board: "esp32-c3",
+    source,
+    ...(heapBytes !== undefined && { heapBytes }),
+  });
+}
+
+/** Messages that are longer than their buffer, and what they are once a phone has written "one". */
+const LONG = [
+  ["reads it twice", `log(\`\${note.get()} ${PAD} \${note.get()}\`);`, `one ${PAD} one`],
+  [
+    "has an older one",
+    `const a = note.get(); note.set("two"); log(\`\${a} ${PAD} \${note.get()}\`);`,
+    `one ${PAD} two`,
+  ],
+] as const;
+
+test.each([
+  ...LONG.flatMap(([name, body, log]) => [
+    [name, "without a heap", undefined, body, log] as const,
+    [name, "with a heap", 4096, body, log] as const,
+  ]),
+  [
+    "changes it",
+    "with a heap",
+    4096,
+    `log(\`\${note.get()} ${PAD} \${swap()}\`);`,
+    `one ${PAD} two`,
+  ],
+] as const)("logs a long message that %s, %s", async (_, __, heapBytes, body, expected) => {
+  expect(await logged(app(task(`await sleep(ms(20)); ${body}`)), heapBytes)).toBe(expected);
+});
+
+test("copies a text that is only kept while the rest of a message runs", async () => {
+  const swapped = `const isSwapped = (): boolean => { note.set("two"); return note.get() === "two"; };`;
+  const body = task("await sleep(ms(20)); log(`${note.get()} ${isSwapped()}`);");
+  expect(await logged(app(body, swapped), 4096)).toBe("one true");
 });
