@@ -229,6 +229,43 @@ program.spawn(async () => {
   60_000,
 );
 
+testOn("pico")(
+  "size counts what sets a constant output as the driver of its device",
+  async () => {
+    const options = await project("pico", "empty");
+    await Bun.write(
+      path.join(options.projectRoot, "src/main.ts"),
+      `import { board } from "@0xp/panio/board";
+import { Led, Motor, Program, Servo } from "@0xp/panio/std";
+const { GP2, GP4, GP6, GP7 } = board.pins;
+const program = new Program(board, {
+  devices: { led: new Led(GP2), servo: new Servo(GP4), motor: new Motor({ in1: GP6, in2: GP7 }) },
+});
+const { led, servo, motor } = program.devices;
+program.spawn(async () => {
+  led.setBrightness(0.1);
+  servo.write(10);
+  motor.drive(0.5);
+  led.setBrightness(0.2);
+  servo.write(50);
+  motor.drive(-0.5);
+  led.setBrightness(0.3);
+  servo.write(90);
+  motor.drive(1);
+});`,
+    );
+    const result = await size(options);
+    if (!result.ok) throw new Error(result.message);
+    const { groups } = result.report;
+    const bytes = ["Led", "Servo", "Motor"].map(
+      (kind) => groups.find(({ name }) => name === kind)?.flashBytes ?? 0,
+    );
+    // The objects of the devices take 4 to 12 B.
+    expect(Math.min(...bytes)).toBeGreaterThan(20);
+  },
+  60_000,
+);
+
 for (const board of ["arduino-nano", "pico", "esp32"] as const) {
   testOn(board)(
     `size attributes merged or PROGMEM text and coalesces specializations on ${board}`,

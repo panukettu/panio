@@ -223,6 +223,7 @@ function lowerConstantOutput(
   if (output === undefined) {
     return undefined;
   }
+  labelDriver(codegen, device, output.fn);
   const args = [`&${device.cName}`, ...output.args];
   return { code: `${use(codegen, output.fn)}(${args.join(", ")})`, type: VOID };
 }
