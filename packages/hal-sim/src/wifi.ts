@@ -81,6 +81,7 @@ export class VirtualWifi {
   readonly hal: Required<WifiHal>;
   readonly #emit: EmitEvent;
   readonly #nowMs: () => number;
+  readonly #supportsTls: boolean;
   readonly #routes = new Map<string, WifiRoute>();
   readonly #exchanges: WifiExchange[] = [];
   readonly #connected = createEventSource("wifi.connected");
@@ -94,10 +95,16 @@ export class VirtualWifi {
   /** A join, access point start or request is running. */
   #busy = false;
 
-  constructor(emit: EmitEvent, nowMs: () => number, options: VirtualWifiOptions = {}) {
+  constructor(
+    emit: EmitEvent,
+    nowMs: () => number,
+    options: VirtualWifiOptions = {},
+    supportsTls = true,
+  ) {
     const { routes = [], ...setup } = options;
     this.#emit = emit;
     this.#nowMs = nowMs;
+    this.#supportsTls = supportsTls;
     this.#setup = { ...DEFAULTS, ...setup };
     for (const route of routes) {
       this.#addRoute(route);
@@ -242,6 +249,9 @@ export class VirtualWifi {
     }
     if (!this.#isUp()) {
       return err("disconnected");
+    }
+    if (!this.#supportsTls && /^https:\/\//iu.test(request.url)) {
+      return err("tls_unsupported");
     }
     this.#busy = true;
     const reply = await this.#answer(request);

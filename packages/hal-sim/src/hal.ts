@@ -22,7 +22,7 @@ interface Radios {
 }
 
 function createRadios(
-  { wireless }: BoardManifest,
+  { hal, wireless }: BoardManifest,
   events: EventStream,
   clock: VirtualClock,
   options: SimOptions,
@@ -30,7 +30,9 @@ function createRadios(
   const { emit } = events;
   const { nowMs } = clock.hal;
   const schedule: HttpHost["schedule"] = (delayUs, fire) => clock.schedule(delayUs, fire);
-  const wifi = wireless.includes("wifi") ? new VirtualWifi(emit, nowMs, options.wifi) : undefined;
+  const wifi = wireless.includes("wifi")
+    ? new VirtualWifi(emit, nowMs, options.wifi, hal !== "rp2")
+    : undefined;
   const isOnline = (): boolean =>
     wifi !== undefined && (wifi.hal.isConnected() || wifi.hal.isApActive());
   const httpServer =

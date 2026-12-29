@@ -2,6 +2,7 @@ import {
   type AudioConfig,
   type AudioHal,
   type ClockHal,
+  type Duration,
   type HalError,
   type Result,
   err,
@@ -14,6 +15,12 @@ export type PcmSource = (frame: number, channel: number, config: AudioConfig) =>
 interface Stream {
   readonly config: AudioConfig;
   frame: number;
+  cancel: (() => void) | undefined;
+}
+
+async function sleepOk(clock: ClockHal, duration: Duration): Promise<Result<void, HalError>> {
+  await clock.sleep(duration);
+  return ok(undefined);
 }
 
 function validPins({ clkPin, wsPin, dataPin, mode }: AudioConfig): boolean {
@@ -38,6 +45,27 @@ function validBuffer(samples: Int16Array, channels: number): boolean {
   return samples.length > 0 && samples.length <= 65_535 && samples.length % channels === 0;
 }
 
+function fillSamples(
+  samples: Int16Array,
+  config: AudioConfig,
+  startFrame: number,
+  source: PcmSource | undefined,
+): void {
+  for (let i = 0; i < samples.length; i += 1) {
+    const frame = startFrame + Math.floor(i / config.channels);
+    samples[i] = source?.(frame, i % config.channels, config) ?? 0;
+  }
+}
+
+function appendSamples(recording: number[] | undefined, samples: Int16Array): void {
+  if (!recording) {
+    return;
+  }
+  for (const sample of samples) {
+    recording.push(sample);
+  }
+}
+
 export class VirtualAudio {
   readonly #clock: ClockHal | undefined;
   readonly #streams = new Map<number, Stream>();
@@ -50,9 +78,7 @@ export class VirtualAudio {
 
   readonly hal: AudioHal = {
     open: (slot, config) => this.#open(slot, config),
-    close: (slot) => {
-      this.#streams.delete(slot);
-    },
+    close: (slot) => this.#close(slot),
     read: async (slot, samples) => this.#read(slot, samples),
     write: async (slot, samples) => this.#write(slot, samples),
   };
@@ -72,22 +98,35 @@ export class VirtualAudio {
     if (this.#streams.has(slot)) {
       return err("busy");
     }
-    this.#streams.set(slot, { config, frame: 0 });
+    this.#streams.set(slot, { config, frame: 0, cancel: undefined });
     if (config.mode === "i2s_tx") {
       this.#recordings.set(slot, []);
     }
     return ok(undefined);
   }
 
+  #close(slot: number): void {
+    const stream = this.#streams.get(slot);
+    this.#streams.delete(slot);
+    stream?.cancel?.();
+  }
+
   async #pace(stream: Stream, count: number): Promise<Result<void, HalError>> {
     const frames = count / stream.config.channels;
-    stream.frame += frames;
-    if (this.#clock) {
-      await this.#clock.sleep(
-        ms(Math.max(1, Math.round((frames * 1000) / stream.config.sampleRateHz))),
-      );
+    if (!this.#clock) {
+      stream.frame += frames;
+      return ok(undefined);
     }
-    return ok(undefined);
+    const delay = ms(Math.max(1, Math.round((frames * 1000) / stream.config.sampleRateHz)));
+    const aborted = new Promise<Result<void, HalError>>((resolve) => {
+      stream.cancel = () => resolve(err("bus"));
+    });
+    const result = await Promise.race([sleepOk(this.#clock, delay), aborted]);
+    stream.cancel = undefined;
+    if (result.ok) {
+      stream.frame += frames;
+    }
+    return result;
   }
 
   async #read(slot: number, samples: Int16Array): Promise<Result<void, HalError>> {
@@ -99,13 +138,15 @@ export class VirtualAudio {
     ) {
       return err("invalid");
     }
-    const { config } = stream;
-    const source = this.#inputs.get(slot);
-    for (let i = 0; i < samples.length; i += 1) {
-      const frame = stream.frame + Math.floor(i / config.channels);
-      samples[i] = source?.(frame, i % config.channels, config) ?? 0;
+    if (stream.cancel) {
+      return err("busy");
     }
-    return this.#pace(stream, samples.length);
+    const startFrame = stream.frame;
+    const result = await this.#pace(stream, samples.length);
+    if (result.ok) {
+      fillSamples(samples, stream.config, startFrame, this.#inputs.get(slot));
+    }
+    return result;
   }
 
   async #write(slot: number, samples: Int16Array): Promise<Result<void, HalError>> {
@@ -113,10 +154,15 @@ export class VirtualAudio {
     if (stream?.config.mode !== "i2s_tx" || !validBuffer(samples, stream.config.channels)) {
       return err("invalid");
     }
-    const recording = this.#recordings.get(slot);
-    for (const sample of samples) {
-      recording?.push(sample);
+    if (stream.cancel) {
+      return err("busy");
     }
-    return this.#pace(stream, samples.length);
+    const copy = new Int16Array(samples);
+    const recording = this.#recordings.get(slot);
+    const result = await this.#pace(stream, copy.length);
+    if (result.ok) {
+      appendSamples(recording, copy);
+    }
+    return result;
   }
 }

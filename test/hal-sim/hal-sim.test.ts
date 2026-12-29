@@ -673,6 +673,22 @@ describe("Wi-Fi", () => {
     await server.stop(true);
     expect(await wifi.httpGet(url)).toEqual(err("connect_failed"));
   });
+
+  test("rejects https on RP2 boards while allowing it on ESP32", async () => {
+    const tlsUrl = "https://api.local/";
+    const rp2 = createSimBoard("picow");
+    const rp2Wifi = new Program(rp2.board, { devices: { wifi: new Wifi(rp2.board.wifi) } }).devices
+      .wifi;
+    rp2.sim.setWifiRoute("GET", tlsUrl, { status: 200, body: "secret" });
+    await rp2Wifi.connect("home");
+    expect(await rp2Wifi.httpGet(tlsUrl)).toEqual(err("tls_unsupported"));
+    rp2.sim.dispose();
+
+    const esp = join();
+    esp.sim.setWifiRoute("GET", tlsUrl, { status: 200, body: "secret" });
+    await esp.wifi.connect("home");
+    expect(await esp.wifi.httpGet(tlsUrl)).toEqual(ok({ status: 200, body: "secret", length: 6 }));
+  });
 });
 
 const chrome =

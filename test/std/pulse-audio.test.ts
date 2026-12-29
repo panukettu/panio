@@ -290,6 +290,36 @@ test("clocked audio yields between buffers and times stereo frames and short rea
   expect(times).toEqual([1, 3, 5]);
 });
 
+test("clocked audio rejects overlapping transfers and aborts in-flight ones on close", async () => {
+  const timed = new VirtualAudio(hal.clock);
+  timed.setInput(0, (frame) => 100 + frame);
+  expect(timed.hal.open(0, { ...pcm, mode: "i2s_rx", channels: 1 }).ok).toBe(true);
+  expect(timed.hal.open(1, { ...pcm, mode: "i2s_tx", channels: 1 }).ok).toBe(true);
+  const rx = new Int16Array(64).fill(7);
+  const read = timed.hal.read(0, rx);
+  expect(await timed.hal.read(0, new Int16Array(64))).toEqual(err("busy"));
+  timed.hal.close(0);
+  await sim.advance(0);
+  expect(await Promise.race([read, Promise.resolve(undefined)])).toEqual(err("bus"));
+  expect(rx.every((sample) => sample === 7)).toBe(true);
+
+  const tx = new Int16Array(64).fill(42);
+  const write = timed.hal.write(1, tx);
+  expect(await timed.hal.write(1, new Int16Array(64))).toEqual(err("busy"));
+  timed.hal.close(1);
+  await sim.advance(0);
+  expect(await Promise.race([write, Promise.resolve(undefined)])).toEqual(err("bus"));
+  expect(timed.output(1)).toEqual(Int16Array.of());
+
+  expect(timed.hal.open(1, { ...pcm, mode: "i2s_tx", channels: 1 }).ok).toBe(true);
+  const live = Int16Array.of(1, 2, 3, 4);
+  const completed = timed.hal.write(1, live);
+  live.fill(99);
+  await sim.advance(2);
+  expect(await completed).toEqual(ok(undefined));
+  expect(timed.output(1)).toEqual(Int16Array.of(1, 2, 3, 4));
+});
+
 test("only I2S needs word select, and invalid formats leave the slot free", () => {
   const config = { clkPin: pin, dataPin, sampleRateHz: 16_000, channels: 1 };
   const noWs = new AudioInput(0, { ...config, mode: "i2s_rx" });
