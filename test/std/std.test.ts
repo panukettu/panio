@@ -631,6 +631,54 @@ describe("Button", () => {
     await set(true);
     expect(events).toEqual(["press", "change:true", "release", "change:false"]);
   });
+
+  test("waits at least 1 ms in both phases, settles before longPress, and detaches on reattach", async () => {
+    for (const longPressMs of [10, 25]) {
+      const held = press({ pull: "down", debounceMs: 25, longPressMs });
+      await held.set(true);
+      await held.mock.advance(25);
+      expect(held.events).not.toContain("longPress");
+      await held.mock.advance(1);
+      expect(held.events).toContain("longPress");
+      held.program.stop();
+    }
+
+    const releasedAtDebounce = press({ pull: "down", debounceMs: 25, longPressMs: 10 });
+    await releasedAtDebounce.set(true);
+    await releasedAtDebounce.mock.advance(25);
+    await releasedAtDebounce.set(false);
+    await releasedAtDebounce.mock.advance(50);
+    expect(releasedAtDebounce.events).toEqual(["press", "change:true", "release", "change:false"]);
+    releasedAtDebounce.program.stop();
+
+    const zeroDebounce = press({ pull: "down", debounceMs: 0, longPressMs: 1 });
+    await zeroDebounce.set(true);
+    await zeroDebounce.mock.advance(1);
+    expect(zeroDebounce.events).not.toContain("longPress");
+    await zeroDebounce.mock.advance(1);
+    expect(zeroDebounce.events).toContain("longPress");
+    zeroDebounce.program.stop();
+
+    const bounced = press({ pull: "down", debounceMs: 25, longPressMs: 10 });
+    await bounced.set(true);
+    await bounced.mock.advance(10);
+    await bounced.set(false);
+    await bounced.mock.advance(50);
+    expect(bounced.events).not.toContain("longPress");
+    bounced.program.stop();
+
+    const first = boot();
+    const second = boot();
+    const btn = new Button(first.pins.GP15, { pull: "down" });
+    let presses = 0;
+    btn.press.subscribe(() => {
+      presses += 1;
+    });
+    btn.attachHal(first.mock.hal);
+    btn.attachHal(second.mock.hal);
+    await first.mock.drive(first.pins.GP15, true);
+    expect(presses).toBe(0);
+  });
 });
 
 describe("Led", () => {
@@ -651,6 +699,8 @@ describe("Led", () => {
 
     mock.gpioModes.clear();
     led.on();
+    expect(mock.pwmFrequencies.has(pins.LED.id)).toBe(false);
+    expect(mock.pwmDuties.has(pins.LED.id)).toBe(false);
     expect(mock.gpioModes.get(pins.LED.id)).toBe("output");
     expect(mock.level(pins.LED)).toBe(true);
     program.stop();

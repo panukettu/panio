@@ -38,7 +38,7 @@ export class Led<P extends Pin<number, "gpio"> = Pin<number, "gpio">> implements
   readonly #pwmFrequency: Frequency;
   #hal: Hal | undefined;
   #on = false;
-  #pwmActive = false;
+  #pwmPin: Pin<number, "pwm"> | undefined;
 
   constructor(pin: P, options: LedOptions = {}) {
     this.pin = pin;
@@ -48,7 +48,7 @@ export class Led<P extends Pin<number, "gpio"> = Pin<number, "gpio">> implements
 
   attachHal(hal: Hal): void {
     this.#hal = hal;
-    this.#pwmActive = false;
+    this.#pwmPin = undefined;
     hal.gpio.configure(this.pin, "output");
     this.off();
   }
@@ -70,8 +70,9 @@ export class Led<P extends Pin<number, "gpio"> = Pin<number, "gpio">> implements
   }
 
   set(on: bool): void {
-    if (this.#pwmActive) {
-      this.#pwmActive = false;
+    if (this.#pwmPin !== undefined) {
+      this.#hal?.pwm.stop(this.#pwmPin);
+      this.#pwmPin = undefined;
       this.#hal?.gpio.configure(this.pin, "output");
     }
     this.#hal?.gpio.write(this.pin, on !== this.#activeLow);
@@ -84,8 +85,8 @@ export class Led<P extends Pin<number, "gpio"> = Pin<number, "gpio">> implements
 
   setBrightness(this: Led<Pin<number, "gpio" | "pwm">>, duty: f32): void {
     const level = clampRatio(duty);
-    if (!this.#pwmActive) {
-      this.#pwmActive = true;
+    if (this.#pwmPin === undefined) {
+      this.#pwmPin = this.pin;
       this.#hal?.pwm.configure(this.pin, this.#pwmFrequency);
     }
     this.#hal?.pwm.setDuty(this.pin, this.#activeLow ? 1 - level : level);

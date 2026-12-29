@@ -28,6 +28,7 @@ async function timeout(clock: ClockHal, limit: Duration): Promise<Result<never, 
 export class Ultrasonic implements HalDevice {
   readonly #trigger: Pin<number, "gpio">;
   readonly #echo: Pin<number, "gpio">;
+  readonly #maxUs: u32;
   readonly #timeout: Duration;
   #hal: UltrasonicHal | undefined;
   #cancel: (() => void) | undefined;
@@ -39,7 +40,8 @@ export class Ultrasonic implements HalDevice {
   ) {
     this.#trigger = trigger;
     this.#echo = echo;
-    this.#timeout = us(maxDistanceCm * US_PER_CM + 2000);
+    this.#maxUs = maxDistanceCm * US_PER_CM;
+    this.#timeout = us(this.#maxUs + 2000);
   }
 
   attachHal({ gpio, clock }: Hal): void {
@@ -78,7 +80,8 @@ export class Ultrasonic implements HalDevice {
         if (high) {
           rise = clock.nowUs();
         } else if (rise !== undefined) {
-          resolve(ok(((clock.nowUs() - rise) >>> 0) / US_PER_CM));
+          const echoUs = (clock.nowUs() - rise) >>> 0;
+          resolve(echoUs <= this.#maxUs ? ok(echoUs / US_PER_CM) : err("timeout"));
         }
       });
       this.#cancel = () => {

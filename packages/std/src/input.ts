@@ -58,6 +58,7 @@ export class Button implements HalDevice {
   }
 
   attachHal(hal: Hal): void {
+    this.detachHal();
     const { gpio } = hal;
     gpio.configure(this.#pin, "input", this.#options.pull);
     this.#pressed = this.#isActive(gpio.read(this.#pin));
@@ -96,27 +97,37 @@ export class Button implements HalDevice {
     this.#hasEvent = true;
     this.#lastEventMs = hal.clock.nowMs();
     this.#generation += 1;
-    void this.#resample(hal, this.#generation);
-    if (pressed) {
-      void this.#detectLongPress(hal, this.#generation);
-    }
+    void this.#settle(hal, this.#generation);
     const { press, release, change } = this.#emitters;
     await Promise.all([(pressed ? press : release).emit(), change.emit(pressed)]);
   }
 
   /** Recovers a real edge that fell inside the debounce window and was ignored as a bounce. */
-  async #resample(hal: Hal, generation: number): Promise<void> {
-    await hal.clock.sleep(ms(this.#options.debounceMs));
-    if (generation === this.#generation) {
-      await this.#setPressed(hal, this.#isActive(hal.gpio.read(this.#pin)));
+  async #settle(hal: Hal, generation: number): Promise<void> {
+    await this.#wait(hal, this.#options.debounceMs);
+    if (generation !== this.#generation) {
+      return;
+    }
+    const pressed = this.#isActive(hal.gpio.read(this.#pin));
+    if (pressed !== this.#pressed) {
+      await this.#setPressed(hal, pressed);
+      return;
+    }
+    if (pressed) {
+      await this.#detectLongPress(hal, generation);
     }
   }
 
   async #detectLongPress(hal: Hal, generation: number): Promise<void> {
-    await hal.clock.sleep(ms(this.#options.longPressMs));
+    await this.#wait(hal, this.#options.longPressMs);
     if (generation === this.#generation) {
       await this.#emitters.longPress.emit();
     }
+  }
+
+  async #wait(hal: Hal, totalMs: number): Promise<void> {
+    const remaining = totalMs - elapsedMs(hal.clock.nowMs(), this.#lastEventMs);
+    await hal.clock.sleep(ms(remaining > 0 ? remaining : 1));
   }
 }
 

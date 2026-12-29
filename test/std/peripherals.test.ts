@@ -352,6 +352,18 @@ test("Ultrasonic pulses for 10 µs and measures echo across a clock wrap", async
   expect(await distance).toEqual(ok(10));
 });
 
+test("Ultrasonic times out when an echo pulse exceeds maxDistanceCm", async () => {
+  const mock = new MockHal();
+  const sensor = new Ultrasonic(a, b, { maxDistanceCm: 10 });
+  sensor.attachHal(mock.hal);
+  const distance = sensor.read();
+  await mock.advance(0.01);
+  await mock.drive(b, true);
+  await mock.advance(0.6);
+  await mock.drive(b, false);
+  expect(await distance).toEqual(err("timeout"));
+});
+
 test.each([true, false])(
   "Ultrasonic times out with a stepped clock, echo rose = %p",
   async (rise) => {
