@@ -150,6 +150,23 @@ export function deviceSpec(
   return device && spec && [device, spec];
 }
 
+/** A constant brightness is a duty that the firmware does not have to compute. */
+function constantBrightness(
+  { codegen }: FunctionScope,
+  device: Device,
+  { arguments: [value] }: CallExpression,
+): Expr | undefined {
+  const brightness = value && evaluate(codegen.analysis, value);
+  if (device.kind !== "Led" || typeof brightness !== "number" || Number.isNaN(brightness)) {
+    return undefined;
+  }
+  const { cName, activeLow, pwmHz } = device;
+  const level = Math.min(1, Math.max(0, brightness));
+  const duty = Math.round((activeLow ? 1 - level : level) * 0xff_ff);
+  const args = [`&${cName}`, `${duty}u`, `${level > 0}`, `${pwmHz}u`];
+  return { code: `${use(codegen, "panio_led_set_duty")}(${args.join(", ")})`, type: VOID };
+}
+
 /** Methods that take more than a function of the driver with the same arguments. */
 function specialCall(
   scope: FunctionScope,
@@ -177,7 +194,9 @@ export function lowerDeviceCall(
   name: string,
 ): Expr {
   const device = deviceAt(scope, owner);
-  const special = device && specialCall(scope, call, device, name);
+  const constant =
+    device && name === "setBrightness" ? constantBrightness(scope, device, call) : undefined;
+  const special = constant ?? (device && specialCall(scope, call, device, name));
   if (special !== undefined) {
     return special;
   }

@@ -209,13 +209,15 @@ function sharedBusSwitches(devices: readonly Device[]): readonly string[] {
   return [...new Set(sharing.flatMap(({ kind }) => SHARED_BUS_SWITCHES[kind] ?? []))];
 }
 
+const LED_PWM = ["panio_led_set_brightness", "panio_led_set_duty"];
+
 function driverSwitches(codegen: Codegen): readonly string[] {
   const { model, snippets } = codegen;
   const devices = [...model.devices.values()];
   const kinds = new Set(devices.map(({ kind }) => kind));
   const formats = new Set(devices.map((device) => canvasOf(device)?.format));
   const switches: readonly (readonly [string, boolean])[] = [
-    ["PANIO_LED_PWM", snippets.has("panio_led_set_brightness")],
+    ["PANIO_LED_PWM", LED_PWM.some((name) => snippets.has(name))],
     ["PANIO_TEXT_LOGS", snippets.has("panio_text_log")],
     ["PANIO_CANVAS_MONO1", formats.has("mono1")],
     ["PANIO_CANVAS_RGB565", formats.has("rgb565")],

@@ -40,3 +40,15 @@ static void panio_led_set_brightness(panio_led_t *led, float duty, uint32_t freq
   panio_hal_pwm_set_duty_u16(led->pin, (uint16_t)(driven * 65535.0f + 0.5f));
   led->on = level > 0.0f;
 }
+
+/* @snippet panio_led_set_duty */
+/* A brightness that the compiler knows. The duty is for the pin, so for an LED that is active low it
+ * is the time that it is off. */
+static void panio_led_set_duty(panio_led_t *led, uint16_t duty, bool on, uint32_t freq_hz) {
+  if (!led->pwm_active) {
+    led->pwm_active = true;
+    panio_hal_pwm_configure(led->pin, freq_hz);
+  }
+  panio_hal_pwm_set_duty_u16(led->pin, duty);
+  led->on = on;
+}
