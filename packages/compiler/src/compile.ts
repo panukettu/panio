@@ -6,10 +6,10 @@ import type { Program } from "typescript/async";
 import {
   checkBorrowed,
   escapingTexts,
+  holdsCharText,
   isTextJson,
   readsRequest,
   receivesMessage,
-  watchedCharTexts,
 } from "./analysis/borrowed.ts";
 import { checkComparators } from "./analysis/comparators.ts";
 import { checkConditions } from "./analysis/conditions.ts";
@@ -297,7 +297,7 @@ function keepsTexts(analysis: Analysis, nodes: readonly Node[]): boolean {
         receivesMessage(analysis, node),
     ) ||
     escapingTexts(analysis, nodes).length > 0 ||
-    watchedCharTexts(analysis, nodes).length > 0
+    holdsCharText(analysis, nodes)
   );
 }
 

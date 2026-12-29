@@ -3,6 +3,7 @@ import {
   type CallExpression,
   type NewExpression,
   type Node,
+  type ParameterDeclaration,
   isCallExpression,
   isComputedPropertyName,
 } from "typescript/ast";
@@ -123,8 +124,8 @@ function checkApText(analysis: Analysis, node: Node | undefined, field: "SSID" |
   }
 }
 
-/** The value of a property in an object literal, or in one that `node` names. */
-export function namedOption(analysis: Analysis, node: Node, name: string): Node | undefined {
+/** A property in an object literal, or in one that `node` names. */
+function namedEntry(analysis: Analysis, node: Node, name: string): Entry | undefined {
   const options = resolveRef(analysis, unalias(analysis.project, node));
   if (options?.kind !== "record") {
     return undefined;
@@ -132,10 +133,15 @@ export function namedOption(analysis: Analysis, node: Node, name: string): Node 
   for (const property of options.node.properties) {
     const entry = entryOf(property);
     if (entry && optionName(analysis, entry) === name) {
-      return entry.value;
+      return entry;
     }
   }
   return undefined;
+}
+
+/** The value of a property in an object literal, or in one that `node` names. */
+export function namedOption(analysis: Analysis, node: Node, name: string): Node | undefined {
+  return namedEntry(analysis, node, name)?.value;
 }
 
 export function optionName(analysis: Analysis, { name }: Entry) {
@@ -357,24 +363,47 @@ export function readsBytes(
   return readValue(analysis, call, callee)?.kind === "sequence";
 }
 
-/** Whether `node` reads the text of a characteristic, which the next call replaces. */
-export function readsCharText(analysis: Analysis, node: Node): boolean {
-  const value = isCallExpression(node)
-    ? readValue(analysis, node, resolveRef(analysis, node.expression))
-    : undefined;
-  return value !== undefined && isString(value);
+/** Where the options of a `Ble` describe the characteristic that `owner` refers to. */
+function charEntry(analysis: Analysis, owner: Ref): Entry | undefined {
+  const root = rootOf(owner);
+  const options = root.kind === "instance" ? root.node.arguments?.[1] : undefined;
+  const table = options && namedOption(analysis, options, "characteristics");
+  return table && owner.kind === "member" ? namedEntry(analysis, table, owner.name) : undefined;
 }
 
-/** Whether `node` registers a handler that takes the bytes of a write. */
-export function passesPayload(analysis: Analysis, node: CallExpression): boolean {
+/** The characteristic that `node` reads the text of, which the next call replaces. */
+export function charText(analysis: Analysis, node: Node): Entry["node"] | undefined {
+  if (!isCallExpression(node)) {
+    return undefined;
+  }
+  const callee = resolveRef(analysis, node.expression);
+  const value = readValue(analysis, node, callee);
+  return callee?.kind === "member" && value !== undefined && isString(value)
+    ? charEntry(analysis, callee.owner)?.node
+    : undefined;
+}
+
+function payloadOf(analysis: Analysis, node: CallExpression): ParameterDeclaration | undefined {
   const [, argument] = node.arguments;
   const handler =
     argument && registrationMethod(analysis, node) === "on"
       ? resolveRef(analysis, argument)
       : undefined;
-  const parameter = handler?.kind === "function" ? handler.node.parameters[0] : undefined;
+  return handler?.kind === "function" ? handler.node.parameters[0] : undefined;
+}
+
+/** Whether `node` registers a handler that takes the bytes of a write. */
+export function passesPayload(analysis: Analysis, node: CallExpression): boolean {
+  const parameter = payloadOf(analysis, node);
   const fact = parameter && analysis.project.facts.ofNode.get(parameter.name);
   return fact?.kind === "sequence";
+}
+
+/** The text of a write in the handler that `node` registers, which the next run replaces. */
+export function writtenText(analysis: Analysis, node: Node): ParameterDeclaration | undefined {
+  const parameter = isCallExpression(node) ? payloadOf(analysis, node) : undefined;
+  const fact = parameter && analysis.project.facts.ofNode.get(parameter.name);
+  return fact && isString(fact) ? parameter : undefined;
 }
 
 /** The characteristic that `<ble>.chars.<name>` refers to. */

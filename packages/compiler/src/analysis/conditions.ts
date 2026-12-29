@@ -110,12 +110,17 @@ function watchedFunctions({ registrations }: ProgramModel): readonly FunctionNod
   return registrations.flatMap((entry) => (entry.kind === "value" ? [entry.read] : []));
 }
 
-/** The conditions of `when` and `until`, and the functions of `watch`. */
-export function conditionsOf({ project }: Analysis, model: ProgramModel): readonly FunctionNode[] {
-  const registered = model.registrations.flatMap((entry) =>
+/** The conditions that run outside of all tasks, unlike those of `until`. */
+export function registeredConditions(model: ProgramModel): readonly FunctionNode[] {
+  const conditions = model.registrations.flatMap((entry) =>
     entry.kind === "when" ? [entry.condition] : [],
   );
-  return [...registered, ...watchedFunctions(model), ...project.facts.conditions];
+  return [...conditions, ...watchedFunctions(model)];
+}
+
+/** The conditions of `when` and `until`, and the functions of `watch`. */
+export function conditionsOf({ project }: Analysis, model: ProgramModel): readonly FunctionNode[] {
+  return [...registeredConditions(model), ...project.facts.conditions];
 }
 
 function readDevice(

@@ -53,20 +53,23 @@ import type { Analysis, ArraySource, FunctionNode, TypeFact } from "../types.ts"
 import { arrayHome, arraySource, changeAt } from "./arrays.ts";
 import { type ArrayCall, arrayCallAt } from "./callbacks.ts";
 import { registrationMethod } from "./program.ts";
-import { readsCharText } from "./radios.ts";
-import { entryOf, propertyKey, resolveRef } from "./refs.ts";
+import { charText, writtenText } from "./radios.ts";
+import { type Entry, entryOf, propertyKey, resolveRef } from "./refs.ts";
 import { isRouteInput } from "./sockets.ts";
 import { listDevice, packetSocket, scanDevice, textDevice } from "./transfers.ts";
 import { arraysFor } from "./usage.ts";
 
-/** The last packet of a UDP socket, list or text of a device, or the last message of a WebSocket. */
-export type Message = NewExpression | "message";
+/**
+ * The last packet of a UDP socket, list or text of a device, text of a characteristic, or the last
+ * message of a WebSocket.
+ */
+export type Message = NewExpression | Entry["node"] | "message";
 
 /**
  * Where a text can be: a variable, an array, the result of a function, the request itself, a
- * `Message`, a characteristic, or something that lives longer than those.
+ * `Message`, the text that a handler gets of a write, or something that lives longer than those.
  */
-type Place = Node | "characteristic" | "message" | "request" | "static";
+type Place = Node | "message" | "request" | "static" | "written";
 
 /** What each parameter of a function gets from one call. */
 type PassedTexts = ReadonlyMap<Place, readonly Place[]>;
@@ -166,11 +169,16 @@ export function receivesMessage(analysis: Analysis, node: Node): boolean {
   );
 }
 
-/** What `node` gets that is only there until the next one replaces it. */
-export function borrowedMessage(analysis: Analysis, node: Node): Message | undefined {
+/** The last message, list or text that `node` gets of a socket or device. */
+function deviceMessage(analysis: Analysis, node: Node): Message | undefined {
   return analysis.project.facts.receives.has(node)
     ? "message"
     : (packetSocket(analysis, node) ?? listDevice(analysis, node) ?? textDevice(analysis, node));
+}
+
+/** What `node` gets that is only there until the next one replaces it. */
+export function borrowedMessage(analysis: Analysis, node: Node): Message | undefined {
+  return deviceMessage(analysis, node) ?? charText(analysis, node);
 }
 
 function borrowedMessages(analysis: Analysis, nodes: readonly Node[]): ReadonlySet<Message> {
@@ -286,18 +294,10 @@ export function isBorrowable(analysis: Analysis, node: Node): boolean {
   );
 }
 
-/** Where `node` reads a text that only lasts until something else takes its place. */
-function borrowedPlace(analysis: Analysis, node: Node): Place | undefined {
-  if (isRequestText(analysis, node)) {
-    return "request";
-  }
-  return readsCharText(analysis, node) ? "characteristic" : borrowedMessage(analysis, node);
-}
-
 /** Where the texts in the value of an expression come from; those that it builds are new. */
 function sourcesOf(analysis: Analysis, node: Node): readonly Place[] {
   const target = unwrap(node);
-  const borrowed = borrowedPlace(analysis, target);
+  const borrowed = isRequestText(analysis, target) ? "request" : borrowedMessage(analysis, target);
   if (borrowed !== undefined) {
     return [borrowed];
   }
@@ -362,6 +362,11 @@ function parameterFlows({ project }: Analysis, node: Node): readonly TextFlow[] 
     first !== undefined &&
     isRouteInput(project, first.name);
   return isContext ? [{ to: [node], node, from: ["request"] }] : [];
+}
+
+function writtenFlows(analysis: Analysis, node: Node): readonly TextFlow[] {
+  const parameter = writtenText(analysis, node);
+  return parameter === undefined ? [] : [{ to: [parameter], node, from: ["written"] }];
 }
 
 function assignedFlows(analysis: Analysis, node: Node): readonly TextFlow[] {
@@ -459,6 +464,7 @@ function textFlows(analysis: Analysis, nodes: readonly Node[]): readonly TextFlo
     variableFlows,
     bindingFlows,
     parameterFlows,
+    writtenFlows,
     assignedFlows,
     callFlows,
     resultFlows,
@@ -470,10 +476,16 @@ function textFlows(analysis: Analysis, nodes: readonly Node[]): readonly TextFlo
 
 /* ---- Origins ---- */
 
+function isCharacteristic(place: Place): boolean {
+  return typeof place !== "string" && entryOf(place) !== undefined;
+}
+
 function isOrigin(place: Place): boolean {
   return typeof place === "string"
     ? place !== "static"
-    : isParameterDeclaration(place) || (isNewExpression(place) && !isTypedArray(place));
+    : isParameterDeclaration(place) ||
+        isCharacteristic(place) ||
+        (isNewExpression(place) && !isTypedArray(place));
 }
 
 function originsAt(origins: Origins, places: readonly Place[]): readonly Place[] {
@@ -538,21 +550,26 @@ export function readsRequest(analysis: Analysis, nodes: readonly Node[]): boolea
   return nodes.some(
     (node) =>
       isRequestText(analysis, node) ||
-      borrowedMessage(analysis, node) !== undefined ||
+      deviceMessage(analysis, node) !== undefined ||
       [...bindingFlows(analysis, node), ...parameterFlows(analysis, node)].some(({ from }) =>
         from.includes("request"),
       ),
   );
 }
 
+/** Whether the program gets the text of a characteristic. */
+function readsCharacteristic(analysis: Analysis, nodes: readonly Node[]): boolean {
+  return nodes.some((node) => charText(analysis, node) ?? writtenText(analysis, node));
+}
+
 /** The expressions with something of a request or a message that go where they outlive it. */
 export function escapingTexts(analysis: Analysis, nodes: readonly Node[]): readonly Node[] {
-  if (!readsRequest(analysis, nodes)) {
+  if (!readsRequest(analysis, nodes) && !readsCharacteristic(analysis, nodes)) {
     return [];
   }
   const flows = textFlows(analysis, nodes);
   const origins = findOrigins(flows);
-  const sources = [...borrowedMessages(analysis, nodes), "request"] as const;
+  const sources = [...borrowedMessages(analysis, nodes), "request", "written"] as const;
   const borrowed = borrowedOrigins(flows, origins, sources);
   return flows
     .filter(({ to }) => to.includes("static"))
@@ -568,16 +585,23 @@ function watchedFunction(analysis: Analysis, node: Node): FunctionNode | undefin
 }
 
 /** The watched functions that can give the text of a characteristic. */
-export function watchedCharTexts(
-  analysis: Analysis,
-  nodes: readonly Node[],
-): readonly FunctionNode[] {
+function watchedCharTexts(analysis: Analysis, nodes: readonly Node[]): readonly FunctionNode[] {
   const watched = nodes.flatMap((node) => watchedFunction(analysis, node) ?? []);
-  if (watched.length === 0 || !nodes.some((node) => readsCharText(analysis, node))) {
+  if (watched.length === 0 || !readsCharacteristic(analysis, nodes)) {
     return [];
   }
   const origins = findOrigins(textFlows(analysis, nodes));
-  return watched.filter((read) => origins.get(read)?.has("characteristic"));
+  return watched.filter((read) => [...(origins.get(read) ?? [])].some(isCharacteristic));
+}
+
+/** Whether the text of a characteristic goes anywhere before the program is done with it. */
+export function holdsCharText(analysis: Analysis, nodes: readonly Node[]): boolean {
+  return (
+    nodes.some((node) => charText(analysis, node) !== undefined) &&
+    textFlows(analysis, nodes)
+      .flatMap(({ from, passed }) => [...from, ...[...(passed?.values() ?? [])].flat()])
+      .some(isCharacteristic)
+  );
 }
 
 /** Finds out which messages an expression has something of. */
@@ -604,7 +628,7 @@ function reportEscape({ project, reporter }: Analysis, node: Node, isSent: boole
   const advice = isSent
     ? "send a number, a boolean or a literal instead"
     : "set `memory.heap` in panio.config.ts to keep a copy";
-  const message = `\`${node.getText()}\` belongs to a request or message, which does not last; ${advice}`;
+  const message = `\`${node.getText()}\` belongs to a request, message or characteristic, which does not last; ${advice}`;
   const isText = fact === undefined || holdsText(fact);
   reporter.error(node, isText ? "BORROWED_TEXT" : "DYNAMIC_ALLOC", message);
 }
@@ -625,7 +649,9 @@ export function checkBorrowed(analysis: Analysis, nodes: readonly Node[]): boole
   const { heap, project } = analysis;
   const canBorrow =
     isSlice(project.facts.text) ||
-    (heap === undefined && nodes.some((node) => borrowedMessage(analysis, node) !== undefined));
+    (heap === undefined &&
+      (readsCharacteristic(analysis, nodes) ||
+        nodes.some((node) => deviceMessage(analysis, node) !== undefined)));
   const escaping = canBorrow ? escapingTexts(analysis, nodes) : [];
   for (const node of new Set(escaping)) {
     reportEscape(analysis, node, isCallExpression(node.parent) && isSend(analysis, node.parent));

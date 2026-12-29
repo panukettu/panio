@@ -55,8 +55,10 @@ import {
   messageReads,
 } from "./borrowed.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback, ownerFunction } from "./callbacks.ts";
+import { registeredConditions } from "./conditions.ts";
 import { addAll } from "./length-steps.ts";
-import { arrayName, recordProperty, replacedArray, resolveRef } from "./refs.ts";
+import { charText } from "./radios.ts";
+import { arrayName, entryOf, recordProperty, replacedArray, resolveRef } from "./refs.ts";
 import { projectNodes } from "./resizes.ts";
 import { routeHandlers } from "./routes.ts";
 import { isInvocation, isLiveCallback, liveBody } from "./streams.ts";
@@ -85,7 +87,11 @@ interface Replacements {
 const NONE: ReadonlySet<Replaced> = new Set();
 
 function isMessage(item: Replaced): item is Message {
-  return item === "message" || (isNewExpression(item) && !isTypedArray(item));
+  return (
+    item === "message" ||
+    entryOf(item) !== undefined ||
+    (isNewExpression(item) && !isTypedArray(item))
+  );
 }
 
 function withoutMessages(items: Iterable<Replaced>): ReadonlySet<ArrayNode> {
@@ -170,7 +176,7 @@ function heldBy({ analysis, all, messagesIn }: Replacements, node: Node): Readon
 
 function reportMessage({ reporter }: Analysis, node: Node): void {
   const message =
-    "the next message or list can replace the one that this still uses; use it before that and before any `await` that lets another task read one, or set `memory.heap` in panio.config.ts";
+    "the next message, list or text of a characteristic can replace the one that this still uses; use it before that and before any `await` that lets another task read one, or set `memory.heap` in panio.config.ts";
   reporter.error(node, "BORROWED_TEXT", message);
 }
 
@@ -637,11 +643,13 @@ function checkNames(
  */
 function replacedByTasks(
   context: Pick<Replacements, "analysis" | "byRoot">,
-  { registrations, http }: ProgramModel,
+  model: ProgramModel,
 ): readonly ReadonlySet<Replaced>[] {
+  const { registrations, http } = model;
   const routes = routeHandlers(http).flatMap((handler) => [...replacedBy(context, handler)]);
   return [
     ...registrations.map(({ handler }) => replacedBy(context, handler)),
+    ...registeredConditions(model).map((condition) => replacedBy(context, condition)),
     ...Array.from({ length: http.server?.maxConnections ?? 1 }, () => new Set(routes)),
   ];
 }
@@ -651,9 +659,10 @@ function sharedDevices(
   analysis: Analysis,
   tasks: readonly ReadonlySet<Replaced>[],
   nodes: readonly Node[],
-): readonly NewExpression[] {
+): readonly Message[] {
   const read = nodes.flatMap(
-    (node) => listDevice(analysis, node) ?? textDevice(analysis, node) ?? [],
+    (node) =>
+      listDevice(analysis, node) ?? textDevice(analysis, node) ?? charText(analysis, node) ?? [],
   );
   return [...new Set(read)].filter(
     (device) => tasks.filter((replaced) => replaced.has(device)).length > 1,

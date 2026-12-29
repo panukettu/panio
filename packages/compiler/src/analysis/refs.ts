@@ -12,6 +12,7 @@ import {
   type PropertyAccessExpression,
   type PropertyAssignment,
   type PropertyName,
+  type ShorthandPropertyAssignment,
   SyntaxKind,
   type VariableDeclaration,
   isArrowFunction,
@@ -101,7 +102,7 @@ export function recordProperty(node: ObjectLiteralExpression, key: string): Node
 
 /** `name: value` or `name` in an object literal. */
 export interface Entry {
-  readonly node: Node;
+  readonly node: PropertyAssignment | ShorthandPropertyAssignment;
   readonly name: PropertyName;
   readonly value: Node;
 }

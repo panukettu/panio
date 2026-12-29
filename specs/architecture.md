@@ -313,6 +313,7 @@ All ESP32 and CYW43 boards support Wi-Fi. The pinned ESP-IDF build lacks NimBLE 
 - `PANIO_USE_UDP` adds `panio_udp_lwip`, with four slots and bounded receive queues. A full queue drops new arrivals. UDP-only builds link no `panio_http_*` or `panio_hal_tcp_*` server symbols.
 - `PANIO_USE_BLE` enables the GATT server. ESP32 registers a NimBLE table and RP2 builds one with BTstack’s `att_db_util`. Device names take 1..29 UTF-8 bytes. Up to 16 characteristics share 1024 B for values. A `bool` takes one byte, numbers take four little-endian bytes and `text` or `bytes` values have `maxLength` 1..244 B.
 - `PANIO_EVENT_WIFI` and `PANIO_EVENT_BLE` report link changes. A central write updates the value and posts `PANIO_EVENT_BLE_WRITE`. For `bytes` characteristics with write handlers, `PANIO_BLE_PROP_WRITE_FIFO` queues each payload with a 3 B header in a shared 1024 B RX FIFO. A full FIFO or ISR ring drops the newest event. `panio_hal_ble_char_take_write` delivers queued writes in order per characteristic.
+- `get()` of a `text` characteristic reads into one buffer per characteristic, and each `write` handler has its own. With `memory.heap`, a program that keeps such a text gets a copy. Without one, keeping it after the handler, or after the next `get()` of the same characteristic, is `BORROWED_TEXT`.
 
 ### File-based web server
 
