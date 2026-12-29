@@ -162,6 +162,7 @@ typedef struct {
 extern dma_hw_t *dma_hw;
 `,
   "hardware/gpio.h": `#pragma once
+typedef unsigned int uint;
 #define NUM_BANK0_GPIOS 30
 enum { GPIO_OUT = 1, GPIO_FUNC_SPI = 1 };
 void gpio_put(uint pin, bool level);
@@ -169,6 +170,7 @@ void gpio_set_dir(uint pin, bool out);
 void gpio_set_function(uint pin, int function);
 `,
   "hardware/spi.h": `#pragma once
+typedef unsigned int uint;
 #define SPI_SSPCR1_SSE_BITS 2u
 #define SPI_INSTANCE(n) (&spi_blocks[n])
 #define hw_set_bits(reg, bits) (*(reg) |= (bits))
