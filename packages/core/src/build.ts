@@ -11,7 +11,7 @@ import {
   type LinkedFirmware,
   defaultSearch,
 } from "#builder";
-import { type CompileOutput, type Diagnostic, compileProject } from "#compiler";
+import { type CompileOutput, type Diagnostic, type SymbolLabels, compileProject } from "#compiler";
 
 import { discardEvent, emitFailure } from "./events.ts";
 import {
@@ -143,7 +143,7 @@ export async function build(
   });
   const sources = await fingerprint(project.root, input);
   await writeBoardDts(project.root, project.board, onEvent);
-  const { output, ...result } = await compileProject(input);
+  const { output, labels: _, ...result } = await compileProject(input);
   emitAnalysis(project, result, onEvent);
   const analysis = { ...result, board: project.board.id };
   const firmware =
@@ -157,7 +157,7 @@ export async function build(
 
 interface SizeBuild {
   readonly linked: LinkedFirmware;
-  readonly labels: CompileOutput["labels"];
+  readonly labels: SymbolLabels;
 }
 
 export async function measureProject(
@@ -180,7 +180,7 @@ export async function measureProject(
     emitFailure(firmware, onEvent);
     return firmware;
   }
-  return { ok: true, value: { linked: firmware.value, labels: result.output.labels } };
+  return { ok: true, value: { linked: firmware.value, labels: result.labels } };
 }
 
 /** Path of the board's artifact, unless there is none or the project changed since. */

@@ -26,4 +26,5 @@ export type {
   ProjectOptions,
   Severity,
   SymbolLabel,
+  SymbolLabels,
 } from "./types.ts";

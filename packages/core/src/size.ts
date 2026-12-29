@@ -1,5 +1,5 @@
 import type { LinkedFirmware, LinkOrigin, LinkPart } from "#builder";
-import { type CompileOutput, type SymbolLabel, stringLiteral } from "#compiler";
+import { type SymbolLabels, type SymbolLabel, stringLiteral } from "#compiler";
 
 import { measureProject } from "./build.ts";
 import { discardEvent } from "./events.ts";
@@ -27,7 +27,6 @@ const GROUPS: Record<Exclude<LinkOrigin, "sdk" | "app">, string> = {
 };
 
 type Totals = Pick<SizeReport, "flashBytes" | "sramBytes">;
-type Labels = CompileOutput["labels"];
 
 type Board = Project["board"];
 function weight(item: Totals, board: Board) {
@@ -56,7 +55,7 @@ function title({ group }: SymbolLabel): string {
 type Identity = Pick<SizeItem, "group" | "source"> & { readonly name: string | undefined };
 function identify(
   { origin, owner, symbol, text }: LinkPart,
-  labels: Labels,
+  labels: SymbolLabels,
   sdk: string,
 ): Identity {
   if (origin !== "app") {
@@ -110,7 +109,7 @@ function add(a: Totals | undefined, b: Totals): Totals {
   };
 }
 
-function summarize(linked: LinkedFirmware, labels: Labels, board: Board): SizeReport {
+function summarize(linked: LinkedFirmware, labels: SymbolLabels, board: Board): SizeReport {
   const groups = new Map<string, Totals>();
   const items = new Map<string, SizeItem>();
   const sdk = board.hal === "rp2" ? "Pico SDK" : "ESP-IDF";

@@ -276,13 +276,15 @@ export interface CompileOutput {
   /** `panio_gen.h` */
   readonly header: string;
   readonly features: Features;
-  readonly labels: Readonly<Record<string, SymbolLabel>>;
 }
 
-export interface CompileResult extends CheckResult {
-  /** Absent when any diagnostic is an error. */
-  readonly output?: CompileOutput;
-}
+export type SymbolLabels = Readonly<Record<string, SymbolLabel>>;
+
+export type CompileResult = CheckResult &
+  (
+    | { readonly output: CompileOutput; readonly labels: SymbolLabels }
+    | { readonly output?: never; readonly labels?: never }
+  );
 
 /* ---- C types ---- */
 
@@ -2133,6 +2135,7 @@ export interface CodeUnit {
 }
 
 export interface GeneratedProgram extends CompileOutput {
+  readonly labels: SymbolLabels;
   readonly outline: ProgramOutline;
   /** Every static object that ends up in the firmware. */
   readonly statics: readonly StaticObject[];

@@ -76,6 +76,7 @@ import type {
 interface Build {
   readonly reports: Pick<CheckResult, "memory" | "report">;
   readonly output: CompileOutput;
+  readonly labels: GeneratedProgram["labels"];
 }
 
 async function logTypeErrors(
@@ -133,7 +134,8 @@ function measure(analysis: Analysis, model: ProgramModel, generated: GeneratedPr
   checkFlash(analysis, model, outline.http?.assetBytes);
   return {
     reports: { memory, report: reportProgram(outline, memory) },
-    output: { source, header, features, labels: generated.labels },
+    output: { source, header, features },
+    labels: generated.labels,
   };
 }
 
@@ -352,16 +354,15 @@ export async function compileProject(given: ProjectOptions): Promise<CompileResu
     const isComplete = diagnostics.every(
       ({ severity, code }) => severity !== "error" || OVERFLOWS.has(code),
     );
-    return {
-      diagnostics,
-      ...(result && isComplete && result.reports),
-      ...(result && !hasErrors(diagnostics) && { output: result.output }),
-    };
+    const checks = { diagnostics, ...(result && isComplete && result.reports) };
+    return result && !hasErrors(diagnostics)
+      ? { ...checks, output: result.output, labels: result.labels }
+      : checks;
   });
 }
 
 /** Like `compileProject`, for callers that only need diagnostics and the SRAM estimate. */
 export async function checkProject(options: ProjectOptions): Promise<CheckResult> {
-  const { output: _, ...result } = await compileProject(options);
+  const { output: _, labels: _labels, ...result } = await compileProject(options);
   return result;
 }
