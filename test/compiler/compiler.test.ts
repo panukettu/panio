@@ -1539,6 +1539,16 @@ describe("Static Panio TS", () => {
       p.spawn1(async () => log(p.devices.wifi.ip())); //!`,
     },
     {
+      name: "strips on both cores, which share the output of the HAL",
+      code: "CROSS_CORE_DEVICE",
+      board: "pico",
+      source: `const p = new Program(board, { devices: {
+        left: new NeoPixel(board.pins.GP2, 4), right: new NeoPixel(board.pins.GP3, 4),
+      } });
+      p.spawn(async () => { await p.devices.left.show(); });
+      p.spawn1(async () => { await p.devices.right.show(); }); //!`,
+    },
+    {
       name: "an aliased characteristic on core 1",
       code: "CROSS_CORE_DEVICE",
       board: "picow",

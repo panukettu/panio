@@ -464,12 +464,17 @@ function busOf(device: ProgramDevice): BusRef | undefined {
   return "bus" in device ? device.bus : undefined;
 }
 
+/** What all devices of a kind share, because the HAL has only one of it. */
+const SHARED_BY_KIND: Partial<Record<ProgramDevice["kind"], string>> = {
+  AnalogInput: "the ADC",
+  NeoPixel: "the NeoPixel output",
+};
+
 function sharesHardware(a: ProgramDevice, b: ProgramDevice): boolean {
   const first = busOf(a);
   const second = busOf(b);
   const isSameBus = first !== undefined && first.bus === second?.bus && first.id === second.id;
-  const isSameAdc = a.kind === "AnalogInput" && b.kind === "AnalogInput";
-  return a === b || isSameBus || isSameAdc;
+  return a === b || isSameBus || (a.kind === b.kind && SHARED_BY_KIND[a.kind] !== undefined);
 }
 
 /** Why `device` cannot belong to core 1, given the devices of core 0. */
@@ -481,7 +486,7 @@ function core1Conflict(device: ProgramDevice, core0: Iterable<ProgramDevice>): s
   if (rival === undefined) {
     return undefined;
   }
-  const shared = device.kind === "AnalogInput" ? "the ADC" : "its bus";
+  const shared = SHARED_BY_KIND[device.kind] ?? "its bus";
   const reason = rival === device ? "is" : `shares ${shared} with \`${rival.name}\`, which is`;
   return `\`${device.name}\` ${reason} also used on core 0; keep each peripheral on one core`;
 }

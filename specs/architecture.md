@@ -231,7 +231,7 @@ On all RP2 and Xtensa boards, `.panio/board.d.ts` exposes `program.spawn1(...)`.
 
 - **RP2040 / RP2350**: Launches a second bare-metal `panio-rt` executor via `multicore_launch_core1()`. Cross-core wakeups use the SIO FIFO IRQ, or the target core's alarm IRQ when `persist` reserves the FIFO for flash lockout.
 - **Classic ESP32 and ESP32-S3** pin the core 1 executor via `xTaskCreatePinnedToCore(..., 1)`. Cross-core wakeups use `xTaskNotifyGive()`.
-- **Cross-core access** promotes primitive `program.state` fields used on core 1 to C11 `_Atomic` with cross-core dirty-bit wakeup. Use `Channel<T, N>` for streams. The compiler rejects sharing a device, bus or ADC between cores, even across different `AnalogInput` pins.
+- **Cross-core access** promotes primitive `program.state` fields used on core 1 to C11 `_Atomic` with cross-core dirty-bit wakeup. Use `Channel<T, N>` for streams. The compiler rejects sharing a device, bus, ADC or the NeoPixel output between cores, even across different `AnalogInput` pins or strips.
 
 ### Static Memory Budget
 
