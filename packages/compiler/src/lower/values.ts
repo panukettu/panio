@@ -197,9 +197,23 @@ export function group(code: string): string {
   return /^(?:f->)?[\w.]+$/u.test(code) || isGrouped(code) ? code : `(${code})`;
 }
 
-/** Compilers warn about `if ((a == b))`. */
+/** Whether a comma right between the outer parentheses separates two expressions. */
+function isSequence(code: string): boolean {
+  let depth = 0;
+  for (const [symbol] of code.matchAll(/[(){},]/gu)) {
+    if (symbol === "," && depth === 1) {
+      return true;
+    }
+    depth += symbol === "(" || symbol === "{" ? 1 : 0;
+    depth -= symbol === ")" || symbol === "}" ? 1 : 0;
+  }
+  return false;
+}
+
+/** Compilers warn about `if ((a == b))`, but `x = (a, b)` needs its parentheses. */
 export function ungroup(code: string): string {
-  return isGrouped(code) && !code.includes('"') ? code.slice(1, -1) : code;
+  const canOpen = isGrouped(code) && !code.includes('"') && !isSequence(code);
+  return canOpen ? code.slice(1, -1) : code;
 }
 
 function describe(type: CType): string {

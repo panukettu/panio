@@ -3082,6 +3082,25 @@ describe("generated C11", () => {
     expect(stdout).toBe(`1${separator}2`);
   });
 
+  test("returns a changed copy of a struct before it gives a local string back", async () => {
+    await checkHeapApp(
+      `
+      interface Point { x: i32; y: i32 }
+      const program = new Program(board, { state: { y: 5 } });
+      function origin(): Point { return { x: 1, y: program.state.y }; }
+      function move(x: i32): Point {
+        const label = \`x\${x}\`;
+        if (label.length > 9) return origin();
+        return { ...origin(), x };
+      }
+      program.spawn(async () => {
+        const { x, y } = move(3);
+        log(\`\${x} \${y}\`);
+      });`,
+      "3 5",
+    );
+  });
+
   test("keeps inserted strings and rows through discarded splice removals", async () => {
     await checkHeapApp(
       `
