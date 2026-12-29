@@ -237,6 +237,7 @@ On all RP2 and Xtensa boards, `.panio/board.d.ts` exposes `program.spawn1(...)`.
 
 `#compiler` checks the SRAM budget before invoking GCC. `MemoryReport` counts task frames, device buffers, channels, array capacities, the largest buffer in each shared pool and the full heap region when emitted. `memory.ts` accounts for these additional costs.
 
+- Each executor in use counts once, so the one of core 1 only with `spawn1`.
 - The HAL and enabled stacks use manifest estimates. `httpOverheadBytes` (8192 B on ESP32, 16896 B on CYW43) adds to `wifiOverheadBytes` and the per-connection buffers. BLE adds `bleOverheadBytes`.
 - A camera uses one frame in SRAM or two in PSRAM. Only PSRAM frames add `MemoryReport.psramBytes` and `psramLimitBytes`. Each frame costs two bytes per pixel for RGB565, one for grayscale or an estimated one per five pixels for JPEG.
 - On AVR, `stackBytes` adds a 256 B stack margin to `totalSramBytes`. Deep calls that build long strings can need more.

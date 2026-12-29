@@ -2266,6 +2266,23 @@ test("reports the devices, channels and executor slots of a program", async () =
   expect(broken.report).toBeUndefined();
 });
 
+test("counts the executor of core 1 only for a program that uses it", async () => {
+  const app = `${PRELUDE}
+    const program = new Program(board);
+    program.spawn(async () => { log("0"); });`;
+  const both = `${app} program.spawn1(async () => { log("1"); });`;
+  const executors = await Promise.all(
+    [app, both].map(async (source) => {
+      const { memory } = await compile("pico", { "main.ts": source });
+      const items = memory?.items.filter(({ category }) => category === "rt") ?? [];
+      const bytes = items.reduce((total, item) => total + item.bytes, 0);
+      expect(memory?.rtOverheadBytes).toBe(bytes);
+      return items.map(({ name }) => name);
+    }),
+  );
+  expect(executors).toEqual([["executor of core 0"], ["executor of core 0", "executor of core 1"]]);
+});
+
 test("omits both reports when SRAM overflow accompanies a code generation error", async () => {
   const app = `${PRELUDE}
     const p = new Program(board, { devices: { strip: new NeoPixel(board.pins.D6, 600) } });

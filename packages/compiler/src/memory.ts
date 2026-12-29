@@ -34,7 +34,8 @@ function persistItems({ hal, mcu }: BoardManifest, { persist }: Features): Memor
   return [{ name: "persist runtime and storage", category: "hal", bytes: bytes[hal] }];
 }
 
-function rtItems({ hal, cores }: BoardManifest): readonly MemoryBreakdownItem[] {
+/** Without `spawn1`, a program has no executor for the second core of its board. */
+function rtItems({ hal }: BoardManifest, cores: number): readonly MemoryBreakdownItem[] {
   return Array.from({ length: cores }, (_, core) => ({
     name: `executor of core ${core}`,
     category: "rt",
@@ -77,7 +78,10 @@ function psramOf(
     : {};
 }
 
-type MeasuredProgram = Pick<GeneratedProgram, "statics" | "arrays" | "features" | "frames">;
+type MeasuredProgram = Pick<
+  GeneratedProgram,
+  "statics" | "arrays" | "features" | "frames" | "outline"
+>;
 
 function stackItems({ hal }: BoardManifest): readonly MemoryBreakdownItem[] {
   return hal === "avr" ? [{ name: "stack margin", category: "stack", bytes: AVR_STACK_BYTES }] : [];
@@ -116,14 +120,14 @@ function staticItems(statics: readonly StaticObject[], abi: Abi): readonly Memor
 /** Static SRAM of the firmware, and what is kept free for the stack. */
 export function reportMemory(
   board: BoardManifest,
-  { statics, arrays, features, frames }: MeasuredProgram,
+  { statics, arrays, features, frames, outline }: MeasuredProgram,
 ): MemoryReport {
   const abi = abiOf(board.hal);
   const items: readonly MemoryBreakdownItem[] = [
     ...halItems(board, features),
     ...persistItems(board, features),
     ...frameItems(frames),
-    ...rtItems(board),
+    ...rtItems(board, outline.cores),
     ...stackItems(board),
     ...staticItems(statics, abi),
   ];
