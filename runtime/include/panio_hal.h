@@ -103,7 +103,19 @@ void panio_hal_irq_restore(uint32_t state);
 
 /* ---- GPIO ---- */
 
+#ifdef PANIO_ESP32_RGB_LED_PIN
+void panio_esp32_configure_pad(uint8_t pin, panio_gpio_mode_t mode, panio_gpio_pull_t pull);
+void panio_esp32_configure_rgb(void);
+
+/* A known ordinary pin or input needs no WS2812 driver. */
+inline __attribute__((always_inline)) void panio_hal_gpio_configure(
+    uint8_t pin, panio_gpio_mode_t mode, panio_gpio_pull_t pull) {
+  if (pin == PANIO_ESP32_RGB_LED_PIN && mode == PANIO_GPIO_OUTPUT) panio_esp32_configure_rgb();
+  else panio_esp32_configure_pad(pin, mode, pull);
+}
+#else
 void panio_hal_gpio_configure(uint8_t pin, panio_gpio_mode_t mode, panio_gpio_pull_t pull);
+#endif
 bool panio_hal_gpio_read(uint8_t pin);
 void panio_hal_gpio_write(uint8_t pin, bool level);
 void panio_hal_gpio_toggle(uint8_t pin);

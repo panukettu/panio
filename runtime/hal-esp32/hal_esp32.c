@@ -280,15 +280,17 @@ static bool ws2812_send(ws2812_t *strip, const uint8_t *pixels, size_t len,
 
 /* ---- On-board RGB LED: a WS2812 that acts as a plain or dimmable LED on its pin ---- */
 
+typedef void (*pin_action_t)(uint8_t);
+
 #ifdef PANIO_ESP32_RGB_LED_PIN
 
 #define RGB_LED_FULL 64 /* full brightness of the on-board LEDs is blinding */
 
-static bool rgb_led_claimed;
+static _Atomic(pin_action_t) rgb_led_write;
 static uint8_t rgb_led_level;
 
 static bool rgb_led_active(uint8_t pin) {
-  return pin == PANIO_ESP32_RGB_LED_PIN && rgb_led_claimed;
+  return pin == PANIO_ESP32_RGB_LED_PIN && rgb_led_write;
 }
 
 /* Blocks for the 330 us that one pixel and its latch take. */
@@ -303,15 +305,14 @@ static void rgb_led_set(uint8_t level) {
   ws2812_close(&rgb_led);
 }
 
-static bool rgb_led_claim(uint8_t pin) {
-  if (pin != PANIO_ESP32_RGB_LED_PIN) return false;
-  rgb_led_claimed = true;
+void panio_esp32_configure_rgb(void) {
+  if (!is_output(PANIO_ESP32_RGB_LED_PIN)) return;
+  rgb_led_write = rgb_led_set;
   rgb_led_set(0);
-  return true;
 }
 
 static void rgb_led_release(uint8_t pin) {
-  if (rgb_led_active(pin)) rgb_led_claimed = false;
+  if (pin == PANIO_ESP32_RGB_LED_PIN) rgb_led_write = NULL;
 }
 
 #else
@@ -319,7 +320,6 @@ static void rgb_led_release(uint8_t pin) {
 #define RGB_LED_FULL 1
 static uint8_t rgb_led_level;
 static bool rgb_led_active(uint8_t pin) { return (void)pin, false; }
-static bool rgb_led_claim(uint8_t pin) { return (void)pin, false; }
 static void rgb_led_set(uint8_t level) { (void)level; }
 static void rgb_led_release(uint8_t pin) { (void)pin; }
 
@@ -372,7 +372,14 @@ static int pwm_channel_of(uint8_t pin) {
   return -1;
 }
 
+static _Atomic(pin_action_t) release_pwm;
+
 static void pwm_release(uint8_t pin) {
+  pin_action_t release = release_pwm;
+  if (release) release(pin);
+}
+
+static void release_channel(uint8_t pin) {
   if (pwm_channel_of(pin) < 0) return;
   _lock_acquire(&ledc_lock);
   int channel = pwm_channel_of(pin);
@@ -442,9 +449,10 @@ static panio_err_t pwm_claim(uint8_t pin, uint32_t freq_hz) {
 
 panio_err_t panio_hal_pwm_configure(uint8_t pin, uint32_t freq_hz) {
   if (!is_output(pin) || freq_hz == 0) return PANIO_ERR_INVALID;
-  if (rgb_led_claim(pin)) return PANIO_OK;
   panio_hal_gpio_configure(pin, PANIO_GPIO_OUTPUT, PANIO_GPIO_PULL_NONE);
+  if (rgb_led_active(pin)) return PANIO_OK;
   _lock_acquire(&ledc_lock);
+  release_pwm = release_channel;
   panio_err_t result = pwm_claim(pin, freq_hz);
   _lock_release(&ledc_lock);
   return result;
@@ -488,9 +496,14 @@ static gpio_pull_mode_t gpio_pull_of(panio_gpio_pull_t pull) {
 
 /* Takes the pin back from PWM, RMT and other peripherals. Outputs start low, open-drain pins start
  * released. Pads without an output driver have no pull resistors either. */
+#ifdef PANIO_ESP32_RGB_LED_PIN
+/* Emit an external definition for callers taking the function address. */
+extern void panio_hal_gpio_configure(uint8_t pin, panio_gpio_mode_t mode, panio_gpio_pull_t pull);
+void panio_esp32_configure_pad(uint8_t pin, panio_gpio_mode_t mode, panio_gpio_pull_t pull) {
+#else
 void panio_hal_gpio_configure(uint8_t pin, panio_gpio_mode_t mode, panio_gpio_pull_t pull) {
+#endif
   if (mode == PANIO_GPIO_INPUT ? !panio_esp32_is_gpio(pin) : !is_output(pin)) return;
-  if (mode == PANIO_GPIO_OUTPUT && rgb_led_claim(pin)) return;
   rgb_led_release(pin);
   pwm_release(pin);
   gpio_num_t gpio = (gpio_num_t)pin;
@@ -508,10 +521,13 @@ bool panio_hal_gpio_read(uint8_t pin) {
 }
 
 void panio_hal_gpio_write(uint8_t pin, bool level) {
-  if (rgb_led_active(pin)) {
-    rgb_led_set(level ? RGB_LED_FULL : 0);
+#ifdef PANIO_ESP32_RGB_LED_PIN
+  pin_action_t set_level = rgb_led_write;
+  if (pin == PANIO_ESP32_RGB_LED_PIN && set_level) {
+    set_level(level ? RGB_LED_FULL : 0);
     return;
   }
+#endif
   if (!is_output(pin)) return;
   uint32_t irq = panio_hal_irq_save();
   uint64_t mask = UINT64_C(1) << pin;
