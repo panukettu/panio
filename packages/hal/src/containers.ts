@@ -4,11 +4,6 @@ interface Slot<T> {
   item: T;
 }
 
-interface PendingSend<T> {
-  readonly item: T;
-  readonly resolve: () => void;
-}
-
 function elementAt<T>(elements: ArrayLike<T>, index: number): T {
   const element = elements[index];
   if (element === undefined) {
@@ -100,10 +95,17 @@ async function defer(run: () => void): Promise<void> {
   run();
 }
 
+function wakeNext(waiters: (() => void)[]): void {
+  const wake = waiters.shift();
+  if (wake !== undefined) {
+    void defer(wake);
+  }
+}
+
 export class Channel<T, N extends number> {
   readonly capacity: N;
   readonly #ring: (Slot<T> | undefined)[] = [];
-  readonly #senders: PendingSend<T>[] = [];
+  readonly #senders: (() => void)[] = [];
   readonly #receivers: (() => void)[] = [];
   #head = 0;
   #length = 0;
@@ -137,12 +139,11 @@ export class Channel<T, N extends number> {
   }
 
   async send(item: T): Promise<void> {
-    if (this.trySend(item)) {
-      return;
+    while (!this.trySend(item)) {
+      await new Promise<void>((resolve) => {
+        this.#senders.push(resolve);
+      });
     }
-    await new Promise<void>((resolve) => {
-      this.#senders.push({ item, resolve });
-    });
   }
 
   async recv(): Promise<T> {
@@ -160,7 +161,7 @@ export class Channel<T, N extends number> {
   #enqueue(item: T): void {
     this.#ring[(this.#head + this.#length) % this.capacity] = { item };
     this.#length += 1;
-    this.#wakeReceiver();
+    wakeNext(this.#receivers);
   }
 
   #dequeue(): Slot<T> | undefined {
@@ -171,22 +172,7 @@ export class Channel<T, N extends number> {
     this.#ring[this.#head] = undefined;
     this.#head = (this.#head + 1) % this.capacity;
     this.#length -= 1;
-    this.#admitSender();
+    wakeNext(this.#senders);
     return slot;
-  }
-
-  #admitSender(): void {
-    const sender = this.#senders.shift();
-    if (sender !== undefined) {
-      this.#enqueue(sender.item);
-      sender.resolve();
-    }
-  }
-
-  #wakeReceiver(): void {
-    const wake = this.#receivers.shift();
-    if (wake !== undefined) {
-      void defer(wake);
-    }
   }
 }

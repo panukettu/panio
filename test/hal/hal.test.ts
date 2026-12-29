@@ -169,6 +169,37 @@ describe("Channel", () => {
     expect(channel.length).toBe(0);
   });
 
+  test("leaves a freed slot open until a waiting sender runs", async () => {
+    const channel = new Channel<number, 1>(1);
+    const producer = (async () => {
+      for (const value of [1, 2, 3, 4, 5]) {
+        await channel.send(value);
+      }
+    })();
+    const batches: number[] = [];
+    for (let step = 0; step < 5; step += 1) {
+      await Bun.sleep(0);
+      let sum = 0;
+      while (!channel.isEmpty()) {
+        sum += channel.tryRecv() ?? 0;
+      }
+      batches.push(sum);
+    }
+    await producer;
+    expect(batches).toEqual([1, 2, 3, 4, 5]);
+
+    const full = new Channel<number, 1>(1);
+    expect(full.trySend(1)).toBe(true);
+    const waiting = full.send(2);
+    expect(full.tryRecv()).toBe(1);
+    expect(full.length).toBe(0);
+    expect(full.trySend(9)).toBe(true);
+    expect(await full.recv()).toBe(9);
+    expect(full.length).toBe(0);
+    await waiting;
+    expect(await full.recv()).toBe(2);
+  });
+
   test("carries payload-free signals", async () => {
     const channel = new Channel<void, 1>(1);
     await channel.send();
