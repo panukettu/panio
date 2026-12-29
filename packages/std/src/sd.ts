@@ -17,11 +17,11 @@ import {
   createPin,
   err,
   hz,
-  ok,
 } from "@0xp/panio/hal";
 
 import { DeviceQueue } from "./bus.ts";
 import type { HalDevice } from "./types.ts";
+import { decodeUtf8Bounded } from "./utf8.ts";
 
 export type { SdError, SdStat } from "@0xp/panio/hal";
 
@@ -131,14 +131,7 @@ export class SdCard implements HalDevice {
   async readText(path: string, maxBytes = 512): Promise<Result<string, SdError>> {
     const bytes = new Uint8Array(maxBytes + 1);
     const result = await this.#run(async (sd) => sd.read(path, 0, bytes));
-    if (!result.ok) {
-      return result;
-    }
-    if (result.value > maxBytes) {
-      return err("buffer_overflow");
-    }
-    const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-    return ok(decoder.decode(bytes.subarray(0, result.value)));
+    return result.ok ? decodeUtf8Bounded(bytes, result.value, maxBytes) : result;
   }
 
   /** Replaces the file. After `no_space` it holds the bytes that fit. */

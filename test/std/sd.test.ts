@@ -162,6 +162,15 @@ test("text longer than its limit overflows, counted in bytes", async () => {
   expect(await sd.readText("t")).toEqual(err("buffer_overflow"));
 });
 
+test("readText repairs invalid UTF-8 per byte and checks the repaired byte length", async () => {
+  const { sd } = await mounted();
+  await sd.write("bad", [0xff, 0xff]);
+  expect(await sd.readText("bad", 4)).toEqual(err("buffer_overflow"));
+  expect(await sd.readText("bad", 6)).toEqual(ok("\uFFFD\uFFFD"));
+  await sd.write("trunc", [0xe2, 0x82]);
+  expect(await sd.readText("trunc", 6)).toEqual(ok("\uFFFD\uFFFD"));
+});
+
 test("text keeps its byte order mark", async () => {
   const { sd } = await mounted();
   await sd.write("t", "\uFEFFhi");

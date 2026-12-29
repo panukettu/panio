@@ -111,6 +111,37 @@ test("UART propagates a framing error mid-line", async () => {
   expect(await uart.readLine()).toEqual(err("framing"));
 });
 
+test("UART overflows when UTF-8 repair exceeds rxBufferSize and ignores zero-byte reads", async () => {
+  const { board, sim } = createSimBoard("pico");
+  const uart = new Uart(board.uart0, { tx: sim.pin("GP0"), rx: sim.pin("GP1"), rxBufferSize: 4 });
+  uart.attachHal(board.hal);
+  sim.injectUartRx(0, Uint8Array.of(0xff, 0xff, 10, 0xff, 65, 10));
+  expect(await uart.readLine()).toEqual(err("buffer_overflow"));
+  expect(await uart.readLine()).toEqual(ok("\uFFFDA"));
+  sim.dispose();
+
+  const { hal } = new MockHal();
+  const emptyFirst = new Uart(
+    { __kind: "uart", id: 0 },
+    { tx: createPin(0, "TX", ["uart_tx"]), rx: createPin(1, "RX", ["uart_rx"]) },
+  );
+  let calls = 0;
+  emptyFirst.attachHal({
+    ...hal,
+    uart: {
+      ...hal.uart,
+      read: async (_, bytes) => {
+        calls += 1;
+        if (calls === 1) return ok(0);
+        bytes[0] = 66;
+        return ok(1);
+      },
+    },
+  });
+  expect(await emptyFirst.readByte()).toEqual(ok(66));
+  expect(calls).toBe(2);
+});
+
 test("Concurrent UART lines and bytes receive consecutive input in call order", async () => {
   const { board, sim } = createSimBoard("pico");
   const uart = new Uart(board.uart0, { tx: sim.pin("GP0"), rx: sim.pin("GP1"), rxBufferSize: 3 });
@@ -169,6 +200,38 @@ test("Detached UART reads cannot take input from the next session on the same po
   sim.injectUartRx(0, Uint8Array.of(66, 10));
   await sim.advance(0);
   expect(await Promise.race([fresh, Promise.resolve(undefined)])).toEqual(ok("B"));
+  sim.dispose();
+});
+
+test("UART readByte fails with framing when a zero-byte read finishes in the same turn as detach", async () => {
+  const { board, sim } = createSimBoard("pico");
+  const uart = new Uart(board.uart0, { tx: sim.pin("GP0"), rx: sim.pin("GP1") });
+  let calls = 0;
+  let finishRead:
+    | ((result: typeof ok extends never ? never : ReturnType<typeof ok<number>>) => void)
+    | undefined;
+  uart.attachHal({
+    ...board.hal,
+    uart: {
+      ...board.hal.uart,
+      read: () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise((resolve) => {
+            finishRead = resolve;
+          });
+        }
+        return new Promise(() => undefined);
+      },
+    },
+  });
+  const reading = uart.readByte();
+  await sim.advance(0);
+  finishRead?.(ok(0));
+  uart.detachHal();
+  await sim.advance(0);
+  expect(await Promise.race([reading, Promise.resolve(undefined)])).toEqual(err("framing"));
+  expect(calls).toBe(1);
   sim.dispose();
 });
 

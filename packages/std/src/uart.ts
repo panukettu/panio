@@ -14,6 +14,7 @@ import {
 } from "@0xp/panio/hal";
 
 import type { HalDevice } from "./types.ts";
+import { decodeUtf8Bounded, isScalar, utf8Width } from "./utf8.ts";
 
 export type { UartError } from "@0xp/panio/hal";
 
@@ -122,6 +123,9 @@ export class Uart implements HalDevice {
   }
 
   async #fill(session: UartSession): Promise<Result<number, UartError>> {
+    if (this.#session !== session) {
+      return err("framing");
+    }
     const detached = new Promise<Result<never, UartError>>((resolve) => {
       session.cancelRead = () => resolve(err("framing"));
     });
@@ -133,16 +137,16 @@ export class Uart implements HalDevice {
   }
 
   async #nextByte(session: UartSession): Promise<Result<u8, UartError>> {
-    if (this.#session !== session) {
-      return err("framing");
-    }
-    if (session.offset === session.length) {
+    while (session.offset === session.length) {
       const result = await this.#fill(session);
       if (!result.ok) {
         return result;
       }
       session.length = result.value;
       session.offset = 0;
+    }
+    if (this.#session !== session) {
+      return err("framing");
     }
     const byte = session.rx.get(session.offset);
     session.offset += 1;
@@ -174,16 +178,17 @@ export class Uart implements HalDevice {
       length += 1;
       byte = await this.#readByte(session);
     }
-    return byte.ok ? ok(decodeLine(line, length)) : byte;
+    return byte.ok ? decodeLine(line, length, this.#rxSize) : byte;
   }
 }
 
-function scalar(code: number): boolean {
-  return code <= 0x10_ff_ff && (code < 0xd8_00 || code > 0xdf_ff);
-}
-
-function width(code: number): number {
-  return 1 + Number(code > 0x7f) + Number(code > 0x7_ff) + Number(code > 0xff_ff);
+function decodeLine(
+  line: Bytes<number>,
+  length: number,
+  maxBytes: number,
+): Result<string, "buffer_overflow"> {
+  const end = length > 0 && line.get(length - 1) === CR ? length - 1 : length;
+  return decodeUtf8Bounded(line.raw(), end, maxBytes);
 }
 
 const PREFIX = [0, 0, 0xc0, 0xe0, 0xf0];
@@ -193,8 +198,8 @@ function encodeUtf8(text: string, into: Bytes<number>): Result<Uint8Array, "buff
   let offset = 0;
   for (const char of text) {
     const raw = char.codePointAt(0) ?? REPLACEMENT;
-    const code = scalar(raw) ? raw : REPLACEMENT;
-    const count = width(code);
+    const code = isScalar(raw) ? raw : REPLACEMENT;
+    const count = utf8Width(code);
     if (offset + count > into.length) {
       return err("buffer_overflow");
     }
@@ -205,45 +210,4 @@ function encodeUtf8(text: string, into: Bytes<number>): Result<Uint8Array, "buff
     offset += count;
   }
   return ok(into.raw().subarray(0, offset));
-}
-
-function sequenceLength(first: u8): number {
-  if (first < 0x80) {
-    return 1;
-  }
-  if (first < 0xc2 || first > 0xf4) {
-    return -1;
-  }
-  return 2 + Number(first >= 0xe0) + Number(first >= 0xf0);
-}
-
-function decodePoint(bytes: Bytes<number>, offset: number, end: number): number {
-  const first = bytes.get(offset);
-  const count = sequenceLength(first);
-  if (count === 1) {
-    return first;
-  }
-  if (count === -1 || offset + count > end) {
-    return -1;
-  }
-  let code = first & (0x7f >> count);
-  for (let i = offset + 1; i < offset + count; i += 1) {
-    if ((bytes.get(i) & 0xc0) !== 0x80) {
-      return -1;
-    }
-    code = (code << 6) | (bytes.get(i) & 0x3f);
-  }
-  return scalar(code) && width(code) === count ? code : -1;
-}
-
-function decodeLine(line: Bytes<number>, length: number): string {
-  const end = length > 0 && line.get(length - 1) === CR ? length - 1 : length;
-  let text = "";
-  let offset = 0;
-  while (offset < end) {
-    const code = decodePoint(line, offset, end);
-    text += String.fromCodePoint(code === -1 ? REPLACEMENT : code);
-    offset += width(code);
-  }
-  return text;
 }
