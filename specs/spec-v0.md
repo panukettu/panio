@@ -204,7 +204,7 @@ Add `persist: ["blinking"]` alongside `state` to remember the button setting acr
 
 `doctor --install` requires a project or `--board`. It downloads missing toolchains and SDKs. The flasher installs separately.
 
-`size` shows each group’s share of the linked totals and the totals against the same limits as `build`, including space reserved for `persist`. Both tables rank by the larger fraction of either limit. After the seven largest items, entries with source locations take priority for the remaining eight places. Inlined code counts toward its innermost function where debug information allows. Initialized data counts in both columns. The group totals match `build`. With `--json`, success emits one `size` event with the same `SizeReport` as `size({ projectRoot, board })` from `@0xp/panio`.
+`size` shows each group’s share of the linked totals and the totals against the same limits as `build`. The flash limit excludes the first 64 KiB on ESP32 and any space reserved for `persist`. Both tables rank by the larger fraction of either limit. After the seven largest items, entries with source locations take priority for the remaining eight places. Inlined code counts toward its innermost function where debug information allows. Initialized data counts in both columns. The group totals match `build`. With `--json`, success emits one `size` event with the same `SizeReport` as `size({ projectRoot, board })` from `@0xp/panio`.
 
 - Every command except `boards` and `ports` takes `--dir <path>` and defaults to the working directory.
 - Global flags, before or after the command: `--json`, `-h` / `--help`, `-v` / `--version`.

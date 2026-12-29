@@ -74,7 +74,7 @@ function formatUsage(id: BoardId, { flashBytes, flashLimitBytes, sramBytes }: Bu
   const board = describeBoard(id);
   return formatTable([
     ["MEMORY", "USED", "LIMIT", "USAGE"],
-    usageRow("Flash", flashBytes, flashLimitBytes ?? board.flashBytes),
+    usageRow("Flash", flashBytes, flashLimitBytes),
     usageRow("SRAM", sramBytes, board.sramBytes),
   ]);
 }

@@ -180,7 +180,7 @@ export interface FirmwareSize {
 
 /** Sizes are zero for host builds, whose executables are not firmware images. */
 export interface BuildResult extends FirmwareSize {
-  readonly flashLimitBytes?: number;
+  readonly flashLimitBytes: number;
   readonly elfPath: string;
   readonly artifactPath: string;
   readonly artifactFormat: ArtifactFormat;

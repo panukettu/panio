@@ -218,7 +218,7 @@ export async function buildForSize(options: BuildOptions) {
   const job = await prepare(options, true);
   const { elfPath, flashLimitBytes } = await makeFirmware(job, performance.now());
   const board = getBoard(options.board);
-  return inspectFirmware(elfPath, job.plan.compiler, board, options.features, flashLimitBytes);
+  return inspectFirmware(elfPath, job.plan.compiler, board, flashLimitBytes, options.features);
 }
 
 async function makeFirmware(job: Job, startedAt: number): Promise<BuildResult> {
@@ -235,9 +235,7 @@ async function makeFirmware(job: Job, startedAt: number): Promise<BuildResult> {
   job.emit({ type: "artifact_ready", path: artifactPath, format: artifactFormat, bytes });
   return {
     ...size,
-    ...(options.features?.persist && {
-      flashLimitBytes: applicationFlashBytes(getBoard(options.board), true),
-    }),
+    flashLimitBytes: applicationFlashBytes(getBoard(options.board), options.features?.persist),
     elfPath,
     artifactPath,
     artifactFormat,

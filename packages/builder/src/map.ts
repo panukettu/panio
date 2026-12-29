@@ -170,8 +170,8 @@ export async function inspectFirmware(
   elfPath: string,
   compiler: string,
   board: BoardManifest,
+  flashLimit: number,
   features: BuildFeatures = {},
-  flashLimit = board.flashBytes,
 ): Promise<LinkedFirmware> {
   const linked = await measure(
     await Bun.file(elfPath).bytes(),

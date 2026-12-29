@@ -91,6 +91,7 @@ for (const board of Object.keys(starters) as (keyof typeof starters)[]) {
       const { report } = result;
       expect(events.at(-1)).toEqual({ type: "size", board, report });
       expect(report).toMatchObject({ flashBytes, sramBytes });
+      expect(built.firmware.flashLimitBytes).toBe(report.flashLimit);
       expect(report.groups.reduce((sum, group) => sum + group.flashBytes, 0)).toBe(flashBytes);
       expect(report.groups.reduce((sum, group) => sum + group.sramBytes, 0)).toBe(sramBytes);
       const names = report.groups.map(({ name }) => name);
@@ -102,6 +103,7 @@ for (const board of Object.keys(starters) as (keyof typeof starters)[]) {
       }
       const unknown = report.groups.find(({ name }) => name === "Unattributed");
       if (board === "esp32-c3") {
+        expect(report.flashLimit).toBe(4_128_768);
         expect(unknown?.flashBytes ?? 0).toBeLessThan(3000);
         expect(report.groups.find((g) => g.name === "Radio")?.flashBytes).toBeGreaterThan(100000);
       }
@@ -440,6 +442,9 @@ p.every(ms(1000),()=>{p.state.count+=1;});`,
       if (!measured.ok) throw new Error(measured.message);
       const { groups, items, flashLimit } = measured.report;
       expect(built.firmware.flashLimitBytes).toBe(flashLimit);
+      if (board === "esp32-c3") {
+        expect(flashLimit).toBe(4_096_000);
+      }
       expect(groups.map((g) => g.name)).not.toContain("Radio");
       if (board === "arduino-nano") {
         expect(groups.map((g) => g.name)).not.toContain("ESP-IDF");
