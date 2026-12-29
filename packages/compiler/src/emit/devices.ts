@@ -332,7 +332,7 @@ function pinState(device: PinDevice): DeviceState {
       return [HX711, { scale: floatLiteral(scale), offset, dout, sck, gain_pulses: gainPulses }];
     }
     default: {
-      return [BUZZER, { volume: floatLiteral(device.volume), pin: device.pin }];
+      return [BUZZER, { duty: Math.round(device.volume * 0.5 * 0xff_ff), pin: device.pin }];
     }
   }
 }

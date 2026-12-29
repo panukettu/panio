@@ -83,7 +83,7 @@ typedef struct {
   uint8_t pwm_pin, in1, in2;
   bool inverted, configured;
 } panio_motor_t;
-typedef struct { uint8_t pin; float volume; uint32_t generation; } panio_buzzer_t;
+typedef struct { uint32_t generation; uint16_t duty; uint8_t pin; } panio_buzzer_t;
 typedef struct {
   uint32_t generation, duration_ms;
   uint16_t freq_hz;
@@ -726,7 +726,7 @@ static void check_two_pin_motor(void) {
   assert(!mock.duty[6] && mock.duty[7] == 32768);
 }
 
-static panio_buzzer_t buzzer = {.pin = 4, .volume = 0.5f};
+static panio_buzzer_t buzzer = {.pin = 4, .duty = 16384};
 TASK(buzzer_beep, buzzer)
 
 static void check_buzzer(void) {
@@ -736,10 +736,9 @@ static void check_buzzer(void) {
   start(buzzer_beep, &first);
   run(4);
   assert(pwm_hz[4] == 440 && mock.duty[4] == 16384);
-  buzzer.volume = 2;
   panio_buzzer_tone(&buzzer, 880);
   run(1);
-  assert(pwm_hz[4] == 880 && mock.duty[4] == 32768);
+  assert(pwm_hz[4] == 880 && mock.duty[4] == 16384);
   panio_buzzer_tone(&buzzer, 0);
   assert(!mock.duty[4]);
   start(buzzer_beep, &second);

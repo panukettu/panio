@@ -682,7 +682,7 @@ export const MOTOR = struct("motor", {
   configured: BOOL,
 });
 
-export const BUZZER = struct("buzzer", { volume: F32, generation: U32, pin: U8 });
+export const BUZZER = struct("buzzer", { generation: U32, duty: U16, pin: U8 });
 
 export const BUZZER_OP = struct("buzzer_op", {
   generation: U32,

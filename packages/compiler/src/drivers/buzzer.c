@@ -11,11 +11,8 @@ static void panio_buzzer_tone(panio_buzzer_t *dev, uint16_t freq_hz) {
     return;
   }
   dev->generation++;
-  float level = dev->volume;
-  if (!(level > 0.0f)) level = 0.0f;
-  if (level > 1.0f) level = 1.0f;
   panio_hal_pwm_configure(dev->pin, freq_hz);
-  panio_hal_pwm_set_duty_u16(dev->pin, (uint16_t)(level * 0.5f * 65535.0f + 0.5f));
+  panio_hal_pwm_set_duty_u16(dev->pin, dev->duty);
 }
 
 /* @snippet panio_buzzer_beep */
