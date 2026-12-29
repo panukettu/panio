@@ -13,14 +13,6 @@ static const uint8_t pin_slots[] PROGMEM = {
     UNBONDED,        UNBONDED,        SLOT(PORT_C, 0), SLOT(PORT_C, 1), SLOT(PORT_C, 2),
 };
 
-enum {
-  PIN_SDA = 20,
-  PIN_SCL = 21,
-  PIN_MOSI = 32,
-  PIN_MISO = 33,
-  PIN_SCK = 34,
-  PIN_SS = PANIO_PIN_NONE
-};
 enum { PIN_UART_RX = 0, PIN_UART_TX = 1 };
 
 /* ---- Board bring-up ---- */
@@ -102,13 +94,6 @@ static void pin_pull_up(avr_pin_t pin, bool on) {
   uint8_t sense = *pin_control(pin) & PORT_ISC_gm;
   *pin_control(pin) = sense | (on ? PORT_PULLUPEN_bm : 0);
 }
-
-ISR(PORTA_PORT_vect) { scan_edges(); }
-ISR(PORTB_PORT_vect, ISR_ALIASOF(PORTA_PORT_vect));
-ISR(PORTC_PORT_vect, ISR_ALIASOF(PORTA_PORT_vect));
-ISR(PORTD_PORT_vect, ISR_ALIASOF(PORTA_PORT_vect));
-ISR(PORTE_PORT_vect, ISR_ALIASOF(PORTA_PORT_vect));
-ISR(PORTF_PORT_vect, ISR_ALIASOF(PORTA_PORT_vect));
 
 #define EDGES_POLLED false
 
@@ -215,111 +200,6 @@ static void pwm_release(uint8_t pin) {
   if (pwm_on_tcb(pin)) tcb_of(pin)->CTRLB = TCB_CNTMODE_PWM8_gc;
   else TCA0.SINGLE.CTRLB &= (uint8_t)~tca_enable_mask(pin);
   pwm_claimed &= (uint8_t)~PWM_CLAIM(pin);
-}
-
-/* ---- ADC ---- */
-
-static uint8_t adc_channel(uint8_t pin) { return pin >= 14 && pin <= 19 ? pin - 14 : NO_CHANNEL; }
-
-static void adc_start(uint8_t channel) {
-  ADC0.CTRLC = ADC_SAMPCAP_bm | ADC_REFSEL_VDDREF_gc | ADC_PRESC_DIV16_gc;
-  ADC0.MUXPOS = channel;
-  ADC0.INTCTRL = ADC_RESRDY_bm;
-  ADC0.CTRLA = ADC_RESSEL_10BIT_gc | ADC_ENABLE_bm;
-  ADC0.COMMAND = ADC_STCONV_bm;
-}
-
-/* Reading RES clears the interrupt flag. */
-ISR(ADC0_RESRDY_vect) { adc_complete(ADC0.RES); }
-
-/* ---- I2C ---- */
-
-static bool i2c_ready(void) { return TWI0.MCTRLA & TWI_ENABLE_bm; }
-
-static void i2c_enable(uint32_t freq_hz) {
-  /* 5 cycles of synchronisation plus about 300 ns of rise time per period */
-  uint32_t half_period = F_CPU / 2 / freq_hz;
-  uint32_t baud = half_period > 8 ? half_period - 7 : 1;
-  TWI0.MCTRLA = 0;
-  TWI0.MBAUD = baud > 255 ? 255 : (uint8_t)baud;
-  TWI0.MCTRLA = TWI_WIEN_bm | TWI_RIEN_bm | TWI_ENABLE_bm;
-  TWI0.MSTATUS = TWI_BUSSTATE_IDLE_gc;
-}
-
-static void i2c_address(void) { TWI0.MADDR = (uint8_t)(i2c.addr << 1) | (i2c.tx_left == 0); }
-
-static bool i2c_begin(void) {
-  i2c_address();
-  return true;
-}
-
-static void i2c_abort(void) {
-  uint8_t control = TWI0.MCTRLA;
-  TWI0.MCTRLA = 0;
-  TWI0.MCTRLA = control;
-  TWI0.MSTATUS = TWI_BUSSTATE_IDLE_gc;
-}
-
-static void i2c_stop(panio_err_t err) {
-  TWI0.MCTRLB = TWI_ACKACT_NACK_gc | TWI_MCMD_STOP_gc;
-  i2c_complete(err);
-}
-
-static void i2c_byte_received(void) {
-  *i2c.rx++ = TWI0.MDATA;
-  if (--i2c.rx_left > 0) TWI0.MCTRLB = TWI_ACKACT_ACK_gc | TWI_MCMD_RECVTRANS_gc;
-  else i2c_stop(PANIO_OK);
-}
-
-static void i2c_byte_sent(void) {
-  if (i2c.tx_left > 0) {
-    i2c.tx_left--;
-    TWI0.MDATA = *i2c.tx++;
-  } else if (i2c.rx_left > 0) {
-    i2c_address();
-  } else {
-    i2c_stop(PANIO_OK);
-  }
-}
-
-ISR(TWI0_TWIM_vect) {
-  i2c.timeout_ms = I2C_TIMEOUT_MS;
-  uint8_t status = TWI0.MSTATUS;
-  if (status & (TWI_ARBLOST_bm | TWI_BUSERR_bm)) {
-    TWI0.MSTATUS = TWI_WIF_bm | TWI_RIF_bm | TWI_ARBLOST_bm | TWI_BUSERR_bm;
-    i2c_complete(status & TWI_BUSERR_bm ? PANIO_ERR_BUS : PANIO_ERR_ARB);
-  } else if (status & TWI_RIF_bm) {
-    i2c_byte_received();
-  } else if (status & TWI_RXACK_bm) {
-    i2c_stop(PANIO_ERR_NACK);
-  } else {
-    i2c_byte_sent();
-  }
-}
-
-/* ---- SPI ---- */
-
-static bool spi_ready(void) { return SPI0.CTRLA & SPI_ENABLE_bm; }
-
-static bool spi_enable(uint32_t freq_hz, uint8_t mode) {
-  /* shift 1..7 = F_CPU / 2..128 */
-  uint8_t shift = 1;
-  while (shift < 8 && (F_CPU >> shift) > freq_hz) shift++;
-  if (shift == 8) return false;
-  /* CLK2X halves the prescalers 4, 16, 64 and 128. */
-  uint8_t rate = shift == 7 ? 3 : (uint8_t)((shift - 1) >> 1);
-  uint8_t doubled = shift < 7 && (shift & 1) ? SPI_CLK2X_bm : 0;
-  SPI0.CTRLB = SPI_SSD_bm | mode;
-  SPI0.INTCTRL = SPI_IE_bm;
-  SPI0.CTRLA = SPI_MASTER_bm | doubled | (uint8_t)(rate << 1) | SPI_ENABLE_bm;
-  return true;
-}
-
-static void spi_send(uint8_t byte) { SPI0.DATA = byte; }
-
-ISR(SPI0_INT_vect) {
-  SPI0.INTFLAGS = SPI_IF_bm;
-  spi_next(SPI0.DATA);
 }
 
 /* ---- UART: USART1 on D0/D1, the log on USART3 behind the on-board USB bridge ---- */

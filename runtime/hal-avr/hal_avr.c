@@ -1,24 +1,19 @@
 /* Bare-register HAL over avr-libc for ATmega328P, ATmega32U4 and ATmega4809 at 16 MHz.
  *
- * This file owns the transfer state machines; avr_classic.h and avr_mega0.h own the registers. */
+ * Interrupt-driven peripherals live in separate archive members so unused vectors stay weak. */
 
-#include "panio_hal.h"
+#include "avr_internal.h"
 
 #include <avr/interrupt.h>
 #include <avr/io.h>
 #include <avr/pgmspace.h>
 #include <avr/sleep.h>
 
-#ifndef F_CPU
-#define F_CPU 16000000UL
-#endif
 _Static_assert(F_CPU == 16000000UL, "WS2812 and timebase timing assume 16 MHz");
 
 #define LOG_BAUD 115200
-#define I2C_TIMEOUT_MS 50 /* without progress on the bus, clock stretching included */
 #define UART_RING 32
 #define LOG_RING 32
-#define NO_CHANNEL 0xFF
 #define NO_SLOT 0xFF
 #define SLOT(port, bit) ((uint8_t)((port) << 3 | (bit)))
 
@@ -27,32 +22,6 @@ typedef struct {
   uint8_t bit;
   uint8_t mask;
 } avr_pin_t;
-
-/* owner is task_id + 1, 0 = idle */
-static struct {
-  uint16_t *out_value;
-  volatile uint8_t owner;
-} adc;
-
-static struct {
-  const uint8_t *tx;
-  uint8_t *rx;
-  panio_err_t *out_err;
-  uint16_t tx_left;
-  uint16_t rx_left;
-  uint8_t addr;
-  uint8_t timeout_ms;
-  volatile uint8_t owner;
-} i2c;
-
-static struct {
-  const uint8_t *tx;
-  uint8_t *rx;
-  panio_err_t *out_err;
-  size_t left;
-  uint8_t cs;
-  volatile uint8_t owner;
-} spi;
 
 static struct {
   const uint8_t *tx;
@@ -79,10 +48,6 @@ static bool log_active;                     /* a byte was sent, so the transmitt
 static volatile bool woken; /* an event was pushed since the CPU went to sleep */
 
 /* Upcalls from the register layer's ISRs. */
-static void scan_edges(void);
-static void adc_complete(uint16_t raw);
-static void i2c_complete(panio_err_t err);
-static void spi_next(uint8_t received);
 static void uart_receive(uint8_t byte);
 static void uart_receive_error(panio_err_t err);
 static void uart_service(void);
@@ -120,7 +85,7 @@ void panio_avr_push(panio_isr_event_t event) {
   woken = true;
 }
 
-static void complete(volatile uint8_t *owner, panio_err_t *out_err, panio_err_t err) {
+void panio_avr_complete(volatile uint8_t *owner, panio_err_t *out_err, panio_err_t err) {
   uint8_t task_id = (uint8_t)(*owner - 1);
   if (out_err != NULL) *out_err = err;
   *owner = 0;
@@ -132,17 +97,13 @@ static void complete(volatile uint8_t *owner, panio_err_t *out_err, panio_err_t 
 static uint32_t alarm_ms;
 static bool alarm_armed;
 
-static void i2c_check_timeout(void) {
-  if (i2c.owner == 0 || --i2c.timeout_ms > 0) return;
-  i2c_abort();
-  i2c_complete(PANIO_ERR_TIMEOUT);
-}
+extern void panio_avr_i2c_tick(void) __attribute__((weak));
 
 ISR(TICK_VECTOR) {
   tick_clear();
   clock_advance();
-  i2c_check_timeout();
-  if (EDGES_POLLED) scan_edges();
+  if (panio_avr_i2c_tick) panio_avr_i2c_tick();
+  if (EDGES_POLLED) panio_avr_scan_edges();
 }
 
 void panio_hal_init(void) {
@@ -272,7 +233,7 @@ static void set_watch(uint8_t *masks, avr_pin_t pin, uint8_t on) {
   if (on) masks[pin.port] |= pin.mask;
 }
 
-void panio_hal_gpio_watch_edge(uint8_t id, panio_gpio_edge_t edge) {
+void panio_avr_watch_edge(uint8_t id, panio_gpio_edge_t edge) {
   avr_pin_t pin;
   if (!find_pin(id, &pin)) return;
   uint32_t irq = panio_hal_irq_save();
@@ -296,7 +257,7 @@ static void push_edges(uint8_t port, uint8_t fired, uint8_t levels, uint16_t now
   }
 }
 
-static void scan_edges(void) {
+void panio_avr_scan_edges(void) {
   uint16_t now_us = (uint16_t)clock_us_locked();
   edges_ack();
   for (uint8_t port = 0; port < AVR_PORTS; port++) {
@@ -340,113 +301,6 @@ void panio_hal_pwm_stop(uint8_t id) {
   panio_hal_irq_restore(irq);
 }
 
-/* ---- ADC ---- */
-
-panio_err_t panio_hal_adc_read_async(uint8_t pin, uint8_t task_id, uint16_t *out_value) {
-  uint8_t channel = adc_channel(pin);
-  if (channel == NO_CHANNEL) return PANIO_ERR_INVALID;
-  if (adc.owner != 0) return PANIO_ERR_BUSY;
-  adc.out_value = out_value;
-  adc.owner = (uint8_t)(task_id + 1);
-  adc_start(channel);
-  return PANIO_OK;
-}
-
-static void adc_complete(uint16_t raw) {
-  *adc.out_value = (uint16_t)(raw << 6 | raw >> 4);
-  complete(&adc.owner, NULL, PANIO_OK);
-}
-
-/* ---- I2C ---- */
-
-panio_err_t panio_hal_i2c_configure(uint8_t bus, uint8_t sda, uint8_t scl, uint32_t freq_hz) {
-  if (bus != 0 || sda != PIN_SDA || scl != PIN_SCL || freq_hz < 10000) return PANIO_ERR_INVALID;
-  if (i2c.owner != 0) return PANIO_ERR_BUSY;
-  panio_hal_gpio_configure(sda, PANIO_GPIO_INPUT, PANIO_GPIO_PULL_UP);
-  panio_hal_gpio_configure(scl, PANIO_GPIO_INPUT, PANIO_GPIO_PULL_UP);
-  i2c_enable(freq_hz < 400000 ? freq_hz : 400000);
-  return PANIO_OK;
-}
-
-static void i2c_complete(panio_err_t err) { complete(&i2c.owner, i2c.out_err, err); }
-
-panio_err_t panio_hal_i2c_write_read_async(uint8_t bus, uint8_t addr, const uint8_t *tx,
-                                           uint16_t tx_len, uint8_t *rx, uint16_t rx_len,
-                                           uint8_t task_id, panio_err_t *out_err) {
-  if (bus != 0 || addr > 0x7F || (tx_len == 0 && rx_len == 0)) return PANIO_ERR_INVALID;
-  if (!i2c_ready()) return PANIO_ERR_INVALID;
-  if (i2c.owner != 0) return PANIO_ERR_BUSY;
-  i2c.tx = tx;
-  i2c.tx_left = tx_len;
-  i2c.rx = rx;
-  i2c.rx_left = rx_len;
-  i2c.addr = addr;
-  i2c.out_err = out_err;
-  i2c.timeout_ms = I2C_TIMEOUT_MS;
-  i2c.owner = (uint8_t)(task_id + 1);
-  if (i2c_begin()) return PANIO_OK;
-  i2c.owner = 0;
-  return PANIO_ERR_BUS;
-}
-
-panio_err_t panio_hal_i2c_write_async(uint8_t bus, uint8_t addr, const uint8_t *tx, uint16_t tx_len,
-                                      uint8_t task_id, panio_err_t *out_err) {
-  return panio_hal_i2c_write_read_async(bus, addr, tx, tx_len, NULL, 0, task_id, out_err);
-}
-
-panio_err_t panio_hal_i2c_read_async(uint8_t bus, uint8_t addr, uint8_t *rx, uint16_t rx_len,
-                                     uint8_t task_id, panio_err_t *out_err) {
-  return panio_hal_i2c_write_read_async(bus, addr, NULL, 0, rx, rx_len, task_id, out_err);
-}
-
-/* ---- SPI ---- */
-
-/* The clock is the fastest supported one that does not exceed freq_hz. */
-panio_err_t panio_hal_spi_configure(uint8_t bus, uint8_t mosi, uint8_t miso, uint8_t sck,
-                                    uint8_t cs, uint32_t freq_hz, uint8_t mode) {
-  bool pins_ok = mosi == PIN_MOSI && sck == PIN_SCK && (miso == PIN_MISO || miso == PANIO_PIN_NONE);
-  if (bus != 0 || !pins_ok || mode > 3) return PANIO_ERR_INVALID;
-  if (spi.owner != 0) return PANIO_ERR_BUSY;
-  /* Classic AVR drops out of master mode when SS is an input and reads low. */
-  uint8_t outputs[] = {PIN_SS, cs, mosi, sck};
-  for (uint8_t i = 0; i < sizeof outputs; i++) {
-    panio_avr_output(outputs[i], i < 2);
-  }
-  if (!spi_enable(freq_hz, mode)) return PANIO_ERR_INVALID;
-  if (miso == PIN_MISO) panio_hal_gpio_configure(miso, PANIO_GPIO_INPUT, PANIO_GPIO_PULL_NONE);
-  spi.cs = cs;
-  return PANIO_OK;
-}
-
-panio_err_t panio_hal_spi_transfer_async(uint8_t bus, const uint8_t *tx, uint8_t *rx, size_t len,
-                                         uint8_t task_id, panio_err_t *out_err) {
-  if (bus != 0 || !spi_ready() || len == 0) return PANIO_ERR_INVALID;
-  if (spi.owner != 0) return PANIO_ERR_BUSY;
-  spi.tx = tx + 1;
-  spi.rx = rx;
-  spi.left = len;
-  spi.out_err = out_err;
-  spi.owner = (uint8_t)(task_id + 1);
-  panio_hal_gpio_write(spi.cs, false);
-  spi_send(*tx);
-  return PANIO_OK;
-}
-
-panio_err_t panio_hal_spi_write_async(uint8_t bus, const uint8_t *tx, size_t len, uint8_t task_id,
-                                      panio_err_t *out_err) {
-  return panio_hal_spi_transfer_async(bus, tx, NULL, len, task_id, out_err);
-}
-
-static void spi_next(uint8_t received) {
-  if (spi.rx != NULL) *spi.rx++ = received;
-  if (--spi.left > 0) {
-    spi_send(*spi.tx++);
-    return;
-  }
-  panio_hal_gpio_write(spi.cs, true);
-  complete(&spi.owner, spi.out_err, PANIO_OK);
-}
-
 /* ---- UART ---- */
 
 panio_err_t panio_hal_uart_configure(uint8_t bus, uint8_t tx, uint8_t rx, uint32_t baud) {
@@ -484,7 +338,7 @@ static void uart_service(void) {
   uart_send(*uart_tx.tx++);
   USART1.STATUS = USART_TXCIF_bm;
 #endif
-  if (--uart_tx.left == 0) complete(&uart_tx.owner, uart_tx.out_err, PANIO_OK);
+  if (--uart_tx.left == 0) panio_avr_complete(&uart_tx.owner, uart_tx.out_err, PANIO_OK);
 }
 
 static void finish_uart_read(void) {
@@ -495,7 +349,7 @@ static void finish_uart_read(void) {
   panio_err_t err = (panio_err_t)uart_rx.pending_err;
   uart_rx.pending_err = PANIO_OK;
   *uart_rx.out_len = len;
-  complete(&uart_rx.owner, uart_rx.out_err, err);
+  panio_avr_complete(&uart_rx.owner, uart_rx.out_err, err);
 }
 
 /* A receive error completes the read that follows it, together with the bytes that did arrive. */
@@ -767,7 +621,7 @@ static void sleep_until_wake(const panio_sleep_cfg_t *cfg) {
   }
 }
 
-_Noreturn void panio_hal_deep_sleep(const panio_sleep_cfg_t *cfg) {
+_Noreturn void panio_avr_deep_sleep(const panio_sleep_cfg_t *cfg) {
   sleep_flush();
   sleep_until_wake(cfg);
   sleep_reset();

@@ -1,7 +1,6 @@
 /* Register layer for ATmega328P and ATmega32U4. Included once, by hal_avr.c. */
 
 #include <avr/wdt.h>
-#include <util/twi.h>
 
 #if defined(__AVR_ATmega328P__)
 
@@ -13,8 +12,6 @@ static const uint8_t pin_slots[] PROGMEM = {
     SLOT(PORT_B, 2), SLOT(PORT_B, 3), SLOT(PORT_B, 4), SLOT(PORT_B, 5), SLOT(PORT_C, 0),
     SLOT(PORT_C, 1), SLOT(PORT_C, 2), SLOT(PORT_C, 3), SLOT(PORT_C, 4), SLOT(PORT_C, 5),
 };
-
-enum { PIN_SDA = 18, PIN_SCL = 19, PIN_MOSI = 11, PIN_MISO = 12, PIN_SCK = 13, PIN_SS = 10 };
 
 #define USART_RX_VECTOR USART_RX_vect
 #define USART_UDRE_VECTOR USART_UDRE_vect
@@ -35,8 +32,6 @@ static const uint8_t pin_slots[] PROGMEM = {
     SLOT(PORT_B, 1), SLOT(PORT_B, 2), SLOT(PORT_B, 0), SLOT(PORT_F, 7), SLOT(PORT_F, 6),
     SLOT(PORT_F, 5), SLOT(PORT_F, 4), SLOT(PORT_F, 1), SLOT(PORT_F, 0),
 };
-
-enum { PIN_SDA = 2, PIN_SCL = 3, PIN_MOSI = 16, PIN_MISO = 14, PIN_SCK = 15, PIN_SS = 17 };
 
 #define USART_RX_VECTOR USART1_RX_vect
 #define USART_UDRE_VECTOR USART1_UDRE_vect
@@ -143,10 +138,6 @@ static bool pin_latch(avr_pin_t pin) { return *port_out(pin.port) & pin.mask; }
 
 #if defined(__AVR_ATmega328P__)
 
-ISR(PCINT0_vect) { scan_edges(); }
-ISR(PCINT1_vect, ISR_ALIASOF(PCINT0_vect));
-ISR(PCINT2_vect, ISR_ALIASOF(PCINT0_vect));
-
 #define EDGES_POLLED false
 
 static void edge_irq(avr_pin_t pin, bool on) {
@@ -163,13 +154,6 @@ static uint8_t arm_wake_pin(avr_pin_t pin, bool level) {
 #else
 
 /* Only PORTB, PD0-PD3 and PE6 can interrupt; edges on other pins are sampled on every tick. */
-ISR(PCINT0_vect) { scan_edges(); }
-ISR(INT0_vect, ISR_ALIASOF(PCINT0_vect));
-ISR(INT1_vect, ISR_ALIASOF(PCINT0_vect));
-ISR(INT2_vect, ISR_ALIASOF(PCINT0_vect));
-ISR(INT3_vect, ISR_ALIASOF(PCINT0_vect));
-ISR(INT6_vect, ISR_ALIASOF(PCINT0_vect));
-
 static bool edges_polled;
 #define EDGES_POLLED edges_polled
 
@@ -388,133 +372,6 @@ static void pwm_release(uint8_t pin) {
   set_bits(&_SFR_MEM8(channel.control), channel.connect, false);
   pwm_claimed &= (uint8_t)~_BV(index);
 }
-
-/* ---- ADC ---- */
-
-static uint8_t adc_channel(uint8_t pin) {
-#if defined(__AVR_ATmega328P__)
-  return pin >= 14 && pin <= 21 ? pin - 14 : NO_CHANNEL;
-#else
-  static const uint8_t channels[] PROGMEM = {
-      NO_CHANNEL, NO_CHANNEL, NO_CHANNEL, NO_CHANNEL, 8, NO_CHANNEL, 10,         NO_CHANNEL,
-      11,         12,         13,         NO_CHANNEL, 9, NO_CHANNEL, NO_CHANNEL, NO_CHANNEL,
-      NO_CHANNEL, NO_CHANNEL, 7,          6,          5, 4,          1,          0};
-  return pin < sizeof channels ? pgm_read_byte(&channels[pin]) : NO_CHANNEL;
-#endif
-}
-
-static void adc_start(uint8_t channel) {
-  ADMUX = _BV(REFS0) | (channel & 7);
-#if defined(__AVR_ATmega32U4__)
-  ADCSRB = channel & 8 ? _BV(MUX5) : 0;
-#endif
-  ADCSRA = _BV(ADEN) | _BV(ADSC) | _BV(ADIE) | _BV(ADPS2) | _BV(ADPS1) | _BV(ADPS0);
-}
-
-ISR(ADC_vect) { adc_complete(ADC); }
-
-/* ---- I2C ---- */
-
-#define TWI_GO (_BV(TWINT) | _BV(TWEN) | _BV(TWIE))
-
-static bool i2c_ready(void) { return TWCR & _BV(TWEN); }
-
-static void i2c_enable(uint32_t freq_hz) {
-  uint32_t period = F_CPU / freq_hz;
-  uint32_t divider = period <= 16 ? 0 : (period - 16 + 1) / 2;
-  TWSR = divider > 255 ? _BV(TWPS0) : 0;
-  TWBR = (uint8_t)(divider > 255 ? (divider + 3) / 4 : divider);
-  TWCR = _BV(TWEN);
-}
-
-/* A stop condition takes a few microseconds, unless SCL is stuck low. */
-static bool i2c_begin(void) {
-  for (uint8_t spins = 0; TWCR & _BV(TWSTO); spins++) {
-    if (spins == 255) return false;
-  }
-  TWCR = TWI_GO | _BV(TWSTA);
-  return true;
-}
-
-static void i2c_abort(void) {
-  TWCR = 0;
-  TWCR = _BV(TWEN);
-}
-
-static void i2c_stop(panio_err_t err) {
-  TWCR = _BV(TWINT) | _BV(TWEN) | _BV(TWSTO);
-  i2c_complete(err);
-}
-
-static void i2c_send_next(void) {
-  if (i2c.tx_left > 0) {
-    i2c.tx_left--;
-    TWDR = *i2c.tx++;
-    TWCR = TWI_GO;
-  } else if (i2c.rx_left > 0) {
-    TWCR = TWI_GO | _BV(TWSTA);
-  } else {
-    i2c_stop(PANIO_OK);
-  }
-}
-
-ISR(TWI_vect) {
-  i2c.timeout_ms = I2C_TIMEOUT_MS;
-  switch (TW_STATUS) {
-    case TW_START:
-    case TW_REP_START:
-      TWDR = (uint8_t)(i2c.addr << 1) | (i2c.tx_left == 0 ? TW_READ : TW_WRITE);
-      TWCR = TWI_GO;
-      break;
-    case TW_MT_SLA_ACK:
-    case TW_MT_DATA_ACK:
-      i2c_send_next();
-      break;
-    case TW_MR_DATA_ACK:
-      *i2c.rx++ = TWDR;
-      i2c.rx_left--;
-      /* fall through */
-    case TW_MR_SLA_ACK:
-      TWCR = i2c.rx_left > 1 ? TWI_GO | _BV(TWEA) : TWI_GO;
-      break;
-    case TW_MR_DATA_NACK:
-      *i2c.rx = TWDR;
-      i2c_stop(PANIO_OK);
-      break;
-    case TW_MT_SLA_NACK:
-    case TW_MT_DATA_NACK:
-    case TW_MR_SLA_NACK:
-      i2c_stop(PANIO_ERR_NACK);
-      break;
-    case TW_MT_ARB_LOST:
-      TWCR = _BV(TWINT) | _BV(TWEN);
-      i2c_complete(PANIO_ERR_ARB);
-      break;
-    default:
-      i2c_stop(PANIO_ERR_BUS);
-      break;
-  }
-}
-
-/* ---- SPI ---- */
-
-static bool spi_ready(void) { return SPCR & _BV(SPE); }
-
-static bool spi_enable(uint32_t freq_hz, uint8_t mode) {
-  /* shift 1..7 = F_CPU / 2..128 */
-  uint8_t shift = 1;
-  while (shift < 8 && (F_CPU >> shift) > freq_hz) shift++;
-  if (shift == 8) return false;
-  /* SPI2X halves the SPR dividers 4, 16, 64 and 128. */
-  uint8_t rate = shift == 7 ? 3 : (uint8_t)((shift - 1) >> 1);
-  SPSR = shift < 7 && (shift & 1) ? _BV(SPI2X) : 0;
-  SPCR = _BV(SPIE) | _BV(SPE) | _BV(MSTR) | (uint8_t)(mode << CPHA) | rate;
-  return true;
-}
-
-static void spi_send(uint8_t byte) { SPDR = byte; }
-
-ISR(SPI_STC_vect) { spi_next(SPDR); }
 
 /* ---- UART: async writes and the log share one USART ---- */
 
