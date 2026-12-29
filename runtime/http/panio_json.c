@@ -24,6 +24,18 @@ static void put(writer_t *w, char c) {
   w->buf[w->len] = '\0';
 }
 
+static void append(writer_t *w, const char *text, size_t len) {
+  if (w->overflow) return;
+  size_t room = w->cap - w->len - 1u;
+  if (len > room) {
+    len = room;
+    w->overflow = true;
+  }
+  memmove(w->buf + w->len, text, len);
+  w->len += len;
+  w->buf[w->len] = '\0';
+}
+
 static void prefix(writer_t *w) {
   if (w->len && !strchr("[{:", w->buf[w->len - 1])) put(w, ',');
 }
@@ -43,24 +55,33 @@ void panio_json_write_bool(writer_t *w, bool b) { literal(w, b ? "true" : "false
 static const char escapes[] = "\"\\/\b\f\n\r\t";
 static const char escaped[] = "\"\\/bfnrt";
 
+static bool plain(unsigned char c) { return c >= 32 && c != '"' && c != '\\'; }
+
 static void quoted(writer_t *w, const char *str, size_t len) {
   const char *hex = "0123456789ABCDEF";
   literal(w, "\"");
-  for (size_t i = 0; i < len && !w->overflow; i++) {
-    unsigned char c = str[i];
-    const char *p = c && c != '/' ? strchr(escapes, c) : NULL;
+  /* Even without escapes, this many input bytes already overflow the output. */
+  size_t limit = w->cap - w->len;
+  if (len > limit) len = limit;
+  for (size_t i = 0; i < len && !w->overflow;) {
+    unsigned char c = str[i++];
+    if (plain(c)) {
+      size_t start = i - 1;
+      while (i < len && plain(str[i])) i++;
+      append(w, str + start, i - start);
+      continue;
+    }
+    const char *p = c ? strchr(escapes, c) : NULL;
     if (p) {
       put(w, '\\');
       put(w, escaped[p - escapes]);
-    } else if (c < 32) {
+    } else {
       put(w, '\\');
       put(w, 'u');
       put(w, '0');
       put(w, '0');
       put(w, hex[c >> 4]);
       put(w, hex[c & 15]);
-    } else {
-      put(w, (char)c);
     }
   }
   put(w, '"');
@@ -273,11 +294,9 @@ static bool string(scanner_t *s, char *out, uint16_t cap, bool *truncated) {
       continue;
     }
     uint16_t start = s->pos;
-    while (peek(s) != '"' && peek(s) != '\\') {
-      if ((unsigned char)peek(s) < 32) return invalid(s);
-      if (out) put(&w, peek(s));
-      s->pos++;
-    }
+    while (plain(peek(s))) s->pos++;
+    if (out) append(&w, s->src + start, s->pos - start);
+    if ((unsigned char)peek(s) < 32) return invalid(s);
     if (!panio_utf8_valid(s->src + start, s->pos - start)) return invalid(s);
   }
   if (out && w.overflow && w.len) {
