@@ -4,10 +4,10 @@ import { parseArgs } from "node:util";
 
 import { BOARD_IDS, getBoard, isBoardId } from "#boards";
 
-import { DEFAULT_HTTP_PORT, startSimProject } from "./runner.ts";
-import { DEFAULT_PORT, startSimServer } from "./server.ts";
-import type { SimProject, SimServerOptions } from "./types.ts";
-import { type RunnerListener, type RunnerMessage, errorMessage } from "./worker-protocol.ts";
+import { DEFAULT_HTTP_PORT, Simulator } from "./simulator.ts";
+import type { SimProject, WorkbenchOptions } from "./types.ts";
+import { DEFAULT_PORT, startWorkbench } from "./workbench.ts";
+import { type SimulatorListener, type SimulatorMessage, errorMessage } from "./worker-protocol.ts";
 
 const EXIT_OK = 0;
 const EXIT_FAILURE = 1;
@@ -49,7 +49,7 @@ interface SimCliSession {
 interface SimCliRequest {
   readonly isHelp: boolean;
   readonly isHeadless: boolean;
-  readonly options: SimServerOptions;
+  readonly options: WorkbenchOptions;
 }
 
 interface RunningSim {
@@ -83,7 +83,7 @@ function parseTokens(argv: readonly string[]) {
   });
 }
 
-function toBoard(value: string | undefined): Pick<SimServerOptions, "board"> {
+function toBoard(value: string | undefined): Pick<WorkbenchOptions, "board"> {
   if (value !== undefined && !isBoardId(value)) {
     throw new TypeError(`unknown board "${value}", expected one of ${BOARD_IDS.join(", ")}`);
   }
@@ -100,7 +100,7 @@ function toPort(flag: string, value: string): number {
 function toPorts(
   port: string | undefined,
   httpPort: string | undefined,
-): Pick<SimServerOptions, "port" | "httpPort"> {
+): Pick<WorkbenchOptions, "port" | "httpPort"> {
   return {
     ...(port !== undefined && { port: toPort("--port", port) }),
     ...(httpPort !== undefined && { httpPort: toPort("--http-port", httpPort) }),
@@ -129,7 +129,7 @@ function parseCommandLine(argv: readonly string[], cwd: string): SimCliRequest {
 }
 
 /** A reload mostly gets the same port again, which is no news. */
-function createPrinter(stdout: Print, stderr: Print): RunnerListener {
+function createPrinter(stdout: Print, stderr: Print): SimulatorListener {
   let shownUrl: string | null = null;
   return (message) => {
     printMessage(message, stdout, stderr);
@@ -140,7 +140,7 @@ function createPrinter(stdout: Print, stderr: Print): RunnerListener {
   };
 }
 
-function printMessage(message: RunnerMessage, stdout: Print, stderr: Print): void {
+function printMessage(message: SimulatorMessage, stdout: Print, stderr: Print): void {
   if (message.type === "uart_log") {
     stdout(`[${(message.timestampMs / 1000).toFixed(3)}] ${message.message}\n`);
   } else if (message.type === "app_error") {
@@ -154,11 +154,11 @@ function printMessage(message: RunnerMessage, stdout: Print, stderr: Print): voi
 
 async function open({ isHeadless, options }: SimCliRequest): Promise<RunningSim> {
   if (isHeadless) {
-    const runner = await startSimProject(options);
-    return { project: runner.project, stop: async () => runner.stop() };
+    const sim = await Simulator.start(options);
+    return { project: sim.project, stop: async () => sim.stop() };
   }
-  const { runner, url, stop } = await startSimServer(options);
-  return { project: runner.project, url, stop };
+  const { sim, url, stop } = await startWorkbench(options);
+  return { project: sim.project, url, stop };
 }
 
 function describe({ project, url }: RunningSim): string {

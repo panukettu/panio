@@ -139,7 +139,10 @@ export interface InitOptions {
   readonly targets?: readonly BoardId[];
   /** Starter code written to a new entry file. Default: `"blinker"`. */
   readonly template?: TemplateId;
-  /** Default: runs `bun add @0xp/panio` or `bun install` unless `@0xp/panio` is already installed. */
+  /**
+   * Called for each command. Default: runs `bun add` for what `package.json` does not name, or
+   * `bun install`, unless everything is installed.
+   */
   readonly installPackages?: PackageInstaller | false;
 }
 

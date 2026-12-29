@@ -1,18 +1,20 @@
 import { listBoards } from "#boards";
 
-import workbench from "../ui/index.html" with { type: "text" };
-import { type SimRunner, startSimProject } from "./runner.ts";
-import type { BoardInfo, SimServerOptions } from "./types.ts";
+import page from "../ui/index.html" with { type: "text" };
+import { Simulator } from "./simulator.ts";
+import type { BoardInfo, WorkbenchOptions } from "./types.ts";
 import { type ServerMessage, errorMessage, parseCommand } from "./worker-protocol.ts";
 
 export const DEFAULT_PORT = 7264;
+/** TypeScript before 7.1 ignores `type: "text"` and takes the page for a bundle of Bun. */
+const PAGE: unknown = page;
 const HOSTNAME = "127.0.0.1";
 const TOPIC = "sim";
 
-export interface SimServer {
+export interface Workbench {
   readonly url: string;
   readonly port: number;
-  readonly runner: SimRunner;
+  readonly sim: Simulator;
   readonly stop: () => Promise<void>;
 }
 
@@ -47,22 +49,22 @@ function sendError(client: Client, error: unknown): void {
 }
 
 /** Subscribes before the snapshot is taken, so that no event falls between the two. */
-async function welcome(client: Client, runner: SimRunner): Promise<void> {
+async function welcome(client: Client, sim: Simulator): Promise<void> {
   send(client, { type: "boards", boards: BOARD_INFOS });
   client.subscribe(TOPIC);
-  for (const error of runner.errors) {
+  for (const error of sim.errors) {
     send(client, error);
   }
   try {
-    send(client, { type: "snapshot", snapshot: await runner.snapshot() });
+    send(client, { type: "snapshot", snapshot: await sim.snapshot() });
   } catch (error) {
     sendError(client, error);
   }
 }
 
-async function execute(client: Client, json: string, runner: SimRunner): Promise<void> {
+async function execute(client: Client, json: string, sim: Simulator): Promise<void> {
   try {
-    await runner.send(parseCommand(json));
+    await sim.send(parseCommand(json));
   } catch (error) {
     sendError(client, error);
   }
@@ -81,52 +83,52 @@ function upgrade(request: Request, server: Bun.Server<undefined>): Response | un
   return server.upgrade(request) ? undefined : new Response("WebSocket only", { status: 426 });
 }
 
-async function snapshotResponse(runner: SimRunner): Promise<Response> {
+async function snapshotResponse(sim: Simulator): Promise<Response> {
   try {
-    return Response.json(await runner.snapshot());
+    return Response.json(await sim.snapshot());
   } catch (error) {
     return Response.json({ error: errorMessage(error) }, { status: 503 });
   }
 }
 
-function serve(runner: SimRunner, port: number): Bun.Server<undefined> {
+function serve(sim: Simulator, port: number): Bun.Server<undefined> {
   return Bun.serve({
     hostname: HOSTNAME,
     port,
     routes: {
       "/": {
         GET: () =>
-          new Response(workbench, { headers: { "content-type": "text/html; charset=utf-8" } }),
+          new Response(String(PAGE), { headers: { "content-type": "text/html; charset=utf-8" } }),
       },
-      "/api/snapshot": { GET: async () => snapshotResponse(runner) },
+      "/api/snapshot": { GET: async () => snapshotResponse(sim) },
       "/api/boards": { GET: () => Response.json(BOARD_INFOS) },
       "/ws": { GET: upgrade },
     },
     fetch: () => new Response("not found", { status: 404 }),
     websocket: {
-      open: async (client) => welcome(client, runner),
-      message: async (client, json) => execute(client, String(json), runner),
+      open: async (client) => welcome(client, sim),
+      message: async (client, json) => execute(client, String(json), sim),
     },
   });
 }
 
 /** Runs a project behind a web workbench that shows and controls it. */
-export async function startSimServer(options: SimServerOptions = {}): Promise<SimServer> {
-  const runner = await startSimProject(options);
+export async function startWorkbench(options: WorkbenchOptions = {}): Promise<Workbench> {
+  const sim = await Simulator.start(options);
   try {
-    const server = serve(runner, options.port ?? DEFAULT_PORT);
-    runner.subscribe((message) => server.publish(TOPIC, JSON.stringify(message)));
+    const server = serve(sim, options.port ?? DEFAULT_PORT);
+    sim.subscribe((message) => server.publish(TOPIC, JSON.stringify(message)));
     const { port = 0 } = server;
     const stop = async (): Promise<void> => {
       try {
         await server.stop(true);
       } finally {
-        await runner.stop();
+        await sim.stop();
       }
     };
-    return { url: `http://${HOSTNAME}:${port}`, port, runner, stop };
+    return { url: `http://${HOSTNAME}:${port}`, port, sim, stop };
   } catch (error) {
-    await runner.stop();
+    await sim.stop();
     throw error;
   }
 }

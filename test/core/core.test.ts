@@ -26,7 +26,7 @@ import {
   monitor,
   supportsTemplate,
 } from "@0xp/panio";
-import { startSimProject } from "@0xp/panio/hal-sim";
+import { Simulator } from "@0xp/panio/hal-sim";
 import { Canvas } from "@0xp/panio/std/gfx";
 
 import { buildFirmware } from "#builder";
@@ -149,8 +149,9 @@ async function commandNames(root: string): Promise<unknown[]> {
   return (await sentCommands(root)).map(({ cmd }) => cmd);
 }
 
-function typecheck(root: string, project = ".") {
-  const tsc = path.join(ROOT, "node_modules/typescript/bin/tsc");
+/** Version 5 is the one that editors come with. */
+function typecheck(root: string, project = ".", version: "typescript" | "ts5" = "typescript") {
+  const tsc = path.join(ROOT, "node_modules", version, "bin/tsc");
   const { exitCode, stdout } = Bun.spawnSync([tsc, "--noEmit", "-p", project], { cwd: root });
   return { exitCode, stdout: stdout.toString() };
 }
@@ -297,14 +298,10 @@ describe("loadConfig", () => {
 /* ---- init and check ---- */
 
 async function starterDisplay(projectRoot: string) {
-  const sim = await startSimProject({ projectRoot, clock: "stepped", watch: false });
-  try {
-    await sim.send({ type: "step", ms: 200 });
-    const snapshot = await sim.snapshot();
-    return snapshot.displays[0];
-  } finally {
-    await sim.stop();
-  }
+  await using sim = await Simulator.start({ projectRoot, clock: "stepped" });
+  await sim.send({ type: "step", ms: 200 });
+  const snapshot = await sim.snapshot();
+  return snapshot.displays[0];
 }
 
 async function claimedPins(projectRoot: string): Promise<string[]> {
@@ -322,6 +319,8 @@ function reservedNames(board: BoardId): string[] {
 
 async function expectStarterPasses(projectRoot: string, board: BoardId) {
   expect(typecheck(projectRoot)).toEqual({ exitCode: 0, stdout: "" });
+  expect(typecheck(projectRoot, "test")).toEqual({ exitCode: 0, stdout: "" });
+  expect(typecheck(projectRoot, "test", "ts5")).toEqual({ exitCode: 0, stdout: "" });
   const checked = await check({ projectRoot });
   expect(checked).toMatchObject({ ok: true, board, diagnostics: [], memory: { fits: true } });
   const tested = Bun.spawnSync([process.execPath, "test", "test/main.test.ts"], {
@@ -343,6 +342,7 @@ describe("initProject", () => {
         "tsconfig.json",
         "src/main.ts",
         "test/main.test.ts",
+        "test/tsconfig.json",
       ];
       const files = names.map((name) => ({ path: path.join(root, name), created: true }));
       expect(result).toEqual({ board, files });
@@ -386,6 +386,7 @@ describe("initProject", () => {
     expect(files.slice(3)).toEqual([
       { path: path.join(root, "src/main.ts"), created: true },
       { path: path.join(root, "test/main.test.ts"), created: true },
+      { path: path.join(root, "test/tsconfig.json"), created: true },
       { path: path.join(root, "src/api/status/route.ts"), created: true },
       { path: path.join(root, "src/web/index.html"), created: false },
     ]);
@@ -428,10 +429,12 @@ describe("initProject", () => {
     expect(typecheck(root, web)).toEqual({ exitCode: 0, stdout: "" });
 
     await write(root, {
-      "src/leak.ts": "document.title = `x`;",
+      "src/leak.ts": "document.title = Bun.version;",
       [`${web}/leak.ts`]: `import { board } from "@0xp/panio/board";\nboard.pins.LED;`,
     });
-    expect(typecheck(root).stdout).toMatch(/^src\/leak\.ts\(1,1\): error TS\d+: .*\n$/u);
+    expect(typecheck(root).stdout).toMatch(
+      /^src\/leak\.ts\(1,1\): error TS\d+: .*\nsrc\/leak\.ts\(1,18\): error TS\d+: .*\n$/u,
+    );
     expect(typecheck(root, web).stdout).toMatch(/^[^\n]+\/leak\.ts\(1,\d+\): .*\n$/u);
   });
 
@@ -457,14 +460,10 @@ describe("initProject", () => {
     await initProject({ projectRoot, board: "picow", template: "web-server" });
     const entry = Bun.file(path.join(projectRoot, "src/main.ts"));
     await Bun.write(entry, (await entry.text()).replace("panio1234", "short"));
-    const sim = await startSimProject({ projectRoot, clock: "stepped", httpPort: 0, watch: false });
-    try {
-      const { logs, httpServer } = await sim.snapshot();
-      expect(logs.map(({ message }) => message)).toEqual(["io_error"]);
-      expect(httpServer).toBeUndefined();
-    } finally {
-      await sim.stop();
-    }
+    await using sim = await Simulator.start({ projectRoot, clock: "stepped" });
+    const { logs, httpServer } = await sim.snapshot();
+    expect(logs.map(({ message }) => message)).toEqual(["io_error"]);
+    expect(httpServer).toBeUndefined();
   });
 
   test.each<[TemplateId, string, Files]>([
@@ -600,8 +599,9 @@ describe("initProject", () => {
     const installPackages = async (request: PackageInstallRequest) => {
       calls.push(request);
     };
+    const addTypes = ["bun", "add", "--dev", "@types/bun@^1.5.0"];
 
-    const fresh = await createProject();
+    const fresh = await mkdtemp(path.join(workDir, "fresh-"));
     await initProject({
       projectRoot: fresh,
       name: "My Great Project",
@@ -623,49 +623,72 @@ describe("initProject", () => {
         doctor: "panio doctor --install",
         test: "bun test",
       },
+      devDependencies: { "@types/bun": "^1.5.0" },
     });
     expect(await Bun.file(path.join(fresh, "panio.config.ts")).text()).toContain(
       `targets: ["pico", "esp32-c3"]`,
     );
-    expect(calls.at(-1)).toEqual({ projectRoot: fresh, command: ["bun", "add", "@0xp/panio"] });
+    expect(calls.splice(0)).toEqual([
+      { projectRoot: fresh, command: ["bun", "add", "@0xp/panio"] },
+    ]);
 
-    const existingWithoutPanio = await createProject({
+    const existingWithoutPanio = await mkdtemp(path.join(workDir, "existing-"));
+    await write(existingWithoutPanio, {
       "package.json": JSON.stringify({ name: "custom", dependencies: {} }),
     });
     await initProject({ projectRoot: existingWithoutPanio, installPackages });
-    expect(calls.at(-1)).toEqual({
-      projectRoot: existingWithoutPanio,
-      command: ["bun", "add", "@0xp/panio"],
-    });
+    expect(calls.splice(0)).toEqual([
+      { projectRoot: existingWithoutPanio, command: ["bun", "add", "@0xp/panio"] },
+      { projectRoot: existingWithoutPanio, command: addTypes },
+    ]);
 
     const existingWithPanio = await createProject({
       "package.json": JSON.stringify({ name: "custom", dependencies: { "@0xp/panio": "^0.2.0" } }),
     });
     await initProject({ projectRoot: existingWithPanio, installPackages });
-    expect(calls.at(-1)).toEqual({
-      projectRoot: existingWithPanio,
-      command: ["bun", "install"],
+    expect(calls).toEqual([{ projectRoot: existingWithPanio, command: addTypes }]);
+  });
+
+  test("init keeps a linked panio", async () => {
+    const commands: (readonly string[])[] = [];
+    await initProject({
+      projectRoot: await createProject({ "package.json": "{}" }),
+      installPackages: async ({ command }) => void commands.push(command),
     });
+    expect(commands).toEqual([["bun", "add", "--dev", "@types/bun@^1.5.0"]]);
   });
 
   test.each([
-    [undefined, ["bun", "add", "@0xp/panio"]],
-    [{}, ["bun", "add", "@0xp/panio", "preact@^11.3.0"]],
-    [{ dependencies: { "@0xp/panio": "^0.5.0" } }, ["bun", "add", "preact@^11.3.0"]],
+    [undefined, [["bun", "add", "@0xp/panio"]]],
     [
-      { dependencies: { "@0xp/panio": "*" }, devDependencies: { preact: "10" } },
-      ["bun", "install"],
+      {},
+      [
+        ["bun", "add", "@0xp/panio", "preact@^11.3.0"],
+        ["bun", "add", "--dev", "@types/bun@^1.5.0"],
+      ],
+    ],
+    [
+      { dependencies: { "@0xp/panio": "^0.5.0" }, devDependencies: { "@types/bun": "1" } },
+      [["bun", "add", "preact@^11.3.0"]],
+    ],
+    [
+      { dependencies: { "@0xp/panio": "*", "@types/bun": "1" }, devDependencies: { preact: "10" } },
+      [["bun", "install"]],
     ],
     [
       { dependencies: { "@0xp/panio": "*" }, optionalDependencies: { preact: "10" } },
-      ["bun", "install"],
+      [["bun", "add", "--dev", "@types/bun@^1.5.0"]],
     ],
-    [{ name: "preact", dependencies: { "@0xp/panio": "*" } }, ["bun", "add", "preact@^11.3.0"]],
+    [
+      { name: "preact", dependencies: { "@0xp/panio": "*", "@types/bun": "1" } },
+      [["bun", "add", "preact@^11.3.0"]],
+    ],
   ])(
-    "web-ui starter installs Preact unless package.json names it: %j",
-    async (manifest, command) => {
+    "web-ui starter installs the packages that package.json does not name: %j",
+    async (manifest, expected) => {
       const before = manifest && JSON.stringify(manifest);
-      const root = await createProject(before === undefined ? {} : { "package.json": before });
+      const root = await mkdtemp(path.join(workDir, "web-ui-"));
+      await write(root, before === undefined ? {} : { "package.json": before });
       const commands: (readonly string[])[] = [];
       await initProject({
         projectRoot: root,
@@ -673,7 +696,7 @@ describe("initProject", () => {
         template: "web-ui",
         installPackages: async (request) => void commands.push(request.command),
       });
-      expect(commands).toEqual([command]);
+      expect(commands).toEqual(expected);
       const after = Bun.file(path.join(root, "package.json"));
       if (before === undefined) {
         expect(await after.json()).toMatchObject({ dependencies: { preact: "^11.3.0" } });
@@ -689,11 +712,13 @@ describe("initProject", () => {
       "package.json": `{ "name": "mine" }`,
       "panio.config.json": `{ "board": "esp32-c3" }`,
       "src/main.ts": source,
+      "test/tsconfig.json": "{}",
     });
-    const { board, files } = await initProject({ projectRoot: root, board: "pico" });
+    const { board, files } = await initProject({ projectRoot: root, installPackages: false });
     expect(board).toBe("esp32-c3");
-    expect(files.map(({ created }) => created)).toEqual([false, false, true, false, true]);
+    expect(files.map(({ created }) => created)).toEqual([false, false, true, false, true, false]);
     expect(await Bun.file(path.join(root, "src/main.ts")).text()).toBe(source);
+    expect(await Bun.file(path.join(root, "test/tsconfig.json")).text()).toBe("{}");
     expect(await Bun.file(path.join(root, "panio.config.ts")).exists()).toBe(false);
   });
 

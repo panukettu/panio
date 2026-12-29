@@ -14,8 +14,8 @@ import type {
   SimEvent,
   SimProject,
   SimProjectOptions,
-  SimRunnerOptions,
   SimSnapshot,
+  SimulatorOptions,
   VirtualHttpPorts,
   WifiRoute,
 } from "./types.ts";
@@ -84,8 +84,8 @@ interface CommandFields {
 }
 
 type CommandType = keyof CommandFields;
-type RunnerCommandType = "reload" | "switchBoard";
-export type WorkerCommandType = Exclude<CommandType, RunnerCommandType>;
+type SimulatorCommandType = "reload" | "switchBoard";
+export type WorkerCommandType = Exclude<CommandType, SimulatorCommandType>;
 
 export type SimCommand<Type extends CommandType = CommandType> = {
   readonly [Key in Type]: { readonly type: Key } & CommandFields[Key];
@@ -124,21 +124,21 @@ interface BoardsMessage {
   readonly boards: readonly BoardInfo[];
 }
 
-/** What the runner reports to its observers. */
-export type RunnerMessage =
+/** What a `Simulator` reports to its observers. */
+export type SimulatorMessage =
   | JsonSimEvent
   | AppErrorMessage
   | ReloadedMessage
   | SnapshotMessage
   | AssetsChangedMessage;
-export type RunnerListener = (message: RunnerMessage) => void;
+export type SimulatorListener = (message: SimulatorMessage) => void;
 
 /** What WebSocket clients receive. */
-export type ServerMessage = RunnerMessage | BoardsMessage;
+export type ServerMessage = SimulatorMessage | BoardsMessage;
 
 export interface StartRequest
   extends
-    Required<Pick<SimRunnerOptions, "projectRoot" | "clock" | "autoDevices" | "liveReload">>,
+    Required<Pick<SimulatorOptions, "projectRoot" | "clock" | "autoDevices" | "liveReload">>,
     Pick<SimProjectOptions, "board" | "entry"> {
   readonly type: "start";
   readonly saved: ReadonlyMap<BoardId, SavedState>;

@@ -67,8 +67,11 @@ my-project/
 │       ├── main.tsx         # web-ui, with style.css and tsconfig.json
 │       └── public/          # optional, served as it is
 └── test/
-    └── main.test.ts       # example simulator test run with `bun test`
+    ├── main.test.ts       # example simulator test run with `bun test`
+    └── tsconfig.json      # extends ../tsconfig.json and adds the types of Bun
 ```
+
+`test/main.test.ts` runs the app with `Simulator.start()` from `@0xp/panio/hal-sim` ([architecture](architecture.md#live-workbench-bun-run-sim)). The project folder is the working directory, so run `bun test` there. `init` adds `@types/bun` to `devDependencies` unless `package.json` names it already. Only `test/tsconfig.json` uses it, so firmware code that uses a Bun API is a type error.
 
 ### Configuration (`panio.config.ts` or `panio.config.json`)
 
@@ -92,7 +95,7 @@ Create a project with `panio init my-web --board picow --template web-server`. T
 
 The `api` template starts the same SoftAP without an LED or static files. `GET` in `src/api/hello/route.ts` returns `{"message":"Hello world!"}`, the starter logs the URL of that route and the test fetches it.
 
-The `web-ui` template blinks the LED, and its Preact page follows the LED live and switches the blinking on and off. In `src/api/led/route.ts`, `GET` sends a `LedState` as a server-sent event at every change and at least every 10 s, so that the connection of a closed page is freed. `PUT` takes a `BlinkRequest`. Both types are in `src/shared/types.ts`. Every open page keeps a connection, so `maxConnections` is 8. `preact` is a dependency of the project, not of `@0xp/panio`. The page is the same on every board, so it has no brightness control: the LED of the CYW43 boards is on the radio chip and has no PWM.
+The `web-ui` template blinks the LED, and its Preact page follows the LED live and switches the blinking on and off. In `src/api/led/route.ts`, `GET` sends the latest `LedState` as a server-sent event after a change and at least every 10 s, so that the connection of a closed page is freed. A slow connection skips states in between. `PUT` takes a `BlinkRequest`. Both types are in `src/shared/types.ts`. Every open page keeps a connection, so `maxConnections` is 8. `preact` is a dependency of the project, not of `@0xp/panio`. The page is the same on every board, so it has no brightness control: the LED of the CYW43 boards is on the radio chip and has no PWM.
 
 These optional keys control discovery. Both directories must be under `src/` and cannot overlap.
 

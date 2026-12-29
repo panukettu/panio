@@ -20,6 +20,14 @@ interface InlineScript {
 
 const JAVASCRIPT = /^(?:|module|(?:text|application)\/javascript)$/iu;
 const URL_IMPORT = /^(?:\/|[a-z][\w+.-]*:)/iu;
+/** Either can send an import anywhere. */
+const REDIRECT = `base[href], script[type="importmap" i]`;
+
+function hasRedirects(page: string): boolean {
+  let isFound = false;
+  new HTMLRewriter().on(REDIRECT, { element: () => void (isFound = true) }).transform(page);
+  return isFound;
+}
 
 function inlineScripts(page: string): readonly InlineScript[] {
   const scripts: InlineScript[] = [];
@@ -47,15 +55,13 @@ function importsOf(script: string): readonly string[] {
 }
 
 function isServed({ name, publicRoot }: Page, specifier: string): boolean {
-  const file = specifier.replace(/[?#].*$/su, "");
-  return existsSync(path.join(publicRoot, path.posix.join("/", path.posix.dirname(name), file)));
+  const { pathname } = new URL(specifier, `file:///${encodeURI(name)}`);
+  return existsSync(path.join(publicRoot, decodeURIComponent(pathname)));
 }
 
 /** Whether the browser finds a module that Bun has left to it. */
-function isFound(page: Page, specifier: string, hasMap: boolean): boolean {
-  return specifier.startsWith(".")
-    ? isServed(page, specifier)
-    : hasMap || URL_IMPORT.test(specifier);
+function isFound(page: Page, specifier: string): boolean {
+  return specifier.startsWith(".") ? isServed(page, specifier) : URL_IMPORT.test(specifier);
 }
 
 function problemAt({ file, text }: Page, script: string, specifier: string): WebProblem {
@@ -75,14 +81,15 @@ function problemAt({ file, text }: Page, script: string, specifier: string): Web
 
 /** Bun does not look at the scripts inside a page, so nothing answers what they import. */
 export function inlineProblems(page: Page): readonly WebProblem[] {
-  const scripts = inlineScripts(page.text);
-  const hasMap = scripts.some(({ type }) => type.toLowerCase() === "importmap");
-  return scripts
+  if (hasRedirects(page.text)) {
+    return [];
+  }
+  return inlineScripts(page.text)
     .filter(({ type }) => JAVASCRIPT.test(type))
     .map(({ chunks }) => chunks.join(""))
     .flatMap((script) =>
       importsOf(script)
-        .filter((specifier) => !isFound(page, specifier, hasMap))
+        .filter((specifier) => !isFound(page, specifier))
         .map((specifier) => problemAt(page, script, specifier)),
     );
 }

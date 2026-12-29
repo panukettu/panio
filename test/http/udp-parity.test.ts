@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 
-import { type SimRunner, startSimProject } from "@0xp/panio/hal-sim";
+import { Simulator } from "@0xp/panio/hal-sim";
 
 import { execute } from "../compiler/c11.ts";
 
@@ -147,9 +147,8 @@ function linesOf(log: string): readonly string[] {
 
 async function simulate(): Promise<readonly string[]> {
   const logs: string[] = [];
-  const runner: SimRunner = await startSimProject({
+  await using _sim = await Simulator.start({
     projectRoot,
-    watch: false,
     onMessage: (message) => {
       if (message.type === "uart_log") {
         logs.push(message.message.replace(/\r?\n$/u, ""));
@@ -160,7 +159,6 @@ async function simulate(): Promise<readonly string[]> {
   while (!logs.includes("done;") && performance.now() < deadline) {
     await Bun.sleep(2);
   }
-  await runner.stop();
   return linesOf(logs.join(""));
 }
 

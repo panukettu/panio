@@ -45,7 +45,7 @@ import type { LiveReload } from "./live-reload.ts";
 import type { VirtualPulse } from "./pulse.ts";
 import type { VirtualSdCard } from "./sd.ts";
 import type { VirtualStepper } from "./stepper.ts";
-import type { RunnerListener } from "./worker-protocol.ts";
+import type { SimulatorListener } from "./worker-protocol.ts";
 
 type Esp32S3BoardId = "esp32-s3" | "xiao-esp32-s3" | "esp32-s3-n16r8" | "esp32-s3-supermini";
 
@@ -737,14 +737,14 @@ export interface SimProjectOptions {
   readonly entry?: string;
 }
 
-export interface SimRunnerOptions extends SimProjectOptions {
+export interface SimulatorOptions extends SimProjectOptions {
   /** Defaults to `"realtime"`. */
   readonly clock?: ClockMode;
   /** Attach virtual displays and sensors when the app first talks to them. Defaults to `true`. */
   readonly autoDevices?: boolean;
   /**
    * Restart the app when its sources or the config change, and bundle the pages again when theirs
-   * do, which needs no restart. Defaults to `true`.
+   * do, which needs no restart. Defaults to `false`.
    */
   readonly watch?: boolean;
   /** Add a script to pages that loads them again after a change. Defaults to `false`. */
@@ -754,11 +754,11 @@ export interface SimRunnerOptions extends SimProjectOptions {
    * the app asks for or, in place of one below 1024, to 8080 or a free one.
    */
   readonly httpPort?: number;
-  /** Like `SimRunner.subscribe`, but also gets what the app does while it is loaded. */
-  readonly onMessage?: RunnerListener;
+  /** Like `Simulator.subscribe`, but also gets what the app does while it is loaded. */
+  readonly onMessage?: SimulatorListener;
 }
 
-export interface SimServerOptions extends SimRunnerOptions {
+export interface WorkbenchOptions extends SimulatorOptions {
   /** Defaults to 7264; 0 picks a free one. */
   readonly port?: number;
 }

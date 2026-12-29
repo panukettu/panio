@@ -13,7 +13,7 @@ import {
   VirtualMPU6050,
   VirtualPCA9685,
   createSimBoard,
-  SimRunner,
+  Simulator,
 } from "@0xp/panio/hal-sim";
 import { ADS1115, DS3231, INA219, MPU6050, PCA9685 } from "@0xp/panio/std";
 
@@ -316,25 +316,24 @@ await hal.i2c.write(i2c0,0x48,Uint8Array.of(1,0xc3,0x83));`;
 
 test("worker commands update peripherals by bus and address", async () => {
   const projectRoot = await mkdtemp(path.join(tmpdir(), "panio-peripherals-"));
-  const runner = new SimRunner({ projectRoot, board: "pico", clock: "stepped", watch: false });
   try {
     await Bun.write(path.join(projectRoot, "src/main.ts"), APP);
-    await runner.start();
-    expect(runner.appError).toBeUndefined();
-    await runner.send({ type: "setMpu6050", deviceId: "i2c0:0x68", reading: { gyroZ: 50 } });
-    await runner.send({
+    await using sim = await Simulator.start({ projectRoot, board: "pico", clock: "stepped" });
+    expect(sim.appError).toBeUndefined();
+    await sim.send({ type: "setMpu6050", deviceId: "i2c0:0x68", reading: { gyroZ: 50 } });
+    await sim.send({
       type: "setDs3231",
       deviceId: "i2c1:0x68",
       time: { year: 2031, month: 12, day: 24, hours: 20, minutes: 45, seconds: 0 },
       timeLost: true,
     });
-    await runner.send({
+    await sim.send({
       type: "setIna219",
       deviceId: "i2c0:0x40",
       reading: { busVolts: 5, currentAmps: 2 },
     });
-    await runner.send({ type: "setAds1115", deviceId: "i2c0:0x48", channel: 2, volts: 3.3 });
-    const snapshot = await runner.snapshot();
+    await sim.send({ type: "setAds1115", deviceId: "i2c0:0x48", channel: 2, volts: 3.3 });
+    const snapshot = await sim.snapshot();
     expect(snapshot.peripherals).toMatchObject([
       { kind: "mpu6050", gyroZ: 50 },
       { kind: "ds3231", year: 2031, timeLost: true },
@@ -342,7 +341,6 @@ test("worker commands update peripherals by bus and address", async () => {
       { kind: "ads1115", voltages: [0, 0, 3.3, 0] },
     ]);
   } finally {
-    await runner.stop();
     await rm(projectRoot, { recursive: true });
   }
 });

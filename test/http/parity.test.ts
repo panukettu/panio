@@ -3,7 +3,7 @@ import { mkdtemp, rm, symlink } from "node:fs/promises";
 import path from "node:path";
 
 import { build, doctor } from "@0xp/panio";
-import { startSimProject } from "@0xp/panio/hal-sim";
+import { Simulator } from "@0xp/panio/hal-sim";
 
 import { type WebFile, bundleWeb } from "#web";
 
@@ -1336,17 +1336,16 @@ async function createProject(files: Files): Promise<string> {
 
 async function simulate(projectRoot: string): Promise<Server> {
   const logs: string[] = [];
-  const runner = await startSimProject({
+  const sim = await Simulator.start({
     projectRoot,
     httpPort: 0,
-    watch: false,
     onMessage: (message) => {
       if (message.type === "uart_log") {
         logs.push(message.message.trimEnd());
       }
     },
   });
-  return { logs, stop: async () => runner.stop() };
+  return { logs, stop: async () => sim.stop() };
 }
 
 async function runC11(projectRoot: string, sources: readonly string[] = []): Promise<Server> {

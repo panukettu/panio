@@ -77,21 +77,21 @@ export type { VirtualXPT2046Options } from "./devices/xpt2046.ts";
 export { AutoDevices } from "./auto-devices.ts";
 export { VirtualPulse } from "./pulse.ts";
 export type { PulseTransmission } from "./pulse.ts";
-export { SimRunner, startSimProject } from "./runner.ts";
+export { Simulator } from "./simulator.ts";
 export { VirtualSdCard } from "./sd.ts";
 export type { VirtualSdCardOptions } from "./sd.ts";
-export { startSimServer } from "./server.ts";
-export type { SimServer } from "./server.ts";
 export { SimController, createSimBoard } from "./sim.ts";
 export type { Simulation } from "./sim.ts";
 export { SimDeepSleepError } from "./sleep.ts";
 export { VirtualStepper } from "./stepper.ts";
 export type { UdpSent } from "./udp.ts";
 export type * from "./types.ts";
+export { startWorkbench } from "./workbench.ts";
+export type { Workbench } from "./workbench.ts";
 export type {
   AppErrorMessage,
-  RunnerListener,
-  RunnerMessage,
   ServerMessage,
   SimCommand,
+  SimulatorListener,
+  SimulatorMessage,
 } from "./worker-protocol.ts";

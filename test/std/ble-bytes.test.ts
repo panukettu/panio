@@ -8,7 +8,7 @@ import {
   createSimBoard,
   type ServerMessage,
   type SimController,
-  startSimServer,
+  startWorkbench,
 } from "@0xp/panio/hal-sim";
 import { Ble } from "@0xp/panio/std/ble";
 import { ms, Program, sleep } from "@0xp/panio/std/core";
@@ -196,12 +196,12 @@ test("the simulator worker accepts bleWrite with JSON bytes and rejects invalid 
   const projectRoot = await mkdtemp(join(tmpdir(), "panio-ble-"));
   try {
     await Bun.write(join(projectRoot, "src/main.ts"), APP);
-    const server = await startSimServer({ projectRoot, board: "picow", port: 0, watch: false });
+    const workbench = await startWorkbench({ projectRoot, board: "picow", port: 0 });
     try {
-      await server.runner.send({ type: "bleConnect" });
-      await checkCommands(server.url);
+      await workbench.sim.send({ type: "bleConnect" });
+      await checkCommands(workbench.url);
     } finally {
-      await server.stop();
+      await workbench.stop();
     }
   } finally {
     await rm(projectRoot, { recursive: true });

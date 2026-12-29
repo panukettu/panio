@@ -8,10 +8,11 @@ import { PageBundler, type PagesUpdate } from "./page-bundler.ts";
 import { ProjectWatcher } from "./project-watcher.ts";
 import { hasWifi } from "./project.ts";
 import type {
+  HttpServerEvent,
   JsonSimEvent,
   SimProject,
-  SimRunnerOptions,
   SimSnapshot,
+  SimulatorOptions,
   VirtualHttpPorts,
   WifiRoute,
 } from "./types.ts";
@@ -19,11 +20,11 @@ import type {
   AppErrorMessage,
   AssetsChangedMessage,
   PagesMessage,
-  RunnerListener,
-  RunnerMessage,
   SavedMessage,
   ShutDownMessage,
   SimCommand,
+  SimulatorListener,
+  SimulatorMessage,
   SnapshotResponse,
   StartRequest,
   WorkerMessage,
@@ -31,10 +32,15 @@ import type {
 } from "./worker-protocol.ts";
 
 const BOOT_DEADLINE_MS = 5000;
+/** Below the 5 s that `bun test` gives a test, which would end it without a reason. */
+const SERVER_DEADLINE_S = 4;
 /** An app that blocks its worker cannot answer. */
 const SHUT_DOWN_DEADLINE_MS = 500;
 /** Preferred over any free port when the app asks for one that needs privileges. */
 export const DEFAULT_HTTP_PORT = 8080;
+const STOPPED = "the simulation was stopped";
+const NO_SERVER = `the app has not started an HTTP server within ${SERVER_DEADLINE_S} s`;
+const STEPPED_HINT = 'With `clock: "stepped"`, time only moves when you send `step`';
 const BOOT_OVERDUE = `the app has been loading for ${BOOT_DEADLINE_MS} ms: does an endless loop or an \`await\` at the top level of a module block it?`;
 
 interface Boot {
@@ -55,10 +61,10 @@ function sendPages(worker: Worker | undefined, update: PagesUpdate): void {
 }
 
 /** Runs an unmodified Panio project in a worker, which every reload replaces. */
-export class SimRunner {
-  readonly #options: SimRunnerOptions;
+export class Simulator {
+  readonly #options: SimulatorOptions;
   readonly #projectRoot: string;
-  readonly #listeners = new Set<RunnerListener>();
+  readonly #listeners = new Set<SimulatorListener>();
   /** A reload passes the unanswered ones on to the next worker. */
   readonly #requests = new Map<number, SnapshotRequest>();
   #lastRequestId = 0;
@@ -77,6 +83,12 @@ export class SimRunner {
   #isStale = false;
   /** Set while the app is being loaded. */
   #boot: Boot | undefined;
+  /** Of the running HTTP server. */
+  #serverUrl: string | undefined;
+  /** Why the app failed before its HTTP server was up. */
+  #serverFailure: string | undefined;
+  /** Woken by a launch, an app that fails and a server that is up. */
+  readonly #serverWaits = new Set<() => void>();
   /** Of the last HTTP server, so that its URL outlasts reloads. */
   #httpPort: number | undefined;
   /** Set while a worker is asked to stop. */
@@ -90,7 +102,7 @@ export class SimRunner {
   readonly #publicPaths: string[] = [];
   #watcher: ProjectWatcher | undefined;
 
-  constructor(options: SimRunnerOptions = {}) {
+  private constructor(options: SimulatorOptions) {
     this.#options = options;
     this.#projectRoot = path.resolve(options.projectRoot ?? ".");
     this.#board = options.board;
@@ -100,7 +112,23 @@ export class SimRunner {
     }
   }
 
-  /** Board and entry module of the last valid config; `undefined` before `start`. */
+  /**
+   * Resolves once the app is loaded, or has failed to load with an `app_error`. Rejects when there
+   * is no board to simulate.
+   */
+  static async start(options: SimulatorOptions = {}): Promise<Simulator> {
+    const sim = new Simulator(options);
+    try {
+      await sim.#launch();
+    } catch (error) {
+      await sim.stop();
+      throw error;
+    }
+    sim.#hasStarted = true;
+    return sim;
+  }
+
+  /** Board and entry module of the last valid config; `undefined` if loading it never ends. */
   get project(): SimProject | undefined {
     return this.#project;
   }
@@ -116,20 +144,11 @@ export class SimRunner {
   }
 
   /** Streams every later message; `snapshot` has the state so far. */
-  subscribe(listener: RunnerListener): () => void {
+  subscribe(listener: SimulatorListener): () => void {
     this.#listeners.add(listener);
     return () => {
       this.#listeners.delete(listener);
     };
-  }
-
-  /**
-   * Resolves once the app is loaded, or has failed to load with an `app_error`. Rejects when there
-   * is no board to simulate.
-   */
-  async start(): Promise<void> {
-    await this.#launch();
-    this.#hasStarted = true;
   }
 
   /** Restarts the app from its current sources. Observers get `reloaded` and a new `snapshot`. */
@@ -152,6 +171,24 @@ export class SimRunner {
     });
   }
 
+  /**
+   * URL of the HTTP server of the app, without a slash at the end. Waits until the server is up.
+   * Rejects if the app fails before that, if the simulator is stopped, or after 4 s.
+   */
+  async serverUrl(): Promise<string> {
+    let deadline: Timer | undefined;
+    const overdue = new Promise<never>((_, reject) => {
+      const isStepped = this.#options.clock === "stepped";
+      const error = new Error(isStepped ? `${NO_SERVER}. ${STEPPED_HINT}` : NO_SERVER);
+      deadline = setTimeout(() => reject(error), SERVER_DEADLINE_S * 1000);
+    });
+    try {
+      return await Promise.race([this.#findServer(), overdue]);
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+
   /** A command that the board rejects is reported as an `app_error`. */
   async send(command: SimCommand): Promise<void> {
     if (command.type === "reload") {
@@ -166,13 +203,40 @@ export class SimRunner {
     }
   }
 
-  /** Final: later reloads do nothing. */
+  /** Final: later reloads do nothing. Can be called again. */
   async stop(): Promise<void> {
     this.#stopped = true;
     this.#watcher?.close();
     await this.#launch();
-    this.#rejectRequests("the simulation was stopped");
+    this.#rejectRequests(STOPPED);
     this.#listeners.clear();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.stop();
+  }
+
+  async #findServer(): Promise<string> {
+    while (true) {
+      await this.#launching;
+      if (this.#stopped) {
+        throw new Error(STOPPED);
+      }
+      if (this.#serverFailure !== undefined) {
+        throw new Error(`the app has no HTTP server: ${this.#serverFailure}`);
+      }
+      if (this.#serverUrl !== undefined) {
+        return this.#serverUrl;
+      }
+      await new Promise<void>((resolve) => void this.#serverWaits.add(resolve));
+    }
+  }
+
+  #wakeServerWaits(): void {
+    for (const wake of this.#serverWaits) {
+      wake();
+    }
+    this.#serverWaits.clear();
   }
 
   #keepRoute({ method, url, status, body }: SimCommand<"wifiMockHttp">): void {
@@ -184,6 +248,7 @@ export class SimRunner {
     this.#isStale = true;
     this.#finishBoot()?.settle();
     this.#launching ??= this.#launchLatest();
+    this.#wakeServerWaits();
     await this.#launching;
   }
 
@@ -207,6 +272,8 @@ export class SimRunner {
   async #startWorker(): Promise<Error | undefined> {
     this.#appError = undefined;
     this.#webError = undefined;
+    this.#serverUrl = undefined;
+    this.#serverFailure = undefined;
     this.#worker = this.#spawn();
     this.#postStart();
     for (const requestId of this.#requests.keys()) {
@@ -350,10 +417,18 @@ export class SimRunner {
     if (message.type === "assets_changed") {
       this.#webError = undefined;
     }
-    if (message.type === "http_server" && message.running) {
-      this.#httpPort = message.port;
+    if (message.type === "http_server") {
+      this.#onServer(message);
     }
     this.#emit(message);
+  }
+
+  #onServer({ port, url }: HttpServerEvent): void {
+    this.#serverUrl = url ?? undefined;
+    if (url !== null) {
+      this.#httpPort = port;
+      this.#wakeServerWaits();
+    }
   }
 
   #answer({ requestId, snapshot }: SnapshotResponse): void {
@@ -364,7 +439,7 @@ export class SimRunner {
   #configure(project: SimProject): void {
     const previous = this.#project && { ...this.#project, boardId: project.boardId };
     this.#project = project;
-    if (this.#options.watch !== false && !this.#stopped && !Bun.deepEquals(project, previous)) {
+    if (this.#options.watch === true && !this.#stopped && !Bun.deepEquals(project, previous)) {
       this.#watcher?.close();
       this.#watcher = new ProjectWatcher({
         projectRoot: this.#projectRoot,
@@ -431,6 +506,7 @@ export class SimRunner {
 
   #onExit(message: string): void {
     this.#worker = undefined;
+    this.#serverUrl = undefined;
     this.#onShutDown?.();
     this.#finishBoot()?.settle();
     this.#onError({ type: "app_error", source: "app", message });
@@ -441,6 +517,10 @@ export class SimRunner {
   #onError(error: AppErrorMessage): void {
     if (error.source === "app") {
       this.#appError = error;
+      if (this.#serverUrl === undefined) {
+        this.#serverFailure ??= error.message;
+        this.#wakeServerWaits();
+      }
     } else if (error.source === "web") {
       this.#webError = error;
     }
@@ -456,21 +536,9 @@ export class SimRunner {
     this.#requests.clear();
   }
 
-  #emit(message: RunnerMessage): void {
+  #emit(message: SimulatorMessage): void {
     for (const listener of this.#listeners) {
       listener(message);
     }
   }
-}
-
-/** Starts a project without the workbench. */
-export async function startSimProject(options: SimRunnerOptions = {}): Promise<SimRunner> {
-  const runner = new SimRunner(options);
-  try {
-    await runner.start();
-  } catch (error) {
-    await runner.stop();
-    throw error;
-  }
-  return runner;
 }

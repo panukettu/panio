@@ -288,6 +288,7 @@ describe("init and check", () => {
         "created tsconfig.json",
         "created src/main.ts",
         "created test/main.test.ts",
+        "created test/tsconfig.json",
         "generated .panio/board.d.ts for pico",
         "",
       ].join("\n"),
@@ -295,7 +296,7 @@ describe("init and check", () => {
     });
     const kept = await run(["init", "--board", "esp32-c3"], { cwd });
     expect(kept.stdout).toBe(
-      "kept package.json\nkept panio.config.ts\nkept tsconfig.json\nkept src/main.ts\nkept test/main.test.ts\n",
+      "kept package.json\nkept panio.config.ts\nkept tsconfig.json\nkept src/main.ts\nkept test/main.test.ts\nkept test/tsconfig.json\n",
     );
 
     const checked = await run(["check"], { cwd });
@@ -420,7 +421,7 @@ describe("init and check", () => {
     expect(result).toMatchObject({ code: 0, stderr: "" });
     expect(asked).toEqual(["Boards?"]);
     expect(await Bun.file(path.join(cwd, "src/main.ts")).text()).toContain("Button");
-    expect(installed).toEqual([["bun", "install"]]);
+    expect(installed).toEqual([["bun", "add", "--dev", "@types/bun@^1.5.0"]]);
   });
 
   test.each<[BoardId, readonly string[]]>([

@@ -1,6 +1,6 @@
 # panio
 
-Microcontroller firmware in TypeScript, compiled to C11.
+Microcontroller firmware in TypeScript, compiled to C11. Boards with Wi-Fi can also serve [a browser UI](#web-ui) from the same project, and [tests](#tests) run on a virtual board.
 
 ```ts
 import { board } from "@0xp/panio/board";
@@ -29,6 +29,19 @@ bun run doctor
 bun run dev
 ```
 
+`init --template <name>` picks the code to start from:
+
+| Template     | What you get                                                               | Needs Wi-Fi |
+| ------------ | -------------------------------------------------------------------------- | ----------- |
+| `empty`      | A program that logs a greeting                                             | no          |
+| `blinker`    | An LED that blinks every 500 ms (default)                                  | no          |
+| `button`     | A blinking LED that a button pauses and resumes                            | no          |
+| `ssd1306`    | "Hello world!" on an SSD1306 OLED display over I2C                         | no          |
+| `st7789`     | "Hello world!" on an ST7789 color display over SPI                         | no          |
+| `api`        | A JSON API with one route                                                  | yes         |
+| `web-server` | A web page with a button that toggles the LED                              | yes         |
+| `web-ui`     | A [Preact page](#web-ui) that shows the LED live and controls its blinking | yes         |
+
 The optional [VS Code extension](editors/vscode/) checks on save, ranks pins by bus signal, shows hardware hovers and live syntax diagnostics (compatible with TypeScript 7), and lets you select a board and port, build, flash, monitor and simulate. Build with `bun run build:vscode` from the repo root.
 
 ## Commands
@@ -48,6 +61,40 @@ The optional [VS Code extension](editors/vscode/) checks on save, ranks pins by 
 | `panio-sim [dir]`   | Run on a virtual board in the browser      |
 
 `panio size [--board <id>] [--dir <path>]` makes a fresh build and shows what your code, drivers, web files, runtime and SDK use. It ranks items by the larger fraction of the board’s flash or SRAM limit, with source locations for project code. Initialized data counts in both memories.
+
+## Tests
+
+`bun test` runs your app on a virtual board. `panio init` writes a first test like this one:
+
+```ts
+import { expect, test } from "bun:test";
+
+import { Simulator } from "@0xp/panio/hal-sim";
+
+test("blinks the LED every 500 ms", async () => {
+  await using sim = await Simulator.start({ clock: "stepped" });
+  await sim.send({ type: "step", ms: 500 });
+  const { logs } = await sim.snapshot();
+  expect(logs.map(({ message }) => message)).toContain("led on");
+});
+```
+
+With `clock: "stepped"`, time only moves when the test says so. Leave it out to run in real time, for example to call your web server:
+
+```ts
+await using sim = await Simulator.start();
+const response = await fetch(`${await sim.serverUrl()}/api/hello`);
+```
+
+`await using` stops the simulator when the test ends. To share one between the tests of a file, stop it in `afterAll`:
+
+```ts
+const sim = await Simulator.start();
+afterAll(() => sim.stop());
+beforeEach(() => sim.reload()); // restarts the app, keeps saved settings
+```
+
+Don't put `await using` at the top level of a test file: it would stop the simulator before the first test.
 
 ## Boards
 
@@ -132,7 +179,7 @@ src/
     └── public/         # optional, served as it is at /
 ```
 
-Bun bundles the pages with everything they import, including npm packages, and the result is stored in flash. The page of the template takes about 6 KB there. Set `web` in `panio.config.ts` to use another folder, and exclude that folder in `tsconfig.json`.
+Bun bundles the pages with everything they import, including npm packages, and the result is stored in flash. The page of the template takes about 7 KB there. Set `web` in `panio.config.ts` to use another folder. In an existing project, also add that folder to `exclude` in `tsconfig.json`.
 
 ## Library
 

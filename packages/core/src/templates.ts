@@ -536,7 +536,7 @@ function webServerFiles(
 const SHARED_TYPES = "src/shared/types.ts";
 
 function sharedTypes(prefix: string): string {
-  return `/** What \`GET ${prefix}/led\` sends whenever it changes. */
+  return `/** What \`GET ${prefix}/led\` sends after each change. */
 export interface LedState {
   readonly on: boolean;
   readonly blinking: boolean;
@@ -726,169 +726,130 @@ function webUiFiles(board: BoardManifest, layout: TemplateLayout): readonly Temp
   ];
 }
 
+/** The simulator stops at the end of the test. */
+function simTest(title: string, options: string, steps: string): string {
+  return `import { expect, test } from "bun:test";
+import { Simulator } from "@0xp/panio/hal-sim";
+
+test("${title}", async () => {
+  await using sim = await Simulator.start(${options});
+${steps}
+});
+`;
+}
+
+function steppedTest(title: string, steps: string): string {
+  return simTest(title, `{ clock: "stepped" }`, steps);
+}
+
 function emptyTest({ name }: BoardManifest): string {
-  return [
-    `import { expect, test } from "bun:test";`,
-    `import { startSimProject } from "@0xp/panio/hal-sim";`,
-    ``,
-    `test("boots and logs startup message", async () => {`,
-    `  const sim = await startSimProject({ projectRoot: import.meta.dir + "/..", clock: "stepped", watch: false });`,
-    `  try {`,
-    `    const snap = await sim.snapshot();`,
-    `    expect(snap.logs.map((entry) => entry.message)).toContain("Hello from ${name}");`,
-    `  } finally {`,
-    `    await sim.stop();`,
-    `  }`,
-    `});`,
-    ``,
-  ].join("\n");
+  return steppedTest(
+    "boots and logs startup message",
+    `  const { logs } = await sim.snapshot();
+  expect(logs.map(({ message }) => message)).toContain("Hello from ${name}");`,
+  );
 }
 
 function blinkerTest(): string {
-  return [
-    `import { expect, test } from "bun:test";`,
-    `import { startSimProject } from "@0xp/panio/hal-sim";`,
-    ``,
-    `test("blinks the LED every 500 ms", async () => {`,
-    `  const sim = await startSimProject({ projectRoot: import.meta.dir + "/..", clock: "stepped", watch: false });`,
-    `  try {`,
-    `    await sim.send({ type: "step", ms: 500 });`,
-    `    expect((await sim.snapshot()).logs.map((entry) => entry.message)).toContain("led on");`,
-    ``,
-    `    await sim.send({ type: "step", ms: 500 });`,
-    `    expect((await sim.snapshot()).logs.map((entry) => entry.message)).toContain("led off");`,
-    `  } finally {`,
-    `    await sim.stop();`,
-    `  }`,
-    `});`,
-    ``,
-  ].join("\n");
+  return steppedTest(
+    "blinks the LED every 500 ms",
+    `  await sim.send({ type: "step", ms: 500 });
+  const { logs } = await sim.snapshot();
+  expect(logs.map(({ message }) => message)).toContain("led on");
+
+  await sim.send({ type: "step", ms: 500 });
+  const later = await sim.snapshot();
+  expect(later.logs.map(({ message }) => message)).toContain("led off");`,
+  );
 }
 
 /** The simulator has no external resistors, so the test raises the pin like the one on the board. */
-function pullUpSteps(pin: string): readonly string[] {
-  return [
-    `    await sim.send({ type: "setPin", pin: "${pin}", high: true });`,
-    `    await sim.send({ type: "step", ms: 50 });`,
-    `    expect((await sim.snapshot()).logs.map((entry) => entry.message)).not.toContain("paused");`,
-    ``,
-  ];
+function pullUpSteps(pin: string): string {
+  return `  await sim.send({ type: "setPin", pin: "${pin}", high: true });
+  await sim.send({ type: "step", ms: 50 });
+  const idle = await sim.snapshot();
+  expect(idle.logs.map(({ message }) => message)).not.toContain("paused");
+
+`;
 }
 
 function buttonTest(board: BoardManifest): string {
   const { pin, externalPullUp } = buttonWiring(board);
-  return [
-    `import { expect, test } from "bun:test";`,
-    `import { startSimProject } from "@0xp/panio/hal-sim";`,
-    ``,
-    `test("pauses and resumes blinking on button press", async () => {`,
-    `  const sim = await startSimProject({ projectRoot: import.meta.dir + "/..", clock: "stepped", watch: false });`,
-    `  try {`,
-    ...(externalPullUp ? pullUpSteps(pin) : []),
-    `    await sim.send({ type: "pulsePin", pin: "${pin}", high: false, durationMs: 50 });`,
-    `    await sim.send({ type: "step", ms: 100 });`,
-    `    expect((await sim.snapshot()).logs.map((entry) => entry.message)).toContain("paused");`,
-    ``,
-    `    await sim.send({ type: "pulsePin", pin: "${pin}", high: false, durationMs: 50 });`,
-    `    await sim.send({ type: "step", ms: 100 });`,
-    `    expect((await sim.snapshot()).logs.map((entry) => entry.message)).toContain("blinking");`,
-    `  } finally {`,
-    `    await sim.stop();`,
-    `  }`,
-    `});`,
-    ``,
-  ].join("\n");
+  const press = `  await sim.send({ type: "pulsePin", pin: "${pin}", high: false, durationMs: 50 });
+  await sim.send({ type: "step", ms: 100 });`;
+  return steppedTest(
+    "pauses and resumes blinking on button press",
+    `${externalPullUp ? pullUpSteps(pin) : ""}${press}
+  const paused = await sim.snapshot();
+  expect(paused.logs.map(({ message }) => message)).toContain("paused");
+
+${press}
+  const resumed = await sim.snapshot();
+  expect(resumed.logs.map(({ message }) => message)).toContain("blinking");`,
+  );
 }
 
 function displayTest(label: string, { name }: BoardManifest): string {
-  return [
-    `import { expect, test } from "bun:test";`,
-    `import { startSimProject } from "@0xp/panio/hal-sim";`,
-    ``,
-    `test("renders Hello world! on the ${label} display", async () => {`,
-    `  const sim = await startSimProject({ projectRoot: import.meta.dir + "/..", clock: "stepped", watch: false });`,
-    `  try {`,
-    `    await sim.send({ type: "step", ms: ${label === "ST7789" ? 350 : 200} });`,
-    `    const snap = await sim.snapshot();`,
-    `    expect(snap.displays).toHaveLength(1);`,
-    `    expect(snap.displays[0]?.displayOn).toBe(true);`,
-    `    expect(snap.logs.map((entry) => entry.message)).toContain("Hello from ${name}");`,
-    `  } finally {`,
-    `    await sim.stop();`,
-    `  }`,
-    `});`,
-    ``,
-  ].join("\n");
+  return steppedTest(
+    `renders Hello world! on the ${label} display`,
+    `  await sim.send({ type: "step", ms: ${label === "ST7789" ? 350 : 200} });
+  const { displays, logs } = await sim.snapshot();
+  expect(displays).toHaveLength(1);
+  expect(displays[0]?.displayOn).toBe(true);
+  expect(logs.map(({ message }) => message)).toContain("Hello from ${name}");`,
+  );
 }
 
 /** A test against the live server at `url`. */
 function httpTest(title: string, steps: string): string {
-  return `import { expect, test } from "bun:test";
-import { type SimRunner, startSimProject } from "@0xp/panio/hal-sim";
-
-async function serverUrl(sim: SimRunner): Promise<string> {
-  while (true) {
-    const url = (await sim.snapshot()).httpServer?.url;
-    if (url) return url;
-    await Bun.sleep(5);
-  }
-}
-
-test("${title}", async () => {
-  const sim = await startSimProject({ projectRoot: import.meta.dir + "/..", httpPort: 0, watch: false });
-  try {
-    const url = await serverUrl(sim);
-${steps}
-  } finally {
-    await sim.stop();
-  }
-});
-`;
+  return simTest(title, "", `  const url = await sim.serverUrl();\n${steps}`);
 }
 
 function apiTest({ prefix }: TemplateLayout["api"]): string {
   return httpTest(
     "greets the client with JSON",
-    `    const hello = await fetch(url + "${prefix}/hello");
-    expect(hello.status).toBe(200);
-    expect(await hello.json()).toEqual({ message: "Hello world!" });`,
+    `  const hello = await fetch(url + "${prefix}/hello");
+  expect(hello.status).toBe(200);
+  expect(await hello.json()).toEqual({ message: "Hello world!" });`,
   );
 }
 
 function webServerTest({ prefix }: TemplateLayout["api"]): string {
   return httpTest(
     "serves the page and toggles the LED",
-    `    const page = await fetch(url);
-    expect(page.status).toBe(200);
-    expect(await page.text()).toContain("<button>");
+    `  const page = await fetch(url);
+  expect(page.status).toBe(200);
+  expect(await page.text()).toContain("<button>");
 
-    const status = await fetch(url + "${prefix}/status");
-    expect(status.status).toBe(200);
-    expect(await status.json()).toEqual({ ledOn: false });
+  const status = await fetch(url + "${prefix}/status");
+  expect(status.status).toBe(200);
+  expect(await status.json()).toEqual({ ledOn: false });
 
-    const toggled = await fetch(url + "${prefix}/status", { method: "POST" });
-    expect(toggled.status).toBe(200);
-    expect(await toggled.json()).toEqual({ ledOn: true });`,
+  const toggled = await fetch(url + "${prefix}/status", { method: "POST" });
+  expect(toggled.status).toBe(200);
+  expect(await toggled.json()).toEqual({ ledOn: true });`,
   );
 }
 
 function webUiTest({ prefix }: TemplateLayout["api"]): string {
   return httpTest(
     "serves the page and follows the LED",
-    `    expect(await (await fetch(url)).text()).toContain("/index.js");
-    expect((await fetch(url + "/index.js")).status).toBe(200);
+    `  expect(await (await fetch(url)).text()).toContain("/index.js");
+  expect((await fetch(url + "/index.js")).status).toBe(200);
 
-    const led = url + "${prefix}/led";
-    const events = (await fetch(led)).body!.pipeThrough(new TextDecoderStream()).getReader();
-    const first = await events.read();
-    expect(first.value).toContain('"blinking":true');
-    expect((await events.read()).value).not.toBe(first.value);
+  const led = url + "${prefix}/led";
+  const events = (await fetch(led)).body!.pipeThrough(new TextDecoderStream()).getReader();
+  const first = await events.read();
+  expect(first.value).toContain('"blinking":true');
+  expect((await events.read()).value).not.toBe(first.value);
 
-    const stopped = await fetch(led, { method: "PUT", body: JSON.stringify({ blinking: false }) });
-    expect(stopped.status).toBe(204);
-    while (!(await events.read()).value?.includes('"blinking":false'));
+  const stopped = await fetch(led, { method: "PUT", body: JSON.stringify({ blinking: false }) });
+  expect(stopped.status).toBe(204);
+  let latest = await events.read();
+  while (!latest.done && !latest.value.includes('"blinking":false')) latest = await events.read();
+  expect(latest.done).toBe(false);
 
-    expect((await fetch(led, { method: "PUT", body: "off" })).status).toBe(400);`,
+  expect((await fetch(led, { method: "PUT", body: "off" })).status).toBe(400);`,
   );
 }
 

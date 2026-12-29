@@ -6,11 +6,11 @@ import path from "node:path";
 
 import { type ServerReply, err, ok } from "@0xp/panio/hal";
 import {
-  type RunnerMessage,
-  type SimRunnerOptions,
+  Simulator,
+  type SimulatorMessage,
+  type SimulatorOptions,
   createSimBoard,
   runSimCli,
-  startSimProject,
 } from "@0xp/panio/hal-sim";
 
 import { bundleWeb } from "#web";
@@ -80,19 +80,18 @@ async function until(isDone: () => boolean | Promise<boolean>): Promise<void> {
   }
 }
 
-async function run(files: Files, options: SimRunnerOptions = {}) {
+async function run(files: Files, options: SimulatorOptions = {}) {
   const projectRoot = await createProject(files);
-  const messages: RunnerMessage[] = [];
-  const runner = await startSimProject({
+  const messages: SimulatorMessage[] = [];
+  const sim = await Simulator.start({
     projectRoot,
     httpPort: 0,
-    watch: false,
     onMessage: (message) => messages.push(message),
     ...options,
   });
-  cleanups.push(async () => runner.stop());
+  cleanups.push(async () => sim.stop());
   const httpServer = async () => {
-    const snapshot = await runner.snapshot();
+    const snapshot = await sim.snapshot();
     if (snapshot.httpServer === undefined) throw new Error("the server was not started");
     return snapshot.httpServer;
   };
@@ -101,7 +100,7 @@ async function run(files: Files, options: SimRunnerOptions = {}) {
   const errors = () =>
     messages.flatMap((message) => (message.type === "app_error" ? [message.message] : []));
   const untilIdle = async () => until(async () => (await httpServer()).activeConnections === 0);
-  return { projectRoot, runner, messages, httpServer, url, errors, untilIdle };
+  return { projectRoot, sim, messages, httpServer, url, errors, untilIdle };
 }
 
 /** For what `fetch` does not send. Collects the reply until the test ends. */
@@ -259,15 +258,15 @@ export function GET() { return Response.json(program.state.count); }
 
 describe("the limits of the board", () => {
   test("503 without a station link and an access point", async () => {
-    const { url, runner } = await run({ "src/api/hello.ts": textRoute("hi") });
+    const { url, sim } = await run({ "src/api/hello.ts": textRoute("hi") });
     const status = async () => (await fetch(`${url}/api/hello`)).status;
     expect(await status()).toBe(200);
-    await runner.send({ type: "wifiDrop" });
-    const { wifi } = await runner.snapshot();
+    await sim.send({ type: "wifiDrop" });
+    const { wifi } = await sim.snapshot();
     expect(wifi).toMatchObject({ connected: false, ap: { ssid: "panio-setup" } });
     expect(await status()).toBe(200);
-    await runner.send({ type: "wifiStopAp" });
-    expect((await runner.snapshot()).wifi?.ap).toBeUndefined();
+    await sim.send({ type: "wifiStopAp" });
+    expect((await sim.snapshot()).wifi?.ap).toBeUndefined();
     expect(await status()).toBe(503);
   });
 
@@ -528,17 +527,17 @@ async function read(url: string): Promise<string> {
 
 describe("pages", () => {
   /** Edits a project that is watched, and waits for what comes of it. */
-  async function runWatched(files: Files, options: SimRunnerOptions = {}) {
-    const sim = await run(files, { watch: true, ...options });
-    let seen = sim.messages.length;
-    const edit = async (name: string, text: string | undefined, type: RunnerMessage["type"]) => {
-      seen = sim.messages.length;
-      const file = path.join(sim.projectRoot, name);
+  async function runWatched(files: Files, options: SimulatorOptions = {}) {
+    const running = await run(files, { watch: true, ...options });
+    let seen = running.messages.length;
+    const edit = async (name: string, text: string | undefined, type: SimulatorMessage["type"]) => {
+      seen = running.messages.length;
+      const file = path.join(running.projectRoot, name);
       await (text === undefined ? rm(file) : Bun.write(file, text));
-      await until(() => sim.messages.slice(seen).some((message) => message.type === type));
-      return sim.messages.slice(seen).find((message) => message.type === type);
+      await until(() => running.messages.slice(seen).some((message) => message.type === type));
+      return running.messages.slice(seen).find((message) => message.type === type);
     };
-    return { ...sim, edit };
+    return { ...running, edit };
   }
 
   test("are served like public files, byte for byte as they were bundled", async () => {
@@ -606,10 +605,10 @@ describe("pages", () => {
 
   test("that cannot be bundled say why while the app goes on, and recover", async () => {
     const broken = { ...PAGES, "src/web/main.tsx": `\nimport "late";` };
-    const { url, projectRoot, runner, messages, errors, edit } = await runWatched(broken);
+    const { url, projectRoot, sim, messages, errors, edit } = await runWatched(broken);
     const place = `${path.join(projectRoot, "src/web/main.tsx")}:2:8: Could not resolve: "late"`;
     expect(errors()).toEqual([expect.stringContaining(place)]);
-    expect(runner.errors).toMatchObject([{ source: "web" }]);
+    expect(sim.errors).toMatchObject([{ source: "web" }]);
     for (const target of ["/", "/about", "/logo.txt"]) {
       const response = await fetch(url + target);
       expect([response.status, response.headers.get("content-type")]).toEqual([500, TEXT]);
@@ -620,7 +619,7 @@ describe("pages", () => {
     await Bun.write(path.join(projectRoot, "node_modules/late/index.js"), `console.log("late")`);
     await edit("package.json", `{ "dependencies": { "late": "1.0.0" } }`, "assets_changed");
     expect(await read(`${url}/index.js`)).toContain("late");
-    expect(runner.errors).toEqual([]);
+    expect(sim.errors).toEqual([]);
 
     const failure = await edit("src/web/main.tsx", "const = 1;", "app_error");
     expect(failure).toMatchObject({ message: expect.stringContaining("src/web/main.tsx:1:7: ") });
@@ -779,7 +778,7 @@ export function GET() {
 });
 
 test("streams and WebSockets end when the last link is lost", async () => {
-  const { url, runner, untilIdle, errors } = await run({
+  const { url, sim, untilIdle, errors } = await run({
     "src/api/ticks.ts": TICKS,
     "src/api/socket.ts": `${IMPORTS}
 export async function WS(socket: WsSocket) { await socket.receive(); }
@@ -796,8 +795,8 @@ export function GET() {
   const stream = await fetch(`${url}/api/ticks`);
   const socket = new WebSocket(`${url.replace("http", "ws")}/api/socket`);
   await until(() => socket.readyState === WebSocket.OPEN);
-  await runner.send({ type: "wifiStopAp" });
-  expect((await runner.snapshot()).httpServer?.activeConnections).toBe(2);
+  await sim.send({ type: "wifiStopAp" });
+  expect((await sim.snapshot()).httpServer?.activeConnections).toBe(2);
   const leave = async () => (await fetch(`${url}/api/leave`)).text();
   await Promise.all([
     expect(leave()).rejects.toThrow(),
@@ -933,16 +932,16 @@ export async function WS(socket: WsSocket, { params }: { params: object }) {
 
 describe("the port", () => {
   test("stays the same over a reload that cuts open streams, and is free after a stop", async () => {
-    const { url, runner, messages } = await run({
+    const { url, sim, messages } = await run({
       "src/api/ticks.ts": TICKS,
       "src/api/hello.ts": textRoute("hi"),
     });
     const stream = await fetch(`${url}/api/ticks`);
-    await runner.reload();
+    await sim.reload();
     expect(stream.text()).rejects.toThrow();
-    expect((await runner.snapshot()).httpServer?.url).toBe(url);
+    expect((await sim.snapshot()).httpServer?.url).toBe(url);
     expect(await (await fetch(`${url}/api/hello`)).text()).toBe("hi");
-    await runner.stop();
+    await sim.stop();
     const { port } = new URL(url);
     const next = Bun.serve({ hostname: "127.0.0.1", port, fetch: () => new Response("next") });
     await next.stop(true);
@@ -1010,14 +1009,14 @@ describe("the port", () => {
   });
 
   test("survives overlapping reloads and an app that blocks its worker", async () => {
-    const { url, projectRoot, runner, messages, errors } = await run({
+    const { url, projectRoot, sim, messages, errors } = await run({
       "src/api/hello.ts": textRoute("hi"),
     });
     const boardsAfter = async (launch: Promise<void>) => {
       await launch;
       return messages.flatMap((message) => (message.type === "reloaded" ? [message.boardId] : []));
     };
-    const launches = [runner.reload(), runner.reload(), runner.switchBoard("pico2w")];
+    const launches = [sim.reload(), sim.reload(), sim.switchBoard("pico2w")];
     const boards = await Promise.all(launches.map(boardsAfter));
     expect(boards).toEqual([["pico2w"], ["pico2w"], ["pico2w"]]);
     expect(await (await fetch(`${url}/api/hello`)).text()).toBe("hi");
@@ -1032,11 +1031,11 @@ describe("the port", () => {
 });
 `,
     );
-    await runner.reload();
+    await sim.reload();
     await Bun.sleep(100);
     await Bun.write(main, app);
-    await runner.reload();
-    expect((await runner.snapshot()).httpServer?.url).toBe(url);
+    await sim.reload();
+    expect((await sim.snapshot()).httpServer?.url).toBe(url);
     expect(await (await fetch(`${url}/api/hello`)).text()).toBe("hi");
     expect(errors()).toEqual([]);
   });
@@ -1090,17 +1089,17 @@ test.each([
   const root = await mkdtemp(path.join(workDir, "config-"));
   const config = JSON.stringify({ board: "picow", ...fields });
   await Bun.write(path.join(root, "panio.config.json"), config);
-  await expect(startSimProject({ projectRoot: root, watch: false })).rejects.toThrow(problem);
+  await expect(Simulator.start({ projectRoot: root })).rejects.toThrow(problem);
 });
 
 test("files in the old place of the public ones are not lost silently", async () => {
   const start = async (files: Files) =>
-    startSimProject({ projectRoot: await createProject(files), httpPort: 0, watch: false });
+    Simulator.start({ projectRoot: await createProject(files), httpPort: 0 });
   await expect(start({ "src/public/css/app.css": "body {}" })).rejects.toThrow(
     "src/public is not served, move its files to src/web/public",
   );
-  const runner = await start({ "src/public/.DS_Store": "finder" });
-  await runner.stop();
+  const sim = await start({ "src/public/.DS_Store": "finder" });
+  await sim.stop();
 });
 
 test("a file in place of the routes is no route", async () => {

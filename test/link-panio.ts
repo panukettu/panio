@@ -2,17 +2,21 @@ import { existsSync } from "node:fs";
 import { mkdir, symlink } from "node:fs/promises";
 import path from "node:path";
 
-/** Installs this repository as the `@0xp/panio` package of a project. */
+const ROOT = path.join(import.meta.dir, "..");
+
+/** Installs what every project has: this repository as `@0xp/panio`, and the types of Bun. */
 export async function linkPanio(projectRoot: string): Promise<void> {
-  const scope = path.join(projectRoot, "node_modules/@0xp");
-  await mkdir(scope, { recursive: true });
-  await symlink(path.join(import.meta.dir, ".."), path.join(scope, "panio"));
+  const modules = path.join(projectRoot, "node_modules");
+  await mkdir(path.join(modules, "@0xp"), { recursive: true });
+  await symlink(ROOT, path.join(modules, "@0xp/panio"));
+  await mkdir(path.join(modules, "@types"), { recursive: true });
+  await symlink(path.join(ROOT, "node_modules/@types/bun"), path.join(modules, "@types/bun"));
 }
 
 /** Installs the Preact of this repository, which only tests use, in a project. */
 export async function linkPreact(projectRoot: string): Promise<void> {
   await symlink(
-    path.join(import.meta.dir, "../node_modules/preact"),
+    path.join(ROOT, "node_modules/preact"),
     path.join(projectRoot, "node_modules/preact"),
   );
 }

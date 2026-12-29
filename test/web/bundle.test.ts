@@ -243,14 +243,18 @@ test("reports imports that Bun leaves in the scripts of a page", async () => {
 
 test("keeps scripts in a page whose imports the server or a map can answer", async () => {
   const page = `<script type="importmap">{ "imports": { "lib": "https://example.com/lib.js" } }</script>
-<script type="module">import "lib"; import "/app.js"; import "./app.js"; import "https://example.com/a.js";</script>
+<script type="module">import "lib"; import "./mapped.js";</script>
 <script type="application/json">import "./data.ts"</script>
 <script>fetch("./api/hello");</script>`;
   const projectRoot = await project({
     "src/web/index.html": page,
+    "src/web/base.html": `<base href="/sub/"><script type="module">import "./lib.js";</script>`,
+    "src/web/public.html": `<script type="module">
+import "/app.js"; import "./app.js?v=1"; import "./a%20b.js"; import "https://example.com/a.js";</script>`,
     "src/web/public/app.js": "export {};",
+    "src/web/public/a b.js": "export {};",
   });
   const { files, problems } = await bundleWeb({ projectRoot, directory: "src/web" });
   expect(problems).toEqual([]);
-  expect(files.map(({ name }) => name)).toEqual(["index.html"]);
+  expect(files.map(({ name }) => name)).toEqual(["base.html", "index.html", "public.html"]);
 });

@@ -1,4 +1,4 @@
-import { mkdir } from "node:fs/promises";
+import { lstat, mkdir } from "node:fs/promises";
 import path from "node:path";
 
 import { type BoardId, type BoardManifest, getBoard } from "#boards";
@@ -29,6 +29,8 @@ import type {
 
 const DEFAULT_BOARD: BoardId = "pico";
 const PACKAGE_NAME = "@0xp/panio";
+/** For the tests only: `tsconfig.json` keeps them out of the firmware. */
+const DEV_DEPENDENCIES: Dependencies = { "@types/bun": "^1.5.0" };
 const DEPENDENCY_SECTIONS = [
   "dependencies",
   "devDependencies",
@@ -51,6 +53,14 @@ function sanitizePackageName(raw: string): string {
 }
 
 const DEFAULT_TEST = "test/main.test.ts";
+const TEST_TSCONFIG = `{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "types": ["bun"]
+  },
+  "include": ["."]
+}
+`;
 const PACKAGE_SCRIPTS = {
   dev: "panio dev",
   sim: "panio-sim",
@@ -70,6 +80,7 @@ function packageJsonSource(name: string, dependencies: Dependencies): string {
       type: "module",
       scripts: PACKAGE_SCRIPTS,
       ...(Object.keys(dependencies).length > 0 && { dependencies }),
+      devDependencies: DEV_DEPENDENCIES,
     },
     null,
     2,
@@ -119,12 +130,28 @@ function isDeclared(manifest: unknown, name: string): boolean {
   });
 }
 
-function installCommand(manifest: unknown, dependencies: Dependencies): readonly string[] {
-  const missing = Object.entries(dependencies)
+function missingPackages(manifest: unknown, dependencies: Dependencies): readonly string[] {
+  return Object.entries(dependencies)
     .filter(([name]) => !isDeclared(manifest, name))
     .map(([name, range]) => `${name}@${range}`);
-  const added = isDeclared(manifest, PACKAGE_NAME) ? missing : [PACKAGE_NAME, ...missing];
-  return added.length === 0 ? ["bun", "install"] : ["bun", "add", ...added];
+}
+
+type Command = PackageInstallRequest["command"];
+
+/** `bun add` puts all packages of a call in the same section. */
+function installCommands(
+  manifest: unknown,
+  dependencies: Dependencies,
+  hasPanio: boolean,
+): readonly Command[] {
+  const missing = missingPackages(manifest, dependencies);
+  const added = hasPanio ? missing : [PACKAGE_NAME, ...missing];
+  const addedDev = missingPackages(manifest, DEV_DEPENDENCIES);
+  const commands = [
+    ...(added.length > 0 ? [["bun", "add", ...added]] : []),
+    ...(addedDev.length > 0 ? [["bun", "add", "--dev", ...addedDev]] : []),
+  ];
+  return commands.length > 0 ? commands : [["bun", "install"]];
 }
 
 async function runBunInstall({ projectRoot, command }: PackageInstallRequest): Promise<void> {
@@ -149,13 +176,23 @@ async function isInstalled(root: string, name: string): Promise<boolean> {
   return Bun.file(path.join(root, "node_modules", name, "package.json")).exists();
 }
 
-/** `@0xp/panio` may also be linked, which `package.json` does not show. */
+/** `bun link` does not change `package.json`. */
+async function isLinked(root: string, name: string): Promise<boolean> {
+  try {
+    const stats = await lstat(path.join(root, "node_modules", name));
+    return stats.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/** `@0xp/panio` may also be linked. */
 async function isReady(
   root: string,
   manifest: unknown,
   dependencies: Dependencies,
 ): Promise<boolean> {
-  const names = Object.keys(dependencies);
+  const names = Object.keys({ ...dependencies, ...DEV_DEPENDENCIES });
   const installed = await Promise.all(
     [PACKAGE_NAME, ...names].map(async (name) => isInstalled(root, name)),
   );
@@ -172,9 +209,11 @@ async function ensureInstalled(
   if (installer === undefined && (await isReady(root, manifest, dependencies))) {
     return;
   }
-  const command = installCommand(manifest, dependencies);
-  onEvent({ type: "init_install", command });
-  await (installer ?? runBunInstall)({ projectRoot: root, command });
+  const hasPanio = isDeclared(manifest, PACKAGE_NAME) || (await isLinked(root, PACKAGE_NAME));
+  for (const command of installCommands(manifest, dependencies, hasPanio)) {
+    onEvent({ type: "init_install", command });
+    await (installer ?? runBunInstall)({ projectRoot: root, command });
+  }
 }
 
 async function scaffold(file: string, content: string, onEvent: EventSink): Promise<InitFile> {
@@ -254,11 +293,12 @@ function projectFiles(
     { path: "tsconfig.json", content: tsconfigSource(layout.web) },
     { path: layout.entry, content: templateSource(template, board, layout) },
     { path: DEFAULT_TEST, content: templateTestSource(template, board, layout) },
+    { path: "test/tsconfig.json", content: TEST_TSCONFIG },
     ...templateFiles(template, board, layout),
   ];
 }
 
-/** Creates the files a project needs, installs `@0xp/panio`, and keeps existing files. */
+/** Creates the files a project needs, installs its packages, and keeps existing files. */
 export async function initProject(
   options: InitOptions,
   onEvent: EventSink = discardEvent,

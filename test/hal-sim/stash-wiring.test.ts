@@ -7,7 +7,7 @@ import { err, ok } from "@0xp/panio/hal";
 import {
   AutoDevices,
   type SimEvent,
-  SimRunner,
+  Simulator,
   VirtualAS5600,
   VirtualHX711,
   VirtualINA226,
@@ -209,26 +209,24 @@ await hal.i2c.write(i2c0,0x36,Uint8Array.of(0x0b));`;
 
 test("worker commands set the power monitors and encoders", async () => {
   const projectRoot = await mkdtemp(path.join(tmpdir(), "panio-stash-"));
-  const runner = new SimRunner({ projectRoot, board: "pico", clock: "stepped", watch: false });
   const reading = { busVolts: 5, currentAmps: 2 };
   const magnet = { detected: false };
   try {
     await Bun.write(path.join(projectRoot, "src/main.ts"), APP);
-    await runner.start();
-    await runner.send({ type: "setIna226", deviceId: "i2c0:0x40", reading });
-    await runner.send({ type: "setIna3221", deviceId: "i2c0:0x41", channel: 3, reading });
+    await using sim = await Simulator.start({ projectRoot, board: "pico", clock: "stepped" });
+    await sim.send({ type: "setIna226", deviceId: "i2c0:0x40", reading });
+    await sim.send({ type: "setIna3221", deviceId: "i2c0:0x41", channel: 3, reading });
     const change = { type: "setIna3221", deviceId: "i2c0:0x41", channel: 3 };
-    await runner.send(parseCommand(JSON.stringify({ ...change, reading: { busVolts: 12 } })));
-    await runner.send({ type: "setMt6701", deviceId: "i2c0:0x06", degrees: 45 });
-    await runner.send({ type: "setAs5600", deviceId: "i2c0:0x36", degrees: 90, magnet });
-    expect((await runner.snapshot()).peripherals).toMatchObject([
+    await sim.send(parseCommand(JSON.stringify({ ...change, reading: { busVolts: 12 } })));
+    await sim.send({ type: "setMt6701", deviceId: "i2c0:0x06", degrees: 45 });
+    await sim.send({ type: "setAs5600", deviceId: "i2c0:0x36", degrees: 90, magnet });
+    expect((await sim.snapshot()).peripherals).toMatchObject([
       { kind: "ina226", ...reading },
       { kind: "ina3221", channels: [{}, {}, { busVolts: 12, currentAmps: 2 }] },
       { kind: "mt6701", degrees: 45 },
       { kind: "as5600", degrees: 90, magnet },
     ]);
   } finally {
-    await runner.stop();
     await rm(projectRoot, { recursive: true });
   }
 });

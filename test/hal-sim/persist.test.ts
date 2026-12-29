@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { SimDeepSleepError, createSimBoard, startSimProject } from "@0xp/panio/hal-sim";
+import { SimDeepSleepError, Simulator, createSimBoard } from "@0xp/panio/hal-sim";
 import { Program, deepSleep, ms, sec } from "@0xp/panio/std";
 
 test("reusing the boot configuration isolates settings and keeps other state references", async () => {
@@ -107,20 +107,19 @@ test("reloading a running project reads the last save for that board", async () 
     p.state.level++;
   `,
   );
-  const runner = await startSimProject({ projectRoot, clock: "stepped", watch: false });
   try {
-    await runner.send({ type: "step", ms: 1999 });
-    await runner.snapshot();
-    await runner.reload();
-    expect((await runner.snapshot()).logs[0]?.message).toBe("1");
-    await runner.send({ type: "step", ms: 2000 });
-    await runner.snapshot();
-    await runner.reload();
-    expect((await runner.snapshot()).logs[0]?.message).toBe("2");
-    await runner.switchBoard("pico2");
-    expect((await runner.snapshot()).logs[0]?.message).toBe("1");
+    await using sim = await Simulator.start({ projectRoot, clock: "stepped" });
+    await sim.send({ type: "step", ms: 1999 });
+    await sim.snapshot();
+    await sim.reload();
+    expect((await sim.snapshot()).logs[0]?.message).toBe("1");
+    await sim.send({ type: "step", ms: 2000 });
+    await sim.snapshot();
+    await sim.reload();
+    expect((await sim.snapshot()).logs[0]?.message).toBe("2");
+    await sim.switchBoard("pico2");
+    expect((await sim.snapshot()).logs[0]?.message).toBe("1");
   } finally {
-    await runner.stop();
     await rm(projectRoot, { recursive: true });
   }
 });

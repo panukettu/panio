@@ -7,11 +7,11 @@ import {
   type BoardInfo,
   type ServerMessage,
   type SimCommand,
-  type SimServer,
-  type SimServerOptions,
+  type Workbench,
+  type WorkbenchOptions,
   type SimSnapshot,
   runSimCli,
-  startSimServer,
+  startWorkbench,
 } from "@0xp/panio/hal-sim";
 import { Canvas, rgb565 } from "@0xp/panio/std/gfx";
 
@@ -174,8 +174,8 @@ async function createProject(app: string, isInstalled = false): Promise<string> 
   return root;
 }
 
-async function serve(projectRoot: string, options: SimServerOptions = {}): Promise<SimServer> {
-  const server = await startSimServer({ projectRoot, port: 0, ...options });
+async function serve(projectRoot: string, options: WorkbenchOptions = {}): Promise<Workbench> {
+  const server = await startWorkbench({ projectRoot, port: 0, ...options });
   cleanups.push(server.stop);
   return server;
 }
@@ -203,7 +203,7 @@ async function spawnCli(cwd: string) {
   return { cli, url };
 }
 
-async function connect({ url }: Pick<SimServer, "url">) {
+async function connect({ url }: Pick<Workbench, "url">) {
   const socket = new WebSocket(`${url.replace("http", "ws")}/ws`);
   const messages: ServerMessage[] = [];
   let sentAt = 0;
@@ -341,9 +341,7 @@ describe("commands", () => {
 
     client.send({ type: "setBme280", deviceId: "i2c0:0x76", reading: { humidityPct: 80 } });
     await client.until("uart_log", ({ message }) => message === "env -12.5 950 80");
-    expect((await server.runner.snapshot()).sensors).toMatchObject([
-      { ...reading, humidityPct: 80 },
-    ]);
+    expect((await server.sim.snapshot()).sensors).toMatchObject([{ ...reading, humidityPct: 80 }]);
     client.send({ type: "setBme280", deviceId: "i2c0:0x77", reading: {} });
     expect(await client.until("app_error")).toMatchObject({ source: "command" });
   });
@@ -369,9 +367,9 @@ describe("commands", () => {
     const client = await connect(server);
     const pausedAt = await pause(client);
     await Bun.sleep(30);
-    expect((await server.runner.snapshot()).nowMs).toBe(pausedAt);
+    expect((await server.sim.snapshot()).nowMs).toBe(pausedAt);
     expect(await step(client, 250)).toBe(pausedAt + 250);
-    expect((await server.runner.snapshot()).nowMs).toBe(pausedAt + 250);
+    expect((await server.sim.snapshot()).nowMs).toBe(pausedAt + 250);
 
     client.send({ type: "setSpeed", speed: 50 });
     await client.until("clock_state", ({ speed }) => speed === 50);
@@ -417,7 +415,7 @@ describe("commands", () => {
       expect(source).toBe("command");
       expect(message).toContain(problem);
     }
-    expect(server.runner.appError).toBeUndefined();
+    expect(server.sim.appError).toBeUndefined();
     const foreign = await fetch(`${server.url}/ws`, { headers: { origin: "http://evil.test" } });
     expect(foreign.status).toBe(403);
   });
@@ -488,13 +486,13 @@ describe("reloads", () => {
 
     client.send({ type: "switchBoard", boardId: "pico" });
     await client.until("uart_log", ({ message: line }) => line.startsWith("env"));
-    expect(server.runner.appError).toBeUndefined();
+    expect(server.sim.appError).toBeUndefined();
   });
 
   test("follow edits of the sources and the config, and survive broken ones", async () => {
     const root = await createProject(versionApp("one"));
     const main = path.join(root, "src/main.ts");
-    const server = await serve(root);
+    const server = await serve(root, { watch: true });
     const client = await connect(server);
     await client.until("uart_log", ({ message }) => message === "one");
 
@@ -511,12 +509,12 @@ describe("reloads", () => {
     await Bun.sleep(400);
     await Bun.write(main, versionApp("three"));
     await client.until("uart_log", ({ message }) => message === "three");
-    expect(server.runner.appError).toBeUndefined();
+    expect(server.sim.appError).toBeUndefined();
 
     const config = path.join(root, "panio.config.ts");
     await Bun.write(config, CONFIG.replace("pico", "nano"));
     await client.until("app_error", ({ message }) => message.includes(`"board" is "nano"`));
-    expect((await server.runner.snapshot()).board.id).toBe("pico");
+    expect((await server.sim.snapshot()).board.id).toBe("pico");
     await Bun.write(config, CONFIG.replace("pico", "picow"));
     await client.until("reloaded", ({ boardId }) => boardId === "picow");
   });
@@ -524,8 +522,8 @@ describe("reloads", () => {
   test("tell every client about pages that cannot be bundled, next to an error of the app", async () => {
     const root = await createProject(`${versionApp("alive")}throw new Error("app");`);
     await Bun.write(path.join(root, "src/web/index.html"), `<script src="./gone.ts"></script>`);
-    const server = await serve(root, { board: "picow" });
-    expect(server.runner.errors).toMatchObject([{ message: expect.stringContaining("app") }]);
+    const server = await serve(root, { board: "picow", watch: true });
+    expect(server.sim.errors).toMatchObject([{ message: expect.stringContaining("app") }]);
     await Bun.write(path.join(root, "src/main.ts"), versionApp("fixed"));
     const client = await connect(server);
     const { message } = await client.until("app_error", ({ source }) => source === "web");
@@ -534,12 +532,12 @@ describe("reloads", () => {
     await latecomer.until("app_error", ({ source }) => source === "web");
     await rm(path.join(root, "src/web/index.html"));
     await client.until("assets_changed", ({ paths }) => paths.includes("/"));
-    expect(server.runner.errors).toEqual([]);
+    expect(server.sim.errors).toEqual([]);
   });
 
   test("bring back an app that has exited", async () => {
     const root = await createProject("setTimeout(() => process.exit(3), 20);");
-    const server = await serve(root, { watch: false });
+    const server = await serve(root);
     const client = await connect(server);
     const { message } = await client.until("app_error");
     expect(message).toBe("the app exited with code 3");
@@ -556,7 +554,7 @@ describe("options", () => {
     await rm(path.join(root, "panio.config.ts"));
     await Bun.write(path.join(root, "demo/app.ts"), APP);
     const server = await serve(root, { board: "pico2", entry: "demo/app.ts", autoDevices: false });
-    const { board, displays, pins } = await server.runner.snapshot();
+    const { board, displays, pins } = await server.sim.snapshot();
     expect(board.id).toBe("pico2");
     expect(displays).toEqual([]);
     expect(pins.find(({ id }) => id === 25)?.mode).toBe("output");
@@ -565,13 +563,13 @@ describe("options", () => {
 
 describe("shutdown", () => {
   test("closes sockets, the port and the worker", async () => {
-    const server = await startSimServer({ projectRoot: await createProject(APP), port: 0 });
+    const server = await startWorkbench({ projectRoot: await createProject(APP), port: 0 });
     const client = await connect(server);
-    const pending = server.runner.reload();
+    const pending = server.sim.reload();
     await server.stop();
     await client.closed;
     await pending;
-    expect(server.runner.snapshot()).rejects.toThrow("not running");
+    expect(server.sim.snapshot()).rejects.toThrow("not running");
     expect(fetch(server.url)).rejects.toThrow();
   });
 
