@@ -99,6 +99,15 @@ static void test_task_slots_are_reused(void) {
   CHECK(panio_rt_spawn(&rt, blink_poll, &frames[0]) == 0);
 }
 
+static void test_empty_sleep_slot_returns_to_idle(void) {
+  boot(0);
+  panio_rt_sleep_ms(&rt, 0, 0);
+  panio_rt_step(&rt);
+  CHECK(!panio_rt_step(&rt));
+  uint32_t deadline;
+  CHECK(!panio_rt_next_deadline_ms(&rt, &deadline));
+}
+
 static panio_poll_t spin_poll(void *frame, const panio_ctx_t *ctx) {
   (void)frame;
   panio_rt_wake_task(ctx->rt, ctx->task_id);
@@ -885,6 +894,7 @@ static void test_fits_avr_sram(void) {
 int main(void) {
   RUN(concurrent_tasks);
   RUN(task_slots_are_reused);
+  RUN(empty_sleep_slot_returns_to_idle);
   RUN(spinning_task_does_not_starve_timers);
   RUN(every_fires_without_drift);
   RUN(clock_wraparound);

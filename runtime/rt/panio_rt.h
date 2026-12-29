@@ -64,14 +64,11 @@ typedef struct {
 typedef struct {
   panio_cb_t cb;
   void *user_ctx;
-  uint8_t bit;
 } panio_watcher_t;
 
 typedef struct {
   panio_event_cb_t cb;
   void *user_ctx;
-  uint8_t type;
-  uint8_t source_id;
 } panio_listener_t;
 
 typedef struct {
@@ -81,18 +78,18 @@ typedef struct {
   uint32_t next_ms;
 } panio_timer_t;
 
+#if PANIO_MAX_TASKS <= 8
+typedef uint8_t panio_task_mask_t;
+#else
+typedef uint32_t panio_task_mask_t;
+#endif
+
 /* One executor per core. Fields are private to panio_rt.c. */
 struct panio_rt {
-  PANIO_SHARED uint32_t runnable_mask;
   PANIO_SHARED uint32_t dirty_mask;
-  uint32_t sleeping_mask;
-  uint32_t waiting_mask; /* tasks that check a condition at the end of each cycle */
-  panio_check_fn_t check;
-  panio_task_t tasks[PANIO_MAX_TASKS];
-  panio_watcher_t watchers[PANIO_MAX_WATCHERS];
-  panio_listener_t listeners[PANIO_MAX_EVENTS];
-  panio_timer_t timers[PANIO_MAX_TIMERS];
-  volatile panio_isr_event_t isr_ring[PANIO_ISR_RING_CAP];
+#if PANIO_CORES > 1
+  PANIO_SHARED uint8_t core;
+#endif
   PANIO_SHARED volatile uint8_t isr_head;
   PANIO_SHARED volatile uint8_t isr_tail;
   uint8_t watcher_count;
@@ -102,9 +99,17 @@ struct panio_rt {
   uint8_t check_phase : 2; /* 0 = from start, 1 = mid-handlers, 2 = mid-waiters */
   uint8_t next_waiter : 5; /* tasks take turns, so that none keeps the others waiting */
   uint8_t unsettled;       /* cycles since the last check of conditions */
-#if PANIO_CORES > 1
-  uint8_t core;
-#endif
+  PANIO_SHARED panio_task_mask_t runnable_mask;
+  panio_task_mask_t sleeping_mask;
+  panio_task_mask_t waiting_mask; /* tasks that check a condition at the end of each cycle */
+  panio_check_fn_t check;
+  panio_task_t tasks[PANIO_MAX_TASKS];
+  panio_watcher_t watchers[PANIO_MAX_WATCHERS];
+  panio_listener_t listeners[PANIO_MAX_EVENTS];
+  panio_timer_t timers[PANIO_MAX_TIMERS];
+  uint16_t listener_keys[PANIO_MAX_EVENTS];
+  uint8_t watcher_bits[PANIO_MAX_WATCHERS];
+  volatile panio_isr_event_t isr_ring[PANIO_ISR_RING_CAP];
 };
 
 /* Call after panio_hal_init, on the core that will run rt, before enabling any event source. */

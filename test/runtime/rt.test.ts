@@ -8,7 +8,7 @@ interface Build {
   defines: string[];
   tests: string[];
   cores: number;
-  /** `sizeof(panio_rt_t)` on a 64-bit host. The same layout is 321 B on AVR, 924 B on 32-bit MCUs. */
+  /** `sizeof(panio_rt_t)` on a 64-bit host. The same layout is 312 B on AVR, 844 B on 32-bit MCUs. */
   rtBytes: number;
 }
 
@@ -120,6 +120,7 @@ int main(void) {
 const SINGLE_CORE_TESTS = [
   "concurrent_tasks",
   "task_slots_are_reused",
+  "empty_sleep_slot_returns_to_idle",
   "spinning_task_does_not_starve_timers",
   "every_fires_without_drift",
   "clock_wraparound",
@@ -153,13 +154,13 @@ const RADIO_TESTS = [
 ];
 
 const BUILDS: Build[] = [
-  { name: "default", defines: [], tests: SINGLE_CORE_TESTS, cores: 1, rtBytes: 1568 },
+  { name: "default", defines: [], tests: SINGLE_CORE_TESTS, cores: 1, rtBytes: 1360 },
   {
     name: "radio",
     defines: ["-DPANIO_USE_WIFI=1", "-DPANIO_USE_BLE=1"],
     tests: [...SINGLE_CORE_TESTS, ...RADIO_TESTS],
     cores: 1,
-    rtBytes: 1568,
+    rtBytes: 1360,
   },
   {
     name: "avr-sized",
@@ -173,14 +174,14 @@ const BUILDS: Build[] = [
     ],
     tests: SINGLE_CORE_TESTS,
     cores: 1,
-    rtBytes: 800,
+    rtBytes: 688,
   },
   {
     name: "dual-core",
     defines: ["-DPANIO_CORES=2"],
     tests: [...SINGLE_CORE_TESTS, ...DUAL_CORE_TESTS],
     cores: 2,
-    rtBytes: 1568,
+    rtBytes: 1360,
   },
 ];
 
@@ -244,7 +245,7 @@ test("deep sleep reboots on the first armed source, even across clock wrap", asy
 #include "mock_hal.h"
 #include <assert.h>
 
-_Static_assert(sizeof(panio_rt_t) == 1568, "executor size");
+_Static_assert(sizeof(panio_rt_t) == 1360, "executor size");
 int main(void) {
   jmp_buf reboot;
   mock_reset(UINT32_MAX - 2);

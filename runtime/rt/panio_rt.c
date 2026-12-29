@@ -1,5 +1,7 @@
 #include "panio_rt.h"
 
+#include <string.h>
+
 /* Executor that owns each core, so HAL ISRs need no executor pointer. */
 static panio_rt_t *core_rt[PANIO_CORES];
 
@@ -11,7 +13,7 @@ static uint8_t current_core(void) {
 #endif
 }
 
-static uint32_t mask_of(uint8_t index) { return UINT32_C(1) << index; }
+static panio_task_mask_t task_bit(uint8_t id) { return (panio_task_mask_t)1 << id; }
 
 static uint32_t take_mask(PANIO_SHARED uint32_t *mask) {
 #if PANIO_CORES > 1
@@ -23,19 +25,20 @@ static uint32_t take_mask(PANIO_SHARED uint32_t *mask) {
 #endif
 }
 
-static uint8_t take_parked(PANIO_SHARED uint8_t *parked) {
+static uint8_t take_byte(PANIO_SHARED uint8_t *value) {
 #if PANIO_CORES > 1
-  return atomic_exchange(parked, 0);
+  return atomic_exchange(value, 0);
 #else
-  uint8_t task = *parked;
-  *parked = 0;
-  return task;
+  uint8_t byte = *value;
+  *value = 0;
+  return byte;
 #endif
 }
 
 static void notify_owner(const panio_rt_t *rt) {
 #if PANIO_CORES > 1
-  if (rt->core != panio_hal_core_id()) panio_hal_core_notify(rt->core);
+  uint8_t owner = atomic_load_explicit(&rt->core, memory_order_relaxed);
+  if (owner != panio_hal_core_id()) panio_hal_core_notify(owner);
 #else
   (void)rt;
 #endif
@@ -49,25 +52,15 @@ static bool is_due(uint32_t now_ms, uint32_t deadline_ms) {
 /* ---- Setup ---- */
 
 void panio_rt_init(panio_rt_t *rt) {
+  uint8_t core = current_core();
+  /* Core 0 may already be marking state dirty while core 1 starts. */
+  size_t start = offsetof(panio_rt_t, isr_head);
+  memset((uint8_t *)rt + start, 0, offsetof(panio_rt_t, watchers) - start);
 #if PANIO_CORES > 1
-  rt->core = current_core();
+  atomic_store_explicit(&rt->core, core, memory_order_relaxed);
 #endif
-  rt->runnable_mask = 0;
   rt->dirty_mask = 0;
-  rt->sleeping_mask = 0;
-  rt->waiting_mask = 0;
-  rt->check = NULL;
-  rt->has_met = 0;
-  rt->check_phase = 0;
-  rt->next_waiter = 0;
-  rt->unsettled = 0;
-  rt->isr_head = 0;
-  rt->isr_tail = 0;
-  rt->watcher_count = 0;
-  rt->listener_count = 0;
-  rt->timer_count = 0;
-  for (uint8_t id = 0; id < PANIO_MAX_TASKS; id++) rt->tasks[id].poll = NULL;
-  core_rt[current_core()] = rt;
+  core_rt[core] = rt;
 }
 
 uint8_t panio_rt_spawn(panio_rt_t *rt, panio_poll_fn_t poll, void *frame) {
@@ -91,23 +84,22 @@ bool panio_rt_every(panio_rt_t *rt, uint32_t period_ms, panio_cb_t cb, void *use
   return true;
 }
 
+static uint16_t event_key(uint8_t type, uint8_t source) { return (uint16_t)type << 8 | source; }
+
 bool panio_rt_on_event(panio_rt_t *rt, uint8_t event_type, uint8_t source_id, panio_event_cb_t cb,
                        void *user_ctx) {
   if (rt->listener_count == PANIO_MAX_EVENTS) return false;
-  panio_listener_t *listener = &rt->listeners[rt->listener_count++];
-  listener->cb = cb;
-  listener->user_ctx = user_ctx;
-  listener->type = event_type;
-  listener->source_id = source_id;
+  uint8_t i = rt->listener_count++;
+  rt->listeners[i] = (panio_listener_t){cb, user_ctx};
+  rt->listener_keys[i] = event_key(event_type, source_id);
   return true;
 }
 
 bool panio_rt_watch(panio_rt_t *rt, uint8_t bit, panio_cb_t cb, void *user_ctx) {
   if (rt->watcher_count == PANIO_MAX_WATCHERS) return false;
-  panio_watcher_t *watcher = &rt->watchers[rt->watcher_count++];
-  watcher->cb = cb;
-  watcher->user_ctx = user_ctx;
-  watcher->bit = bit;
+  uint8_t i = rt->watcher_count++;
+  rt->watchers[i] = (panio_watcher_t){cb, user_ctx};
+  rt->watcher_bits[i] = bit;
   return true;
 }
 
@@ -116,21 +108,21 @@ void panio_rt_on_settled(panio_rt_t *rt, panio_check_fn_t check) { rt->check = c
 /* ---- Wake sources ---- */
 
 void panio_rt_wake_task(panio_rt_t *rt, uint8_t task_id) {
-  rt->runnable_mask |= mask_of(task_id);
+  rt->runnable_mask |= task_bit(task_id);
   notify_owner(rt);
 }
 
 void panio_rt_mark_dirty(panio_rt_t *rt, uint8_t bit) {
-  rt->dirty_mask |= mask_of(bit);
+  rt->dirty_mask |= (UINT32_C(1) << bit);
   notify_owner(rt);
 }
 
 void panio_rt_sleep_ms(panio_rt_t *rt, uint8_t task_id, uint32_t delay_ms) {
   rt->tasks[task_id].wake_at_ms = panio_hal_now_ms() + delay_ms;
-  rt->sleeping_mask |= mask_of(task_id);
+  rt->sleeping_mask |= task_bit(task_id);
 }
 
-void panio_rt_wait(const panio_ctx_t *ctx) { ctx->rt->waiting_mask |= mask_of(ctx->task_id); }
+void panio_rt_wait(const panio_ctx_t *ctx) { ctx->rt->waiting_mask |= task_bit(ctx->task_id); }
 
 bool panio_rt_until(const panio_ctx_t *ctx, bool is_met) {
   if (is_met) {
@@ -146,8 +138,24 @@ bool panio_rt_until_due(const panio_ctx_t *ctx, bool is_met, bool *in_time) {
   *in_time = is_met;
   bool is_late = is_due(panio_hal_now_ms(), ctx->rt->tasks[ctx->task_id].wake_at_ms);
   bool is_over = panio_rt_until(ctx, is_met || is_late);
-  if (!is_over) ctx->rt->sleeping_mask |= mask_of(ctx->task_id);
+  if (!is_over) ctx->rt->sleeping_mask |= task_bit(ctx->task_id);
   return is_over;
+}
+
+static uint8_t read_index(const PANIO_SHARED volatile uint8_t *index) {
+#if PANIO_CORES > 1
+  return atomic_load_explicit(index, memory_order_acquire);
+#else
+  return *index;
+#endif
+}
+
+static void publish_index(PANIO_SHARED volatile uint8_t *index, uint8_t next) {
+#if PANIO_CORES > 1
+  atomic_store_explicit(index, next, memory_order_release);
+#else
+  *index = next;
+#endif
 }
 
 bool panio_rt_isr_push(panio_isr_event_t event) {
@@ -157,11 +165,11 @@ bool panio_rt_isr_push(panio_isr_event_t event) {
                                                       : PANIO_ISR_RING_CAP - PANIO_MAX_TASKS;
   /* The HAL serializes producers. The indices publish events and freed slots across cores. */
   uint32_t irq = panio_hal_irq_save();
-  uint8_t head = rt->isr_head;
-  bool accepted = (uint8_t)(head - rt->isr_tail) < limit;
+  uint8_t head = read_index(&rt->isr_head);
+  bool accepted = (uint8_t)(head - read_index(&rt->isr_tail)) < limit;
   if (accepted) {
     rt->isr_ring[head & (PANIO_ISR_RING_CAP - 1)] = event;
-    rt->isr_head = (uint8_t)(head + 1);
+    publish_index(&rt->isr_head, (uint8_t)(head + 1));
   }
   panio_hal_irq_restore(irq);
   return accepted;
@@ -174,21 +182,21 @@ static void dispatch_event(panio_rt_t *rt, const panio_isr_event_t *event) {
     panio_rt_wake_task(rt, event->id);
     return;
   }
+  uint16_t key = event_key(event->type, event->id);
   for (uint8_t i = 0; i < rt->listener_count; i++) {
+    if (rt->listener_keys[i] != key) continue;
     const panio_listener_t *listener = &rt->listeners[i];
-    if (listener->type == event->type && listener->source_id == event->id) {
-      listener->cb(event, listener->user_ctx);
-    }
+    listener->cb(event, listener->user_ctx);
   }
 }
 
 static bool drain_isr_ring(panio_rt_t *rt) {
-  uint8_t head = rt->isr_head;
-  uint8_t tail = rt->isr_tail;
+  uint8_t head = read_index(&rt->isr_head);
+  uint8_t tail = read_index(&rt->isr_tail);
   bool worked = tail != head;
   while (tail != head) {
     panio_isr_event_t event = rt->isr_ring[tail & (PANIO_ISR_RING_CAP - 1)];
-    rt->isr_tail = ++tail;
+    publish_index(&rt->isr_tail, ++tail);
     dispatch_event(rt, &event);
   }
   return worked;
@@ -199,8 +207,8 @@ static bool dispatch_watchers(panio_rt_t *rt) {
   if (dirty == 0) return false;
   bool worked = false;
   for (uint8_t i = 0; i < rt->watcher_count; i++) {
+    if ((dirty & (UINT32_C(1) << rt->watcher_bits[i])) == 0) continue;
     const panio_watcher_t *watcher = &rt->watchers[i];
-    if ((dirty & mask_of(watcher->bit)) == 0) continue;
     watcher->cb(watcher->user_ctx);
     worked = true;
   }
@@ -221,31 +229,34 @@ static bool fire_timers(panio_rt_t *rt, uint32_t now_ms) {
 }
 
 /* A condition with a time limit is checked once more after everything else, not when time is up. */
-static void wake_sleepers(panio_rt_t *rt, uint32_t now_ms) {
-  uint32_t mask = 1;
-  for (uint8_t id = 0; id < PANIO_MAX_TASKS; id++, mask <<= 1) {
-    if ((rt->sleeping_mask & ~rt->waiting_mask & mask) == 0) continue;
-    if (!is_due(now_ms, rt->tasks[id].wake_at_ms)) continue;
-    rt->sleeping_mask &= ~mask;
-    rt->runnable_mask |= mask;
+static panio_task_mask_t due_sleepers(const panio_rt_t *rt, uint32_t now_ms) {
+  panio_task_mask_t sleeping = rt->sleeping_mask & ~rt->waiting_mask;
+  panio_task_mask_t ready = 0;
+  for (uint8_t id = 0; sleeping; id++, sleeping >>= 1) {
+    if ((sleeping & 1) && is_due(now_ms, rt->tasks[id].wake_at_ms)) ready |= task_bit(id);
   }
+  return ready;
 }
 
 static void poll_task(panio_rt_t *rt, uint8_t task_id) {
   panio_task_t *task = &rt->tasks[task_id];
+  rt->sleeping_mask &= ~task_bit(task_id);
+  rt->waiting_mask &= ~task_bit(task_id);
   if (task->poll == NULL) return;
-  rt->sleeping_mask &= ~mask_of(task_id);
-  rt->waiting_mask &= ~mask_of(task_id);
   const panio_ctx_t ctx = {rt, task_id};
   if (task->poll(task->frame, &ctx) == PANIO_POLL_READY) task->poll = NULL;
 }
 
 /* Polls until idle. Rounds are capped so that tasks which keep waking each other cannot starve
  * ISR events and timers; leftovers run in the next step. */
-static bool poll_runnable(panio_rt_t *rt) {
+static bool poll_runnable(panio_rt_t *rt, panio_task_mask_t ready) {
   bool worked = false;
   for (uint8_t round = 0; round < PANIO_MAX_TASKS; round++) {
-    uint32_t ready = take_mask(&rt->runnable_mask);
+#if PANIO_MAX_TASKS <= 8
+    ready |= take_byte(&rt->runnable_mask);
+#else
+    ready |= take_mask(&rt->runnable_mask);
+#endif
     if (ready == 0) break;
     for (uint8_t id = 0; ready != 0; id++, ready >>= 1) {
       if (ready & 1) poll_task(rt, id);
@@ -258,7 +269,7 @@ static bool poll_runnable(panio_rt_t *rt) {
 static bool check_waiters(panio_rt_t *rt, uint8_t from, uint8_t to) {
   rt->has_met = false;
   for (uint8_t id = from; id < to && rt->waiting_mask != 0; id++) {
-    if ((rt->waiting_mask & mask_of(id)) == 0) continue;
+    if ((rt->waiting_mask & task_bit(id)) == 0) continue;
     poll_task(rt, id);
     if (!rt->has_met) continue;
     bool has_more = id + 1 < PANIO_MAX_TASKS;
@@ -303,8 +314,7 @@ bool panio_rt_step(panio_rt_t *rt) {
   worked |= dispatch_watchers(rt);
   uint32_t now_ms = panio_hal_now_ms();
   worked |= fire_timers(rt, now_ms);
-  wake_sleepers(rt, now_ms);
-  worked |= poll_runnable(rt);
+  worked |= poll_runnable(rt, due_sleepers(rt, now_ms));
   if (is_settled(rt)) worked |= check_conditions(rt);
   return worked;
 }
@@ -316,7 +326,7 @@ bool panio_rt_next_deadline_ms(const panio_rt_t *rt, uint32_t *out_ms) {
     *out_ms = rt->timers[i].next_ms;
     found = true;
   }
-  uint32_t sleeping = rt->sleeping_mask;
+  panio_task_mask_t sleeping = rt->sleeping_mask;
   for (uint8_t id = 0; sleeping != 0; id++, sleeping >>= 1) {
     if ((sleeping & 1) == 0) continue;
     if (found && is_due(rt->tasks[id].wake_at_ms, *out_ms)) continue;
@@ -327,7 +337,7 @@ bool panio_rt_next_deadline_ms(const panio_rt_t *rt, uint32_t *out_ms) {
 }
 
 static bool has_pending_work(const panio_rt_t *rt) {
-  return rt->isr_head != rt->isr_tail || rt->runnable_mask != 0 || rt->dirty_mask != 0;
+  return read_index(&rt->isr_head) != read_index(&rt->isr_tail) || rt->runnable_mask != 0 || rt->dirty_mask != 0;
 }
 
 void panio_rt_run(panio_rt_t *rt) {
@@ -367,7 +377,7 @@ static void park(panio_waiter_t *waiter, const panio_ctx_t *ctx) {
 
 static void unpark(panio_waiter_t *waiter) {
   if (waiter->parked == 0) return;
-  uint8_t parked = take_parked(&waiter->parked);
+  uint8_t parked = take_byte(&waiter->parked);
   if (parked != 0) panio_rt_wake_task(waiter->rt, (uint8_t)(parked - 1));
 }
 

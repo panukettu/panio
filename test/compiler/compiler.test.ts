@@ -2404,7 +2404,7 @@ test("fits a history on an arduino-nano, and counts what a filter finds in it", 
   ]);
   const [headerBytes, firstSlotBytes] = [8, 2];
   expect(memory?.arraysBytes).toBe(33 * 8 + headerBytes + firstSlotBytes);
-  expect(memory?.totalSramBytes).toBe(1043);
+  expect(memory?.totalSramBytes).toBe(1034);
   expect(memory?.fits).toBe(true);
 });
 
@@ -2534,7 +2534,7 @@ describe("generated C11", () => {
     const { memory } = await execute("nano", "arduino-nano", { "main.ts": app }, AVR_SIZING);
     expect(memory).toMatchObject({
       halOverheadBytes: 192,
-      rtOverheadBytes: 321,
+      rtOverheadBytes: 312,
       sramLimitBytes: 2048,
       fits: true,
     });

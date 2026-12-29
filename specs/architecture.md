@@ -275,8 +275,8 @@ boot -> panio_hal_init() -> init devices and tasks -> repeat:
 
 | HAL            | `PANIO_MAX_TASKS` | `PANIO_MAX_WATCHERS` | `PANIO_MAX_EVENTS` | `PANIO_MAX_TIMERS` | `PANIO_ISR_RING_CAP` | `sizeof(panio_rt_t)` |
 | -------------- | ----------------- | -------------------- | ------------------ | ------------------ | -------------------- | -------------------- |
-| `avr`          | 8                 | 8                    | 8                  | 4                  | 16                   | 321 B                |
-| `rp2`, `esp32` | 16                | 16                   | 16                 | 8                  | 32                   | 924 B per core       |
+| `avr`          | 8                 | 8                    | 8                  | 4                  | 16                   | 312 B                |
+| `rp2`, `esp32` | 16                | 16                   | 16                 | 8                  | 32                   | 844 B per core       |
 
 Each `spawn`, `spawn1`, suspending handler and `Button` takes one task slot on its core. `HttpServer` reserves an additional `maxConnections` tasks on core 0. Event slots are counted per source.
 
