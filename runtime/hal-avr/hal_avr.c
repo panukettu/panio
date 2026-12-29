@@ -621,7 +621,7 @@ static void sleep_until_wake(const panio_sleep_cfg_t *cfg) {
   }
 }
 
-_Noreturn void panio_avr_deep_sleep(const panio_sleep_cfg_t *cfg) {
+__attribute__((OS_task)) _Noreturn void panio_avr_deep_sleep(const panio_sleep_cfg_t *cfg) {
   sleep_flush();
   sleep_until_wake(cfg);
   sleep_reset();

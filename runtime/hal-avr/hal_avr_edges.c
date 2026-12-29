@@ -28,6 +28,6 @@ void panio_hal_gpio_watch_edge(uint8_t id, panio_gpio_edge_t edge) {
   panio_avr_watch_edge(id, edge);
 }
 
-_Noreturn void panio_hal_deep_sleep(const panio_sleep_cfg_t *cfg) {
+__attribute__((OS_task)) _Noreturn void panio_hal_deep_sleep(const panio_sleep_cfg_t *cfg) {
   panio_avr_deep_sleep(cfg);
 }

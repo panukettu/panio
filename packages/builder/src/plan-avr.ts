@@ -14,7 +14,14 @@ export async function planAvr(context: PlanContext): Promise<BuildPlan> {
   const root = await requirePackage("avr-gcc", context.search);
   const { toolPrefix, version } = TOOLCHAINS["avr-gcc"];
   const { cpu, defines, link } = boardFlags(getBoard(context.board), features);
-  const flags = [...COMMON_FLAGS, ...cpu, ...defines, ...runtimeIncludes(runtimeDir, features)];
+  const flags = [
+    ...COMMON_FLAGS,
+    ...cpu,
+    "-mcall-prologues",
+    "-mrelax",
+    ...defines,
+    ...runtimeIncludes(runtimeDir, features),
+  ];
   const { sources, inputs } = await halFiles(runtimeDir, "avr", features);
   return {
     compiler: path.join(root, "bin", `${toolPrefix}gcc`),
@@ -25,6 +32,7 @@ export async function planAvr(context: PlanContext): Promise<BuildPlan> {
     halSources: async () => [{ files: sources, flags }],
     linkArguments: async ({ appObject, archive, output }) => [
       ...cpu,
+      "-Wl,--relax",
       ...link,
       appObject,
       archive,

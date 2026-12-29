@@ -340,6 +340,9 @@ static bool has_pending_work(const panio_rt_t *rt) {
   return read_index(&rt->isr_head) != read_index(&rt->isr_tail) || rt->runnable_mask != 0 || rt->dirty_mask != 0;
 }
 
+#ifdef __AVR__
+__attribute__((OS_task))
+#endif
 void panio_rt_run(panio_rt_t *rt) {
   for (;;) {
     while (panio_rt_step(rt)) {
