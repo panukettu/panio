@@ -57,6 +57,21 @@ test("the first change starts the save timer and a new boot drops later edits", 
   await sim.dispose();
 });
 
+test("a save includes timer changes due at the same instant", async () => {
+  const { board, sim } = createSimBoard("pico");
+  const config = { state: { level: 0 }, persist: ["level"] as const };
+  const first = new Program(board, config);
+  first.every(ms(500), () => {
+    first.state.level++;
+  });
+  await sim.advance(5300);
+  first.stop();
+  const next = new Program(board, config);
+  expect(next.state.level).toBe(10);
+  next.stop();
+  await sim.dispose();
+});
+
 test("deep sleep commits settings and a changed field type starts fresh", async () => {
   const { board, sim } = createSimBoard("arduino-nano");
   const first = new Program(board, {

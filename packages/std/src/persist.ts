@@ -73,6 +73,7 @@ export function persist(
     if (!pending && typeof key === "string" && keys.includes(key)) {
       pending = true;
       await clock.sleep(ms(2000));
+      await clock.settled();
       flush();
     }
   };
