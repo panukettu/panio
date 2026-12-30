@@ -53,7 +53,9 @@ function shortCircuit({ left, operatorToken }: BinaryExpression): Node | undefin
 function conditionOf(node: Node): Node | undefined {
   if (isBinaryExpression(node)) {
     const { kind } = node.operatorToken;
-    return COMPARISONS[kind] === undefined ? shortCircuit(node) : node;
+    return COMPARISONS[kind] !== undefined || kind === SyntaxKind.InKeyword
+      ? node
+      : shortCircuit(node);
   }
   if (isConditionalExpression(node) || isForStatement(node)) {
     return node.condition;

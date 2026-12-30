@@ -7,7 +7,14 @@ import { type CompileResult, compileProject } from "#compiler";
 
 const ROOT = join(import.meta.dir, "../..");
 const INCLUDES = [
-  ...["runtime/include", "runtime/rt", "runtime/gfx", "runtime/pulse", "runtime/persist"],
+  ...[
+    "runtime/include",
+    "runtime/rt",
+    "runtime/http",
+    "runtime/gfx",
+    "runtime/pulse",
+    "runtime/persist",
+  ],
   ...["test/runtime", "test/compiler"],
 ];
 const STRICT = [
@@ -57,7 +64,7 @@ export function compile({ board, source, files, heapBytes }: App): Promise<Compi
   });
 }
 
-async function run(command: readonly string[]): Promise<string> {
+export async function runCommand(command: readonly string[]): Promise<string> {
   const child = Bun.spawn([...command], { cwd: ROOT, timeout: 60_000, stderr: "pipe" });
   const [exitCode, stdout, stderr] = await Promise.all([
     child.exited,
@@ -96,7 +103,7 @@ export async function compiledC(app: App, avrRoot?: string): Promise<string> {
   const avr = [join(avrRoot ?? "", "bin/avr-gcc"), "-mmcu=atmega328p", ...STRICT];
   const compiler = avrRoot === undefined ? HOST : avr;
   try {
-    await run([
+    await runCommand([
       ...[...compiler, ...features, `-I${dir}`, "-c", join(dir, "app.c")],
       ...["-o", join(dir, "app.o")],
     ]);
@@ -113,10 +120,13 @@ export async function execute(harnessed: HarnessedApp): Promise<string> {
   const binary = join(dir, "app");
   const { hal } = getBoard(app.board);
   try {
-    await run([
+    await runCommand([
       ...[...HOST, `-I${dir}`, ...features],
       ...Object.entries(defines).map(([name, value]) => `-D${name}=${value}`),
       ...["runtime/rt/panio_rt.c", "test/compiler/malloc-heap.c", "test/runtime/mock_hal.c"],
+      ...(features.includes(featureFlag("http"))
+        ? ["runtime/http/panio_http.c", "runtime/http/panio_json.c"]
+        : []),
       ...(features.includes(featureFlag("jpeg")) ? ["runtime/gfx/panio_jpeg.c"] : []),
       ...(features.includes(featureFlag("pulse")) ? ["runtime/pulse/panio_pulse_proto.c"] : []),
       ...(features.includes(featureFlag("persist"))
@@ -124,7 +134,7 @@ export async function execute(harnessed: HarnessedApp): Promise<string> {
         : []),
       ...[harness, join(dir, "app.c"), "-o", binary, "-lm"],
     ]);
-    return await run([binary]);
+    return await runCommand([binary]);
   } finally {
     await rm(dir, { recursive: true });
   }

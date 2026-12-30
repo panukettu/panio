@@ -451,15 +451,18 @@ function zeroFields(codegen: Codegen, { fields }: StructType): Map<string, strin
 /** A variant with zeros in its fields. */
 export function zeroVariant(codegen: Codegen, type: StructType, variant?: Variant): string {
   const codes = zeroFields(codegen, variant?.record ?? type);
-  for (const value of variant?.tags.slice(0, 1) ?? []) {
-    codes.set(type.union?.tag ?? "", tagCode(codegen, value));
+  const tag = type.union?.tag;
+  if (tag !== undefined) {
+    for (const value of variant?.tags.slice(0, 1) ?? []) {
+      codes.set(tag, tagCode(codegen, value));
+    }
   }
-  return `(${type.name}){${fieldList(type, codes, variant)}}`;
+  return `(${type.name}){${fieldList(codegen, type, codes, variant)}}`;
 }
 
 function zeroStruct(codegen: Codegen, type: StructType): string {
   return type.union === undefined
-    ? `(${type.name}){${fieldList(type, zeroFields(codegen, type))}}`
+    ? `(${type.name}){${fieldList(codegen, type, zeroFields(codegen, type))}}`
     : zeroVariant(codegen, type, type.union.variants[0]);
 }
 

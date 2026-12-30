@@ -87,7 +87,7 @@ function countStatements(
       const own = payload
         ? countFields(payload.type.fields, helper, `value.as.${payload.name}`)
         : [];
-      return onlyIf(ungroup(variantTest(codegen, "value", variant)), own);
+      return onlyIf(ungroup(variantTest(codegen, type, "value", variant)), own);
     }),
   ];
 }

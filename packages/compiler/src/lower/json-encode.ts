@@ -156,7 +156,7 @@ function structLines(codegen: Codegen, type: StructType): readonly string[] {
   return type.union === undefined
     ? recordLines(codegen, type, type)
     : type.union.variants.flatMap((variant) => [
-        `if (${ungroup(variantTest(codegen, "v", variant))}) {`,
+        `if (${ungroup(variantTest(codegen, type, "v", variant))}) {`,
         ...recordLines(codegen, type, variant.record),
         "}",
       ]);

@@ -1,10 +1,15 @@
-import type { Node } from "typescript/ast";
+import type { BinaryExpression, Node } from "typescript/ast";
 
+import { isPure } from "../analysis/constants.ts";
 import { unwrap } from "../ast.ts";
 import {
+  BOOL,
   TAG,
+  UNION_RESERVED,
   cIdentifier,
+  isMaybe,
   isOptional,
+  keyOf,
   optionalPlace,
   sizedType,
   typeName,
@@ -18,6 +23,7 @@ import type {
   CType,
   Codegen,
   Expr,
+  Field,
   FunctionScope,
   StructType,
   Tag,
@@ -26,6 +32,7 @@ import type {
   Variant,
 } from "../types.ts";
 import {
+  INVALID,
   borrowedText,
   coerce,
   fail,
@@ -43,7 +50,11 @@ export type FieldCodes = ReadonlyMap<string, string>;
 
 /* ---- Variants ---- */
 
-export function tagCode(codegen: Codegen, tag: Tag): string {
+function tagTypeOf(type: StructType): CType | undefined {
+  return type.fields.find(({ name }) => name === TAG)?.type;
+}
+
+export function tagCode(codegen: Codegen, tag: Tag, type?: CType): string {
   switch (typeof tag) {
     case "string": {
       return symbolName(codegen, tag);
@@ -52,15 +63,36 @@ export function tagCode(codegen: Codegen, tag: Tag): string {
       return String(tag);
     }
     default: {
+      if (type !== undefined && isScalar(type, "u8")) {
+        return `UINT8_C(${tag})`;
+      }
+      if (type !== undefined && isScalar(type, "u16")) {
+        return `UINT16_C(${tag})`;
+      }
       return Number.isInteger(tag) ? intLiteral(tag, "i32") : floatLiteral(tag);
     }
   }
 }
 
 /** Whether the union at `place` is the given variant now. */
-export function variantTest(codegen: Codegen, place: string, { tags }: Variant): string {
-  const tests = tags.map((tag) => `${place}.${TAG} == ${tagCode(codegen, tag)}`);
+export function variantTest(
+  codegen: Codegen,
+  type: StructType,
+  place: string,
+  { tags }: Variant,
+): string {
+  const tagType = tagTypeOf(type);
+  const tests = tags.map((tag) => `${place}.${TAG} == ${tagCode(codegen, tag, tagType)}`);
   return `(${tests.join(" || ")})`;
+}
+
+/** Whether `keys` matches all required fields of a record and includes no unknown keys. */
+export function hasKeysOf({ fields }: StructType, keys: ReadonlySet<string>): boolean {
+  const allowed = new Set(fields.map(keyOf));
+  return (
+    [...keys].every((key) => allowed.has(key)) &&
+    fields.every((field) => keys.has(keyOf(field)) || isOptional(field.type))
+  );
 }
 
 /** The records that a value with the given type can be. */
@@ -108,12 +140,12 @@ function variantField(
   place: string,
   name: string,
 ): Expr | undefined {
-  const isTag = name === union.union?.tag;
+  const isTag = union.union?.tag !== undefined && name === union.union.tag;
   const own = payload?.type.fields.find((field) => field.name === name);
   if (payload !== undefined && own !== undefined && !isTag) {
     return { code: `${place}.as.${payload.name}.${name}`, type: own.type };
   }
-  const shared = union.fields.filter((field) => RESERVED.has(field.name) === isTag);
+  const shared = union.fields.filter((field) => UNION_RESERVED.has(field.name) === isTag);
   const common = shared.find((field) => field.name === (isTag ? TAG : name));
   return common && { code: `${place}.${common.name}`, type: common.type };
 }
@@ -142,16 +174,14 @@ export function heldRecords(
       const field = variantField(type, variant, place, name);
       return field === undefined ? [] : [[name, field] as const];
     });
-    return { test: variantTest(codegen, place, variant), fields: new Map(fields) };
+    return { test: variantTest(codegen, type, place, variant), fields: new Map(fields) };
   });
 }
-
-/** The parts of a union that belong to its layout, and not to the source. */
-const RESERVED: ReadonlySet<string> = new Set([TAG, "as"]);
 
 /** Chooses between places by the tag; the result is a place too. */
 function choosePlace(
   codegen: Codegen,
+  type: StructType,
   union: Repeatable,
   [first, ...others]: readonly (readonly [Variant, string])[],
 ): string {
@@ -159,45 +189,94 @@ function choosePlace(
   if (variant === undefined || code === undefined) {
     return "NULL";
   }
-  const test = variantTest(codegen, union.place, variant);
+  const test = variantTest(codegen, type, union.place, variant);
   return others.length === 0
     ? `&${code}`
-    : `(${test} ? &${code} : ${choosePlace(codegen, union, others)})`;
+    : `(${test} ? &${code} : ${choosePlace(codegen, type, union, others)})`;
 }
 
-function unionField(
+function narrowAdvice({ union }: StructType, node: Node): string {
+  const tag = union?.tag;
+  return tag === undefined
+    ? `Narrow \`${node.getText()}\` with \`in\` first`
+    : `Narrow \`${node.getText()}.${tag}\` first`;
+}
+
+interface FieldAccess {
+  readonly name: string;
+  readonly ownerNode: Node;
+  readonly accessNode: Node;
+}
+
+function isPartialRead(
+  scope: FunctionScope,
+  variants: readonly Variant[],
+  present: readonly Expr[],
+  accessNode: Node,
+): boolean {
+  if (present.length >= variants.length) {
+    return false;
+  }
+  const accessFact = scope.codegen.analysis.project.facts.ofNode.get(unwrap(accessNode));
+  return isMaybe(accessFact) || present.some((field) => isOptional(field.type));
+}
+
+function chooseVariantField(
   scope: FunctionScope,
   owner: Expr,
   union: StructType,
+  variants: readonly Variant[],
   name: string,
-  fact: TypeFact | undefined,
-  node: Node,
-): Expr | undefined {
-  const variants = union.union === undefined ? [] : possibleVariants(union.union, fact);
-  const direct = new Map(
-    variants.flatMap((variant) => {
-      const field = variantField(union, variant, group(owner.code), name);
-      return field === undefined ? [] : [[field.code, field] as const];
-    }),
-  );
-  const [field] = direct.values();
-  if (field === undefined || direct.size === 1) {
-    return field;
-  }
-  if ([...direct.values()].some((other) => typeName(other.type) !== typeName(field.type))) {
-    const tag = union.union?.tag ?? TAG;
-    const message = `\`${name}\` has different types across variants. Narrow \`${node.getText()}.${tag}\` first`;
-    return fail(scope, node, message);
-  }
+  type: CType,
+): Expr {
   const source = repeatable(scope, owner);
   const places = variants.flatMap((variant) => {
     const place = variantField(union, variant, source.place, name);
     return place === undefined ? [] : [[variant, place.code] as const];
   });
   return {
-    code: afterSetup(source, `(*${choosePlace(scope.codegen, source, places)})`),
-    type: field.type,
+    code: afterSetup(source, `(*${choosePlace(scope.codegen, union, source, places)})`),
+    type,
   };
+}
+
+function failUnionField(
+  scope: FunctionScope,
+  union: StructType,
+  { name, ownerNode, accessNode }: FieldAccess,
+  reason: string,
+): Expr {
+  return fail(scope, accessNode, `\`${name}\` ${reason}. ${narrowAdvice(union, ownerNode)}`);
+}
+
+function unionField(
+  scope: FunctionScope,
+  owner: Expr,
+  union: StructType,
+  access: FieldAccess,
+): Expr | undefined {
+  const { name, ownerNode, accessNode } = access;
+  const variants =
+    union.union === undefined
+      ? []
+      : possibleVariants(
+          union.union,
+          scope.codegen.analysis.project.facts.ofNode.get(unwrap(ownerNode)),
+        );
+  const present = variants.flatMap(
+    (variant) => variantField(union, variant, group(owner.code), name) ?? [],
+  );
+  if (isPartialRead(scope, variants, present, accessNode)) {
+    return failUnionField(scope, union, access, "is not on every variant");
+  }
+  const direct = new Map(present.map((field) => [field.code, field] as const));
+  const [field] = direct.values();
+  if (field === undefined || direct.size === 1) {
+    return field;
+  }
+  return [...direct.values()].some((other) => typeName(other.type) !== typeName(field.type))
+    ? failUnionField(scope, union, access, "has different types across variants")
+    : chooseVariantField(scope, owner, union, variants, name, field.type);
 }
 
 function textLength(codegen: Codegen, { type, code, constant }: Expr): Expr | undefined {
@@ -219,47 +298,63 @@ function textLength(codegen: Codegen, { type, code, constant }: Expr): Expr | un
   return { code: length, type: U16 };
 }
 
+function missingField({ codegen }: FunctionScope, ownerNode: Node, name: string): Expr | undefined {
+  const fact = codegen.analysis.project.facts.ofNode.get(unwrap(ownerNode));
+  const missing = (fact?.kind === "struct" ? recordsOf(fact) : [])
+    .flatMap(({ fields }) => fields)
+    .find((entry) => entry.name === name);
+  return missing && { code: zeroOf(codegen, missing.type), type: missing.type };
+}
+
 /** Reads a field, which code that never runs can expect in a value that does not have it. */
 export function fieldOf(
   scope: FunctionScope,
   owner: Expr,
   property: string,
-  node: Node,
+  ownerNode: Node,
+  accessNode: Node = ownerNode,
 ): Expr | undefined {
   const { type } = owner;
   const name = cIdentifier(property);
   if (type.kind !== "struct") {
     return name === "length" ? textLength(scope.codegen, owner) : undefined;
   }
-  const fact = scope.codegen.analysis.project.facts.ofNode.get(unwrap(node));
   if (type.union !== undefined) {
-    return unionField(scope, owner, type, name, fact, node);
+    return unionField(scope, owner, type, { name, ownerNode, accessNode });
   }
   const field = type.fields.find((entry) => entry.name === name);
-  if (field !== undefined) {
-    return { code: `${owner.code}.${name}`, type: field.type };
-  }
-  const missing = (fact?.kind === "struct" ? recordsOf(fact) : [])
-    .flatMap(({ fields }) => fields)
-    .find((entry) => entry.name === name);
-  return missing && { code: zeroOf(scope.codegen, missing.type), type: missing.type };
+  return field === undefined
+    ? missingField(scope, ownerNode, name)
+    : { code: `${owner.code}.${name}`, type: field.type };
 }
 
 /* ---- Values ---- */
 
+function assignField(codes: FieldCodes, name: string, source = name): string {
+  return `.${name} = ${codes.get(source) ?? "0"}`;
+}
+
 /** Everything between the braces of a struct literal. */
-export function fieldList(type: StructType, codes: FieldCodes, variant?: Variant): string {
-  const assign = (name: string, source: string): string => `.${name} = ${codes.get(source) ?? "0"}`;
+export function fieldList(
+  codegen: Codegen,
+  type: StructType,
+  codes: FieldCodes,
+  variant?: Variant,
+): string {
   if (type.union === undefined || variant === undefined) {
-    return type.fields.map(({ name }) => assign(name, name)).join(", ");
+    return type.fields.map(({ name }) => assignField(codes, name)).join(", ");
   }
   const { tag } = type.union;
-  const common = type.fields.filter(({ name }) => !RESERVED.has(name));
+  const tagAssign =
+    tag === undefined
+      ? `.${TAG} = ${tagCode(codegen, variant.tags[0] ?? 0, tagTypeOf(type))}`
+      : assignField(codes, TAG, tag);
+  const common = type.fields.filter(({ name }) => !UNION_RESERVED.has(name));
   const { payload } = variant;
-  const own = payload?.type.fields.map(({ name }) => assign(name, name)) ?? [];
+  const own = payload?.type.fields.map(({ name }) => assignField(codes, name)) ?? [];
   return [
-    assign(TAG, tag),
-    ...common.map(({ name }) => assign(name, name)),
+    tagAssign,
+    ...common.map(({ name }) => assignField(codes, name)),
     ...(payload === undefined ? [] : [`.as = {.${payload.name} = {${own.join(", ")}}}`]),
   ].join(", ");
 }
@@ -276,13 +371,14 @@ export function fieldCodes(type: StructType, record: StructType, place: string):
 }
 
 function convertRecord(
+  codegen: Codegen,
   source: StructType,
   target: StructType,
   record: StructType,
   place: string,
 ): string {
   const variant = target.union?.variants.find((entry) => entry.record.name === record.name);
-  return `(${target.name}){${fieldList(target, fieldCodes(source, record, place), variant)}}`;
+  return `(${target.name}){${fieldList(codegen, target, fieldCodes(source, record, place), variant)}}`;
 }
 
 /** Whether a driver returned the value, with strings of its own that it uses again later. */
@@ -310,7 +406,7 @@ function keepResult(
       return [name, coerce(scope, node, { code: `${code}.${name}`, type: own.type }, field.type)];
     }),
   );
-  return `(${target.name}){${fieldList(target, codes)}}`;
+  return `(${target.name}){${fieldList(scope.codegen, target, codes)}}`;
 }
 
 /** Whether TypeScript expects the target here, which only code that never runs does. */
@@ -328,11 +424,11 @@ function convertVariants(
   records: readonly StructType[],
 ): string {
   const [last, ...others] = records.toReversed();
-  let code = last === undefined ? "" : convertRecord(source, target, last, place);
+  let code = last === undefined ? "" : convertRecord(codegen, source, target, last, place);
   for (const record of others) {
     const variant = source.union?.variants.find((entry) => entry.record.name === record.name);
-    const test = variant ? variantTest(codegen, place, variant) : "true";
-    code = `(${test} ? ${convertRecord(source, target, record, place)} : ${code})`;
+    const test = variant ? variantTest(codegen, source, place, variant) : "true";
+    code = `(${test} ? ${convertRecord(codegen, source, target, record, place)} : ${code})`;
   }
   return code;
 }
@@ -358,4 +454,114 @@ export function convertStruct(
   }
   const source = repeatable(scope, value);
   return afterSetup(source, convertVariants(scope, source.place, [type, target], shared));
+}
+
+/* ---- `in` checks ---- */
+
+export const IN_RHS_ERROR = "`in` only checks keys of plain structs, unions, and `Result`";
+
+function fieldByKey({ fields }: StructType, key: string): Field | undefined {
+  return fields.find((field) => keyOf(field) === key);
+}
+
+function optionalKeyError(scope: FunctionScope, node: Node, key: string): Expr {
+  const message = `\`in\` cannot check optional property \`${key}\`; compare it to \`undefined\` instead`;
+  return fail(scope, node, message);
+}
+
+function constantIn(scope: FunctionScope, rightNode: Node, right: Expr, value: boolean): Expr {
+  if (PLACE.test(right.code) && isPure(scope.codegen.analysis, rightNode)) {
+    return { code: String(value), type: BOOL, constant: value };
+  }
+  return { code: `((void)${group(right.code)}, ${value})`, type: BOOL };
+}
+
+function resultIn(scope: FunctionScope, rightNode: Node, right: Expr, key: string): Expr {
+  if (key === "ok") {
+    return constantIn(scope, rightNode, right, true);
+  }
+  if (key === "value") {
+    return { code: `${group(right.code)}.ok`, type: BOOL };
+  }
+  if (key === "error") {
+    return { code: `!${group(right.code)}.ok`, type: BOOL };
+  }
+  return constantIn(scope, rightNode, right, false);
+}
+
+function recordIn(
+  scope: FunctionScope,
+  node: BinaryExpression,
+  right: Expr,
+  type: StructType,
+  key: string,
+): Expr {
+  const field = fieldByKey(type, key);
+  if (field !== undefined && isOptional(field.type)) {
+    return optionalKeyError(scope, node, key);
+  }
+  return constantIn(scope, node.right, right, field !== undefined);
+}
+
+function variantMatches(
+  scope: FunctionScope,
+  type: StructType,
+  right: Expr,
+  matching: readonly Variant[],
+): Expr {
+  const source = repeatable(scope, right);
+  const tests = matching.map((variant) => variantTest(scope.codegen, type, source.place, variant));
+  const test = tests.length === 1 ? (tests[0] ?? "false") : `(${tests.join(" || ")})`;
+  return { code: afterSetup(source, test), type: BOOL };
+}
+
+function unionIn(
+  scope: FunctionScope,
+  node: BinaryExpression,
+  right: Expr,
+  type: StructType,
+  key: string,
+): Expr {
+  if (type.union === undefined) {
+    return INVALID;
+  }
+  const fact = scope.codegen.analysis.project.facts.ofNode.get(node.right);
+  const possible = possibleVariants(type.union, fact);
+  if (possible.some(({ record }) => isOptional(fieldByKey(record, key)?.type))) {
+    return optionalKeyError(scope, node, key);
+  }
+  const matching = possible.filter(({ record }) => fieldByKey(record, key) !== undefined);
+  if (matching.length === 0 || matching.length === possible.length) {
+    return constantIn(scope, node.right, right, matching.length > 0);
+  }
+  return variantMatches(scope, type, right, matching);
+}
+
+export function lowerInStruct(
+  scope: FunctionScope,
+  node: BinaryExpression,
+  key: string,
+  right: Expr,
+): Expr {
+  if (right === INVALID) {
+    return INVALID;
+  }
+  const { type } = right;
+  if (type.kind !== "struct") {
+    return fail(scope, node, IN_RHS_ERROR);
+  }
+  switch (type.role) {
+    case "result": {
+      return resultIn(scope, node.right, right, key);
+    }
+    case "union": {
+      return unionIn(scope, node, right, type, key);
+    }
+    case "record": {
+      return recordIn(scope, node, right, type, key);
+    }
+    default: {
+      return fail(scope, node, IN_RHS_ERROR);
+    }
+  }
 }

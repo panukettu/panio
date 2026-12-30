@@ -1,5 +1,6 @@
 import {
   type Node,
+  type ObjectLiteralExpression,
   SyntaxKind,
   isArrayLiteralExpression,
   isIdentifier,
@@ -44,6 +45,7 @@ import {
   isFlagged,
   isOptional,
   isSlice,
+  keyOf,
   optionalPlace,
   pointerTo,
   spell,
@@ -62,9 +64,11 @@ import type {
   CType,
   Codegen,
   DiagnosticCode,
+  Field,
   FunctionScope,
   Registration,
   StateArray,
+  StructType,
   Constant,
   UnionShape,
   Variant,
@@ -84,9 +88,10 @@ import {
   sharedElement,
   stemOf,
 } from "./pointers.ts";
+import { isAbsentFieldValue } from "./records.ts";
 import { sizedElement } from "./sizes.ts";
-import { fieldList } from "./unions.ts";
-import { coerce, constantExpr, fail, localName, uniqueName, use } from "./values.ts";
+import { fieldList, hasKeysOf } from "./unions.ts";
+import { INVALID, coerce, constantExpr, fail, localName, uniqueName, use } from "./values.ts";
 
 const UNKNOWN_ELEMENTS = "the elements need one type of a known size, e.g. `const xs: u8[] = ...`";
 
@@ -174,9 +179,74 @@ function staticVariant(
   { tag, variants }: UnionShape,
   values: ReadonlyMap<string, Node>,
 ): Variant | undefined {
-  const node = values.get(tag);
-  const constant = node && evaluate(codegen.analysis, node);
-  return variants.find(({ tags }) => tags.some((entry) => entry === constant));
+  if (tag !== undefined) {
+    const entry = [...values].find(([key]) => cIdentifier(key) === tag);
+    const constant = entry && evaluate(codegen.analysis, entry[1]);
+    return variants.find(({ tags }) => tags.some((item) => item === constant));
+  }
+  const keys = new Set(values.keys());
+  const matches = variants.filter(({ record }) => hasKeysOf(record, keys));
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function staticEntries(record: ObjectLiteralExpression): ReadonlyMap<string, Node> {
+  const entries = record.properties.map(entryOf).filter((entry) => entry !== undefined);
+  return new Map(entries.map(({ name, value }) => [propertyKey(name) ?? "", value]));
+}
+
+function checkStaticExtra(
+  scope: FunctionScope,
+  fields: readonly Field[],
+  values: ReadonlyMap<string, Node>,
+): boolean {
+  const keys = new Set(fields.map(keyOf));
+  const extra = [...values].filter(
+    ([key, value]) => !keys.has(key) && isAbsentFieldValue(scope, value),
+  );
+  for (const [key, value] of extra) {
+    fail(scope, value, `\`${key}\` is not a field of this struct`);
+  }
+  return extra.length > 0;
+}
+
+function staticFieldCodes(
+  scope: FunctionScope,
+  fields: readonly Field[],
+  values: ReadonlyMap<string, Node>,
+): Map<string, string> {
+  return new Map(
+    fields.flatMap((field) => {
+      const value = values.get(keyOf(field));
+      const missing = isOptional(field.type) ? [[field.name, "{0}"] as const] : [];
+      return value ? [[field.name, staticValue(scope, value, field.type)] as const] : missing;
+    }),
+  );
+}
+
+function missingStaticVariant(scope: FunctionScope, node: Node, { tag }: UnionShape): string {
+  const message =
+    tag === undefined
+      ? "this object literal does not match any variant of the union"
+      : `write \`${tag}\` as a literal`;
+  return fail(scope, node, message).code;
+}
+
+function staticRecordLiteral(
+  scope: FunctionScope,
+  record: ObjectLiteralExpression,
+  type: StructType,
+): string {
+  const values = staticEntries(record);
+  const variant = type.union && staticVariant(scope, type.union, values);
+  if (type.union !== undefined && variant === undefined) {
+    return missingStaticVariant(scope, record, type.union);
+  }
+  const { fields } = variant?.record ?? type;
+  if (checkStaticExtra(scope, fields, values)) {
+    return INVALID.code;
+  }
+  const codes = staticFieldCodes(scope, fields, values);
+  return `{${fieldList(scope.codegen, type, codes, variant)}}`;
 }
 
 function staticRecord(scope: FunctionScope, node: Node, type: CType): string | undefined {
@@ -185,19 +255,7 @@ function staticRecord(scope: FunctionScope, node: Node, type: CType): string | u
   if (type.kind !== "struct" || !isObjectLiteralExpression(record)) {
     return undefined;
   }
-  const entries = record.properties.map(entryOf).filter((entry) => entry !== undefined);
-  const values = new Map(
-    entries.map(({ name, value }) => [cIdentifier(propertyKey(name) ?? ""), value]),
-  );
-  const variant = type.union && staticVariant(scope, type.union, values);
-  const codes = new Map(
-    (variant?.record ?? type).fields.flatMap(({ name, type: field }) => {
-      const value = values.get(name);
-      const missing = isOptional(field) ? [[name, "{0}"] as const] : [];
-      return value ? [[name, staticValue(scope, value, field)] as const] : missing;
-    }),
-  );
-  return `{${fieldList(type, codes, variant)}}`;
+  return staticRecordLiteral(scope, record, type);
 }
 
 /** A constant for a place that has its value from the start. */

@@ -6,7 +6,8 @@ import {
 } from "typescript/ast";
 
 import { evaluate, isPure } from "../analysis/constants.ts";
-import { entryOf, propertyKey } from "../analysis/refs.ts";
+import { entryOf, isUndefinedName, propertyKey } from "../analysis/refs.ts";
+import { unwrap } from "../ast.ts";
 import {
   cIdentifier,
   declare,
@@ -14,14 +15,23 @@ import {
   keyOf,
   optionalPlace,
   sizedType,
-  TAG,
+  UNION_RESERVED,
   valueType,
 } from "../ctypes.ts";
-import type { CType, Expr, Field, FunctionScope, StructType, Variant } from "../types.ts";
+import type {
+  Analysis,
+  CType,
+  Expr,
+  Field,
+  FunctionScope,
+  StructType,
+  UnionShape,
+  Variant,
+} from "../types.ts";
 import { lowerAs } from "./expressions.ts";
 import { checkOperandOrder } from "./order.ts";
-import { fieldList } from "./unions.ts";
-import { coerce, emptyOptional, fail, group, localName } from "./values.ts";
+import { fieldList, hasKeysOf } from "./unions.ts";
+import { INVALID, coerce, emptyOptional, fail, group, localName } from "./values.ts";
 
 /** Where a field gets its value: an expression of its own, or a part of a spread struct. */
 export interface FieldValue {
@@ -170,13 +180,19 @@ function replaceField(
   return `(${code}.some ? ${coerce(scope, node, held, field.type)} : ${other})`;
 }
 
-/** Whether a literal has exactly the fields of a record, except for optional ones. */
-function hasFieldsOf({ fields }: StructType, values: RecordDraft["values"]): boolean {
-  const keys = new Set(fields.map(keyOf));
-  return (
-    [...values.keys()].every((key) => keys.has(key)) &&
-    fields.every((field) => values.has(keyOf(field)) || isOptional(field.type))
-  );
+function taggedVariant(
+  analysis: Analysis,
+  { tag, variants }: UnionShape,
+  values: RecordDraft["values"],
+): Variant | undefined {
+  const value =
+    tag === undefined
+      ? undefined
+      : [...values.values()].find(({ key }) => cIdentifier(key) === tag);
+  const constant = value && !value.part ? evaluate(analysis, value.node) : undefined;
+  return constant === undefined
+    ? undefined
+    : variants.find(({ tags }) => tags.some((entry) => entry === constant));
 }
 
 /** The variant that a literal has the tag of, or else exactly the fields. */
@@ -185,13 +201,17 @@ function variantOf(
   { union }: StructType,
   { values, spread }: RecordDraft,
 ): Variant | undefined {
-  const { tag, variants } = union ?? { tag: "", variants: [] };
-  const value = [...values.values()].find(({ key }) => cIdentifier(key) === tag);
-  const constant = value && !value.part ? evaluate(codegen.analysis, value.node) : undefined;
-  const tagged = variants.find(({ tags }) => tags.some((entry) => entry === constant));
-  const similar = variants.filter(({ record }) => hasFieldsOf(record, values));
+  if (union === undefined) {
+    return undefined;
+  }
+  const keys = new Set(values.keys());
+  const similar = union.variants.filter(({ record }) => hasKeysOf(record, keys));
   const same = similar.find(({ record }) => spread.has(record.name));
-  return tagged ?? same ?? (similar.length === 1 ? similar[0] : undefined);
+  return (
+    taggedVariant(codegen.analysis, union, values) ??
+    same ??
+    (similar.length === 1 ? similar[0] : undefined)
+  );
 }
 
 function valueOf(property: Node): Node {
@@ -215,14 +235,43 @@ function lowerCopy(
   scope.temporaries.push(`${declare(type, copy)};`);
   const changes = others.map((property) => {
     const entry = entryOf(property);
-    const name = cIdentifier((entry && propertyKey(entry.name)) ?? "");
-    const field = type.fields.find((common) => common.name === name && name !== TAG);
+    const key = entry && propertyKey(entry.name);
+    const field =
+      key === undefined
+        ? undefined
+        : type.fields.find((common) => keyOf(common) === key && !UNION_RESERVED.has(common.name));
     return entry === undefined || field === undefined
       ? fail(scope, property, "check the variant first; only fields of all variants can change")
           .code
-      : `${copy}.${name} = ${lowerAs(scope, entry.value, field.type)}`;
+      : `${copy}.${field.name} = ${lowerAs(scope, entry.value, field.type)}`;
   });
   return `(${[`${copy} = ${lowerAs(scope, source, type)}`, ...changes, copy].join(", ")})`;
+}
+
+function isVoidFact({ codegen }: FunctionScope, node: Node): boolean {
+  return codegen.analysis.project.facts.ofNode.get(unwrap(node))?.kind === "void";
+}
+
+/** Whether an excess explicit property is absent (`undefined`/`void`) or has side effects. */
+export function isAbsentFieldValue(scope: FunctionScope, node: Node): boolean {
+  const { analysis } = scope.codegen;
+  return isUndefinedName(analysis, node) || !isPure(analysis, node) || isVoidFact(scope, node);
+}
+
+function checkExtraFields(
+  scope: FunctionScope,
+  fields: readonly Field[],
+  values: RecordDraft["values"],
+): boolean {
+  const keys = new Set(fields.map(keyOf));
+  const extra = [...values.values()].filter(
+    (value) =>
+      value.part === undefined && !keys.has(value.key) && isAbsentFieldValue(scope, value.node),
+  );
+  for (const value of extra) {
+    fail(scope, value.node, `\`${value.key}\` is not a field of this struct`);
+  }
+  return extra.length > 0;
 }
 
 /** The literal, after the code of the spreads that bring some of its fields. */
@@ -234,16 +283,23 @@ function literalOf(
 ): string {
   const variant = variantOf(scope, type, draft);
   if (type.union !== undefined && variant === undefined) {
-    return fail(scope, node, `write \`${type.union.tag}\` as a literal`).code;
+    const message =
+      type.union.tag === undefined
+        ? "this object literal does not match any variant of the union"
+        : `write \`${type.union.tag}\` as a literal`;
+    return fail(scope, node, message).code;
   }
   const { fields } = variant?.record ?? type;
+  if (checkExtraFields(scope, fields, draft.values)) {
+    return INVALID.code;
+  }
   const codes = new Map(
     fields.map((field) => [
       field.name,
       lowerField(scope, node, field, draft.values.get(keyOf(field))),
     ]),
   );
-  const literal = `(${type.name}){${fieldList(type, codes, variant)}}`;
+  const literal = `(${type.name}){${fieldList(scope.codegen, type, codes, variant)}}`;
   const setup = draft.sources.map((source) => computeSource(scope, draft, source));
   return setup.length === 0 ? literal : `(${[...setup, literal].join(", ")})`;
 }

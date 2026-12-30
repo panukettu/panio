@@ -221,7 +221,7 @@ function chainPart(scope: FunctionScope, node: PropertyAccessExpression): Option
     const value = { code: lengthOf(array.array), type: U16 };
     return { isPresent: array.isPresent, value };
   }
-  const field = fieldOf(scope, owner.value, node.name.text, node.expression);
+  const field = fieldOf(scope, owner.value, node.name.text, node.expression, node);
   if (field === undefined) {
     const message = `\`${node.name.text}\` is not a plain field of a struct`;
     return owner.value === INVALID ? owner : { value: fail(scope, node, message) };

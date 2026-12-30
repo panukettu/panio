@@ -390,7 +390,7 @@ function describeField({ name, sourceName, type }: Field): string {
 
 function describeShape({ tag, variants }: UnionShape): string {
   const texts = variants.map(({ tags, record }) => `${JSON.stringify(tags)}=${record.name}`);
-  return `${tag}:${texts.toSorted().join(";")}`;
+  return `${tag ?? ""}:${texts.toSorted().join(";")}`;
 }
 
 function intern(registry: StructRegistry, name: string, type: Omit<StructType, "kind" | "name">) {
@@ -426,15 +426,27 @@ export function internStruct(
 /** The field of a union that tells which variant it holds. */
 export const TAG = "tag";
 
+/** Union struct fields reserved for its layout rather than user properties. */
+export const UNION_RESERVED: ReadonlySet<string> = new Set([TAG, "as"]);
+
+function hasSameField({ name, type, sourceName }: Field, { fields }: StructType): boolean {
+  return fields.some(
+    (field) =>
+      field.name === name &&
+      field.sourceName === sourceName &&
+      typeName(field.type) === typeName(type),
+  );
+}
+
 /** Fields that all variants have can be read without knowing which one it is. */
-function commonFields(tag: string, records: readonly StructType[]): readonly Field[] {
+function commonFields(tag: string | undefined, records: readonly StructType[]): readonly Field[] {
   const [first, ...others] = records;
-  const isCommon = ({ name, type }: Field): boolean =>
-    others.every(({ fields }) =>
-      fields.some((field) => field.name === name && typeName(field.type) === typeName(type)),
-    );
-  const reserved = new Set([tag, TAG, "as"]);
-  return first?.fields.filter((field) => !reserved.has(field.name) && isCommon(field)) ?? [];
+  const reserved = new Set([...UNION_RESERVED, ...(tag === undefined ? [] : [tag])]);
+  return (
+    first?.fields.filter(
+      (field) => !reserved.has(field.name) && others.every((record) => hasSameField(field, record)),
+    ) ?? []
+  );
 }
 
 function withPayload(
@@ -452,20 +464,31 @@ function withPayload(
   return { tags, record, payload: { name, type } };
 }
 
+function tagFieldType({ tag, variants }: UnionShape, records: readonly StructType[]): CType {
+  if (tag === undefined) {
+    return variants.length > 256 ? U16 : U8;
+  }
+  const tags = records.map((record) => record.fields.find((field) => field.name === tag)?.type);
+  return tags.find((field) => field && isScalar(field, "f32")) ?? tags[0] ?? SYMBOL;
+}
+
 /** A tagged union; C has no empty structs, so a variant without fields of its own has no member. */
 export function unionOf(registry: StructRegistry, name: string, shape: UnionShape): StructType {
   const { tag } = shape;
   const records = shape.variants.map(({ record }) => record);
   const common = commonFields(tag, records);
-  const shared = new Set([tag, ...common.map((field) => field.name)]);
+  const shared = new Set([
+    ...(tag === undefined ? [] : [tag]),
+    ...common.map((field) => field.name),
+  ]);
   const names = new Set<string>();
   const variants = shape.variants.map((variant) => withPayload(registry, variant, shared, names));
   const payloads = variants.flatMap(({ payload }) => payload ?? []);
-  const tags = records.map((record) => record.fields.find((field) => field.name === tag)?.type);
-  const type = tags.find((field) => field && isScalar(field, "f32")) ?? tags[0] ?? SYMBOL;
+  const type = tagFieldType(shape, records);
+  const union: UnionShape = tag === undefined ? { variants } : { tag, variants };
   return intern(registry, name, {
     role: "union",
-    union: { tag, variants },
+    union,
     fields: [
       { name: TAG, type },
       ...common,

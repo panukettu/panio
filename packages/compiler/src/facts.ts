@@ -2,6 +2,7 @@ import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 
 import {
+  type BinaryExpression,
   type CallExpression,
   type Node,
   SyntaxKind,
@@ -55,6 +56,7 @@ import {
   isNumeric,
   isOptional,
   isScalar,
+  keyOf,
   optionalOf,
   resultOf,
   sizedType,
@@ -77,6 +79,7 @@ import type {
   TypeFacts,
   StructType,
   Tag,
+  UnionShape,
   Variant,
   ScalarType,
 } from "./types.ts";
@@ -251,7 +254,32 @@ function variantsBy(
   return isDiscriminant ? variants : undefined;
 }
 
-/** A union of objects that a property with a literal type tells apart. */
+function hasExclusiveKey(a: StructType, b: StructType): boolean {
+  const otherKeys = new Set(b.fields.map(keyOf));
+  return a.fields.some((field) => !isOptional(field.type) && !otherKeys.has(keyOf(field)));
+}
+
+function areDistinguishable(a: StructType, b: StructType): boolean {
+  return hasExclusiveKey(a, b) || hasExclusiveKey(b, a);
+}
+
+/** Objects without a literal discriminant, told apart by required keys absent from other variants. */
+function shapeVariants(records: readonly StructType[]): UnionShape | undefined {
+  const unique = [...new Map(records.map((record) => [record.name, record])).values()].toSorted(
+    (a, b) => a.name.localeCompare(b.name),
+  );
+  if (unique.length < 2) {
+    return undefined;
+  }
+  const distinguishable = unique.every((first, index) =>
+    unique.slice(index + 1).every((other) => areDistinguishable(first, other)),
+  );
+  return distinguishable
+    ? { variants: unique.map((record, index) => ({ record, tags: [index] })) }
+    : undefined;
+}
+
+/** A union of objects told apart by a literal property or by their keys. */
 async function convertVariants(
   conversion: Conversion,
   type: Type,
@@ -271,9 +299,10 @@ async function convertVariants(
     const variants = variantsBy(tag, records, literals);
     return variants === undefined ? [] : [{ tag, variants }];
   });
+  const shape = shapes[0] ?? shapeVariants(records);
   const alias = await type.getAliasSymbol();
   const name = alias === undefined ? "union" : `union_${cIdentifier(alias.name)}`;
-  return shapes[0] && unionOf(conversion.structs, name, shapes[0]);
+  return shape && unionOf(conversion.structs, name, shape);
 }
 
 async function convertUnion(conversion: Conversion, type: Type): Promise<TypeFact> {
@@ -312,10 +341,25 @@ async function convertField(conversion: Conversion, symbol: TsSymbol): Promise<F
   return fieldFor(symbol.name, isPlain ? type : optionalOf(conversion.structs, type));
 }
 
+const ABSENT_FLAGS = TypeFlags.Undefined | TypeFlags.Never;
+
+async function isAbsentProperty({ checker }: Conversion, symbol: TsSymbol): Promise<boolean> {
+  if (!isOmittable(symbol)) {
+    return false;
+  }
+  const type = await checker.getTypeOfSymbol(symbol);
+  const members = type.isUnionType() ? await type.getTypes() : [type];
+  return members.length > 0 && members.every(({ flags }) => (flags & ABSENT_FLAGS) !== 0);
+}
+
 async function convertRecord(conversion: Conversion, type: Type, name: string): Promise<TypeFact> {
   const properties = await type.getProperties();
+  const absent = await Promise.all(
+    properties.map(async (property) => isAbsentProperty(conversion, property)),
+  );
+  const present = properties.filter((_, index) => !absent[index]);
   const fields = await Promise.all(
-    properties.map(async (property) => convertField(conversion, property)),
+    present.map(async (property) => convertField(conversion, property)),
   );
   const sized = fields.filter((field) => field !== undefined);
   return sized.length === 0 || sized.length < fields.length
@@ -472,16 +516,25 @@ function isNarrowedName(node: Node): boolean {
   return isIdentifier(node) && !isDeclared && !isMemberName(node) && !isPartOfTypeNode(node);
 }
 
+function typedBinary(node: BinaryExpression): readonly Node[] {
+  const { kind } = node.operatorToken;
+  if (kind === SyntaxKind.InKeyword) {
+    return [node.right];
+  }
+  if (kind === SyntaxKind.QuestionQuestionToken) {
+    return [node];
+  }
+  const isSum = kind === SyntaxKind.PlusToken || kind === SyntaxKind.PlusEqualsToken;
+  return isSum ? [node.left, node.right] : [];
+}
+
 /** Values whose type tells whether they were checked for `undefined`, or how they are laid out. */
 function typedValues(node: Node): readonly Node[] {
   if (isTemplateSpan(node) || isSpreadAssignment(node)) {
     return [node.expression];
   }
   if (isBinaryExpression(node)) {
-    const { kind } = node.operatorToken;
-    const isSum = kind === SyntaxKind.PlusToken || kind === SyntaxKind.PlusEqualsToken;
-    const operands = isSum ? [node.left, node.right] : [];
-    return kind === SyntaxKind.QuestionQuestionToken ? [node] : operands;
+    return typedBinary(node);
   }
   return TYPED_VALUES.some((isTyped) => isTyped(node)) ? [node] : [];
 }

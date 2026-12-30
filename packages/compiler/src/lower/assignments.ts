@@ -21,7 +21,7 @@ import { assignedPointer, replacedArray, resolveRef } from "../analysis/refs.ts"
 import { containsAwait, containsCall, descendants, unwrap } from "../ast.ts";
 import { cIdentifier, valueType, isScalar, isString } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
-import type { CType, Expr, FunctionScope } from "../types.ts";
+import type { CType, Expr, FunctionScope, UnionShape } from "../types.ts";
 import { arrayView, elementTarget } from "./elements.ts";
 import {
   combineNumbers,
@@ -108,6 +108,24 @@ function isPrivateMember(scope: FunctionScope, target: PropertyAccessExpression)
   return binding?.kind === "declaration" && isUnshared(scope, binding.node);
 }
 
+function isUnionTag(union: UnionShape, name: string): boolean {
+  return union.tag !== undefined && cIdentifier(name) === union.tag;
+}
+
+function isUnwritableUnionField(
+  { codegen }: FunctionScope,
+  target: PropertyAccessExpression,
+  owner: Expr,
+): boolean {
+  const union = owner.type.kind === "struct" ? owner.type.union : undefined;
+  if (union === undefined) {
+    return false;
+  }
+  const fact = codegen.analysis.project.facts.ofNode.get(unwrap(target.expression));
+  const narrowed = fact?.kind === "struct" && fact.union === undefined;
+  return !narrowed || isUnionTag(union, target.name.text);
+}
+
 function memberPlace(
   scope: FunctionScope,
   target: PropertyAccessExpression,
@@ -116,10 +134,7 @@ function memberPlace(
     return undefined;
   }
   const owner = ownerPlace(scope, target.expression);
-  const union = owner.type.kind === "struct" ? owner.type.union : undefined;
-  const fact = scope.codegen.analysis.project.facts.ofNode.get(unwrap(target.expression));
-  const narrowed = fact?.kind === "struct" && fact.union === undefined;
-  if (union && (!narrowed || cIdentifier(target.name.text) === union.tag)) {
+  if (isUnwritableUnionField(scope, target, owner)) {
     return "replace the whole union value with a new object instead of assigning this field";
   }
   const { code, type } = lowerField(scope, target, owner);

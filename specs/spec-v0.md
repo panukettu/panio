@@ -236,7 +236,7 @@ Add `persist: ["blinking"]` alongside `state` to remember the button setting acr
 - Warnings for programs that compile but are likely wrong on the device, such as an ignored `init()` result, an input without `pull` or a loop that blocks other tasks (`specs/architecture.md` §3).
 - Declarative `new Program(board, { state, persist, devices })` lowers to flat state, one dirty bit per watched field and static devices. The compiler checks pin collisions, bus wiring, I2C addresses and cross-core peripheral ownership.
 - The compiler checks `Servo`, `Buzzer`, `Motor` and `Led.setBrightness` against `board.pwm`. Missing PWM outputs, incompatible frequencies, channel or prescaler conflicts and exhausted LEDC resources give `PWM_CONFLICT`.
-- Sized primitives (`u8`..`i32`, `f32`, `bool`), duration and frequency helpers (`us`, `ms`, `sec`, `hz`), structs with optional fields (`?:`), discriminated unions narrowed by `if` and `switch`, `Result<T, E>` and flash-resident string literals.
+- Sized primitives (`u8`..`i32`, `f32`, `bool`), duration and frequency helpers (`us`, `ms`, `sec`, `hz`), structs with optional fields (`?:`), tagged and shape-tagged unions narrowed by `if`, `switch` and `"key" in obj`, `Result<T, E>` and flash-resident string literals.
 - `Channel<T, N>` supports `send`, `recv`, `trySend`, `tryRecv`, `length`, `isFull()` and `isEmpty()`. The three queries use `panio_channel_len`.
 - `Math` support includes `exp`, `log`, `log10`, `asin`, `acos`, `atan`, `hypot`, `sign` and `random`.
 - Arrays support `T[]`, constant-length `new Uint8Array(length)` buffers, `for...of` and spread. Constant `readonly` literals stay in flash. Optional values support `??` and `?.`, including on array reads.

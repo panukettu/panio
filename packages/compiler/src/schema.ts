@@ -135,7 +135,10 @@ async function unionSchema(
   const literals = await Promise.all(
     objects.map(async (object) => literalProperties(conversion, object)),
   );
-  const name = type.union?.tag ?? discriminant(literals) ?? "";
+  const name = type.union === undefined ? discriminant(literals) : type.union.tag;
+  if (name === undefined) {
+    return undefined;
+  }
   const members = await Promise.all(
     objects.map(async (object, index) =>
       memberSchema(conversion, object, literals[index]?.get(name) ?? []),

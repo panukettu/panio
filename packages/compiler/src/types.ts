@@ -397,8 +397,8 @@ export interface Variant {
 
 /** The objects that a struct of the role `union` can hold. */
 export interface UnionShape {
-  /** The property that tells them apart. */
-  readonly tag: string;
+  /** The property that tells them apart, or absent when their keys do. */
+  readonly tag?: string;
   readonly variants: readonly Variant[];
 }
 

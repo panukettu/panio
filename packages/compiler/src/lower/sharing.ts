@@ -108,15 +108,16 @@ function isReplaced(scope: FunctionScope, access: Node): boolean {
   );
 }
 
-/** `a.b && c`, `a.b === undefined` */
+/** `a.b && c`, `a.b === undefined`, `"k" in a` */
 function isTestedBy(
   scope: FunctionScope,
   { left, operatorToken: { kind }, right }: BinaryExpression,
   value: Node,
 ): boolean {
   const isGuard = kind === SyntaxKind.AmpersandAmpersandToken && left === value;
+  const isIn = kind === SyntaxKind.InKeyword && right === value;
   const isCompared = COMPARISONS[kind] !== undefined;
-  return isGuard || (isCompared && [left, right].some((side) => isUndefined(scope, side)));
+  return isGuard || isIn || (isCompared && [left, right].some((side) => isUndefined(scope, side)));
 }
 
 /** Whether the source only looks if there is a value, as `if (a.b)` and `!a.b` do. */

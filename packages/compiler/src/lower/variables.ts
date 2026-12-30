@@ -220,7 +220,9 @@ function fieldValue(scope: FunctionScope, element: BindingElement, owner: Expr):
   const key = elementKey(element);
   const declaration = element.parent.parent;
   const value = isVariableDeclaration(declaration) ? declaration.initializer : undefined;
-  return key === undefined ? undefined : fieldOf(scope, owner, key, value ?? declaration);
+  return key === undefined
+    ? undefined
+    : fieldOf(scope, owner, key, value ?? declaration, element.name ?? element);
 }
 
 function elementValue(

@@ -12,13 +12,14 @@ import {
   isConditionalExpression,
   isElementAccessExpression,
   isIdentifier,
+  isObjectLiteralExpression,
   isPrefixUnaryExpression,
   isPropertyAccessExpression,
   isTemplateExpression,
 } from "typescript/ast";
 
 import { arraySource } from "../analysis/arrays.ts";
-import { evaluate } from "../analysis/constants.ts";
+import { evaluate, isPure } from "../analysis/constants.ts";
 import { resolveRef } from "../analysis/refs.ts";
 import { isConcatenation } from "../analysis/texts.ts";
 import { type NodeHandlers, handle, isOptionalChain, unwrap, outermost } from "../ast.ts";
@@ -42,6 +43,7 @@ import {
 import { canvasOf } from "../drivers/methods.ts";
 import { resolveBinding } from "../scope.ts";
 import type {
+  Analysis,
   CType,
   Device,
   Captured,
@@ -51,6 +53,7 @@ import type {
   OperandPair,
   Ref,
   StructType,
+  TypeFact,
 } from "../types.ts";
 import { lowerAwait } from "./await.ts";
 import { lowerCall, lowerResultCall } from "./calls.ts";
@@ -74,7 +77,7 @@ import { checkOperandOrder } from "./order.ts";
 import { isUndefined, lowerOptionalEquality, lowerPresence, optionalTruth } from "./presence.ts";
 import { lowerRecord } from "./records.ts";
 import { lowerBuilt } from "./text.ts";
-import { fieldOf, recordsOf } from "./unions.ts";
+import { IN_RHS_ERROR, fieldOf, lowerInStruct, recordsOf } from "./unions.ts";
 import {
   INVALID,
   borrowedText,
@@ -211,7 +214,7 @@ export function lowerField(
   node: PropertyAccessExpression,
   owner: Expr,
 ): Expr {
-  const field = fieldOf(scope, owner, node.name.text, node.expression);
+  const field = fieldOf(scope, owner, node.name.text, node.expression, node);
   return owner === INVALID || field !== undefined
     ? (field ?? INVALID)
     : fail(scope, node, `\`${node.name.text}\` is not a field of a plain struct`);
@@ -339,8 +342,57 @@ function lowerTruncation(scope: FunctionScope, node: BinaryExpression): Expr | u
   return division && toInt32(scope.codegen, division);
 }
 
+function isStaticRecord(analysis: Analysis, target: Node, ref: Ref | undefined): boolean {
+  return (
+    ref?.kind === "record" && (isObjectLiteralExpression(target) || isPure(analysis, ref.node))
+  );
+}
+
+function typedStruct(fact: TypeFact | undefined): StructType | undefined {
+  const type = fact && sizedType(fact);
+  return type?.kind === "struct" ? type : undefined;
+}
+
+function lowerInRight(scope: FunctionScope, node: Node): Expr {
+  const { analysis } = scope.codegen;
+  const target = unwrap(node);
+  const ref = resolveRef(analysis, target);
+  const fact = analysis.project.facts.ofNode.get(node);
+  if (arraySource(ref) !== undefined || fact?.kind === "sequence") {
+    return fail(scope, node, IN_RHS_ERROR);
+  }
+  const struct = typedStruct(fact);
+  if (isStaticRecord(analysis, target, ref)) {
+    return struct === undefined
+      ? fail(scope, node, IN_RHS_ERROR)
+      : { code: lowerAs(scope, node, struct), type: struct };
+  }
+  return isConditionalExpression(target) && struct !== undefined
+    ? { code: lowerAs(scope, node, struct), type: struct }
+    : lowerExpression(scope, node);
+}
+
+function lowerIn(scope: FunctionScope, node: BinaryExpression): Expr {
+  const key = evaluate(scope.codegen.analysis, node.left);
+  if (typeof key !== "string") {
+    return fail(scope, node.left, "`in` needs a compile-time constant string key");
+  }
+  return lowerInStruct(scope, node, key, lowerInRight(scope, node.right));
+}
+
+function lowerComparison(scope: FunctionScope, node: BinaryExpression, comparison: string): Expr {
+  return (
+    lowerPresence(scope, node, comparison) ??
+    lowerOptionalEquality(scope, node, comparison) ??
+    compareValues(scope, node, comparison, lowerOperands(scope, node))
+  );
+}
+
 function lowerBinary(scope: FunctionScope, node: BinaryExpression): Expr {
   const { kind } = node.operatorToken;
+  if (kind === SyntaxKind.InKeyword) {
+    return lowerIn(scope, node);
+  }
   if (kind === SyntaxKind.QuestionQuestionToken) {
     return lowerNullish(scope, node);
   }
@@ -355,9 +407,7 @@ function lowerBinary(scope: FunctionScope, node: BinaryExpression): Expr {
   return comparison === undefined
     ? (lowerTruncation(scope, node) ??
         combineNumbers(scope, node, kind, lowerOperands(scope, node)))
-    : (lowerPresence(scope, node, comparison) ??
-        lowerOptionalEquality(scope, node, comparison) ??
-        compareValues(scope, node, comparison, lowerOperands(scope, node)));
+    : lowerComparison(scope, node, comparison);
 }
 
 export function combineNumbers(
