@@ -46,7 +46,7 @@ jobs:
           echo "is-new=$is_new" >>"$GITHUB_OUTPUT"
 
   test:
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-arm-8-vcpu-16gb
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
