@@ -56,8 +56,8 @@ jobs:
           bun-version: 1.5.0
       - run: bun install --frozen-lockfile
       - run: bun run lint && bun run fmt:check && bun run typecheck
-      # One process per file, because module mocks outlive a file.
-      - run: git ls-files 'test/**/*.test.ts' | xargs -I{} bun test ./{}
+      # One process per file, because module mocks outlive a file; largest first.
+      - run: git ls-files 'test/**/*.test.ts' | xargs ls -1S | xargs -P "$(nproc)" -I{} bun test ./{}
 
   flasher:
     needs: version
