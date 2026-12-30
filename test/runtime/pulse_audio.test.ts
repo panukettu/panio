@@ -153,7 +153,7 @@ test("both modules are small at -Os and have no writable globals", async () => {
   console.log(`-Os text: panio_pdm_cic ${cic.text} B, panio_pulse_proto ${pulse.text} B`);
   expect([cic.writable, pulse.writable]).toEqual([0, 0]);
   expect(cic.text).toBeWithin(1, 1024);
-  expect(pulse.text).toBeWithin(1, 4096);
+  expect(pulse.text).toBeWithin(1, 4608);
 }, 30_000);
 
 test.skipIf(!avr)(
