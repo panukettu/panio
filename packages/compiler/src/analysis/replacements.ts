@@ -56,7 +56,6 @@ import {
   readText,
 } from "./borrowed.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback, ownerFunction } from "./callbacks.ts";
-import { registeredConditions } from "./conditions.ts";
 import { addAll } from "./length-steps.ts";
 import { arrayName, entryOf, recordProperty, replacedArray, resolveRef } from "./refs.ts";
 import { projectNodes } from "./resizes.ts";
@@ -64,7 +63,7 @@ import { routeHandlers } from "./routes.ts";
 import { isInvocation, isLiveCallback, liveBody } from "./streams.ts";
 import { heldOperands } from "./texts.ts";
 import { listDevice, textDevice, transferAt } from "./transfers.ts";
-import { arraysFor, callsAt } from "./usage.ts";
+import { arraysFor, callsAt, registeredFunctions } from "./usage.ts";
 
 /** The array of a state field, or what a task borrows until the next one is there. */
 type Replaced = ArrayNode | Message;
@@ -655,8 +654,7 @@ function replacedByTasks(
   const { registrations, http } = model;
   const routes = routeHandlers(http).flatMap((handler) => [...replacedBy(context, handler)]);
   return [
-    ...registrations.map(({ handler }) => replacedBy(context, handler)),
-    ...registeredConditions(model).map((condition) => replacedBy(context, condition)),
+    ...registrations.flatMap(registeredFunctions).map((node) => replacedBy(context, node)),
     ...Array.from({ length: http.server?.maxConnections ?? 1 }, () => new Set(routes)),
   ];
 }

@@ -1,6 +1,7 @@
 import type { Node } from "typescript/ast";
 
 import { conditionReads } from "./analysis/conditions.ts";
+import { isPolled } from "./analysis/usage.ts";
 import { checkLimits } from "./emit/limits.ts";
 import { emitProgram } from "./emit/program.ts";
 import { arrayOf, createElements } from "./lower/arrays.ts";
@@ -103,7 +104,8 @@ function lowerState(scope: FunctionScope): void {
 
 /** What the functions that are watched from here on give before the code behind this point runs. */
 function lowerFirstValues({ codegen, lines }: FunctionScope, bootedAt: number): void {
-  for (const registration of codegen.model.registrations) {
+  const checked = codegen.model.registrations.filter((registration) => !isPolled(registration));
+  for (const registration of checked) {
     if (registration.kind === "value" && registration.bootedAt === bootedAt) {
       lines.push(`first_${valueName(codegen, registration)}();`);
     }

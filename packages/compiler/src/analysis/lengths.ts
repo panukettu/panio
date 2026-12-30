@@ -86,7 +86,7 @@ import { arrayName, resolveRef } from "./refs.ts";
 import { returnedArray } from "./results.ts";
 import { routeHandlers } from "./routes.ts";
 import { liveBody } from "./streams.ts";
-import { fieldSource, registeredFunctions } from "./usage.ts";
+import { fieldSource, registeredTasks } from "./usage.ts";
 
 /** An array of the source, or the bytes that a central writes to a characteristic. */
 type Measured = ArrayNode | BleChar;
@@ -516,7 +516,7 @@ function givenArray(draft: Draft, registration: Registration): number | undefine
 }
 
 /** Tasks run once; all other handlers can run again. */
-function handlerOf(draft: Draft, registration: Registration): LengthHandler {
+function handlersOf(draft: Draft, registration: Registration): readonly LengthHandler[] {
   const { kind, handler, node } = registration;
   const given = givenArray(draft, registration);
   const isNew = returnedArray(draft.analysis, handler)?.kind === "new";
@@ -524,15 +524,14 @@ function handlerOf(draft: Draft, registration: Registration): LengthHandler {
     ...[...handler.parameters].map((_, index) => (index === 0 ? given : undefined)),
     ...(isNew ? [indexOf(draft, node)] : []),
   ];
-  const calls = registeredFunctions(registration).map(
-    (called) =>
-      ({
-        kind: "call",
-        helper: helperOf(draft, called),
-        args: called === handler ? args : [],
-      }) as const,
-  );
-  return { isRepeated: kind !== "spawn" && kind !== "spawn1", body: calls };
+  return registeredTasks(registration).map((functions) => ({
+    isRepeated: kind !== "spawn" && kind !== "spawn1",
+    body: functions.map((called) => ({
+      kind: "call",
+      helper: helperOf(draft, called),
+      args: called === handler ? args : [],
+    })),
+  }));
 }
 
 function isLocal(analysis: Analysis, node: ArrayNode): boolean {
@@ -563,7 +562,7 @@ function programOf(draft: Draft, model: ProgramModel): LengthProgram {
   const { analysis, arrays, bodies: helpers } = draft;
   const boot = model.boot.flatMap((node) => stepsOf(draft, node));
   const handlers = [
-    ...model.registrations.map((registration) => handlerOf(draft, registration)),
+    ...model.registrations.flatMap((registration) => handlersOf(draft, registration)),
     ...httpHandlers(draft, model),
   ];
   const initial = [...arrays.keys()].map((node) => initialLength(analysis, node));

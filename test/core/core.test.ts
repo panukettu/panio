@@ -765,6 +765,29 @@ test("check reports the target board's memory and source positions", async () =>
   );
 });
 
+test("a watched function or condition with a wrong value is reported where it stands", async () => {
+  const mistakes = `program.watch(
+  () => program.state.xs,
+  () => log("changed"),
+);
+program.when(() => program.state.xs.length, () => log("met"));
+`;
+  const root = await createProject({
+    "panio.config.ts": configFor("arduino-nano"),
+    "tsconfig.json": `{ "extends": "@0xp/panio/tsconfig.base.json" }`,
+    "src/main.ts": slice("D2", mistakes).replace("blinking: true", "blinking: true, xs: [1]"),
+  });
+  const { diagnostics } = await check({ projectRoot: root });
+  expect(diagnostics.at(-1)?.message).toEndWith("'number' is not assignable to type 'boolean'.");
+  for (const version of ["typescript", "ts5"] as const) {
+    const { stdout } = typecheck(root, ".", version);
+    expect(stdout.match(/^src\/main\.ts\(\d+,\d+\)/gmu)).toEqual([
+      "src/main.ts(27,3)",
+      "src/main.ts(30,20)",
+    ]);
+  }
+});
+
 test("check reads unsaved files instead of the ones on disk", async () => {
   const saved = slice("D2");
   const root = await createProject({

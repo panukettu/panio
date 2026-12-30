@@ -409,3 +409,210 @@ describe("watch with a function", () => {
     nested.watch(() => nested.state.xs, ignore);
   });
 });
+
+describe("async functions", () => {
+  test("watch starts from the first value and runs for each new one, until it is removed", async () => {
+    const { mock, program, seen } = boot();
+    const read = async (): Promise<number> => {
+      await sleep(ms(5));
+      return program.state.count;
+    };
+    program.state.count = 1;
+    const remove = program.watch(
+      () => read(),
+      (count, prev) => void seen.push(`${prev} -> ${count}@${now()}`),
+    );
+    await mock.advance(50);
+    program.state.count = 2;
+    await mock.advance(300);
+    program.state.count = 3;
+    await mock.advance(100);
+    expect(seen).toEqual(["1 -> 2@110", "2 -> 3@425"]);
+    remove();
+    program.state.count = 4;
+    await mock.advance(300);
+    expect(seen).toHaveLength(2);
+  });
+
+  test("when runs each time that the result becomes true, also the first one", async () => {
+    const { mock, program, seen } = boot();
+    program.state.go = true;
+    program.when(
+      async () => program.state.go,
+      () => void seen.push(`go@${now()}`),
+      { interval: ms(10) },
+    );
+    await mock.advance(25);
+    program.state.go = false;
+    await mock.advance(10);
+    program.state.go = true;
+    await mock.advance(30);
+    expect(seen).toEqual(["go@0", "go@40"]);
+  });
+
+  test("pause after each run, next to each other and to a timer", async () => {
+    const { mock, program, seen } = boot();
+    program.watch(
+      async () => {
+        seen.push(`slow@${now()}`);
+        await sleep(ms(25));
+        return 0;
+      },
+      () => undefined,
+      { interval: ms(10) },
+    );
+    program.when(
+      async () => {
+        seen.push(`quick@${now()}`);
+        return false;
+      },
+      () => undefined,
+      { interval: ms(45) },
+    );
+    program.every(ms(20), () => void seen.push(`tick@${now()}`));
+    await mock.advance(75);
+    expect(seen).toEqual([
+      "slow@0",
+      "quick@0",
+      "tick@20",
+      "slow@35",
+      "tick@40",
+      "quick@45",
+      "tick@60",
+      "slow@70",
+    ]);
+  });
+
+  test("runs of an async handler never overlap and get the value of the run before", async () => {
+    const { mock, program, seen } = boot();
+    program.watch(
+      async () => program.state.count,
+      async (count, prev) => {
+        seen.push(`${prev} -> ${count}`);
+        await sleep(ms(50));
+        seen.push("end");
+      },
+      { interval: ms(5) },
+    );
+    for (const count of [0, 1, 2, 3]) {
+      program.state.count = count;
+      await mock.advance(10);
+    }
+    await mock.advance(200);
+    expect(seen).toEqual(["0 -> 1", "end", "1 -> 3", "end"]);
+  });
+
+  test("removing it drops the value of a running read and a waiting run of the handler", async () => {
+    const { mock, program, seen } = boot();
+    const options = { interval: ms(5) };
+    const removeReading = program.watch(
+      async () => {
+        const { count } = program.state;
+        await sleep(ms(20));
+        return count;
+      },
+      () => void seen.push("read"),
+      options,
+    );
+    const removeWaiting = program.watch(
+      async () => program.state.count,
+      async (count) => {
+        seen.push(`handle ${count}`);
+        await sleep(ms(20));
+      },
+      options,
+    );
+    await mock.advance(22);
+    program.state.count = 1;
+    await mock.advance(5);
+    program.state.count = 2;
+    await mock.advance(8);
+    removeReading();
+    removeWaiting();
+    await mock.advance(100);
+    expect(seen).toEqual(["handle 1"]);
+  });
+
+  test("a running read and handler are work, the pause between runs is not", async () => {
+    const { mock, program, seen } = boot();
+    program.watch(
+      async () => {
+        await sleep(ms(10));
+        return now();
+      },
+      async () => {
+        await sleep(ms(30));
+        seen.push("handled");
+      },
+    );
+    const idle = async (): Promise<void> => {
+      await program.waitIdle();
+      seen.push(`idle@${now()}`);
+    };
+    const first = idle();
+    await mock.advance(20);
+    await first;
+    await mock.advance(95);
+    const second = idle();
+    await mock.advance(40);
+    await second;
+    expect(seen).toEqual(["idle@10", "handled", "idle@150"]);
+  });
+
+  test("stopping the program ends them", async () => {
+    const { mock, program, seen } = boot();
+    program.watch(
+      async () => {
+        seen.push("read");
+        await mock.hal.clock.sleep(ms(10));
+        return now();
+      },
+      () => void seen.push("changed"),
+    );
+    program.when(
+      async () => {
+        await mock.hal.clock.sleep(ms(10));
+        return true;
+      },
+      () => void seen.push("met"),
+    );
+    await mock.advance(5);
+    program.stop();
+    await program.waitIdle();
+    await mock.advance(300);
+    expect(seen).toEqual(["read"]);
+  });
+
+  test("give booleans, numbers and strings, and take an interval", () => {
+    const { program } = boot();
+    const { state } = program;
+    const ignore = (): void => undefined;
+    const interval = ms(20);
+    program.watch(
+      async () => asU8(3),
+      (level, prev) => {
+        expectTypeOf(level).toEqualTypeOf<u8>();
+        expectTypeOf(prev).toEqualTypeOf<u8>();
+      },
+      { interval },
+    );
+    program.watch(
+      async () => `${state.count}%`,
+      (text, prev) => void expectTypeOf([text, prev]).toEqualTypeOf<string[]>(),
+    );
+    // @ts-expect-error a new object differs each time
+    program.watch(async () => ({ count: state.count }), ignore);
+    // @ts-expect-error an array is the same before and after a change
+    program.watch(async () => [state.count], ignore);
+    // @ts-expect-error nothing to compare
+    program.watch(async () => undefined, ignore);
+    // @ts-expect-error a condition is true or false
+    program.when(async () => state.count, ignore);
+    // @ts-expect-error functions that do not wait are checked in each cycle
+    program.watch(() => state.count, ignore, { interval });
+    // @ts-expect-error conditions that do not wait are checked in each cycle
+    program.when(() => state.go, ignore, { interval });
+    // @ts-expect-error `until` does not wait for a promise
+    void (() => program.until(async () => state.go));
+  });
+});

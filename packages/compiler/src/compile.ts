@@ -12,6 +12,7 @@ import {
   isTextJson,
   readsRequest,
   receivesMessage,
+  watchedTexts,
 } from "./analysis/borrowed.ts";
 import { checkComparators } from "./analysis/comparators.ts";
 import { checkConditions } from "./analysis/conditions.ts";
@@ -298,7 +299,8 @@ function keepsTexts(analysis: Analysis, nodes: readonly Node[]): boolean {
         receivesMessage(analysis, node),
     ) ||
     escapingTexts(analysis, nodes).length > 0 ||
-    holdsReadText(analysis, nodes)
+    holdsReadText(analysis, nodes) ||
+    watchedTexts(analysis, nodes).length > 0
   );
 }
 

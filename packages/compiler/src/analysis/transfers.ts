@@ -122,6 +122,16 @@ export function lineDevice(analysis: Analysis, node: Node): NewExpression | unde
   return keepingDevice(analysis, node, { Uart: "readLine" });
 }
 
+/** Methods whose result has an address, a name or a body that is in a buffer of the radio. */
+const RADIO_TEXTS = ["apIp", "connect", "httpGet", "httpPost", "ip", "startAp"];
+
+/** The radio that `node` gets a text of, which the next call replaces. */
+export function radioDevice(analysis: Analysis, node: Node): NewExpression | undefined {
+  return RADIO_TEXTS.map((method) => keepingDevice(analysis, node, { Wifi: method })).find(
+    (device) => device !== undefined,
+  );
+}
+
 /** The BLE radio that `node` scans with, which finds names. */
 export function scanDevice(analysis: Analysis, node: Node): NewExpression | undefined {
   return keepingDevice(analysis, node, { BleCentral: "scan" });

@@ -119,6 +119,25 @@ The 24 board IDs below work with `--board`. Run `panio boards <id>` for pin name
 
 See the [board matrix](specs/spec-v0.md#2-target-board-matrix) for SRAM, radio support and pin restrictions.
 
+## Events and changing values
+
+- `program.on(button.press, handler)` runs the handler on every event.
+- `program.watch("count", handler)` runs it when a state field changes, and `program.watch(() => led.isOn(), handler)` when the function returns a new value.
+- `program.when(() => program.state.count > 3, handler)` runs it each time the condition becomes true.
+- `await program.until(() => program.state.ready)` pauses a task until the condition is true.
+
+The function you give to `watch` or `when` can be async, for example to read a sensor:
+
+```ts
+program.watch(
+  async () => Math.round((await program.devices.pot.readRatio()) * 100),
+  (percent, prev) => log(`${prev}% -> ${percent}%`),
+  { interval: ms(20) },
+);
+```
+
+It runs again and again, with a pause of 100 ms after each run unless you set `interval`. The value is only as fresh as the last run. Set a longer `interval` for reads that use the network or drain a battery.
+
 ## Settings that survive a reboot
 
 ```ts

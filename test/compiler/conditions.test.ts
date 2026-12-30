@@ -82,7 +82,8 @@ import { Program, Wifi, log } from "@0xp/panio/std";
 const wifi = new Wifi(board.wifi);
 const program = new Program(board, { devices: { wifi } });
 ${when("() => wifi.rssi() > -50")}`;
-  const message = "`wifi.rssi()`: nothing checks a condition again when only that changes";
+  const message =
+    "`wifi.rssi()`: nothing checks a condition again when only that changes; make it `async` to run it again and again as a task";
   expect(await check("", { board: "picow", source })).toEqual([{ code: "CONDITION", message }]);
 });
 

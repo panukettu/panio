@@ -22,6 +22,7 @@ import { F32, I32, STRING, cIdentifier, claimName, isIntName, isSlice } from "..
 import type {
   Analysis,
   ButtonEvent,
+  CheckedRegistration,
   Constant,
   Device,
   EdgeEvent,
@@ -51,12 +52,14 @@ import {
   entryOf,
   programConfig,
   propertyKey,
+  isUndefinedName,
+  recordProperty,
   resolveInstance,
   resolveRef,
   statePath,
 } from "./refs.ts";
 import { buildRoutes } from "./routes.ts";
-import { fieldSource } from "./usage.ts";
+import { fieldSource, returnsPromise } from "./usage.ts";
 
 type Draft = Omit<ProgramModel, "registrations" | "boot">;
 /** What a registration can refer to, and the module-level statements before it. */
@@ -69,6 +72,7 @@ type Registrar = (
 ) => Registration | undefined;
 
 const MAX_MS = 2_147_483_647;
+const DEFAULT_PAUSE_MS = 100;
 const BUTTON_EVENTS: readonly ButtonEvent[] = ["press", "release", "change", "longPress"];
 const EDGE_EVENTS: readonly EdgeEvent[] = ["change", "rise", "fall"];
 const LINK_EVENTS: readonly LinkEvent[] = ["connected", "disconnected"];
@@ -314,13 +318,7 @@ function registerOn(
   return { kind: "on", origin, handler, node: call };
 }
 
-function registerEvery(
-  analysis: Analysis,
-  _: Draft,
-  call: CallExpression,
-  handler: FunctionNode,
-): Registration | undefined {
-  const [interval = call] = call.arguments;
+function intervalMs(analysis: Analysis, interval: Node): number | undefined {
   const value = evaluate(analysis, interval);
   if (typeof value !== "object" || value.kind !== "duration") {
     const message = "the interval must be a compile-time constant such as `ms(500)`";
@@ -328,8 +326,56 @@ function registerEvery(
     return undefined;
   }
   const { us } = value;
-  const periodMs = us === 0 ? reportDuration(analysis, interval) : wholeMs(analysis, interval, us);
+  return us === 0 ? reportDuration(analysis, interval) : wholeMs(analysis, interval, us);
+}
+
+function registerEvery(
+  analysis: Analysis,
+  _: Draft,
+  call: CallExpression,
+  handler: FunctionNode,
+): Registration | undefined {
+  const [interval = call] = call.arguments;
+  const periodMs = intervalMs(analysis, interval);
   return periodMs === undefined ? undefined : { kind: "every", periodMs, handler, node: call };
+}
+
+/** The `interval` of the options for an async function. */
+function pauseMs(analysis: Analysis, options: Node): number | undefined {
+  if (isUndefinedName(analysis, options)) {
+    return DEFAULT_PAUSE_MS;
+  }
+  const record = resolveRef(analysis, options);
+  const isListed =
+    record?.kind === "record" &&
+    record.node.properties.every((property) => propertyKey(entryOf(property)?.name ?? property));
+  if (!isListed) {
+    const message = "write the options in place: `{ interval: ms(20) }`";
+    analysis.reporter.error(options, "PROGRAM_SHAPE", message);
+    return undefined;
+  }
+  const interval = recordProperty(record.node, "interval");
+  return interval ? intervalMs(analysis, interval) : DEFAULT_PAUSE_MS;
+}
+
+/** Tells the functions apart that a `watch` or `when` runs as a task; `undefined` after an error. */
+function checkedBase(
+  analysis: Analysis,
+  { node, handler }: RegistrationBase,
+  checked: FunctionNode,
+): CheckedRegistration | undefined {
+  const options = node.arguments.at(2);
+  if (returnsPromise(analysis, checked)) {
+    const pause = options === undefined ? DEFAULT_PAUSE_MS : pauseMs(analysis, options);
+    return pause === undefined ? undefined : { node, handler, pauseMs: pause };
+  }
+  if (options !== undefined) {
+    const message =
+      "only an async function has an `interval`; this one is checked after every change";
+    analysis.reporter.error(options, "PROGRAM_SHAPE", message);
+    return undefined;
+  }
+  return { node, handler };
 }
 
 function needsNoArguments(
@@ -384,16 +430,21 @@ function valueAdvice(field: StateField | undefined): string {
 function watchFunction(
   analysis: Analysis,
   model: Registering,
-  base: RegistrationBase,
+  given: RegistrationBase,
   read: FunctionNode,
 ): Registration | undefined {
   const field = returnedField(analysis, model, read);
   if (!givesValue(analysis, read)) {
-    analysis.reporter.error(base.node, "PROGRAM_SHAPE", valueAdvice(field));
+    analysis.reporter.error(given.node, "PROGRAM_SHAPE", valueAdvice(field));
+    return undefined;
+  }
+  const base = checkedBase(analysis, given, read);
+  if (base === undefined) {
     return undefined;
   }
   const registration = { ...base, kind: "value", read, bootedAt: model.boot.length } as const;
-  return field?.kind === "scalar" ? { ...registration, field } : registration;
+  const isChecked = base.pauseMs === undefined;
+  return isChecked && field?.kind === "scalar" ? { ...registration, field } : registration;
 }
 
 function registerWatch(
@@ -433,9 +484,11 @@ function registerWhen(
     analysis.reporter.error(argument, "PROGRAM_SHAPE", message);
     return undefined;
   }
-  return needsNoArguments(analysis, argument, condition.node, "a condition")
-    ? { kind: "when", condition: condition.node, handler, node: call }
-    : undefined;
+  if (!needsNoArguments(analysis, argument, condition.node, "a condition")) {
+    return undefined;
+  }
+  const base = checkedBase(analysis, { handler, node: call }, condition.node);
+  return base && { ...base, kind: "when", condition: condition.node };
 }
 
 function registerSpawn1(
@@ -461,14 +514,20 @@ const REGISTRARS: Readonly<Record<string, Registrar>> = {
   spawn1: registerSpawn1,
 };
 
-/** The registration method a call refers to, e.g. `spawn` for `program.spawn(...)`. */
-export function registrationMethod(analysis: Analysis, node: CallExpression): string | undefined {
+/** The method of the program that a call refers to, e.g. `until` for `program.until(...)`. */
+export function programMethod(analysis: Analysis, node: CallExpression): string | undefined {
   const callee = resolveRef(analysis, node.expression);
   const isProgram =
     callee?.kind === "member" &&
     callee.owner.kind === "instance" &&
     callee.owner.className === "Program";
-  return isProgram && Object.hasOwn(REGISTRARS, callee.name) ? callee.name : undefined;
+  return isProgram ? callee.name : undefined;
+}
+
+/** The registration method a call refers to, e.g. `spawn` for `program.spawn(...)`. */
+export function registrationMethod(analysis: Analysis, node: CallExpression): string | undefined {
+  const method = programMethod(analysis, node);
+  return method !== undefined && Object.hasOwn(REGISTRARS, method) ? method : undefined;
 }
 
 function buildRegistration(
@@ -477,7 +536,7 @@ function buildRegistration(
   method: string,
   call: CallExpression,
 ): Registration | undefined {
-  const argument = call.arguments.at(-1);
+  const argument = call.arguments[method.startsWith("spawn") ? 0 : 1];
   const handler = argument && resolveRef(analysis, argument);
   if (handler?.kind !== "function") {
     const message = "handlers must be function literals or names of declared functions";

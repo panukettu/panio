@@ -254,7 +254,7 @@ Add `persist: ["blinking"]` alongside `state` to remember the button setting acr
 - `Bytes<N>` and `FixedString<N>` typecheck but have no firmware lowering.
 - Static module bundling across `src/` with compiler intrinsics for `@0xp/panio/hal`, `@0xp/panio/std` and its supported subpaths.
 - `async function` / `await` lowering to flat C11 `switch (state)` frames.
-- `program.spawn(...)`, `program.spawn1(...)` (dual-core boards with automatic `_Atomic` state promotion), `program.on(event, ...)`, `program.watch(key, ...)`, `program.watch(() => value, ...)`, `program.when(condition, ...)`, `program.every(duration, ...)`, `program.until(condition, { timeout })`, `sleep(duration)`.
+- `program.spawn(...)`, `program.spawn1(...)` (dual-core boards with automatic `_Atomic` state promotion), `program.on(event, ...)`, `program.watch(key, ...)`, `program.watch(() => value, ...)`, `program.when(condition, ...)`, both also with an async function and `{ interval }`, `program.every(duration, ...)`, `program.until(condition, { timeout })`, `sleep(duration)`.
 - The SRAM check includes the heap region when used, server buffers, enabled stack estimates, camera frames in internal RAM and a 256 B stack margin on AVR. Camera frames in PSRAM have separate `psramBytes` and `psramLimitBytes` figures.
 
 **Deferred Past v0**

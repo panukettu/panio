@@ -1,5 +1,6 @@
 import type { HalFamily } from "@0xp/panio/hal";
 
+import { isPolled } from "../analysis/usage.ts";
 import type {
   BleChar,
   Codegen,
@@ -25,7 +26,7 @@ const SIZING: Readonly<Record<HalFamily, ExecutorSizing>> = {
 };
 
 const TABLES = {
-  tasks: "tasks (including async handlers, buttons and HTTP connections)",
+  tasks: "tasks (including async handlers and conditions, buttons and HTTP connections)",
   watchers: "watched state fields",
   events:
     "event sources (buttons, encoders, digital inputs, distance sensors, radio links and written characteristics)",
@@ -95,6 +96,7 @@ function usageOf(codegen: Codegen, handlers: readonly Handler[]): ExecutorSizing
     tasks: Math.max(
       core0.tasks +
         handlers.filter(isCore0Task).length +
+        registrations.filter(isPolled).length +
         connections +
         Number(codegen.model.persist.size > 0),
       core1.tasks + countOf(registrations, "spawn1"),

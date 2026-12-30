@@ -86,6 +86,15 @@ export type WatchedValue = boolean | number | string;
 /** Not `T extends WatchedValue`, which would make the type of a template a pattern of its parts. */
 export type WatchedRead<T> = (() => T) & (() => WatchedValue);
 
+/** May wait, for example for a sensor. `unknown` keeps errors of a sync `watch` at its function. */
+export type AsyncRead<T> = (() => Promise<T>) & (() => Promise<WatchedValue>) & (() => unknown);
+export type AsyncCondition = () => Promise<boolean>;
+
+export interface PollOptions {
+  /** Pause between the end of one run and the start of the next. Defaults to 100 ms. */
+  readonly interval?: Duration;
+}
+
 export type ValueHandler<T> = (value: T, prev: T) => void | Promise<void>;
 
 /** Fields with a value or an array; an object of other fields stays the same when those change. */
@@ -94,7 +103,12 @@ export type WatchKey<S> = {
 }[keyof S];
 
 export type FieldWatch<S, K extends keyof S> = readonly [key: K, handler: WatchHandler<S[K]>];
-export type ValueWatch<T> = readonly [read: WatchedRead<T>, handler: ValueHandler<T>];
+/** The function gives either values or promises, never both. */
+export type ValueWatch<T> = readonly [
+  read: () => T | Promise<T>,
+  handler: ValueHandler<T>,
+  options?: PollOptions | undefined,
+];
 
 export interface WatchCall<T> {
   readonly handler: WatchHandler<T>;
@@ -145,6 +159,16 @@ export interface ProgramTimer {
   readonly handle: TimerHandle;
   readonly interval: Duration;
   readonly handler: TickHandler;
+}
+
+/** A watched function or condition, and what its results lead to. */
+export interface ObservedValue<T> {
+  readonly handle: TimerHandle;
+  /** Pause between two runs of a function that waits. */
+  readonly interval: Duration;
+  readonly read: () => T | Promise<T>;
+  /** Returns whether that started a handler. */
+  readonly update: (value: T) => boolean;
 }
 
 export interface ButtonOptions {

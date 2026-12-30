@@ -8,6 +8,7 @@ import {
   asU32,
   err,
   type f32,
+  ms,
   ok,
   type u32,
   us,
@@ -16,6 +17,8 @@ import {
 import { persist, persistOptions } from "./persist.ts";
 import type {
   ArrayWatchCall,
+  AsyncCondition,
+  AsyncRead,
   ChangeListener,
   Condition,
   ConditionCheck,
@@ -23,6 +26,8 @@ import type {
   FieldWatch,
   HalDevice,
   HandlerQueue,
+  ObservedValue,
+  PollOptions,
   ProgramConfig,
   ProgramSession,
   ProgramTimer,
@@ -46,9 +51,12 @@ import type {
 export { Channel, err, hz, isErr, isOk, ms, ok, sec, us } from "@0xp/panio/hal";
 export type { Duration, Frequency, Result } from "@0xp/panio/hal";
 export type {
+  AsyncCondition,
+  AsyncRead,
   Condition,
   HalDevice,
   PersistOptions,
+  PollOptions,
   ProgramConfig,
   TaskFn,
   TickHandler,
@@ -69,6 +77,8 @@ const JOBS_PER_CYCLE = 32;
 /** Devices do not report every change, so conditions are checked again every millisecond. Those that
  * keep coming true wait for the next one too, so that virtual time moves on. */
 const CHECKS_PER_INTERVAL = 32;
+
+const POLL_INTERVAL = ms(100);
 
 let activeSession: ProgramSession | undefined;
 
@@ -103,6 +113,14 @@ function isValueWatch<S, K extends keyof S, T>(
   watch: FieldWatch<S, K> | ValueWatch<T>,
 ): watch is ValueWatch<T> {
   return typeof watch[0] === "function";
+}
+
+function handlerQueue(handle: TimerHandle, handler: TickHandler): HandlerQueue {
+  return {
+    run: (): void | Promise<void> => (handle.active ? handler() : undefined),
+    limit: MAX_QUEUED_VALUES,
+    outstanding: 0,
+  };
 }
 
 const MAX_ARRAY_LENGTH = 2 ** 32 - 1;
@@ -330,6 +348,13 @@ function reactive<S extends object>(
   return reactiveGroup({ root: state, onChange, parts: new WeakMap() }, state, onChange);
 }
 
+async function updateOnce<T>({ handle, read, update }: ObservedValue<T>): Promise<void> {
+  const value = await read();
+  if (handle.active) {
+    update(value);
+  }
+}
+
 async function never(): Promise<void> {
   return new Promise(() => undefined);
 }
@@ -462,25 +487,35 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
    * gives right now. `read` only reads state and devices.
    */
   watch<T>(read: WatchedRead<T>, handler: ValueHandler<T>): () => void;
+  /** Runs `read` again and again, with a pause in between. The first value starts no handler. */
+  watch<T>(read: AsyncRead<T>, handler: ValueHandler<T>, options?: PollOptions): () => void;
   /** Writes made in the same cycle are coalesced into one call. */
   watch<K extends WatchKey<S>>(key: K, handler: WatchHandler<S[K]>): () => void;
   watch<K extends WatchKey<S>, T>(...watch: FieldWatch<S, K> | ValueWatch<T>): () => void {
     return isValueWatch(watch) ? this.#watchValue(...watch) : this.#watchField(...watch);
   }
 
+  /** Runs `condition` again and again, with a pause in between. */
+  when(condition: AsyncCondition, handler: TickHandler, options?: PollOptions): () => void;
   /** Runs `handler` each time that `condition` becomes true, also if it holds from the start. */
-  when(condition: Condition, handler: TickHandler): () => void {
+  when(condition: Condition, handler: TickHandler): () => void;
+  when(
+    condition: Condition | AsyncCondition,
+    handler: TickHandler,
+    { interval = POLL_INTERVAL }: PollOptions = {},
+  ): () => void {
     let wasMet = false;
-    const queue: HandlerQueue = { run: handler, limit: MAX_QUEUED_VALUES, outstanding: 0 };
-    return this.#observe(() => {
-      const isMet = condition();
+    const handle: TimerHandle = { active: true };
+    const queue = handlerQueue(handle, handler);
+    const update = (isMet: boolean): boolean => {
       const isNew = isMet && !wasMet;
       wasMet = isMet;
       if (isNew) {
         void this.#run(async () => this.#trigger(queue));
       }
       return isNew;
-    });
+    };
+    return this.#observeValue({ handle, interval, read: condition, update });
   }
 
   /** Waits for `condition`. Other tasks and handlers get a turn even if it already holds. */
@@ -570,24 +605,68 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
     };
   }
 
-  #watchValue<T>(read: () => T, handler: ValueHandler<T>): () => void {
-    let latest = read();
-    let seen = latest;
-    const run = (): void | Promise<void> => {
+  #watchValue<T>(
+    read: () => T | Promise<T>,
+    handler: ValueHandler<T>,
+    { interval = POLL_INTERVAL }: PollOptions = {},
+  ): () => void {
+    const handle: TimerHandle = { active: true };
+    let update = (first: T): boolean => {
+      update = this.#newValues(first, handler, handle);
+      return false;
+    };
+    const watched: ObservedValue<T> = { handle, interval, read, update: (value) => update(value) };
+    const first = read();
+    if (first instanceof Promise) {
+      return this.#poll(watched, first);
+    }
+    update(first);
+    return this.#observeValue(watched);
+  }
+
+  /** Triggers `handler` for each value that differs from the one before. */
+  #newValues<T>(
+    first: T,
+    handler: ValueHandler<T>,
+    handle: TimerHandle,
+  ): ObservedValue<T>["update"] {
+    let latest = first;
+    let seen = first;
+    const queue = handlerQueue(handle, (): void | Promise<void> => {
       const prev = seen;
       seen = latest;
       return handler(latest, prev);
-    };
-    const queue: HandlerQueue = { run, limit: MAX_QUEUED_VALUES, outstanding: 0 };
-    return this.#observe(() => {
-      const value = read();
+    });
+    return (value) => {
       const isNew = !Object.is(value, latest);
       latest = value;
       if (isNew) {
         void this.#run(async () => this.#trigger(queue));
       }
       return isNew;
+    };
+  }
+
+  /** Checks a value after each cycle. One that comes as a promise gets a task of its own instead. */
+  #observeValue<T>(observed: ObservedValue<T>): () => void {
+    let stop = this.#observe(() => {
+      const value = observed.read();
+      if (!(value instanceof Promise)) {
+        return observed.update(value);
+      }
+      stop();
+      stop = this.#poll(observed, value);
+      return false;
     });
+    return () => stop();
+  }
+
+  #poll<T>(observed: ObservedValue<T>, first: Promise<T>): () => void {
+    const { handle } = observed;
+    void this.#runPoll(observed, first);
+    return () => {
+      handle.active = false;
+    };
   }
 
   #markDirty(key?: PropertyKey): void {
@@ -721,8 +800,11 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
       return;
     }
     this.#work.add(running);
-    await running;
-    this.#work.delete(running);
+    try {
+      await running;
+    } finally {
+      this.#work.delete(running);
+    }
   }
 
   /** An async handler has one frame on the device, so its runs follow each other. */
@@ -762,16 +844,25 @@ export class Program<B extends BoardHandle, S extends object = object, D extends
 
   async #runTimer({ handle, interval, handler }: ProgramTimer): Promise<void> {
     const { clock } = this.board.hal;
-    const queue: HandlerQueue = {
-      run: (): void | Promise<void> => (handle.active ? handler() : undefined),
-      limit: MAX_QUEUED_VALUES,
-      outstanding: 0,
-    };
+    const queue = handlerQueue(handle, handler);
     while (handle.active && this.#session.running) {
       await clock.sleep(interval);
       if (handle.active && this.#session.running) {
         void this.#run(async () => this.#trigger(queue));
       }
+    }
+  }
+
+  /** Like the handler of a timer, a run counts as work, and one that fails does not end the loop. */
+  async #runPoll<T>(observed: ObservedValue<T>, first: Promise<T>): Promise<void> {
+    const { clock } = this.board.hal;
+    let current: ObservedValue<T> = { ...observed, read: async () => first };
+    while (observed.handle.active && this.#session.running) {
+      const running = updateOnce(current);
+      void this.#run(async () => running);
+      await Promise.allSettled([running]);
+      await clock.sleep(observed.interval);
+      current = observed;
     }
   }
 }

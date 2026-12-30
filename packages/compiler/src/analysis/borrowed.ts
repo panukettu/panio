@@ -57,7 +57,14 @@ import { charText, writtenText } from "./radios.ts";
 import { type Entry, entryOf, propertyKey, resolveRef } from "./refs.ts";
 import { isRouteInput } from "./sockets.ts";
 import { heldOperands } from "./texts.ts";
-import { lineDevice, listDevice, packetSocket, scanDevice, textDevice } from "./transfers.ts";
+import {
+  lineDevice,
+  listDevice,
+  packetSocket,
+  radioDevice,
+  scanDevice,
+  textDevice,
+} from "./transfers.ts";
 import { arraysFor } from "./usage.ts";
 
 /**
@@ -227,10 +234,14 @@ function callbacksOf(analysis: Analysis, { call }: ArrayCall): readonly Function
   });
 }
 
-/** `resultFlows` tells what the result of a call is made of. */
+/** `resultFlows` and `radioFlows` tell what the result of a call is made of. */
 function callSources(analysis: Analysis, node: CallExpression): readonly Place[] {
   const callee = resolveRef(analysis, node.expression);
-  if (callee?.kind === "function" || arrayCallAt(analysis.project, node) !== undefined) {
+  if (
+    callee?.kind === "function" ||
+    arrayCallAt(analysis.project, node) !== undefined ||
+    radioDevice(analysis, node) !== undefined
+  ) {
     return [node];
   }
   const isResult = callee?.kind === "builtin" && callee.name === "ok";
@@ -590,14 +601,34 @@ function watchedFunction(analysis: Analysis, node: Node): FunctionNode | undefin
   return ref && ref.kind === "function" ? ref.node : undefined;
 }
 
-/** The watched functions that can give the text of a characteristic. */
-function watchedCharTexts(analysis: Analysis, nodes: readonly Node[]): readonly FunctionNode[] {
+/** An address, a name or a body is in the radio until the next one replaces it. */
+function radioFlows(analysis: Analysis, nodes: readonly Node[]): readonly TextFlow[] {
+  return nodes.flatMap((node) => {
+    const device = radioDevice(analysis, node);
+    return device === undefined ? [] : [{ to: [node], node, from: [device] }];
+  });
+}
+
+/** A watched function, and a text that it can give although the next one replaces it. */
+type WatchedText = readonly [read: FunctionNode, text: Place];
+
+export function watchedTexts(analysis: Analysis, nodes: readonly Node[]): readonly WatchedText[] {
+  const { ofFunction } = analysis.project.facts;
   const watched = nodes.flatMap((node) => watchedFunction(analysis, node) ?? []);
-  if (watched.length === 0 || !readsText(analysis, nodes)) {
+  const givesText = watched.filter((read) => {
+    const returns = ofFunction.get(read)?.returns;
+    return returns !== undefined && holdsText(returns);
+  });
+  if (givesText.length === 0) {
     return [];
   }
-  const origins = findOrigins(textFlows(analysis, nodes));
-  return watched.filter((read) => [...(origins.get(read) ?? [])].some(isCharacteristic));
+  const origins = findOrigins([...textFlows(analysis, nodes), ...radioFlows(analysis, nodes)]);
+  return givesText.flatMap((read) => {
+    const text = [...(origins.get(read) ?? [])].find(
+      (place) => typeof place === "string" || !isParameterDeclaration(place),
+    );
+    return text === undefined ? [] : [[read, text] as const];
+  });
 }
 
 /** Whether a line or the text of a characteristic goes anywhere before the program is done with it. */
@@ -647,10 +678,15 @@ function reportEscape({ project, reporter }: Analysis, node: Node, isSent: boole
 
 /** Without a heap, nothing keeps the previous value of a watched function for the next check. */
 function checkWatchedTexts(analysis: Analysis, nodes: readonly Node[]): boolean {
-  const watched = analysis.heap === undefined ? watchedCharTexts(analysis, nodes) : [];
-  for (const read of watched) {
-    const message =
-      'this gives the text of a characteristic, which the next write replaces, so there is no previous value to compare it to; watch a comparison such as `text === "on"`, use `program.on` with the `write` event, or set `memory.heap` in panio.config.ts to keep a copy';
+  const watched = analysis.heap === undefined ? watchedTexts(analysis, nodes) : [];
+  for (const [read, text] of watched) {
+    const [origin, other] = isCharacteristic(text)
+      ? [
+          "the text of a characteristic, which the next write",
+          ", use `program.on` with the `write` event,",
+        ]
+      : ["a text of a device or message, which the next one", ""];
+    const message = `this gives ${origin} replaces, so there is no previous value to compare it to; watch a comparison such as \`text === "on"\`${other} or set \`memory.heap\` in panio.config.ts to keep a copy`;
     analysis.reporter.error(read, "BORROWED_TEXT", message);
   }
   return watched.length === 0;

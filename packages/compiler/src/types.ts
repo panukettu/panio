@@ -1521,17 +1521,26 @@ export interface WatchRegistration extends RegistrationBase {
   readonly field: StateField;
 }
 
+/** A `watch` or `when` with a function that decides when the handler runs. */
+export interface CheckedRegistration extends RegistrationBase {
+  /**
+   * The pause between two runs of an async function, which is a task of its own. The executor checks
+   * all other functions at the end of a cycle.
+   */
+  readonly pauseMs?: number;
+}
+
 /** A `watch` with a function. */
-export interface ValueRegistration extends RegistrationBase {
+export interface ValueRegistration extends CheckedRegistration {
   readonly kind: "value";
   readonly read: FunctionNode;
-  /** Set if the function only gives this field. */
+  /** Set if the function only gives this field, and is checked whenever that changes. */
   readonly field?: StateScalar;
   /** How many module-level statements come before it, which its first value depends on. */
   readonly bootedAt: number;
 }
 
-export interface WhenRegistration extends RegistrationBase {
+export interface WhenRegistration extends CheckedRegistration {
   readonly kind: "when";
   readonly condition: FunctionNode;
 }

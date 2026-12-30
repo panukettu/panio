@@ -162,3 +162,33 @@ describe("serverUrl", () => {
     await waiting;
   });
 });
+
+test("async `watch` and `when` follow a sensor, and report a run that fails", async () => {
+  const app = `import { board } from "@0xp/panio/board";
+import { Program, log, ms, now } from "@0xp/panio/std/core";
+import { AnalogInput } from "@0xp/panio/std/analog";
+
+const program = new Program(board, { devices: { pot: new AnalogInput(board.pins.GP26) } });
+const { pot } = program.devices;
+program.watch(async () => await pot.read(), (value, prev) => log(\`\${prev} -> \${value} @\${now()}\`));
+program.when(
+  async () => {
+    if (now() === 200) throw new Error("sensor is gone");
+    return (await pot.readRatio()) > 0.8;
+  },
+  () => log(\`high @\${now()}\`),
+  { interval: ms(20) },
+);
+`;
+  await using sim = await Simulator.start({
+    projectRoot: await createProject(app),
+    clock: "stepped",
+  });
+  await sim.send({ type: "step", ms: 50 });
+  await sim.send({ type: "setAdc", pin: "GP26", value: 60_000 });
+  await sim.send({ type: "step", ms: 60 });
+  const { logs } = await sim.snapshot();
+  expect(logs.map(({ message }) => message)).toEqual(["high @60", "0 -> 60000 @100"]);
+  await sim.send({ type: "step", ms: 100 });
+  await expect(sim.snapshot()).rejects.toThrow("sensor is gone");
+});

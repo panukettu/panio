@@ -38,11 +38,14 @@ export {
   us,
 } from "./core.ts";
 export type {
+  AsyncCondition,
+  AsyncRead,
   Condition,
   Duration,
   Frequency,
   HalDevice,
   PersistOptions,
+  PollOptions,
   ProgramConfig,
   Result,
   TaskFn,

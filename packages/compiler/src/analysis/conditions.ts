@@ -10,6 +10,7 @@ import {
 } from "typescript/ast";
 
 import { unwrap, writtenTarget } from "../ast.ts";
+import { isAsyncMethod } from "../lower/promises.ts";
 import { resolveBinding } from "../scope.ts";
 import type {
   Analysis,
@@ -24,10 +25,20 @@ import type {
 import { arraySource, changeAt } from "./arrays.ts";
 import { bodyDescendants } from "./callbacks.ts";
 import { pointerBindings } from "./pointers.ts";
+import { programMethod } from "./program.ts";
 import { resolveRef, rootOf } from "./refs.ts";
+import { projectNodes } from "./resizes.ts";
 import { socketMethod } from "./sockets.ts";
 import { isInvocation, writerMethod } from "./streams.ts";
-import { arraysFor, bindArrays, calledFunctions, callsAt, referenceAt } from "./usage.ts";
+import {
+  arraysFor,
+  bindArrays,
+  calledFunctions,
+  callsAt,
+  isPolled,
+  referenceAt,
+  returnsPromise,
+} from "./usage.ts";
 
 /** Methods whose result only changes when the executor runs too, so that no change goes unseen. */
 const DEVICE_READS: Partial<Record<ProgramDevice["kind"], readonly string[]>> = {
@@ -56,26 +67,40 @@ const PURE_BUILTINS = /^(?:as[FIU]\d+|clamp|err|isErr|isOk|mapRange|ok|rgb565)$/
 /** What messages say about a function that is called again and again. */
 interface Wording {
   readonly readsOnly: string;
+  readonly noWait: string;
   readonly noWake: string;
   readonly noClock: string;
   readonly noChannel: string;
 }
 
-function wordingFor(subject: string, otherClock: string): Wording {
+/** What to use instead for something that a condition cannot do. */
+interface Advice {
+  readonly wake: string;
+  readonly clock: string;
+  readonly channel: string;
+}
+
+function wordingFor(subject: string, { wake, clock, channel }: Advice): Wording {
   const noWake = `nothing checks ${subject} again when only that changes`;
+  const readsOnly = `${subject} only reads state and devices`;
   return {
-    readsOnly: `${subject} only reads state and devices`,
-    noWake,
-    noClock: `${noWake}; ${otherClock}`,
-    noChannel: `${subject} cannot wait for a channel; use \`await\` with its \`recv()\` or \`send()\``,
+    readsOnly,
+    noWait: `${readsOnly}, and cannot wait; ${wake}`,
+    noWake: `${noWake}; ${wake}`,
+    noClock: `${noWake}; ${clock}`,
+    noChannel: `${subject} cannot wait for a channel; ${channel}`,
   };
 }
 
-const CONDITION = wordingFor(
-  "a condition",
-  "wait with `sleep` or the `timeout` of `until`, or use `program.every`",
-);
-const WATCHED = wordingFor("a watched function", "use `program.every`");
+const MAKE_ASYNC = "make it `async` to run it again and again as a task";
+const POLLED: Advice = { wake: MAKE_ASYNC, clock: MAKE_ASYNC, channel: MAKE_ASYNC };
+const UNTIL = wordingFor("a condition", {
+  wake: "check it in a loop with `sleep`",
+  clock: "wait with `sleep` or the `timeout` of `until`",
+  channel: "use `await` with its `recv()` or `send()`",
+});
+const WHEN = wordingFor("a condition", POLLED);
+const WATCHED = wordingFor("a watched function", POLLED);
 
 /** A condition or a watched function, with all code that runs with it. */
 interface Checked {
@@ -106,21 +131,31 @@ function checkedCode(
   return { analysis, model, code, arrays: bindArrays(passed, pointerBindings(analysis)), words };
 }
 
-function watchedFunctions({ registrations }: ProgramModel): readonly FunctionNode[] {
-  return registrations.flatMap((entry) => (entry.kind === "value" ? [entry.read] : []));
+interface Condition {
+  readonly node: FunctionNode;
+  readonly words: Wording;
 }
 
-/** The conditions that run outside of all tasks, unlike those of `until`. */
-export function registeredConditions(model: ProgramModel): readonly FunctionNode[] {
-  const conditions = model.registrations.flatMap((entry) =>
-    entry.kind === "when" ? [entry.condition] : [],
-  );
-  return [...conditions, ...watchedFunctions(model)];
+/** The functions that are checked at the end of a cycle. Async ones are tasks instead. */
+function checkedConditions(analysis: Analysis, model: ProgramModel): readonly Condition[] {
+  const registered = model.registrations.flatMap((entry): readonly Condition[] => {
+    if (isPolled(entry)) {
+      return [];
+    }
+    if (entry.kind === "when") {
+      return [{ node: entry.condition, words: WHEN }];
+    }
+    return entry.kind === "value" ? [{ node: entry.read, words: WATCHED }] : [];
+  });
+  const inPlace = [...analysis.project.facts.conditions]
+    .filter((node) => !returnsPromise(analysis, node))
+    .map((node) => ({ node, words: UNTIL }));
+  return [...registered, ...inPlace];
 }
 
 /** The conditions of `when` and `until`, and the functions of `watch`. */
-export function conditionsOf({ project }: Analysis, model: ProgramModel): readonly FunctionNode[] {
-  return [...registeredConditions(model), ...project.facts.conditions];
+export function conditionsOf(analysis: Analysis, model: ProgramModel): readonly FunctionNode[] {
+  return checkedConditions(analysis, model).map(({ node }) => node);
 }
 
 function readDevice(
@@ -135,7 +170,7 @@ function readDevice(
 }
 
 function deviceProblem(
-  { readsOnly, noWake }: Wording,
+  { readsOnly, noWait, noWake }: Wording,
   { kind }: ProgramDevice,
   { owner, name }: MemberRef,
 ): string | undefined {
@@ -143,8 +178,11 @@ function deviceProblem(
     owner.kind === "member"
       ? kind === "Ble" && name === "get"
       : DEVICE_READS[kind]?.includes(name) === true;
+  if (isRead) {
+    return undefined;
+  }
   const problem = UNSEEN_READS[kind] === name ? noWake : readsOnly;
-  return isRead ? undefined : problem;
+  return isAsyncMethod(kind, name) ? noWait : problem;
 }
 
 function memberProblem({ model, words }: Checked, ref: MemberRef): string | undefined {
@@ -156,9 +194,12 @@ function memberProblem({ model, words }: Checked, ref: MemberRef): string | unde
   return device && deviceProblem(words, device, ref);
 }
 
-function builtinProblem({ readsOnly, noClock }: Wording, name: string): string | undefined {
+function builtinProblem({ readsOnly, noWait, noClock }: Wording, name: string): string | undefined {
   if (name === "now" || name === "nowUs") {
     return noClock;
+  }
+  if (name === "sleep") {
+    return noWait;
   }
   return PURE_BUILTINS.test(name) ? undefined : readsOnly;
 }
@@ -227,7 +268,7 @@ function checkNode(checked: Checked, node: Node): void {
     const message = `this changes \`${changed.getText()}\`, but ${words.readsOnly}`;
     analysis.reporter.error(node, "CONDITION", message);
   } else if (isAwaitExpression(node)) {
-    analysis.reporter.error(node, "CONDITION", `${words.readsOnly}, and cannot wait`);
+    analysis.reporter.error(node, "CONDITION", words.noWait);
   } else if (readsChannel(analysis, node)) {
     analysis.reporter.error(node, "CONDITION", `\`${node.getText()}\`: ${words.noChannel}`);
   } else if (isCallExpression(node)) {
@@ -238,11 +279,23 @@ function checkNode(checked: Checked, node: Node): void {
   }
 }
 
+/** A loop can wait for an async condition, unlike `until`, which checks again after changes. */
+function checkUntil(analysis: Analysis, node: Node): void {
+  const isUntil = isCallExpression(node) && programMethod(analysis, node) === "until";
+  const condition = isUntil && node.arguments[0] && resolveRef(analysis, node.arguments[0]);
+  if (condition && condition.kind === "function" && returnsPromise(analysis, condition.node)) {
+    const message =
+      "the condition of `until` cannot be async; check it in a loop: `while (!(await isReady())) await sleep(ms(100));`";
+    analysis.reporter.error(node, "CONDITION", message);
+  }
+}
+
 /** Conditions run at any time and any number of times, so they must not do anything. */
 export function checkConditions(analysis: Analysis, model: ProgramModel): void {
-  const watched = new Set(watchedFunctions(model));
-  for (const condition of conditionsOf(analysis, model)) {
-    const words = watched.has(condition) ? WATCHED : CONDITION;
+  for (const node of projectNodes(analysis)) {
+    checkUntil(analysis, node);
+  }
+  for (const { node: condition, words } of checkedConditions(analysis, model)) {
     const checked = checkedCode(analysis, model, condition, words);
     for (const node of checked.code) {
       checkNode(checked, node);

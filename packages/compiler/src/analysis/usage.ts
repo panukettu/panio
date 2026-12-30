@@ -414,6 +414,12 @@ function routeRoots(
   return [{ core: 0, usages: used }];
 }
 
+/** Whether the function of a `watch` or `when` is a task of its own, which can wait. */
+export function isPolled(registration: Registration): boolean {
+  const isChecked = registration.kind === "value" || registration.kind === "when";
+  return isChecked && registration.pauseMs !== undefined;
+}
+
 /** The functions that the executor calls for a registration. */
 export function registeredFunctions(registration: Registration): readonly FunctionNode[] {
   const { kind, handler } = registration;
@@ -423,19 +429,29 @@ export function registeredFunctions(registration: Registration): readonly Functi
   return kind === "when" ? [registration.condition, handler] : [handler];
 }
 
+/** The same functions, in groups of those that cannot run while another one of the group waits. */
+export function registeredTasks(registration: Registration): readonly (readonly FunctionNode[])[] {
+  const functions = registeredFunctions(registration);
+  return isPolled(registration) ? functions.map((node) => [node]) : [functions];
+}
+
 function buildRoots(
   analysis: Analysis,
   model: ProgramModel,
   usages: ReadonlyMap<FunctionNode, Usage>,
   boot: Usage,
 ): readonly Root[] {
-  const registered = model.registrations.map((registration): Root => ({
-    core: registration.kind === "spawn1" ? 1 : 0,
-    usages: [
-      ...follow(usages, registeredFunctions(registration)),
-      triggerUsage(analysis, registration, boot),
-    ],
-  }));
+  const registered = model.registrations.flatMap((registration) =>
+    registeredTasks(registration).map((functions): Root => ({
+      core: registration.kind === "spawn1" ? 1 : 0,
+      usages: [
+        ...follow(usages, functions),
+        ...(functions.includes(registration.handler)
+          ? [triggerUsage(analysis, registration, boot)]
+          : []),
+      ],
+    })),
+  );
   const booted = [
     boot,
     ...follow(
