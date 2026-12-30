@@ -66,10 +66,8 @@ jobs:
       matrix:
         include:
           - { target: darwin-arm64, runner: macos-15, triple: aarch64-apple-darwin }
-          - { target: darwin-x64, runner: macos-15-intel, triple: x86_64-apple-darwin }
           - { target: linux-arm64, runner: ubuntu-22.04-arm, triple: aarch64-unknown-linux-gnu }
           - { target: linux-x64, runner: ubuntu-22.04, triple: x86_64-unknown-linux-gnu }
-          - { target: win32-x64, runner: windows-2022, triple: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -88,7 +86,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: flasher-${{ matrix.target }}
-          path: native/flasher/target/${{ matrix.triple }}/release/panio-flasher${{ matrix.target == 'win32-x64' && '.exe' || '' }}
+          path: native/flasher/target/${{ matrix.triple }}/release/panio-flasher
           if-no-files-found: error
 
   pack:

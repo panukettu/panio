@@ -5,7 +5,7 @@ import path from "node:path";
 
 import { version } from "../package.json";
 
-const TARGETS = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"];
+const TARGETS = ["darwin-arm64", "linux-arm64", "linux-x64"];
 const ROOT = path.join(import.meta.dir, "..");
 const [target = "", binary] = process.argv.slice(2);
 if (binary === undefined || !TARGETS.includes(target)) {
@@ -14,7 +14,7 @@ if (binary === undefined || !TARGETS.includes(target)) {
 
 const [os, cpu] = target.split("-");
 const directory = path.join(ROOT, "dist/npm", `panio-flasher-${target}`);
-const executable = path.join(directory, "bin", `panio-flasher${os === "win32" ? ".exe" : ""}`);
+const executable = path.join(directory, "bin", "panio-flasher");
 const manifest = {
   name: `@0xp/panio-flasher-${target}`,
   version,
