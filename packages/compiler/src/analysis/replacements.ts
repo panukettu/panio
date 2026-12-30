@@ -88,7 +88,7 @@ const NONE: ReadonlySet<Replaced> = new Set();
 
 function isMessage(item: Replaced): item is Message {
   return (
-    item === "message" ||
+    typeof item === "string" ||
     entryOf(item) !== undefined ||
     (isNewExpression(item) && !isTypedArray(item))
   );
@@ -176,7 +176,7 @@ function heldBy({ analysis, all, messagesIn }: Replacements, node: Node): Readon
 
 function reportMessage({ reporter }: Analysis, node: Node): void {
   const message =
-    "the next message, line, list or text of a characteristic can replace the one that this still uses; use it before that and before any `await` that lets another task read one, or set `memory.heap` in panio.config.ts";
+    "the next message, line, list or text of a characteristic or radio can replace the one that this still uses; use it before that and before any `await` that lets another task read one, or set `memory.heap` in panio.config.ts";
   reporter.error(node, "BORROWED_TEXT", message);
 }
 

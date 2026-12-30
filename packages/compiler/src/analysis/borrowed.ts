@@ -58,10 +58,11 @@ import { type Entry, entryOf, propertyKey, resolveRef } from "./refs.ts";
 import { isRouteInput } from "./sockets.ts";
 import { heldOperands } from "./texts.ts";
 import {
+  type RadioText,
   lineDevice,
   listDevice,
   packetSocket,
-  radioDevice,
+  radioText,
   scanDevice,
   textDevice,
 } from "./transfers.ts";
@@ -69,15 +70,15 @@ import { arraysFor } from "./usage.ts";
 
 /**
  * The last packet of a UDP socket, list or text of a device, line of a UART, text of a
- * characteristic, or the last message of a WebSocket.
+ * characteristic or radio, or the last message of a WebSocket.
  */
-export type Message = NewExpression | Entry["node"] | "message";
+export type Message = NewExpression | Entry["node"] | RadioText | "message";
 
 /**
  * Where a text can be: a variable, an array, the result of a function, the request itself, a
  * `Message`, the text that a handler gets of a write, or something that lives longer than those.
  */
-type Place = Node | "message" | "request" | "static" | "written";
+type Place = Node | RadioText | "message" | "request" | "static" | "written";
 
 /** What each parameter of a function gets from one call. */
 type PassedTexts = ReadonlyMap<Place, readonly Place[]>;
@@ -186,7 +187,7 @@ function deviceMessage(analysis: Analysis, node: Node): Message | undefined {
 
 /** The text that `node` reads into the one place that its device has for it. */
 export function readText(analysis: Analysis, node: Node): Message | undefined {
-  return charText(analysis, node) ?? lineDevice(analysis, node);
+  return charText(analysis, node) ?? lineDevice(analysis, node) ?? radioText(analysis, node);
 }
 
 /** What `node` gets that is only there until the next one replaces it. */
@@ -234,14 +235,10 @@ function callbacksOf(analysis: Analysis, { call }: ArrayCall): readonly Function
   });
 }
 
-/** `resultFlows` and `radioFlows` tell what the result of a call is made of. */
+/** `resultFlows` tells what the result of a call is made of. */
 function callSources(analysis: Analysis, node: CallExpression): readonly Place[] {
   const callee = resolveRef(analysis, node.expression);
-  if (
-    callee?.kind === "function" ||
-    arrayCallAt(analysis.project, node) !== undefined ||
-    radioDevice(analysis, node) !== undefined
-  ) {
+  if (callee?.kind === "function" || arrayCallAt(analysis.project, node) !== undefined) {
     return [node];
   }
   const isResult = callee?.kind === "builtin" && callee.name === "ok";
@@ -601,14 +598,6 @@ function watchedFunction(analysis: Analysis, node: Node): FunctionNode | undefin
   return ref && ref.kind === "function" ? ref.node : undefined;
 }
 
-/** An address, a name or a body is in the radio until the next one replaces it. */
-function radioFlows(analysis: Analysis, nodes: readonly Node[]): readonly TextFlow[] {
-  return nodes.flatMap((node) => {
-    const device = radioDevice(analysis, node);
-    return device === undefined ? [] : [{ to: [node], node, from: [device] }];
-  });
-}
-
 /** A watched function, and a text that it can give although the next one replaces it. */
 type WatchedText = readonly [read: FunctionNode, text: Place];
 
@@ -622,7 +611,7 @@ export function watchedTexts(analysis: Analysis, nodes: readonly Node[]): readon
   if (givesText.length === 0) {
     return [];
   }
-  const origins = findOrigins([...textFlows(analysis, nodes), ...radioFlows(analysis, nodes)]);
+  const origins = findOrigins(textFlows(analysis, nodes));
   return givesText.flatMap((read) => {
     const text = [...(origins.get(read) ?? [])].find(
       (place) => typeof place === "string" || !isParameterDeclaration(place),
@@ -671,7 +660,7 @@ function reportEscape({ project, reporter }: Analysis, node: Node, isSent: boole
   const advice = isSent
     ? "send a number, a boolean or a literal instead"
     : "set `memory.heap` in panio.config.ts to keep a copy";
-  const message = `\`${node.getText()}\` belongs to a request, message, line or characteristic, which does not last; ${advice}`;
+  const message = `\`${node.getText()}\` belongs to a request, message, line, characteristic or radio, which does not last; ${advice}`;
   const isText = fact === undefined || holdsText(fact);
   reporter.error(node, isText ? "BORROWED_TEXT" : "DYNAMIC_ALLOC", message);
 }

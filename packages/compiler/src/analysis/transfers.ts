@@ -122,14 +122,26 @@ export function lineDevice(analysis: Analysis, node: Node): NewExpression | unde
   return keepingDevice(analysis, node, { Uart: "readLine" });
 }
 
-/** Methods whose result has an address, a name or a body that is in a buffer of the radio. */
-const RADIO_TEXTS = ["apIp", "connect", "httpGet", "httpPost", "ip", "startAp"];
+/** The buffers of a `Wifi` radio that keep a text until the next call replaces it. */
+export type RadioText = "wifiIp" | "wifiAp" | "wifiHttp";
 
-/** The radio that `node` gets a text of, which the next call replaces. */
-export function radioDevice(analysis: Analysis, node: Node): NewExpression | undefined {
-  return RADIO_TEXTS.map((method) => keepingDevice(analysis, node, { Wifi: method })).find(
-    (device) => device !== undefined,
-  );
+const RADIO_TEXTS: Readonly<Record<string, RadioText>> = {
+  apIp: "wifiAp",
+  connect: "wifiIp",
+  httpGet: "wifiHttp",
+  httpPost: "wifiHttp",
+  ip: "wifiIp",
+  startAp: "wifiAp",
+};
+
+/** The radio buffer that `node` gets a text from, which the next call replaces. */
+export function radioText(analysis: Analysis, node: Node): RadioText | undefined {
+  if (!isCallExpression(node) || !isPropertyAccessExpression(node.expression)) {
+    return undefined;
+  }
+  const kind = RADIO_TEXTS[node.expression.name.text];
+  const device = kind === undefined ? undefined : calledDevice(analysis, node);
+  return device?.className === "Wifi" ? kind : undefined;
 }
 
 /** The BLE radio that `node` scans with, which finds names. */
