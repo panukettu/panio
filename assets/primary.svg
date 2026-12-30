@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="96" x2="0" y2="928" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#341d26" />
+      <stop offset="100%" stop-color="#160d15" />
+    </linearGradient>
+    <radialGradient id="glow" cx="512" cy="512" r="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff6047" stop-opacity="0.15" />
+      <stop offset="100%" stop-color="#ff6047" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="ink" x1="296" y1="246" x2="736" y2="762" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffc188" />
+      <stop offset="55%" stop-color="#ff775e" />
+      <stop offset="100%" stop-color="#ff3858" />
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#ffb5a0" stop-opacity="0.24" />
+      <stop offset="1" stop-color="#ffb5a0" stop-opacity="0.12" />
+    </linearGradient>
+    <filter id="shadow">
+      <feGaussianBlur stdDeviation="10.5" />
+    </filter>
+  </defs>
+  <rect x="96" y="108" width="832" height="832" rx="187" fill="black" fill-opacity="0.3" filter="url(#shadow)" />
+  <rect x="96" y="96" width="832" height="832" rx="187" fill="url(#bg)" />
+  <rect x="96" y="96" width="832" height="832" rx="187" fill="url(#glow)" />
+  <rect x="106" y="106" width="812" height="812" rx="177" fill="none" stroke="url(#rim)" stroke-width="20" />
+  <path d="M366 655A228 228 0 1 1 658 655" fill="none" stroke="url(#ink)" stroke-width="104" stroke-linecap="round" />
+  <rect x="464" y="510" width="96" height="292" rx="34" fill="url(#ink)" />
+  <circle cx="512" cy="404" r="54" fill="#fff4e8" />
+</svg>

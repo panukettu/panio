@@ -164,6 +164,7 @@
     "workspaceContains:**/panio.config.json",
     "workspaceContains:**/panio.config.ts"
   ],
+  "icon": "icon.png",
   "engines": {
     "vscode": "^1.96.0"
   },
