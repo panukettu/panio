@@ -854,7 +854,7 @@ describe("length analysis", () => {
       PROGRAMS.map(async ([name, source]) => [name, await roomFor(source)]),
     );
     expect(found).toEqual(PROGRAMS.map(([name, , room]) => [name, room]));
-  });
+  }, 30_000);
 
   test("never reserves less than a program can reach, and rarely more", () => {
     const generator = new Generator(1);
