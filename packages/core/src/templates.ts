@@ -571,7 +571,7 @@ export function GET() {
 
 export function PUT(req: Request) {
   const wanted = req.json<BlinkRequest>();
-  if (!wanted.ok) return Response.text(wanted.error, { status: 400 });
+  if (!wanted.ok) return Response.error(wanted.error, 400);
   program.state.blinking = wanted.value.blinking;
   return new Response("", { status: 204 });
 }

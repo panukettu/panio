@@ -36,7 +36,7 @@ import type {
 } from "../types.ts";
 import { awaitCall, lowerAwait } from "./await.ts";
 import { lowerCall } from "./calls.ts";
-import { hasSpread, isWrittenHere, lowerOption } from "./devices.ts";
+import { hasSpread, isMissing, isWrittenHere, lowerOption } from "./devices.ts";
 import { lowerAs, lowerCondition } from "./expressions.ts";
 import { unitOf } from "./functions.ts";
 import { decodeJson } from "./json-decode.ts";
@@ -220,6 +220,12 @@ interface Header {
   readonly value: Node;
 }
 
+/** A status that is an argument of its own, and the one without it. */
+interface StatusArgument {
+  readonly node: Node | undefined;
+  readonly fallback: string;
+}
+
 /** What a call that creates a response says about it. */
 interface Reply {
   readonly live?: LiveBody;
@@ -228,11 +234,13 @@ interface Reply {
   readonly init?: Node | undefined;
   readonly contentType?: string | undefined;
   readonly location?: Node | undefined;
-  readonly status?: Node | undefined;
+  readonly status?: StatusArgument;
 }
 
+const TEXT_TYPE = "text/plain; charset=utf-8";
+
 const CONTENT_TYPES: ReadonlyMap<string, string> = new Map([
-  ["text", "text/plain; charset=utf-8"],
+  ["text", TEXT_TYPE],
   ["html", "text/html; charset=utf-8"],
 ]);
 
@@ -257,7 +265,10 @@ function calledReply(analysis: Analysis, node: CallExpression): Reply | undefine
   }
   const [first, second] = node.arguments;
   if (callee.name === "redirect") {
-    return { location: first, status: second };
+    return { location: first, status: { node: second, fallback: "302" } };
+  }
+  if (callee.name === "error") {
+    return { body: first, contentType: TEXT_TYPE, status: { node: second, fallback: "500" } };
   }
   if (callee.name === "json") {
     return { json: first, init: second, contentType: JSON_TYPE };
@@ -398,9 +409,8 @@ function lowerInit(scope: FunctionScope, init: Node, { contentType, live }: Repl
   lowerHeaders(scope, headers, isUncached ? NO_CACHE : "");
 }
 
-function lowerRedirect(scope: FunctionScope, location: Node, status: Node | undefined): void {
-  lowerHeaders(scope, [{ name: "location", value: location }]);
-  const code = status === undefined ? "302" : lowerAs(scope, status, U16);
+function lowerStatus(scope: FunctionScope, { node, fallback }: StatusArgument): void {
+  const code = isMissing(scope, node) ? fallback : lowerAs(scope, node, U16);
   scope.lines.push(`conn->status = ${code};`);
 }
 
@@ -423,7 +433,10 @@ function lowerReply(scope: FunctionScope, node: Node, reply: Reply): void {
   lowerReplyBody(scope, reply);
   lowerHead(scope, reply);
   if (location !== undefined) {
-    lowerRedirect(scope, location, status);
+    lowerHeaders(scope, [{ name: "location", value: location }]);
+  }
+  if (status !== undefined) {
+    lowerStatus(scope, status);
   }
   if (live !== undefined) {
     lowerLive(scope, node, live);

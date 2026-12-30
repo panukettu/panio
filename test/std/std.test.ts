@@ -1339,6 +1339,11 @@ describe("Response", () => {
     ]);
   });
 
+  test("answers an error as text with 500 by default", () => {
+    expect(Response.error("broken")).toEqual(Response.text("broken", { status: 500 }));
+    expect(Response.error("missing", 404)).toEqual(Response.text("missing", { status: 404 }));
+  });
+
   test("hands the writer of a stream or event source to the program", async () => {
     const sent: unknown[] = [];
     const isOpen = () => true;

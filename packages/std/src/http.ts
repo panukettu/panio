@@ -14,7 +14,13 @@ import {
   err,
 } from "@0xp/panio/hal";
 
-import type { HalDevice, HttpServerOptions, RedirectStatus, ResponseInit } from "./types.ts";
+import type {
+  ErrorStatus,
+  HalDevice,
+  HttpServerOptions,
+  RedirectStatus,
+  ResponseInit,
+} from "./types.ts";
 
 export type {
   ChunkWriter,
@@ -70,6 +76,11 @@ export class Response implements ServerReply {
 
   static redirect(location: string, status: RedirectStatus = 302): Response {
     return new Response("", { status, headers: { location } });
+  }
+
+  /** Answers with `message` as text, unlike `Response.error()` of the web platform. */
+  static error(message: string, status: ErrorStatus = 500): Response {
+    return Response.text(message, { status });
   }
 
   /** Sends what `write` produces while it runs. */

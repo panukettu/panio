@@ -269,6 +269,15 @@ test.each([
   ]);
 });
 
+test("reject an error status without a reason phrase", async () => {
+  const { diagnostics } = await compile({
+    files: { "gone.ts": `${HTTP} export const GET = () => Response.error("gone", 410);` },
+  });
+  expect(diagnostics).toEqual([
+    expect.objectContaining({ code: "TS2345", file: "src/api/gone.ts" }),
+  ]);
+});
+
 test("a project directory with the package suffix cannot supply Panio HTTP types", async () => {
   const files = {
     "packages/std/src/http.ts": "export interface Response { status: number }",

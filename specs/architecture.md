@@ -346,7 +346,7 @@ All ESP32 and CYW43 boards support Wi-Fi. The pinned ESP-IDF build lacks NimBLE 
 - `HttpReport` counts routes and asset URLs, sums unique file bytes and reports the connection and buffer limits. The CLI prints it after `check` and `build` in text mode.
 - `PANIO_USE_HTTP` adds the HTTP and JSON runtime and the lwIP TCP server. Generated C11 keeps route and asset tables in flash. Each connection owns a task, handler frame, RX/TX buffers and scratch space. Framing reserves 16 RX and 10 TX bytes, limiting `rxBufferSize` to 65519 and `txBufferSize` to 65525.
 - The dispatcher matches routes before files. `GET` and `HEAD` serve flash assets directly and honor `If-None-Match`. `req.json<T>()` decodes against a compile-time schema. `Response.json` writes typed values into the reply buffer. Keeping borrowed request data beyond the request needs `memory.heap`.
-- `Response.text`, `Response.html`, `Response.json` and `Response.redirect` produce a single reply. `Response.stream` and `Response.sse` send chunks as the writer runs.
+- `Response.text`, `Response.html`, `Response.json`, `Response.redirect` and `Response.error` produce a single reply. `Response.stream` and `Response.sse` send chunks as the writer runs.
 - An exported `WS` handler enables `PANIO_USE_WS`, which adds `panio_ws` and socket state only for those builds. With more than one slot, firmware reserves the last one for short requests and rejects excess streams or upgrades with 503.
 
 ### Optional runtime modules

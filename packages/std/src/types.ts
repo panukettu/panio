@@ -289,6 +289,23 @@ export interface ResponseInit {
 
 export type RedirectStatus = 301 | 302 | 303 | 307 | 308;
 
+/** The errors that the firmware knows a reason phrase for. */
+export type ErrorStatus =
+  | 400
+  | 401
+  | 403
+  | 404
+  | 405
+  | 408
+  | 409
+  | 413
+  | 415
+  | 426
+  | 431
+  | 500
+  | 501
+  | 503;
+
 /** Second argument of a route handler; `Params` are the names of its `[name]` segments. */
 export interface RouteContext<Params extends string = never> {
   readonly params: Readonly<Record<Params, string>>;

@@ -438,6 +438,16 @@ const FILES: Files = {
     export async function POST() {
       return Response.redirect(\`/api/user/\${await count()}?mark=\${status()}\`, status());
     }`,
+  "src/api/error.ts": `${HTTP}
+    import { program } from "../main.ts";
+    function status() {
+      return program.state.restarting ? 503 : 409;
+    }
+    export function GET(req: Request) {
+      const id = req.query("id");
+      return id ? Response.error(\`no user \${id}\`, 404) : Response.error("out of order");
+    }
+    export const PUT = (req: Request) => Response.error(req.text(), status());`,
   "src/api/names/[default]/[ID]/[$id]/[int].ts": `${HTTP}
     export function GET(req: Request, { params }: RouteContext<"default" | "ID" | "$id" | "int">) {
       return Response.text(\`\${params.default} \${params.ID} \${params.$id} \${params.int}\`);
@@ -644,6 +654,28 @@ const EXCHANGES: readonly Exchange[] = [
     status: 307,
     headers: { location: "/api/user/7?mark=307" },
     body: "",
+  },
+  {
+    name: "an error",
+    path: "/api/error",
+    status: 500,
+    headers: { "content-type": TEXT, "content-length": "12" },
+    body: "out of order",
+  },
+  {
+    name: "an error with a status and a template",
+    path: "/api/error?id=9",
+    status: 404,
+    headers: { "content-type": TEXT },
+    body: "no user 9",
+  },
+  {
+    name: "an error with a status that the program computes",
+    path: "/api/error",
+    request: { method: "PUT", body: "busy" },
+    status: 409,
+    headers: { "content-type": TEXT },
+    body: "busy",
   },
   {
     name: "parameters whose names mean something in C",
