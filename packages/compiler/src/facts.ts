@@ -22,7 +22,7 @@ import {
   isSpreadAssignment,
   isTemplateSpan,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 import {
   type Checker,
   SymbolFlags,
@@ -30,7 +30,7 @@ import {
   type Type,
   TypeFlags,
   isClassOrInterfaceType,
-} from "typescript/async";
+} from "tsrs/async";
 
 import {
   descendants,

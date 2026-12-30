@@ -1,5 +1,5 @@
 import type { NeoPixelOrder } from "@0xp/panio/hal";
-import { isCallExpression } from "typescript/ast";
+import { isCallExpression } from "tsrs/ast";
 
 import { isSpiDevice } from "../analysis/pins.ts";
 import { scanLimit } from "../analysis/radios.ts";

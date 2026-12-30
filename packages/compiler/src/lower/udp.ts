@@ -1,4 +1,4 @@
-import type { CallExpression } from "typescript/ast";
+import type { CallExpression } from "tsrs/ast";
 
 import { U16, VOID, isManaged, isSlice, resultOf } from "../ctypes.ts";
 import { udpPacket, udpPacketFrame, udpSendOp } from "../drivers/structs.ts";

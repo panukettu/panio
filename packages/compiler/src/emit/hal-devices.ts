@@ -1,4 +1,4 @@
-import { isCallExpression } from "typescript/ast";
+import { isCallExpression } from "tsrs/ast";
 
 import { frameBytes, textLimit } from "../analysis/hal-devices.ts";
 import { projectNodes } from "../analysis/resizes.ts";

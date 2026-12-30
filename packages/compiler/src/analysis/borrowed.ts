@@ -26,7 +26,7 @@ import {
   isSpreadAssignment,
   isSpreadElement,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import {
   type NodeHandlers,

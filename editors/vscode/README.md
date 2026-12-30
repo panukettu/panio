@@ -18,3 +18,5 @@ Install `@0xp/panio` in your project (or on `PATH`):
 ```sh
 bunx @0xp/panio@latest init my-app
 ```
+
+Live pin completions, hover, and syntax diagnostics require either the TypeScript 7 (`TypeScriptTeam.native-preview` / `tsrs`) extension or `@0xp/panio` / `tsrs` installed in the workspace (not `PATH`-only).

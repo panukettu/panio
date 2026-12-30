@@ -1,8 +1,9 @@
-import { afterAll, afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
-import { chmod, mkdtemp, realpath, rm } from "node:fs/promises";
+import { afterAll, afterEach, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
+import { chmod, mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { API } from "tsrs/async";
 import type * as vscode from "vscode";
 
 import { BOARD_IDS } from "#boards";
@@ -116,6 +117,20 @@ interface StatusItem {
   isVisible: boolean;
 }
 
+interface FakeDocument {
+  readonly uri: Uri;
+  readonly fileName: string;
+  text: string;
+  version: number;
+  getText: () => string;
+}
+
+interface FakeExtension {
+  readonly isActive: boolean;
+  readonly exports: unknown;
+  readonly activate: () => Promise<unknown>;
+}
+
 /** Everything one window shows, and the answers its user gives. */
 class Ide {
   readonly settings: Record<string, unknown> = {};
@@ -131,17 +146,16 @@ class Ide {
   readonly statusItems: StatusItem[] = [];
   readonly terminals: { name: string; text: string; isOpen: boolean }[] = [];
   readonly commands = new Map<string, () => Promise<void>>();
+  readonly extensions = new Map<string, FakeExtension>();
   readonly problems = new Map<string, readonly Diagnostic[]>();
   readonly liveProblems = new Map<string, readonly Diagnostic[]>();
   readonly others = new Map<string, readonly Diagnostic[]>();
-  readonly openDocs = new Map<string, { uri: Uri; fileName: string; getText: () => string }>();
+  readonly openDocs = new Map<string, FakeDocument>();
   readonly state = new Map<string, unknown>();
   readonly subscriptions: { dispose: () => unknown }[] = [];
   readonly saved = new EventEmitter<{ uri: Uri; fileName: string }>();
-  readonly openedDoc = new EventEmitter<{ uri: Uri; fileName: string; getText: () => string }>();
-  readonly changedDoc = new EventEmitter<{
-    document: { uri: Uri; fileName: string; getText: () => string };
-  }>();
+  readonly openedDoc = new EventEmitter<FakeDocument>();
+  readonly changedDoc = new EventEmitter<{ document: FakeDocument }>();
   readonly closedDoc = new EventEmitter<{ uri: Uri }>();
   readonly cancelled = new EventEmitter<void>();
   readonly configChanged = new EventEmitter<Uri>();
@@ -169,11 +183,37 @@ class Ide {
     );
   }
 
-  openText(file: string, text: string): void {
+  openText(file: string, text: string): FakeDocument {
     const fileName = path.join(this.root, file);
-    const doc = { uri: new Uri(fileName), fileName, getText: () => text };
+    const doc: FakeDocument = {
+      uri: new Uri(fileName),
+      fileName,
+      text,
+      version: 1,
+      getText: () => doc.text,
+    };
     this.openDocs.set(fileName, doc);
     this.openedDoc.fire(doc);
+    return doc;
+  }
+
+  changeText(file: string, text: string): void {
+    const fileName = path.join(this.root, file);
+    const doc = this.openDocs.get(fileName);
+    if (doc === undefined) {
+      this.openText(file, text);
+      return;
+    }
+    doc.text = text;
+    doc.version += 1;
+    this.changedDoc.fire({ document: doc });
+  }
+
+  closeText(file: string): void {
+    const fileName = path.join(this.root, file);
+    const doc = this.openDocs.get(fileName);
+    this.openDocs.delete(fileName);
+    this.closedDoc.fire({ uri: doc?.uri ?? new Uri(fileName) });
   }
 
   /** What the TypeScript plugin reports, or clears. */
@@ -260,6 +300,9 @@ mock.module("vscode", () => ({
     executeCommand: async (id: string) => void ide.executed.push(id),
   },
   env: { openExternal: async (uri: Uri) => ide.opened.push(uri.fsPath) },
+  extensions: {
+    getExtension: (id: string) => ide.extensions.get(id),
+  },
   languages: {
     registerCompletionItemProvider: (_: unknown, provider: vscode.CompletionItemProvider) => {
       ide.completions = provider;
@@ -376,6 +419,7 @@ mock.module("vscode", () => ({
 }));
 
 const { activate, deactivate } = await import("../../editors/vscode/src/extension/index.ts");
+const { findTsrsBinary } = await import("../../editors/vscode/src/extension/tsrs-client.ts");
 
 /* ---- Fake CLI ---- */
 
@@ -460,17 +504,22 @@ else {
 /* ---- Helpers ---- */
 
 let workDir: string;
+let sharedTsrs: API;
+const activeSpies: { mockRestore: () => void }[] = [];
 
 beforeAll(async () => {
   workDir = await realpath(await mkdtemp(path.join(tmpdir(), "panio-vscode-")));
+  sharedTsrs = new API();
 });
 
 afterEach(async () => {
+  for (const spy of activeSpies.splice(0)) spy.mockRestore();
   await deactivate();
-  for (const subscription of ide.subscriptions) await subscription.dispose();
+  for (const subscription of ide?.subscriptions ?? []) await subscription.dispose();
 });
 
 afterAll(async () => {
+  await sharedTsrs.close();
   await rm(workDir, { recursive: true });
 });
 
@@ -673,6 +722,7 @@ test("a folder without a project has no status bar and can become a project", as
 test("live diagnostics run while typing and can be turned off", async () => {
   await openProject();
   ide.openText("src/main.ts", "var a = 1;\n");
+  await until(() => ide.problemsIn("src/main.ts").length > 0);
   expect(ide.problemsIn("src/main.ts")).toEqual([expect.stringContaining("90004")]);
   ide.settings["liveDiagnostics"] = false;
   ide.settingsChanged.fire({ affectsConfiguration: () => true });
@@ -680,21 +730,136 @@ test("live diagnostics run while typing and can be turned off", async () => {
 });
 
 /** What the editor offers and shows at the end of `text`. */
-function assistance(file: string, text: string) {
+async function assistance(file: string, text: string) {
   const fileName = path.join(ide.root, file);
   const document = {
     uri: new Uri(fileName),
     fileName,
+    version: 1,
     getText: () => text,
     offsetAt: () => text.length,
     positionAt: (offset: number) => offset,
   } as unknown as vscode.TextDocument;
   const [position, token] = [{} as vscode.Position, {} as vscode.CancellationToken];
   const context = {} as vscode.CompletionContext;
+  const [completions, hover] = await Promise.all([
+    ide.completions?.provideCompletionItems(document, position, token, context),
+    ide.hovers?.provideHover(document, position, token),
+  ]);
+  return { completions, hover };
+}
+
+interface MockLspHooks {
+  readonly onCreate?: (fileName: string, text: string) => Promise<void>;
+  readonly onConnect?: (pipe: string) => Promise<void>;
+}
+
+interface MockLspState {
+  readonly hooks: MockLspHooks | undefined;
+  readonly connected: string[];
+  readonly closed: string[];
+  openLeases: number;
+}
+
+function createMockSdk(pipe: string) {
   return {
-    completions: ide.completions?.provideCompletionItems(document, position, token, context),
-    hover: ide.hovers?.provideHover(document, position, token),
+    version: "7.1.0",
+    packageJsonPath: "/fake/tsrs/package.json",
+    isCurrent: () => true,
+    initializeAPIConnection: async () => pipe,
   };
+}
+
+function createMockLspApi(pipe: string, state: MockLspState) {
+  return {
+    createSourceFile: async (
+      fileName: string,
+      sourceText: string,
+      options?: Parameters<API["createSourceFile"]>[2],
+    ) => {
+      await state.hooks?.onCreate?.(fileName, sourceText);
+      const retained = await sharedTsrs.createSourceFile(fileName, sourceText, options);
+      state.openLeases += 1;
+      return {
+        sourceFile: retained.sourceFile,
+        dispose: async () => {
+          state.openLeases -= 1;
+          await retained.dispose();
+        },
+      };
+    },
+    close: async () => {
+      state.closed.push(pipe);
+    },
+  };
+}
+
+function createMockLsp(hooks?: MockLspHooks) {
+  const initialized = new EventEmitter<unknown>();
+  const state: MockLspState = { hooks, connected: [], closed: [], openLeases: 0 };
+  const spy = spyOn(API, "fromLSPConnection").mockImplementation(async ({ pipe }) => {
+    await state.hooks?.onConnect?.(pipe);
+    state.connected.push(pipe);
+    return createMockLspApi(pipe, state) as unknown as API<true>;
+  });
+  activeSpies.push(spy);
+  const extension: FakeExtension = {
+    isActive: true,
+    exports: { onLanguageServerInitialized: initialized.event },
+    activate: async () => extension.exports,
+  };
+  return {
+    extension,
+    fireInit: (pipe: string) => initialized.fire(createMockSdk(pipe)),
+    connected: state.connected,
+    closed: state.closed,
+    get openLeases() {
+      return state.openLeases;
+    },
+  };
+}
+
+async function createPidLoggedTsrs(dir: string) {
+  const realTsrs = findTsrsBinary([ROOT]);
+  if (realTsrs === undefined) throw new Error("tsrs binary not found in repo");
+  const pidLog = path.join(dir, "tsrs-pids.txt");
+  const wrapper = path.join(dir, "tsrs-wrap.sh");
+  await Bun.write(wrapper, `#!/bin/sh\necho $$ >> "${pidLog}"\nexec "${realTsrs}" "$@"\n`);
+  await chmod(wrapper, 0o755);
+  const readPids = async () => {
+    const file = Bun.file(pidLog);
+    if (!(await file.exists())) return [];
+    return (await file.text()).trim().split("\n").filter(Boolean).map(Number);
+  };
+  return { wrapper, readPids };
+}
+
+async function withEnv<T>(
+  vars: Readonly<Record<string, string | undefined>>,
+  run: () => Promise<T>,
+) {
+  const saved = Object.fromEntries(Object.keys(vars).map((key) => [key, process.env[key]]));
+  for (const [key, value] of Object.entries(vars)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    return await run();
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 test.each(["src/web", "src/site"])("browser code in %s is not firmware", async (web) => {
@@ -703,17 +868,245 @@ test.each(["src/web", "src/site"])("browser code in %s is not firmware", async (
   const page = `class Page { title = document.title; }
 export default <p>{new Map().size}</p>;`;
   ide.openText("src/page.ts", page);
+  await until(() => ide.problemsIn("src/page.ts").length > 0);
   expect(ide.problemsIn("src/page.ts")).not.toEqual([]);
-  for (const file of ["main.tsx", "page.ts", "style.css", "index.html", "public/app.js"]) {
+  const webFiles = ["main.tsx", "page.ts", "style.css", "index.html", "public/app.js"];
+  for (const file of webFiles) {
     ide.openText(`${web}/${file}`, page);
+  }
+  ide.openText("src/sentinel.ts", "var sentinel = 1;\n");
+  await until(() => ide.problemsIn("src/sentinel.ts").length > 0);
+  for (const file of webFiles) {
     expect(ide.problemsIn(`${web}/${file}`)).toEqual([]);
   }
 
   const pin = `import { board } from "@0xp/panio/board";\nboard.pins.LED`;
-  const device = assistance("src/main.ts", pin);
+  const device = await assistance("src/main.ts", pin);
   expect(device.completions).not.toBeUndefined();
   expect(device.hover).not.toBeUndefined();
-  expect(assistance(`${web}/util.ts`, pin)).toEqual({ completions: undefined, hover: undefined });
+  expect(await assistance(`${web}/util.ts`, pin)).toEqual({
+    completions: undefined,
+    hover: undefined,
+  });
+});
+
+describe("tsrs LSP client lifecycle and live-diagnostics guards", () => {
+  test("connects via ExtensionAPI, disposes leases, reconnects on restart, and closes on dispose", async () => {
+    await openFolder({ "panio.config.ts": CONFIG, "bin/panio": FAKE_PANIO });
+    const binary = path.join(ide.root, "bin/panio");
+    await chmod(binary, 0o755);
+    Object.assign(ide.settings, { binaryPath: binary, simBinaryPath: binary });
+
+    let releaseSlowConnect!: () => void;
+    const slowConnect = new Promise<void>((resolve) => {
+      releaseSlowConnect = resolve;
+    });
+    const lsp = createMockLsp({
+      onConnect: async (pipe) => {
+        if (pipe === "pipe-stale") {
+          await slowConnect;
+        }
+      },
+    });
+    ide.extensions.set("TypeScriptTeam.native-preview", lsp.extension);
+
+    await start();
+    await until(() => ide.statusTexts()[2]?.includes("sync") !== true);
+
+    lsp.fireInit("pipe-stale");
+    lsp.fireInit("pipe-live");
+    const pin = `import { board } from "@0xp/panio/board";\nboard.pins.LED`;
+    const first = await assistance("src/main.ts", pin);
+    expect(first.completions).not.toBeUndefined();
+    expect(first.hover).not.toBeUndefined();
+    expect(lsp.openLeases).toBe(0);
+
+    releaseSlowConnect();
+    await until(() => lsp.closed.includes("pipe-stale"));
+    expect(lsp.closed).toEqual(["pipe-stale"]);
+
+    ide.openText("src/main.ts", "var x = 1;\n");
+    await until(() => ide.problemsIn("src/main.ts").length > 0);
+    lsp.fireInit("pipe-next");
+    await until(() => lsp.connected.includes("pipe-next") && lsp.closed.includes("pipe-live"));
+    expect(lsp.openLeases).toBe(0);
+
+    for (const subscription of ide.subscriptions.splice(0)) {
+      await subscription.dispose();
+    }
+    expect(lsp.closed).toContain("pipe-next");
+  });
+
+  test("falls back to workspace tsrs when TS7 extension API never fires initialization", async () => {
+    await openFolder({ "panio.config.ts": CONFIG, "bin/panio": FAKE_PANIO });
+    const binary = path.join(ide.root, "bin/panio");
+    await chmod(binary, 0o755);
+    Object.assign(ide.settings, { binaryPath: binary, simBinaryPath: binary });
+
+    const silentInit = new EventEmitter<unknown>();
+    const extension: FakeExtension = {
+      isActive: true,
+      exports: { onLanguageServerInitialized: silentInit.event },
+      activate: async () => extension.exports,
+    };
+    ide.extensions.set("TypeScriptTeam.native-preview", extension);
+
+    await start();
+    await until(() => ide.statusTexts()[2]?.includes("sync") !== true);
+
+    const pin = `import { board } from "@0xp/panio/board";\nboard.pins.LED`;
+    const result = await assistance("src/main.ts", pin);
+    expect((result.hover as Hover | undefined)?.contents.value).toContain("GP25");
+    ide.openText("src/main.ts", "var a = 1;\n");
+    await until(() => ide.problemsIn("src/main.ts").length > 0);
+    expect(ide.problemsIn("src/main.ts")).toEqual([expect.stringContaining("90004")]);
+  });
+
+  test("coalesces 5 concurrent fallback starts into one tsrs process and leaves 0 alive on dispose", async () => {
+    await openFolder({ "panio.config.ts": CONFIG, "bin/panio": FAKE_PANIO });
+    const binary = path.join(ide.root, "bin/panio");
+    await chmod(binary, 0o755);
+    Object.assign(ide.settings, { binaryPath: binary, simBinaryPath: binary });
+    const { wrapper, readPids } = await createPidLoggedTsrs(ide.root);
+
+    await withEnv({ TSRS_BINARY: wrapper, PANIO_TSGO_BIN: undefined }, async () => {
+      await start();
+      await until(() => ide.statusTexts()[2]?.includes("sync") !== true);
+
+      const pin = `import { board } from "@0xp/panio/board";\nboard.pins.LED`;
+      const results = await Promise.all(
+        Array.from({ length: 5 }, (_, i) => assistance(`src/file${i}.ts`, pin)),
+      );
+      for (const result of results) {
+        expect((result.hover as Hover | undefined)?.contents.value).toContain("GP25");
+      }
+      const pids = await readPids();
+      expect(pids).toHaveLength(1);
+
+      for (const subscription of ide.subscriptions.splice(0)) {
+        await subscription.dispose();
+      }
+      await until(() => !isProcessAlive(pids[0]!));
+      expect(isProcessAlive(pids[0]!)).toBe(false);
+    });
+  });
+
+  test("handles lone UTF-16 surrogates and recovers cleanly if fallback tsrs crashes", async () => {
+    await openFolder({ "panio.config.ts": CONFIG, "bin/panio": FAKE_PANIO });
+    const binary = path.join(ide.root, "bin/panio");
+    await chmod(binary, 0o755);
+    Object.assign(ide.settings, { binaryPath: binary, simBinaryPath: binary });
+    const { wrapper, readPids } = await createPidLoggedTsrs(ide.root);
+
+    await withEnv({ TSRS_BINARY: wrapper, PANIO_TSGO_BIN: undefined }, async () => {
+      await start();
+      await until(() => ide.statusTexts()[2]?.includes("sync") !== true);
+
+      ide.openText("src/surrogate.ts", "const s = '\uD800';\nvar bad = 1;\n");
+      await until(() => ide.problemsIn("src/surrogate.ts").length > 0);
+      expect(ide.problemsIn("src/surrogate.ts")).toEqual([expect.stringMatching(/^1:0-11 90004/)]);
+      const [firstPid] = await readPids();
+      expect(firstPid).toBeDefined();
+
+      process.kill(firstPid!, "SIGKILL");
+      await until(() => !isProcessAlive(firstPid!));
+
+      const pin = `import { board } from "@0xp/panio/board";\nboard.pins.LED`;
+      const failed = await assistance("src/main.ts", pin);
+      expect(failed.hover).toBeUndefined();
+
+      const recovered = await assistance("src/main.ts", pin);
+      expect((recovered.hover as Hover | undefined)?.contents.value).toContain("GP25");
+      expect(await readPids()).toHaveLength(2);
+    });
+  });
+
+  test("resolves tsrs binary through symlinked isolated node_modules stores", async () => {
+    const isolated = await mkdtemp(path.join(workDir, "isolated-"));
+    const storePanio = path.join(isolated, "store/.bun/panio/node_modules/@0xp/panio");
+    const storeTsrs = path.join(isolated, "store/.bun/panio/node_modules/tsrs");
+    const appDir = path.join(isolated, "app");
+    await mkdir(storePanio, { recursive: true });
+    await mkdir(path.join(appDir, "node_modules/@0xp"), { recursive: true });
+    await Bun.write(path.join(storePanio, "package.json"), JSON.stringify({ name: "@0xp/panio" }));
+    await Bun.write(path.join(appDir, "package.json"), JSON.stringify({ name: "app" }));
+    await symlink(path.join(ROOT, "node_modules/tsrs"), storeTsrs);
+    await symlink(storePanio, path.join(appDir, "node_modules/@0xp/panio"));
+
+    await withEnv({ TSRS_BINARY: undefined, PANIO_TSGO_BIN: undefined }, async () => {
+      ide = new Ide(appDir);
+      const found = findTsrsBinary([appDir]);
+      expect(found).toBeDefined();
+      expect(path.basename(found!)).toMatch(/^tsrs(\.exe)?$/);
+    });
+  });
+
+  test("drops stale out-of-order and closed-document live diagnostics", async () => {
+    await openFolder({ "panio.config.ts": CONFIG, "bin/panio": FAKE_PANIO });
+    const binary = path.join(ide.root, "bin/panio");
+    await chmod(binary, 0o755);
+    Object.assign(ide.settings, { binaryPath: binary, simBinaryPath: binary });
+
+    let releaseFirstEdit!: () => void;
+    let releaseBeforeClose!: () => void;
+    const lsp = createMockLsp({
+      onCreate: async (_fileName, text) => {
+        if (text.includes("slow_v1")) {
+          await new Promise<void>((resolve) => {
+            releaseFirstEdit = resolve;
+          });
+        } else if (text.includes("before_close")) {
+          await new Promise<void>((resolve) => {
+            releaseBeforeClose = resolve;
+          });
+        }
+      },
+    });
+    ide.extensions.set("TypeScriptTeam.vscode-typescript", lsp.extension);
+
+    await start();
+    await until(() => ide.statusTexts()[2]?.includes("sync") !== true);
+    lsp.fireInit("pipe-1");
+    await until(() => lsp.connected.includes("pipe-1"));
+
+    ide.openText("src/main.ts", "var slow_v1 = 1;\n");
+    await until(() => releaseFirstEdit !== undefined);
+    ide.changeText("src/main.ts", "const clean_v2 = 1;\n");
+    await Bun.sleep(20);
+    releaseFirstEdit();
+    await Bun.sleep(20);
+    expect(ide.problemsIn("src/main.ts")).toEqual([]);
+
+    ide.openText("src/other.ts", "var before_close = 1;\n");
+    await until(() => releaseBeforeClose !== undefined);
+    ide.closeText("src/other.ts");
+    releaseBeforeClose();
+    await Bun.sleep(20);
+    expect(ide.problemsIn("src/other.ts")).toEqual([]);
+    expect(lsp.openLeases).toBe(0);
+  });
+
+  test("degrades gracefully without an LSP extension or workspace tsrs binary", async () => {
+    const bareRoot = await mkdtemp(path.join(workDir, "bare-"));
+    await Bun.write(path.join(bareRoot, "panio.config.ts"), CONFIG);
+    await Bun.write(path.join(bareRoot, "bin/panio"), FAKE_PANIO);
+    const binary = path.join(bareRoot, "bin/panio");
+    await chmod(binary, 0o755);
+    ide = new Ide(bareRoot);
+    Object.assign(ide.settings, { binaryPath: binary, simBinaryPath: binary });
+
+    await withEnv({ TSRS_BINARY: undefined, PANIO_TSGO_BIN: undefined }, async () => {
+      await start();
+      await until(() => ide.statusTexts()[2]?.includes("sync") !== true);
+      ide.openText("src/main.ts", "var a = 1;\n");
+      const pin = `import { board } from "@0xp/panio/board";\nboard.pins.LED`;
+      expect(await assistance("src/main.ts", pin)).toEqual({
+        completions: undefined,
+        hover: undefined,
+      });
+      expect(ide.problemsIn("src/main.ts")).toEqual([]);
+    });
+  });
 });
 
 test("saving any file of the web folder runs a check, other pages do not", async () => {
@@ -907,18 +1300,104 @@ describe("hardware", () => {
 
 /* ---- Bundles ---- */
 
-test("the bundle loads in Node without Bun", async () => {
+const BUNDLE_NODE_SCRIPT = `
+  const Module = require("node:module");
+  const path = require("node:path");
+  const root = process.env.BUNDLE_ROOT;
+  const noop = () => ({ dispose: () => undefined });
+  class EventEmitter { constructor() { this.event = () => noop(); } fire() {} dispose() {} }
+  class Uri { constructor(fsPath) { this.fsPath = fsPath; this.scheme = "file"; } toString() { return this.fsPath; } static file(p) { return new Uri(p); } }
+  class Range { constructor(a, b, c, d) { this.start = { line: a, character: b }; this.end = { line: c, character: d }; } }
+  class Diagnostic { constructor(range, message, severity) { this.range = range; this.message = message; this.severity = severity; } }
+  class MarkdownString { constructor(value) { this.value = value; } }
+  class Hover { constructor(contents, range) { this.contents = contents; this.range = range; } }
+  class CompletionItem { constructor(label, kind) { this.label = label; this.kind = kind; } }
+  let hoverProvider;
+  let openListener;
+  let liveDiags = [];
+  const mockVscode = {
+    EventEmitter, Uri, Range, Diagnostic, MarkdownString, Hover, CompletionItem,
+    CompletionItemKind: { Property: 9, Value: 11 },
+    DiagnosticSeverity: { Error: 0, Warning: 1 },
+    StatusBarAlignment: { Left: 1 },
+    ThemeColor: class {},
+    commands: { registerCommand: noop },
+    extensions: { getExtension: () => undefined },
+    languages: {
+      registerCompletionItemProvider: noop,
+      registerHoverProvider: (_sel, p) => { hoverProvider = p; return noop(); },
+      onDidChangeDiagnostics: noop,
+      getDiagnostics: () => [],
+      createDiagnosticCollection: (name) => ({
+        set: (_u, d) => { if (name === "panio-syntax") liveDiags = d; },
+        delete: () => undefined, clear: () => undefined, dispose: () => undefined,
+      }),
+    },
+    tasks: { onDidEndTaskProcess: noop, registerTaskProvider: noop },
+    window: {
+      activeTextEditor: undefined,
+      onDidChangeActiveTextEditor: noop,
+      createOutputChannel: () => ({ appendLine: () => undefined, show: () => undefined, dispose: () => undefined }),
+      createStatusBarItem: () => ({ show: () => undefined, hide: () => undefined, dispose: () => undefined }),
+    },
+    workspace: {
+      workspaceFolders: [{ uri: new Uri(root), name: "app", index: 0 }],
+      textDocuments: [],
+      getConfiguration: () => ({ get: (key, fallback) => (key === "binaryPath" ? "/nonexistent/panio" : fallback) }),
+      findFiles: async () => [new Uri(path.join(root, "panio.config.ts"))],
+      createFileSystemWatcher: () => ({ onDidCreate: noop, onDidChange: noop, onDidDelete: noop, dispose: () => undefined }),
+      onDidSaveTextDocument: noop,
+      onDidOpenTextDocument: (fn) => { openListener = fn; return noop(); },
+      onDidChangeTextDocument: noop,
+      onDidCloseTextDocument: noop,
+      onDidChangeConfiguration: noop,
+    },
+  };
+  const load = Module._load;
+  Module._load = (id, ...rest) => (id === "vscode" ? mockVscode : load(id, ...rest));
+  const ext = require("./dist/extension.js");
+  (async () => {
+    const subscriptions = [];
+    const workspaceState = { get: (_k, f) => f, update: async () => undefined };
+    await ext.activate({ subscriptions, workspaceState });
+    const fileName = path.join(root, "src/main.ts");
+    const pinText = 'import { board } from "@0xp/panio/board";\\nboard.pins.LED';
+    const hover = await hoverProvider.provideHover(
+      { uri: new Uri(fileName), fileName, version: 1, getText: () => pinText, offsetAt: () => pinText.length, positionAt: (o) => o },
+      {},
+      {},
+    );
+    openListener({ uri: new Uri(fileName), fileName, version: 2, getText: () => "var a = 1;\\n" });
+    for (let i = 0; i < 200 && liveDiags.length === 0; i += 1) await new Promise((r) => setTimeout(r, 10));
+    await ext.deactivate();
+    for (const s of subscriptions) await s.dispose();
+    console.log(JSON.stringify({ hover: hover?.contents?.value ?? "", diagCode: liveDiags[0]?.code ?? null }));
+  })();
+`;
+
+test("the bundle loads and runs tsrs in Node without Bun", async () => {
   const build = Bun.spawn(["bun", "scripts/build-vscode.ts"], { cwd: ROOT, stdout: "ignore" });
   expect(await build.exited).toBe(0);
-  const script = `
-    const Module = require("node:module");
-    const load = Module._load;
-    Module._load = (id, ...rest) => (id === "vscode" ? {} : load(id, ...rest));
-    const ext = require("./dist/extension.js");
-    console.log(typeof ext.activate, typeof ext.deactivate);
-  `;
-  const node = Bun.spawn(["node", "-e", script], { cwd: EXTENSION, stdout: "pipe" });
-  expect(await new Response(node.stdout).text()).toBe("function function\n");
+  const projectDir = await mkdtemp(path.join(workDir, "node-bundle-"));
+  await linkPanio(projectDir);
+  await Bun.write(path.join(projectDir, "panio.config.ts"), CONFIG);
+
+  const node = Bun.spawn(["node", "-e", BUNDLE_NODE_SCRIPT], {
+    cwd: EXTENSION,
+    env: { ...process.env, BUNDLE_ROOT: projectDir },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [code, stdout, stderr] = await Promise.all([
+    node.exited,
+    new Response(node.stdout).text(),
+    new Response(node.stderr).text(),
+  ]);
+  expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+  const result = JSON.parse(stdout) as { hover: string; diagCode: number | null };
+  expect(result.hover).toContain("GP25");
+  expect(result.diagCode).toBe(90_004);
   const text = await Bun.file(path.join(EXTENSION, "dist/extension.js")).text();
   expect(text).not.toMatch(/["']bun:/);
+  expect(text).not.toContain("import.meta");
 });

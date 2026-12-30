@@ -24,7 +24,7 @@ import {
   isVariableDeclarationList,
   isVariableStatement,
   isWhileStatement,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { returnsResponse } from "../analysis/streams.ts";
 import { type NodeHandlers, handle, unwrap } from "../ast.ts";

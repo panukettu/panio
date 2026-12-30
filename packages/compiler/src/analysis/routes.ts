@@ -7,7 +7,7 @@ import {
   type SourceFile,
   isIdentifier,
   isParameterDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { isFunctionNode } from "../ast.ts";
 import { HTTP_METHODS } from "../drivers/structs.ts";

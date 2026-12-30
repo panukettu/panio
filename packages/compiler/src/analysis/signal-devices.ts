@@ -1,4 +1,4 @@
-import { type CallExpression, isCallExpression, isPropertyAccessExpression } from "typescript/ast";
+import { type CallExpression, isCallExpression, isPropertyAccessExpression } from "tsrs/ast";
 
 import { isAudioDevice, isSignalDevice } from "../drivers/signal-methods.ts";
 import type {

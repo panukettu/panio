@@ -4,7 +4,7 @@ import {
   type Node,
   SyntaxKind,
   isBinaryExpression,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { unwrap } from "../ast.ts";
 import { F32, I32, U32, intOf, isNumeric, isScalar } from "../ctypes.ts";

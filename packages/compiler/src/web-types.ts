@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 
-import { type API, JsxEmit, type Program, type Diagnostic as TsDiagnostic } from "typescript/async";
+import { type API, JsxEmit, type Program, type Diagnostic as TsDiagnostic } from "tsrs/async";
 
 import { canonical } from "./project.ts";
 import { fromTypeScript } from "./reporter.ts";

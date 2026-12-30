@@ -1,10 +1,35 @@
 import path from "node:path";
 
-import ts from "ts5";
+import {
+  type NewExpression,
+  type Node,
+  NodeFlags,
+  type SourceFile,
+  SyntaxKind,
+  isBindingElement,
+  isCallExpression,
+  isClassDeclaration,
+  isFunctionDeclaration,
+  isIdentifier,
+  isImportClause,
+  isImportSpecifier,
+  isNewExpression,
+  isParameterDeclaration,
+  isPropertyAccessExpression,
+  isVariableDeclaration,
+  isVariableDeclarationList,
+} from "tsrs/ast";
 
 import { PLUGIN_CODES, pluginMessage } from "../shared/plugin-codes.ts";
-import { descendants, parseFile } from "./ast.ts";
-import type { Binding, Finding, SubsetRule, SubsetRules, SyntaxFinding } from "./types.ts";
+import { descendants } from "./ast.ts";
+import type {
+  Binding,
+  Finding,
+  SourceParser,
+  SubsetRule,
+  SubsetRules,
+  SyntaxFinding,
+} from "./types.ts";
 
 const DYNAMIC_CLASSES = new Set(["Array", "Map", "Set", "WeakMap", "WeakSet"]);
 const DYNAMIC_CODE = new Set(["eval", "Function"]);
@@ -17,46 +42,48 @@ function unsupported(code: number, syntax: string): SubsetRule {
   return reject(code, "UNSUPPORTED", `${syntax} cannot be compiled for a microcontroller`);
 }
 
-function onPart(rule: SubsetRule, select: (node: ts.Node) => ts.Node | undefined): SubsetRule {
+function onPart(rule: SubsetRule, select: (node: Node) => Node | undefined): SubsetRule {
   return (node) => {
     const part = select(node);
     return part && rule(part);
   };
 }
 
-function isBinding(node: ts.Node): node is Binding {
+function isBinding(node: Node): node is Binding {
   return (
-    ts.isImportSpecifier(node) ||
-    ts.isImportClause(node) ||
-    ts.isVariableDeclaration(node) ||
-    ts.isBindingElement(node) ||
-    ts.isParameter(node) ||
-    ts.isFunctionDeclaration(node) ||
-    ts.isClassDeclaration(node)
+    isImportSpecifier(node) ||
+    isImportClause(node) ||
+    isVariableDeclaration(node) ||
+    isBindingElement(node) ||
+    isParameterDeclaration(node) ||
+    isFunctionDeclaration(node) ||
+    isClassDeclaration(node)
   );
 }
 
 /** Without types, a name that is declared anywhere in the file counts as the file's own. */
-function isDeclared(file: ts.SourceFile, name: string): boolean {
+function isDeclared(file: SourceFile, name: string): boolean {
   return descendants(file).some((node) => {
     const declared = isBinding(node) ? node.name : undefined;
-    return declared !== undefined && ts.isIdentifier(declared) && declared.text === name;
+    return declared !== undefined && isIdentifier(declared) && declared.text === name;
   });
 }
 
 /** Whether `node` is the `new Array<T>(length)` in `new Array<T>(length).fill(value)`. */
-function isFilledArray({ parent }: ts.NewExpression): boolean {
+function isFilledArray({ parent }: NewExpression): boolean {
+  const grandParent: Node | undefined = parent.parent;
   return (
-    ts.isPropertyAccessExpression(parent) &&
+    isPropertyAccessExpression(parent) &&
     parent.name.text === "fill" &&
-    ts.isCallExpression(parent.parent) &&
-    parent.parent.expression === parent
+    grandParent !== undefined &&
+    isCallExpression(grandParent) &&
+    grandParent.expression === parent
   );
 }
 
-function globalCallee(node: ts.Node): string | undefined {
-  const isCall = ts.isCallExpression(node) || ts.isNewExpression(node);
-  if (!isCall || !ts.isIdentifier(node.expression)) {
+function globalCallee(node: Node): string | undefined {
+  const isCall = isCallExpression(node) || isNewExpression(node);
+  if (!isCall || !isIdentifier(node.expression)) {
     return undefined;
   }
   const { text } = node.expression;
@@ -64,7 +91,7 @@ function globalCallee(node: ts.Node): string | undefined {
   return isKnown && !isDeclared(node.getSourceFile(), text) ? text : undefined;
 }
 
-function checkCallee(node: ts.Node): Finding | undefined {
+function checkCallee(node: Node): Finding | undefined {
   const name = globalCallee(node);
   if (name === undefined) {
     return undefined;
@@ -73,24 +100,23 @@ function checkCallee(node: ts.Node): Finding | undefined {
     const message = `\`${name}\` cannot run on the device`;
     return reject(PLUGIN_CODES.dynamicCode, "DYNAMIC_CODE", message)(node);
   }
-  if (!ts.isNewExpression(node) || (name === "Array" && isFilledArray(node))) {
+  if (!isNewExpression(node) || (name === "Array" && isFilledArray(node))) {
     return undefined;
   }
   const message = `\`new ${name}\` allocates on the heap; all memory must be static`;
   return reject(PLUGIN_CODES.dynamicAlloc, "DYNAMIC_ALLOC", message)(node);
 }
 
-function varList(node: ts.Node): ts.Node | undefined {
-  const isVar = ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0;
+function varList(node: Node): Node | undefined {
+  const isVar = isVariableDeclarationList(node) && (node.flags & NodeFlags.BlockScoped) === 0;
   return isVar ? node : undefined;
 }
 
-function defaultImportName(node: ts.Node): ts.Node | undefined {
-  return ts.isImportClause(node) ? node.name : undefined;
+function defaultImportName(node: Node): Node | undefined {
+  return isImportClause(node) ? node.name : undefined;
 }
 
-function exceptionRules(): readonly [ts.SyntaxKind, SubsetRule][] {
-  const { SyntaxKind } = ts;
+function exceptionRules(): readonly [SyntaxKind, SubsetRule][] {
   const { exception } = PLUGIN_CODES;
   return [
     [
@@ -104,8 +130,7 @@ function exceptionRules(): readonly [ts.SyntaxKind, SubsetRule][] {
   ];
 }
 
-function syntaxRules(): readonly [ts.SyntaxKind, SubsetRule][] {
-  const { SyntaxKind } = ts;
+function syntaxRules(): readonly [SyntaxKind, SubsetRule][] {
   return [
     [SyntaxKind.ClassDeclaration, unsupported(PLUGIN_CODES.class, "`class`")],
     [SyntaxKind.ClassExpression, unsupported(PLUGIN_CODES.class, "`class`")],
@@ -130,22 +155,22 @@ const SUBSET_RULES: SubsetRules = new Map([
   ...exceptionRules(),
   ...syntaxRules(),
   [
-    ts.SyntaxKind.AnyKeyword,
+    SyntaxKind.AnyKeyword,
     reject(PLUGIN_CODES.any, "ANY_TYPE", "`any` hides the size of a value; use a sized type"),
   ],
   [
-    ts.SyntaxKind.DeleteExpression,
+    SyntaxKind.DeleteExpression,
     reject(PLUGIN_CODES.delete, "DYNAMIC_DELETE", "objects have a fixed layout"),
   ],
   [
-    ts.SyntaxKind.VariableDeclarationList,
+    SyntaxKind.VariableDeclarationList,
     onPart(
       reject(PLUGIN_CODES.var, "UNSUPPORTED", "`var` is not supported; use `const` or `let`"),
       varList,
     ),
   ],
   [
-    ts.SyntaxKind.ImportClause,
+    SyntaxKind.ImportClause,
     onPart(
       reject(
         PLUGIN_CODES.defaultImport,
@@ -155,8 +180,8 @@ const SUBSET_RULES: SubsetRules = new Map([
       defaultImportName,
     ),
   ],
-  [ts.SyntaxKind.CallExpression, checkCallee],
-  [ts.SyntaxKind.NewExpression, checkCallee],
+  [SyntaxKind.CallExpression, checkCallee],
+  [SyntaxKind.NewExpression, checkCallee],
 ]);
 
 export function isSourceFile(root: string, fileName: string): boolean {
@@ -164,7 +189,7 @@ export function isSourceFile(root: string, fileName: string): boolean {
   return folder === "src" && !fileName.endsWith(".d.ts");
 }
 
-function toSyntaxFinding(file: ts.SourceFile, { node, code, message }: Finding): SyntaxFinding {
+function toSyntaxFinding(file: SourceFile, { node, code, message }: Finding): SyntaxFinding {
   const startPos = node.getStart(file);
   const start = file.getLineAndCharacterOfPosition(startPos);
   const end = file.getLineAndCharacterOfPosition(node.end);
@@ -178,17 +203,22 @@ function toSyntaxFinding(file: ts.SourceFile, { node, code, message }: Finding):
   };
 }
 
-export function diagnoseSource(
-  root: string,
-  fileName: string,
-  text: string,
-): readonly SyntaxFinding[] {
-  if (!isSourceFile(root, fileName)) {
-    return [];
-  }
-  const file = parseFile(fileName, text);
+export function diagnoseFile(file: SourceFile): readonly SyntaxFinding[] {
   return descendants(file).flatMap((node) => {
     const finding = SUBSET_RULES.get(node.kind)?.(node);
     return finding === undefined ? [] : [toSyntaxFinding(file, finding)];
   });
+}
+
+export async function diagnoseSource(
+  root: string,
+  fileName: string,
+  text: string,
+  parser: SourceParser,
+): Promise<readonly SyntaxFinding[]> {
+  if (!isSourceFile(root, fileName)) {
+    return [];
+  }
+  const findings = await parser.withSourceFile(fileName, text, diagnoseFile);
+  return findings ?? [];
 }

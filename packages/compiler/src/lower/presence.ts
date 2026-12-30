@@ -1,4 +1,4 @@
-import type { BinaryExpression, Node } from "typescript/ast";
+import type { BinaryExpression, Node } from "tsrs/ast";
 
 import { isUndefinedName } from "../analysis/refs.ts";
 import { containsCall } from "../ast.ts";

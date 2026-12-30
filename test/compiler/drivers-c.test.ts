@@ -3,7 +3,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import ts from "ts5";
+import { isJSDocLinkLike } from "tsrs/ast";
+import { API, type Checker, ModuleKind, ModuleResolutionKind, ScriptTarget } from "tsrs/async";
+import { createFileSystemLayer } from "tsrs/fs";
 
 import { getBoard } from "#boards";
 import { doctor } from "#builder";
@@ -1868,32 +1870,60 @@ test("board declarations document hardware, bus routing and pin aliases for hove
   expect(pico).toMatch(/\/\*\* .*i2c0.sda.*spi0.miso.*uart1.tx.*\*\/\n      readonly GP4/u);
 });
 
-test("TypeScript quick info links a pin alias to its physical pin", () => {
+async function withBoardChecker<T>(
+  files: readonly (readonly [string, string])[],
+  use: (checker: Checker) => Promise<T>,
+): Promise<T> {
+  const api = new API();
+  try {
+    const snapshot = await api.createSnapshot({
+      fileSystem: createFileSystemLayer([...files]),
+      createPrograms: [
+        {
+          rootFiles: files.map(([name]) => name),
+          compilerOptions: {
+            noLib: true,
+            target: ScriptTarget.ESNext,
+            module: ModuleKind.Preserve,
+            moduleResolution: ModuleResolutionKind.Bundler,
+            types: [],
+            noEmit: true,
+          },
+        },
+      ],
+    });
+    try {
+      const [program] = snapshot.operation.createdPrograms;
+      return await use(program.getProject().checker);
+    } finally {
+      await snapshot.dispose();
+    }
+  } finally {
+    await api.close();
+  }
+}
+
+test("TypeScript quick info links a pin alias to its physical pin", async () => {
   const source = 'import { board } from "@0xp/panio/board"; board.pins.LED;';
-  const files = new Map([
-    ["board.d.ts", generateBoardDts(getBoard("arduino-nano"))],
-    ["main.ts", source],
-  ]);
-  const service = ts.createLanguageService({
-    getCompilationSettings: () => ({ noLib: true }),
-    getCurrentDirectory: () => "",
-    getDefaultLibFileName: ts.getDefaultLibFilePath,
-    getScriptFileNames: () => [...files.keys()],
-    getScriptVersion: () => "1",
-    getScriptSnapshot: (name) => {
-      const file = files.get(name);
-      return file === undefined ? undefined : ts.ScriptSnapshot.fromString(file);
+  const boardDts = join(ROOT, "test/compiler/virtual/.panio/board.d.ts");
+  const mainTs = join(ROOT, "test/compiler/virtual/main.ts");
+  await withBoardChecker(
+    [
+      [boardDts, generateBoardDts(getBoard("arduino-nano"))],
+      [mainTs, source],
+    ],
+    async (checker) => {
+      const symbol = await checker.getSymbolAtPosition(mainTs, source.indexOf("LED"));
+      expect(symbol).toBeDefined();
+      expect(await symbol!.getDocumentationComment(checker)).toContain("board.pins.D13");
+      const declaration = await symbol!.valueDeclaration?.resolve();
+      const comment = declaration?.jsDoc?.[0]?.comment;
+      const link = Array.isArray(comment) ? [...comment].find(isJSDocLinkLike) : undefined;
+      expect(link?.name?.getText()).toBe("board.pins.D13");
+      const target = link?.name && (await checker.getSymbolAtLocation(link.name));
+      expect(target?.name).toBe("D13");
+      const targetDeclaration = await target?.valueDeclaration?.resolve();
+      expect<string | undefined>(targetDeclaration?.getSourceFile().fileName).toBe(boardDts);
     },
-    fileExists: (name) => files.has(name),
-    readFile: (name) => files.get(name),
-  });
-  const info = service.getQuickInfoAtPosition("main.ts", source.indexOf("LED"));
-  service.dispose();
-  expect(info?.documentation).toContainEqual(
-    expect.objectContaining({
-      kind: "linkName",
-      text: "board.pins.D13",
-      target: expect.objectContaining({ fileName: "board.d.ts" }),
-    }),
   );
 });

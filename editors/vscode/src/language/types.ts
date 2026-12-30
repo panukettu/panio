@@ -1,4 +1,16 @@
-import type ts from "ts5";
+import type {
+  BindingElement,
+  ClassDeclaration,
+  FunctionDeclaration,
+  ImportClause,
+  ImportSpecifier,
+  Node,
+  ParameterDeclaration,
+  ScriptKind,
+  SourceFile,
+  SyntaxKind,
+  VariableDeclaration,
+} from "tsrs/ast";
 
 import type { ReadText } from "../shared/types.ts";
 
@@ -11,23 +23,23 @@ export interface BusSignalPins {
 
 /** What binds a name, or a pattern of names, in a file. */
 export type Binding =
-  | ts.ImportSpecifier
-  | ts.ImportClause
-  | ts.VariableDeclaration
-  | ts.BindingElement
-  | ts.ParameterDeclaration
-  | ts.FunctionDeclaration
-  | ts.ClassDeclaration;
+  | ImportSpecifier
+  | ImportClause
+  | VariableDeclaration
+  | BindingElement
+  | ParameterDeclaration
+  | FunctionDeclaration
+  | ClassDeclaration;
 
 export interface Finding {
-  readonly node: ts.Node;
+  readonly node: Node;
   readonly code: number;
   readonly message: string;
 }
 
 /** Undefined when the node is fine. */
-export type SubsetRule = (node: ts.Node) => Finding | undefined;
-export type SubsetRules = ReadonlyMap<ts.SyntaxKind, SubsetRule>;
+export type SubsetRule = (node: Node) => Finding | undefined;
+export type SubsetRules = ReadonlyMap<SyntaxKind, SubsetRule>;
 
 export interface SyntaxFinding {
   readonly line: number;
@@ -65,4 +77,31 @@ export interface HoverCard {
   readonly text: string;
   readonly start: number;
   readonly end: number;
+}
+
+export interface RetainedFile {
+  readonly sourceFile: SourceFile;
+  readonly dispose: () => Promise<void>;
+}
+
+export interface SourceFileOptions {
+  readonly scriptKind?: ScriptKind | undefined;
+}
+
+export interface SourceFileApi {
+  readonly createSourceFile: (
+    fileName: string,
+    sourceText: string,
+    options?: SourceFileOptions,
+  ) => Promise<RetainedFile>;
+  readonly close: () => Promise<void>;
+}
+
+/** Parses one source file and disposes its remote lease when `use` finishes. */
+export interface SourceParser {
+  readonly withSourceFile: <T>(
+    fileName: string,
+    text: string,
+    use: (file: SourceFile) => T,
+  ) => Promise<T | undefined>;
 }

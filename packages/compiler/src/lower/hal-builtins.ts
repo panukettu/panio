@@ -1,4 +1,4 @@
-import type { CallExpression, Node } from "typescript/ast";
+import type { CallExpression, Node } from "tsrs/ast";
 
 import { arraySource, arrayStorage } from "../analysis/arrays.ts";
 import { wakePin } from "../analysis/hal-devices.ts";

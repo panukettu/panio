@@ -1,9 +1,4 @@
-import {
-  type AwaitExpression,
-  type CallExpression,
-  type Node,
-  isCallExpression,
-} from "typescript/ast";
+import { type AwaitExpression, type CallExpression, type Node, isCallExpression } from "tsrs/ast";
 
 import { resolveRef } from "../analysis/refs.ts";
 import { isSocketWait } from "../analysis/sockets.ts";

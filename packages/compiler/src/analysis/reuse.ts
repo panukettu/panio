@@ -4,7 +4,7 @@ import {
   type Node,
   SyntaxKind,
   isBinaryExpression,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { contains, containsAwait, isArrayNode, isFunctionNode, outermost } from "../ast.ts";
 import type { Analysis, ArrayNode, ArrayPointer } from "../types.ts";

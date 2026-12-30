@@ -7,7 +7,7 @@ import {
   isIdentifier,
   isParameterDeclaration,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { descendants, enclosingFunction, unwrap, writtenTarget } from "../ast.ts";
 import { isIntName } from "../ctypes.ts";

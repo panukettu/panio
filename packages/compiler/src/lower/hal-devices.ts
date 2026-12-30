@@ -1,4 +1,4 @@
-import type { CallExpression, Node } from "typescript/ast";
+import type { CallExpression, Node } from "tsrs/ast";
 
 import { arraySource } from "../analysis/arrays.ts";
 import { evaluate } from "../analysis/constants.ts";

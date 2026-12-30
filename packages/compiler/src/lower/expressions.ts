@@ -16,7 +16,7 @@ import {
   isPrefixUnaryExpression,
   isPropertyAccessExpression,
   isTemplateExpression,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { arraySource } from "../analysis/arrays.ts";
 import { evaluate, isPure } from "../analysis/constants.ts";

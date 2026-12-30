@@ -11,7 +11,7 @@ import {
   isParameterDeclaration,
   isPropertyAssignment,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import {
   contains,

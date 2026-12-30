@@ -1,7 +1,7 @@
 import path from "node:path";
 
-import { type Node, isCallExpression, isNewExpression } from "typescript/ast";
-import type { Program } from "typescript/async";
+import { type Node, isCallExpression, isNewExpression } from "tsrs/ast";
+import type { Program } from "tsrs/async";
 
 import { applicationFlashBytes } from "#boards";
 

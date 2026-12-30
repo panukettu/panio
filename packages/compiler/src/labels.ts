@@ -1,4 +1,4 @@
-import { type Node, isInterfaceDeclaration, isTypeAliasDeclaration } from "typescript/ast";
+import { type Node, isInterfaceDeclaration, isTypeAliasDeclaration } from "tsrs/ast";
 
 import { describeType } from "./ctypes.ts";
 import { identifiers } from "./drivers/snippets.ts";

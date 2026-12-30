@@ -1,4 +1,4 @@
-import type { Node } from "typescript/ast";
+import type { Node } from "tsrs/ast";
 
 import { dynamicField } from "../analysis/refs.ts";
 import { U16, headerOf, pointerTo, spell } from "../ctypes.ts";

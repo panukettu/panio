@@ -10,8 +10,8 @@ import {
   isExportDeclaration,
   isImportDeclaration,
   isStringLiteral,
-} from "typescript/ast";
-import type { Program } from "typescript/async";
+} from "tsrs/ast";
+import type { Program } from "tsrs/async";
 
 import { STRING } from "./ctypes.ts";
 import { collectFacts } from "./facts.ts";

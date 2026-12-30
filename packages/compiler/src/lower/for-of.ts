@@ -5,7 +5,7 @@ import {
   isIdentifier,
   isObjectBindingPattern,
   isVariableDeclarationList,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { U16, declare, headerElement } from "../ctypes.ts";
 import type { Expr, FunctionScope } from "../types.ts";

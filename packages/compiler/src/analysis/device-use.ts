@@ -9,7 +9,7 @@ import {
   isIterationStatement,
   isPropertyAccessExpression,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { contains, enclosingFunction, isAsync, outermost, unwrap } from "../ast.ts";
 import { isAsyncMethod } from "../lower/promises.ts";

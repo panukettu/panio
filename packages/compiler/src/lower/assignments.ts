@@ -12,7 +12,7 @@ import {
   isPrefixUnaryExpression,
   isPropertyAccessExpression,
   isExpression,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { arraySource, assignedLength } from "../analysis/arrays.ts";
 import { evaluate } from "../analysis/constants.ts";

@@ -25,8 +25,8 @@ import {
   isVariableDeclaration,
   isVariableDeclarationList,
   isVariableStatement,
-} from "typescript/ast";
-import type { Checker } from "typescript/async";
+} from "tsrs/ast";
+import type { Checker } from "tsrs/async";
 
 import { isConst, isFunctionNode, unwrap } from "./ast.ts";
 import type {

@@ -15,7 +15,7 @@ import {
   isNewExpression,
   isVariableDeclaration,
   isVariableDeclarationList,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import {
   type NodeHandlers,

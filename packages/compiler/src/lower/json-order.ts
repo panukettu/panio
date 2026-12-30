@@ -8,7 +8,7 @@ import {
   isObjectLiteralExpression,
   isSpreadAssignment,
   isSpreadElement,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { arraySource } from "../analysis/arrays.ts";
 import { entryOf, resolveRef } from "../analysis/refs.ts";

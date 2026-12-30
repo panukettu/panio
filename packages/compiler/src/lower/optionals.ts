@@ -13,7 +13,7 @@ import {
   isParenthesizedExpression,
   isPropertyAccessExpression,
   type ElementAccessExpression,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { arrayCallAt } from "../analysis/callbacks.ts";
 import { evaluate } from "../analysis/constants.ts";

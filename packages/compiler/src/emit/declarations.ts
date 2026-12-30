@@ -1,4 +1,4 @@
-import type { Node } from "typescript/ast";
+import type { Node } from "tsrs/ast";
 
 import { U16, U8, declare, defineStruct, keyOf, sizedType, spell } from "../ctypes.ts";
 import { receivedType } from "../lower/channels.ts";

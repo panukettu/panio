@@ -1,5 +1,5 @@
 import type { NeoPixelOrder } from "@0xp/panio/hal";
-import type { NewExpression, Node } from "typescript/ast";
+import type { NewExpression, Node } from "tsrs/ast";
 
 import type { Analysis, Device, PinPull, ProgramDevice } from "../types.ts";
 import {

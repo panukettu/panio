@@ -3,7 +3,7 @@ import {
   type Node,
   type ObjectLiteralExpression,
   isSpreadAssignment,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { evaluate, isPure } from "../analysis/constants.ts";
 import { entryOf, isUndefinedName, propertyKey } from "../analysis/refs.ts";

@@ -3,8 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 
-import { API, ModuleKind, ModuleResolutionKind, ScriptTarget } from "typescript/async";
-import { createFileSystemLayer } from "typescript/fs";
+import { API, ModuleKind, ModuleResolutionKind, ScriptTarget } from "tsrs/async";
+import { createFileSystemLayer } from "tsrs/fs";
 
 import { type BoardId, getBoard } from "#boards";
 import { type CompileResult, checkProject, compileProject, generateBoardDts } from "#compiler";

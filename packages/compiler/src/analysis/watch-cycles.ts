@@ -11,7 +11,7 @@ import {
   isPrefixUnaryExpression,
   isReturnStatement,
   isSpreadElement,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { contains, ownDescendants, unwrap, writtenTarget } from "../ast.ts";
 import { integerAt, updateIn } from "../lower/counters.ts";

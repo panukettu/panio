@@ -9,7 +9,7 @@ import {
   isOmittedExpression,
   isPropertyAssignment,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import {
   arrayHome,

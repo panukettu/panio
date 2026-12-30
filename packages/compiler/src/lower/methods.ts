@@ -1,4 +1,4 @@
-import type { CallExpression, Expression, Node } from "typescript/ast";
+import type { CallExpression, Expression, Node } from "tsrs/ast";
 
 import {
   type ArrayCall,

@@ -7,7 +7,7 @@ import {
   isBlock,
   isIdentifier,
   isObjectBindingPattern,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { type ArrayCall, isInlineCallback } from "../analysis/callbacks.ts";
 import { resolveRef } from "../analysis/refs.ts";

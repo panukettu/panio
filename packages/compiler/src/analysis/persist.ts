@@ -3,7 +3,7 @@ import {
   type Node,
   type ObjectLiteralExpression,
   isArrayLiteralExpression,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { isString } from "../ctypes.ts";
 import type { Analysis, PersistedField, ProgramModel, SaveDelay, StateField } from "../types.ts";

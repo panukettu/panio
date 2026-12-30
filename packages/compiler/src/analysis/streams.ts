@@ -12,7 +12,7 @@ import {
   isPropertyAssignment,
   isStringLiteral,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { outermost, unwrap } from "../ast.ts";
 import { httpType } from "../facts.ts";

@@ -1,4 +1,4 @@
-import type { CallExpression, Node } from "typescript/ast";
+import type { CallExpression, Node } from "tsrs/ast";
 
 import { scanLimit } from "../analysis/radios.ts";
 import { BOOL, CHAR, U8 } from "../ctypes.ts";

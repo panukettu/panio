@@ -1,4 +1,4 @@
-import type { Node } from "typescript/ast";
+import type { Node } from "tsrs/ast";
 
 import { BOOL } from "../ctypes.ts";
 import type { FunctionScope, Region } from "../types.ts";

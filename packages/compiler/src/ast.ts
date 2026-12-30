@@ -29,7 +29,7 @@ import {
   isPropertyAssignment,
   isSatisfiesExpression,
   isSpreadElement,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import type { ArrayNode, ArrayPointer, ArraySource, FunctionNode } from "./types.ts";
 

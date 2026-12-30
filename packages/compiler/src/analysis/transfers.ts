@@ -5,7 +5,7 @@ import {
   type Node,
   isCallExpression,
   isPropertyAccessExpression,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import type { Analysis, InstanceRef } from "../types.ts";
 import { resolveRef } from "./refs.ts";

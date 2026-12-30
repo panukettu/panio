@@ -22,7 +22,7 @@ import {
   isPropertyAccessExpression,
   isStringLiteral,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import {
   type NodeHandlers,

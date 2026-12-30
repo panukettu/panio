@@ -1,4 +1,4 @@
-import type { Node } from "typescript/ast";
+import type { Node } from "tsrs/ast";
 
 import { evaluate } from "../analysis/constants.ts";
 import { BOOL, U16, U8, VOID, isManaged, isSlice, resultOf, spell } from "../ctypes.ts";

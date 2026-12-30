@@ -1,4 +1,4 @@
-import type { Node } from "typescript/ast";
+import type { Node } from "tsrs/ast";
 
 import { headerElement } from "../ctypes.ts";
 import type { Expr, FunctionScope } from "../types.ts";

@@ -3,7 +3,7 @@ import {
   type Node,
   type ObjectLiteralExpression,
   isObjectLiteralExpression,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { evaluate } from "../analysis/constants.ts";
 import { namedOption } from "../analysis/radios.ts";

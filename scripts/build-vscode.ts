@@ -16,6 +16,11 @@ const { outputs } = await Bun.build({
   format: "cjs",
   minify: true,
   external: ["vscode"],
+  banner: 'const __bundleUrl=require("node:url").pathToFileURL(__filename).href;',
+  define: {
+    "import.meta.url": "__bundleUrl",
+    "import.meta.resolve": "undefined",
+  },
 });
 for (const { path: file, size } of outputs) {
   console.log(`${path.relative(process.cwd(), file)}  ${(size / 1024).toFixed(1)} KB`);

@@ -1,5 +1,5 @@
-import type { Node } from "typescript/ast";
-import { type Symbol as TsSymbol, type Type, TypeFlags } from "typescript/async";
+import type { Node } from "tsrs/ast";
+import { type Symbol as TsSymbol, type Type, TypeFlags } from "tsrs/async";
 
 import {
   TAG,

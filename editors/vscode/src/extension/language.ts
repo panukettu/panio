@@ -3,8 +3,14 @@ import * as vscode from "vscode";
 import { completeAt } from "../language/completions.ts";
 import { hoverAt } from "../language/hover.ts";
 import { diagnoseSource } from "../language/subset.ts";
-import type { CompletionCandidate, LanguageDocument, SyntaxFinding } from "../language/types.ts";
+import type {
+  CompletionCandidate,
+  LanguageDocument,
+  SourceParser,
+  SyntaxFinding,
+} from "../language/types.ts";
 import type { Projects } from "./projects.ts";
+import { TsrsClient } from "./tsrs-client.ts";
 
 const SELECTOR: readonly vscode.DocumentFilter[] = [
   { scheme: "file", language: "typescript" },
@@ -67,59 +73,89 @@ function isLiveEnabled(uri: vscode.Uri): boolean {
 
 export class LiveDiagnostics {
   readonly #collection = vscode.languages.createDiagnosticCollection("panio-syntax");
+  readonly #tokens = new Map<string, number>();
   readonly #projects: Projects;
+  readonly #parser: SourceParser;
+  #disposed = false;
 
-  constructor(projects: Projects) {
+  constructor(projects: Projects, parser: SourceParser) {
     this.#projects = projects;
+    this.#parser = parser;
   }
 
-  inspect(document: vscode.TextDocument): void {
+  async inspect(document: vscode.TextDocument): Promise<void> {
+    const key = document.uri.toString();
+    const token = this.#bump(key);
+    const { version } = document;
     const root = this.#projects.containingFirmware(document.fileName);
     if (root === undefined || !isLiveEnabled(document.uri)) {
       this.#collection.delete(document.uri);
       return;
     }
-    const findings = diagnoseSource(root, document.fileName, document.getText());
+    const findings = await diagnoseSource(
+      root,
+      document.fileName,
+      document.getText(),
+      this.#parser,
+    );
+    if (this.#disposed || this.#tokens.get(key) !== token || document.version !== version) {
+      return;
+    }
     this.#collection.set(document.uri, findings.map(toDiagnostic));
   }
 
   clear(uri: vscode.Uri): void {
+    this.#bump(uri.toString());
     this.#collection.delete(uri);
   }
 
   refreshAll(): void {
     this.#collection.clear();
+    for (const key of this.#tokens.keys()) {
+      this.#bump(key);
+    }
     for (const document of vscode.workspace.textDocuments) {
-      this.inspect(document);
+      void this.inspect(document);
     }
   }
 
   dispose(): void {
+    this.#disposed = true;
+    this.#tokens.clear();
     this.#collection.dispose();
+  }
+
+  #bump(key: string): number {
+    const next = (this.#tokens.get(key) ?? 0) + 1;
+    this.#tokens.set(key, next);
+    return next;
   }
 }
 
-function createCompletionProvider(projects: Projects): vscode.CompletionItemProvider {
+function createCompletionProvider(
+  projects: Projects,
+  parser: SourceParser,
+): vscode.CompletionItemProvider {
   return {
-    provideCompletionItems: (document, position) => {
+    provideCompletionItems: async (document, position) => {
       const target = toDocument(projects, document);
       if (target === undefined) {
         return undefined;
       }
-      const items = completeAt(target, document.offsetAt(position));
+      const items = await completeAt(target, document.offsetAt(position), parser);
       return items.length === 0 ? undefined : items.map(toCompletionItem);
     },
   };
 }
 
-function createHoverProvider(projects: Projects): vscode.HoverProvider {
+function createHoverProvider(projects: Projects, parser: SourceParser): vscode.HoverProvider {
   return {
-    provideHover: (document, position) => {
+    provideHover: async (document, position) => {
       const target = toDocument(projects, document);
       if (target === undefined) {
         return undefined;
       }
-      const card = hoverAt(target, document.offsetAt(position));
+      const card = await hoverAt(target, document.offsetAt(position), parser);
       if (card === undefined) {
         return undefined;
       }
@@ -132,19 +168,22 @@ function createHoverProvider(projects: Projects): vscode.HoverProvider {
   };
 }
 
-/** Registers TS7-compatible completion, hover, and live syntax diagnostic providers. */
+/** Registers TS7/tsrs completion, hover, and live syntax diagnostic providers. */
 export function registerLanguageFeatures(projects: Projects): readonly vscode.Disposable[] {
-  const live = new LiveDiagnostics(projects);
+  const client = new TsrsClient(() => projects.roots);
+  const live = new LiveDiagnostics(projects, client);
   return [
+    client,
     live,
+    client.onDidReady(() => live.refreshAll()),
     vscode.languages.registerCompletionItemProvider(
       SELECTOR,
-      createCompletionProvider(projects),
+      createCompletionProvider(projects, client),
       ...TRIGGERS,
     ),
-    vscode.languages.registerHoverProvider(SELECTOR, createHoverProvider(projects)),
-    vscode.workspace.onDidOpenTextDocument((document) => live.inspect(document)),
-    vscode.workspace.onDidChangeTextDocument(({ document }) => live.inspect(document)),
+    vscode.languages.registerHoverProvider(SELECTOR, createHoverProvider(projects, client)),
+    vscode.workspace.onDidOpenTextDocument((document) => void live.inspect(document)),
+    vscode.workspace.onDidChangeTextDocument(({ document }) => void live.inspect(document)),
     vscode.workspace.onDidCloseTextDocument(({ uri }) => live.clear(uri)),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration(`panio.${LIVE_DIAGNOSTICS_SETTING}`)) {

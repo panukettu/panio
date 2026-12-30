@@ -1,4 +1,4 @@
-import type { BinaryExpression, Node } from "typescript/ast";
+import type { BinaryExpression, Node } from "tsrs/ast";
 
 import { isPure } from "../analysis/constants.ts";
 import { unwrap } from "../ast.ts";

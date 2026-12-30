@@ -1,4 +1,4 @@
-import type { CallExpression, Node } from "typescript/ast";
+import type { CallExpression, Node } from "tsrs/ast";
 
 import { BOOL, I16, U16, U32 } from "../ctypes.ts";
 import { audioOp, pulseRxOp, pulseTxOp } from "../drivers/signal-structs.ts";

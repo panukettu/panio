@@ -20,7 +20,7 @@ import {
   isPropertyAssignment,
   isSpreadElement,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { filledArray, isArrayNode, isFunctionNode, outermost, unwrap } from "../ast.ts";
 import { isManaged, sizedType } from "../ctypes.ts";

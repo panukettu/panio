@@ -13,7 +13,7 @@ import {
   isParameterDeclaration,
   isSpreadAssignment,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { arraySource, isFusedFilter } from "../analysis/arrays.ts";
 import { bodyDescendants } from "../analysis/callbacks.ts";

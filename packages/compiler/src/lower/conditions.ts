@@ -1,4 +1,4 @@
-import { type CallExpression, type Node, isArrowFunction, isBlock } from "typescript/ast";
+import { type CallExpression, type Node, isArrowFunction, isBlock } from "tsrs/ast";
 
 import { recordProperty, resolveRef } from "../analysis/refs.ts";
 import { unwrap } from "../ast.ts";

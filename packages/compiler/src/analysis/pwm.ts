@@ -1,4 +1,4 @@
-import { type Node, isCallExpression } from "typescript/ast";
+import { type Node, isCallExpression } from "tsrs/ast";
 
 import type { Analysis, Device, PinClaim, PwmTiming, PwmUser } from "../types.ts";
 import { isDrivable, pairs } from "./pins.ts";

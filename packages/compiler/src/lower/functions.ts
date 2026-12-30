@@ -6,7 +6,7 @@ import {
   isIdentifier,
   isObjectBindingPattern,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { canBeOnHeap, hasHeapArrays } from "../analysis/pointers.ts";
 import { isReadonlySource } from "../analysis/refs.ts";

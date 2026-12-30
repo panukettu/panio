@@ -7,7 +7,7 @@ import {
   isPropertyAssignment,
   isShorthandPropertyAssignment,
   isSpreadElement,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { isBranch, outermost, unwrap } from "../ast.ts";
 import type { Analysis, JsonSchema } from "../types.ts";

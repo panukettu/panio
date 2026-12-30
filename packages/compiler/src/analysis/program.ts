@@ -15,7 +15,7 @@ import {
   isObjectLiteralExpression,
   isReturnStatement,
   isVariableStatement,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { descendants, isArrayNode, unwrap } from "../ast.ts";
 import { F32, I32, STRING, cIdentifier, claimName, isIntName, isSlice } from "../ctypes.ts";

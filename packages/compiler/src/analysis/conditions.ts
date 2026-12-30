@@ -7,7 +7,7 @@ import {
   isObjectLiteralExpression,
   isPropertyAccessExpression,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { unwrap, writtenTarget } from "../ast.ts";
 import { isAsyncMethod } from "../lower/promises.ts";

@@ -26,8 +26,8 @@ import type {
   PropertyAssignment,
   SourceFile,
   VariableDeclaration,
-} from "typescript/ast";
-import type { Checker, Program } from "typescript/async";
+} from "tsrs/ast";
+import type { Checker, Program } from "tsrs/async";
 
 import type { BoardManifest, PwmPin } from "#boards";
 

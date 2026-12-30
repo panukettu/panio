@@ -33,7 +33,7 @@ import {
   isSourceFile,
   isStringLiteral,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { getPinByName } from "#boards";
 

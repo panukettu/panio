@@ -456,7 +456,7 @@ On classic ESP32, the flasher reads the `SPI_PAD_CONFIG_*` eFuses for CLK, Q, D,
 `bun run build:vscode` bundles the optional extension for Node (and `bun run pack:vscode` packages the `.vsix`). It may import `#boards` and `@0xp/panio/hal`, and runs `panio` and `panio-sim` as processes.
 
 - The extension runs `panio check --json` on project open and, by default, on TypeScript saves. It sends diagnostics to Problems and shows SRAM use in the status bar. It also provides board and port pickers, tasks, build and flash commands, serial monitoring and the simulator.
-- Native VS Code completion, hover, and live diagnostic providers (working with TypeScript 7 without `typescriptServerPlugins`) rank pins by bus signal, show board, bus, pin and primitive hover details, and flag unsupported syntax under `src/` while typing.
+- Native VS Code completion, hover, and live diagnostic providers (working with TypeScript 7 without `typescriptServerPlugins`) parse via `tsrs`—connecting to the active TS 7 / `tsrs` LSP extension or falling back to a workspace `tsrs` binary—to rank pins by bus signal, show board, bus, pin and primitive hover details, and flag unsupported syntax under `src/` while typing.
 
 ### Virtual Hardware Simulator
 

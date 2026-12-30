@@ -1,28 +1,52 @@
-import ts from "ts5";
+import {
+  type Node,
+  type PropertyAccessExpression,
+  type PropertyName,
+  type SourceFile,
+  isArrayLiteralExpression,
+  isCallExpression,
+  isIdentifier,
+  isNewExpression,
+  isPropertyAccessExpression,
+  isPropertyAssignment,
+  isStringLiteral,
+  isStringLiteralLikeNode,
+} from "tsrs/ast";
 
 import { type BoardManifest, getBoard, getPinByName, listBoards } from "#boards";
 
 import { activeBoard, isConfigFile } from "../shared/config-reader.ts";
-import { collectAliases, isPinsExpression, nodeAt, parseFile, resolveBusName } from "./ast.ts";
+import { collectAliases, isPinsExpression, nodeAt, resolveBusName } from "./ast.ts";
 import { boardCard, boardSummary, busSignals, pinCard, pinRoutes } from "./board-text.ts";
-import type { BusSignalPins, CompletionCandidate, FileAliases, LanguageDocument } from "./types.ts";
+import type {
+  BusSignalPins,
+  CompletionCandidate,
+  FileAliases,
+  LanguageDocument,
+  SourceParser,
+} from "./types.ts";
 
-function propertyText(name: ts.PropertyName): string | undefined {
-  return ts.isIdentifier(name) || ts.isStringLiteral(name) ? name.text : undefined;
+function propertyText(name: PropertyName): string | undefined {
+  return isIdentifier(name) || isStringLiteral(name) ? name.text : undefined;
 }
 
-function isBoardConfigSlot(node: ts.Node): boolean {
-  if (!ts.isStringLiteralLike(node)) {
+function isBoardConfigSlot(node: Node): boolean {
+  if (!isStringLiteralLikeNode(node)) {
     return false;
   }
-  const { parent } = node;
-  if (ts.isPropertyAssignment(parent)) {
+  const parent: Node | undefined = node.parent;
+  if (parent === undefined) {
+    return false;
+  }
+  if (isPropertyAssignment(parent)) {
     return propertyText(parent.name) === "board";
   }
+  const grandParent: Node | undefined = parent.parent;
   return (
-    ts.isArrayLiteralExpression(parent) &&
-    ts.isPropertyAssignment(parent.parent) &&
-    propertyText(parent.parent.name) === "targets"
+    isArrayLiteralExpression(parent) &&
+    grandParent !== undefined &&
+    isPropertyAssignment(grandParent) &&
+    propertyText(grandParent.name) === "targets"
   );
 }
 
@@ -35,13 +59,13 @@ function boardCompletions(): readonly CompletionCandidate[] {
   }));
 }
 
-function pinAccessAt(node: ts.Node, aliases: FileAliases): ts.PropertyAccessExpression | undefined {
-  if (ts.isPropertyAccessExpression(node) && isPinsExpression(node.expression, aliases)) {
+function pinAccessAt(node: Node, aliases: FileAliases): PropertyAccessExpression | undefined {
+  if (isPropertyAccessExpression(node) && isPinsExpression(node.expression, aliases)) {
     return node;
   }
-  const parent: ts.Node | undefined = node.parent;
+  const parent: Node | undefined = node.parent;
   return parent !== undefined &&
-    ts.isPropertyAccessExpression(parent) &&
+    isPropertyAccessExpression(parent) &&
     parent.name === node &&
     isPinsExpression(parent.expression, aliases)
     ? parent
@@ -50,16 +74,17 @@ function pinAccessAt(node: ts.Node, aliases: FileAliases): ts.PropertyAccessExpr
 
 function requiredSignal(
   board: BoardManifest,
-  access: ts.PropertyAccessExpression,
+  access: PropertyAccessExpression,
   aliases: FileAliases,
 ): BusSignalPins | undefined {
-  const option = access.parent;
-  const signalName = ts.isPropertyAssignment(option) ? propertyText(option.name) : undefined;
+  const option: Node | undefined = access.parent;
+  const signalName =
+    option !== undefined && isPropertyAssignment(option) ? propertyText(option.name) : undefined;
   if (signalName === undefined) {
     return undefined;
   }
-  const call = option.parent.parent;
-  const isCall = ts.isNewExpression(call) || ts.isCallExpression(call);
+  const call: Node | undefined = option.parent.parent;
+  const isCall = call !== undefined && (isNewExpression(call) || isCallExpression(call));
   const buses = (isCall ? (call.arguments ?? []) : []).map((arg) => resolveBusName(arg, aliases));
   return busSignals(board).find(({ bus, signal }) => signal === signalName && buses.includes(bus));
 }
@@ -105,8 +130,8 @@ function pinCompletions(
 
 function sourceCompletions(
   doc: LanguageDocument,
-  file: ts.SourceFile,
-  node: ts.Node,
+  file: SourceFile,
+  node: Node,
 ): readonly CompletionCandidate[] {
   const id = activeBoard(doc.root, doc.readText);
   if (id === undefined) {
@@ -121,11 +146,25 @@ function sourceCompletions(
   return pinCompletions(board, requiredSignal(board, access, aliases));
 }
 
-export function completeAt(doc: LanguageDocument, offset: number): readonly CompletionCandidate[] {
-  const file = parseFile(doc.fileName, doc.text);
+export function completeInFile(
+  doc: LanguageDocument,
+  file: SourceFile,
+  offset: number,
+): readonly CompletionCandidate[] {
   const node = nodeAt(file, offset);
   if (isConfigFile(doc.fileName)) {
     return isBoardConfigSlot(node) ? boardCompletions() : [];
   }
   return sourceCompletions(doc, file, node);
+}
+
+export async function completeAt(
+  doc: LanguageDocument,
+  offset: number,
+  parser: SourceParser,
+): Promise<readonly CompletionCandidate[]> {
+  const items = await parser.withSourceFile(doc.fileName, doc.text, (file) =>
+    completeInFile(doc, file, offset),
+  );
+  return items ?? [];
 }

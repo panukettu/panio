@@ -1,11 +1,11 @@
 import path from "node:path";
 
-import type { Node } from "typescript/ast";
+import type { Node } from "tsrs/ast";
 import {
   DiagnosticCategory,
   type Diagnostic as TsDiagnostic,
   flattenDiagnosticMessage,
-} from "typescript/async";
+} from "tsrs/async";
 
 import type { Diagnostic, Reporter } from "./types.ts";
 

@@ -1,4 +1,23 @@
-import ts from "ts5";
+import {
+  type BindingElement,
+  type Expression,
+  type ImportDeclaration,
+  type ImportSpecifier,
+  type Node,
+  type ObjectBindingPattern,
+  type PropertyAccessExpression,
+  type PropertyName,
+  ScriptKind,
+  type SourceFile,
+  type VariableDeclaration,
+  isIdentifier,
+  isImportDeclaration,
+  isNamedImports,
+  isObjectBindingPattern,
+  isPropertyAccessExpression,
+  isStringLiteral,
+  isVariableDeclaration,
+} from "tsrs/ast";
 
 import type { FileAliases } from "./types.ts";
 
@@ -16,30 +35,29 @@ function isHalModule(specifier: string): boolean {
   return HAL_MODULES.has(specifier) || specifier.startsWith("@0xp/panio/std/");
 }
 
-export function parseFile(fileName: string, text: string): ts.SourceFile {
-  const kind = fileName.endsWith(".json") ? ts.ScriptKind.JSON : ts.ScriptKind.TS;
-  return ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, kind);
+export function scriptKindFor(fileName: string): ScriptKind {
+  return fileName.endsWith(".json") ? ScriptKind.JSON : ScriptKind.TS;
 }
 
 /** The deepest node that contains or touches `position`. */
-export function nodeAt(file: ts.SourceFile, position: number): ts.Node {
-  let node: ts.Node = file;
-  let next: ts.Node | undefined = file;
+export function nodeAt(file: SourceFile, position: number): Node {
+  let node: Node = file;
+  let next: Node | undefined = file;
   while (next !== undefined) {
     node = next;
-    next = ts.forEachChild(node, (child) =>
+    next = node.forEachChild((child) =>
       child.pos <= position && position <= child.end ? child : undefined,
     );
   }
   return node;
 }
 
-export function descendants(root: ts.Node): readonly ts.Node[] {
-  const found: ts.Node[] = [];
+export function descendants(root: Node): readonly Node[] {
+  const found: Node[] = [];
   const pending = [root];
   for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
     found.push(node);
-    ts.forEachChild(node, (child) => {
+    node.forEachChild((child) => {
       pending.push(child);
     });
   }
@@ -48,7 +66,7 @@ export function descendants(root: ts.Node): readonly ts.Node[] {
 
 function recordImportElement(
   specifier: string,
-  element: ts.ImportSpecifier,
+  element: ImportSpecifier,
   aliases: MutableAliases,
 ): void {
   const imported = element.propertyName?.text ?? element.name.text;
@@ -60,12 +78,12 @@ function recordImportElement(
   }
 }
 
-function recordImport(node: ts.ImportDeclaration, aliases: MutableAliases): void {
+function recordImport(node: ImportDeclaration, aliases: MutableAliases): void {
   const bindings = node.importClause?.namedBindings;
   if (
-    !ts.isStringLiteral(node.moduleSpecifier) ||
+    !isStringLiteral(node.moduleSpecifier) ||
     bindings === undefined ||
-    !ts.isNamedImports(bindings)
+    !isNamedImports(bindings)
   ) {
     return;
   }
@@ -82,15 +100,15 @@ function recordBoardProperty(local: string, property: string, aliases: MutableAl
   }
 }
 
-function propertyNameText(name: ts.PropertyName | undefined, fallback: string): string | undefined {
+function propertyNameText(name: PropertyName | undefined, fallback: string): string | undefined {
   if (name === undefined) {
     return fallback;
   }
-  return ts.isIdentifier(name) || ts.isStringLiteral(name) ? name.text : undefined;
+  return isIdentifier(name) || isStringLiteral(name) ? name.text : undefined;
 }
 
-function recordBindingElement(element: ts.BindingElement, aliases: MutableAliases): void {
-  if (!ts.isIdentifier(element.name)) {
+function recordBindingElement(element: BindingElement, aliases: MutableAliases): void {
+  if (element.name === undefined || !isIdentifier(element.name)) {
     return;
   }
   const property = propertyNameText(element.propertyName, element.name.text);
@@ -99,44 +117,41 @@ function recordBindingElement(element: ts.BindingElement, aliases: MutableAliase
   }
 }
 
-function recordBindingPattern(pattern: ts.ObjectBindingPattern, aliases: MutableAliases): void {
+function recordBindingPattern(pattern: ObjectBindingPattern, aliases: MutableAliases): void {
   for (const element of pattern.elements) {
     recordBindingElement(element, aliases);
   }
 }
 
 function isBoardAccess(
-  expr: ts.Expression,
+  expr: Expression,
   aliases: MutableAliases,
-): expr is ts.PropertyAccessExpression {
+): expr is PropertyAccessExpression {
   return (
-    ts.isPropertyAccessExpression(expr) &&
-    ts.isIdentifier(expr.expression) &&
+    isPropertyAccessExpression(expr) &&
+    isIdentifier(expr.expression) &&
     aliases.boardNames.has(expr.expression.text)
   );
 }
 
-function recordVariable(
-  { name, initializer }: ts.VariableDeclaration,
-  aliases: MutableAliases,
-): void {
+function recordVariable({ name, initializer }: VariableDeclaration, aliases: MutableAliases): void {
   if (initializer === undefined) {
     return;
   }
-  if (ts.isIdentifier(initializer) && aliases.boardNames.has(initializer.text)) {
-    if (ts.isIdentifier(name)) {
+  if (isIdentifier(initializer) && aliases.boardNames.has(initializer.text)) {
+    if (isIdentifier(name)) {
       aliases.boardNames.add(name.text);
-    } else if (ts.isObjectBindingPattern(name)) {
+    } else if (isObjectBindingPattern(name)) {
       recordBindingPattern(name, aliases);
     }
     return;
   }
-  if (ts.isIdentifier(name) && isBoardAccess(initializer, aliases)) {
+  if (isIdentifier(name) && isBoardAccess(initializer, aliases)) {
     recordBoardProperty(name.text, initializer.name.text, aliases);
   }
 }
 
-export function collectAliases(file: ts.SourceFile): FileAliases {
+export function collectAliases(file: SourceFile): FileAliases {
   const aliases: MutableAliases = {
     boardNames: new Set(),
     pinsNames: new Set(),
@@ -145,37 +160,37 @@ export function collectAliases(file: ts.SourceFile): FileAliases {
   };
   const nodes = descendants(file).toSorted((a, b) => a.pos - b.pos);
   for (const node of nodes) {
-    if (ts.isImportDeclaration(node)) {
+    if (isImportDeclaration(node)) {
       recordImport(node, aliases);
     }
   }
   for (const node of nodes) {
-    if (ts.isVariableDeclaration(node)) {
+    if (isVariableDeclaration(node)) {
       recordVariable(node, aliases);
     }
   }
   return aliases;
 }
 
-export function isPinsExpression(expr: ts.Expression, aliases: FileAliases): boolean {
-  if (ts.isIdentifier(expr)) {
+export function isPinsExpression(expr: Expression, aliases: FileAliases): boolean {
+  if (isIdentifier(expr)) {
     return aliases.pinsNames.has(expr.text);
   }
   return (
-    ts.isPropertyAccessExpression(expr) &&
-    ts.isIdentifier(expr.expression) &&
+    isPropertyAccessExpression(expr) &&
+    isIdentifier(expr.expression) &&
     aliases.boardNames.has(expr.expression.text) &&
     expr.name.text === "pins"
   );
 }
 
-export function resolveBusName(expr: ts.Expression, aliases: FileAliases): string | undefined {
-  if (ts.isIdentifier(expr)) {
+export function resolveBusName(expr: Expression, aliases: FileAliases): string | undefined {
+  if (isIdentifier(expr)) {
     return aliases.busNames.get(expr.text);
   }
   if (
-    ts.isPropertyAccessExpression(expr) &&
-    ts.isIdentifier(expr.expression) &&
+    isPropertyAccessExpression(expr) &&
+    isIdentifier(expr.expression) &&
     aliases.boardNames.has(expr.expression.text)
   ) {
     return expr.name.text;

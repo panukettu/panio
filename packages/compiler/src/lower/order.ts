@@ -14,7 +14,7 @@ import {
   isPropertyAssignment,
   isSpreadElement,
   isTemplateExpression,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { arrayHome, arraySource, changeAt } from "../analysis/arrays.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback } from "../analysis/callbacks.ts";

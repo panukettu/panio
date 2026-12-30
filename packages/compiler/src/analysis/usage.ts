@@ -11,7 +11,7 @@ import {
   isPartOfTypeNode,
   isPropertyAccessExpression,
   isPropertyAssignment,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { descendants, isAsync, isCreatedArray, isFunctionNode, isMemberName } from "../ast.ts";
 import { isManaged } from "../ctypes.ts";

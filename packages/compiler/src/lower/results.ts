@@ -5,7 +5,7 @@ import {
   type Node,
   isAwaitExpression,
   isCallExpression,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { arraySource } from "../analysis/arrays.ts";
 import { arrayCallAt } from "../analysis/callbacks.ts";

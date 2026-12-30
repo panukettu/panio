@@ -1,4 +1,4 @@
-import { SyntaxKind } from "typescript/ast";
+import { SyntaxKind } from "tsrs/ast";
 
 import {
   BOOL,

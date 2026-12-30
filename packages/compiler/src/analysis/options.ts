@@ -1,4 +1,4 @@
-import type { NewExpression, Node, ObjectLiteralExpression } from "typescript/ast";
+import type { NewExpression, Node, ObjectLiteralExpression } from "tsrs/ast";
 
 import { cIdentifier } from "../ctypes.ts";
 import type { Analysis, Constant, DeviceBase, PinClaim } from "../types.ts";

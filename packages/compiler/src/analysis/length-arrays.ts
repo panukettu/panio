@@ -7,7 +7,7 @@ import {
   isBinaryExpression,
   isParameterDeclaration,
   isSpreadElement,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import {
   arrayElements,

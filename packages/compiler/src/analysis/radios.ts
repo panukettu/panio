@@ -6,7 +6,7 @@ import {
   type ParameterDeclaration,
   isCallExpression,
   isComputedPropertyName,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { isString } from "../ctypes.ts";
 import { RX_FRAMING_BYTES, TX_FRAMING_BYTES } from "../drivers/structs.ts";

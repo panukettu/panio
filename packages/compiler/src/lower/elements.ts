@@ -11,7 +11,7 @@ import {
   isExpression,
   isIdentifier,
   isPropertyAccessExpression,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { arraySource, isFusedFilter } from "../analysis/arrays.ts";
 import { MAX_ELEMENTS, evaluate } from "../analysis/constants.ts";

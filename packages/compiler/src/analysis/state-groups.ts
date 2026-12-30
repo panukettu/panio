@@ -9,7 +9,7 @@ import {
   isPropertyAccessExpression,
   isShorthandPropertyAssignment,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { isConst, isMemberName, outermost, writtenTarget } from "../ast.ts";
 import type { Analysis } from "../types.ts";

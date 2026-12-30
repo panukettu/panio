@@ -1,4 +1,4 @@
-import type { CallExpression, Node, ParameterDeclaration } from "typescript/ast";
+import type { CallExpression, Node, ParameterDeclaration } from "tsrs/ast";
 
 import { arraySource } from "../analysis/arrays.ts";
 import { arrayCallAt } from "../analysis/callbacks.ts";

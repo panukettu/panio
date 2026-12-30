@@ -8,7 +8,7 @@ import {
   isConditionalExpression,
   isSpreadElement,
   isTemplateExpression,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { arraySource, isConstantArray } from "../analysis/arrays.ts";
 import { evaluate } from "../analysis/constants.ts";

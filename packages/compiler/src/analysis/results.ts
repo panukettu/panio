@@ -4,7 +4,7 @@ import {
   isCallExpression,
   isFunctionDeclaration,
   isReturnStatement,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import {
   contains,

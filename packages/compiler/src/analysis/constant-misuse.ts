@@ -1,4 +1,4 @@
-import { type CallExpression, type Node, isCallExpression } from "typescript/ast";
+import { type CallExpression, type Node, isCallExpression } from "tsrs/ast";
 
 import type { Analysis, InstanceRef, MemberRef } from "../types.ts";
 import { evaluate } from "./constants.ts";

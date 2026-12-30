@@ -6,7 +6,7 @@ import {
   isObjectLiteralExpression,
   isPropertyAccessExpression,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { outermost, unwrap } from "../ast.ts";
 import type { Analysis } from "../types.ts";

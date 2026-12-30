@@ -1,4 +1,4 @@
-import { type NewExpression, isIdentifier, isVariableDeclaration } from "typescript/ast";
+import { type NewExpression, isIdentifier, isVariableDeclaration } from "tsrs/ast";
 
 import { MAX_ELEMENTS, evaluate } from "../analysis/constants.ts";
 import { U16, optionalOf, isManaged } from "../ctypes.ts";

@@ -1,5 +1,5 @@
 import type { PinDefinition } from "@0xp/panio/hal";
-import { isCallExpression } from "typescript/ast";
+import { isCallExpression } from "tsrs/ast";
 
 import type {
   Analysis,

@@ -1,4 +1,4 @@
-import { type Node, isArrayLiteralExpression, isCallExpression } from "typescript/ast";
+import { type Node, isArrayLiteralExpression, isCallExpression } from "tsrs/ast";
 
 import { arrayHome, isDefaultValue, isSharedSlot } from "../analysis/arrays.ts";
 import { addAll } from "../analysis/length-steps.ts";

@@ -1,5 +1,5 @@
 import type { PinDefinition } from "@0xp/panio/hal";
-import { type CallExpression, type Node, isSpreadElement } from "typescript/ast";
+import { type CallExpression, type Node, isSpreadElement } from "tsrs/ast";
 
 import type { BoardManifest } from "#boards";
 

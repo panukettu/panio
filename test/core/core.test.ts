@@ -149,9 +149,8 @@ async function commandNames(root: string): Promise<unknown[]> {
   return (await sentCommands(root)).map(({ cmd }) => cmd);
 }
 
-/** Version 5 is the one that editors come with. */
-function typecheck(root: string, project = ".", version: "typescript" | "ts5" = "typescript") {
-  const tsc = path.join(ROOT, "node_modules", version, "bin/tsc");
+function typecheck(root: string, project = ".") {
+  const tsc = path.join(ROOT, "node_modules/tsrs/bin/tsrs");
   const { exitCode, stdout } = Bun.spawnSync([tsc, "--noEmit", "-p", project], { cwd: root });
   return { exitCode, stdout: stdout.toString() };
 }
@@ -320,7 +319,6 @@ function reservedNames(board: BoardId): string[] {
 async function expectStarterPasses(projectRoot: string, board: BoardId) {
   expect(typecheck(projectRoot)).toEqual({ exitCode: 0, stdout: "" });
   expect(typecheck(projectRoot, "test")).toEqual({ exitCode: 0, stdout: "" });
-  expect(typecheck(projectRoot, "test", "ts5")).toEqual({ exitCode: 0, stdout: "" });
   const checked = await check({ projectRoot });
   expect(checked).toMatchObject({ ok: true, board, diagnostics: [], memory: { fits: true } });
   const tested = Bun.spawnSync([process.execPath, "test", "test/main.test.ts"], {
@@ -779,13 +777,11 @@ program.when(() => program.state.xs.length, () => log("met"));
   });
   const { diagnostics } = await check({ projectRoot: root });
   expect(diagnostics.at(-1)?.message).toEndWith("'number' is not assignable to type 'boolean'.");
-  for (const version of ["typescript", "ts5"] as const) {
-    const { stdout } = typecheck(root, ".", version);
-    expect(stdout.match(/^src\/main\.ts\(\d+,\d+\)/gmu)).toEqual([
-      "src/main.ts(27,3)",
-      "src/main.ts(30,20)",
-    ]);
-  }
+  const { stdout } = typecheck(root, ".");
+  expect(stdout.match(/^src\/main\.ts\(\d+,\d+\)/gmu)).toEqual([
+    "src/main.ts(27,3)",
+    "src/main.ts(30,20)",
+  ]);
 });
 
 test("check reads unsaved files instead of the ones on disk", async () => {

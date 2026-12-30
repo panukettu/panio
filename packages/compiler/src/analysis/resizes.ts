@@ -4,7 +4,7 @@ import {
   type ParameterDeclaration,
   isBinaryExpression,
   isCallExpression,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { descendants, isArrayPointer, isListed } from "../ast.ts";
 import type { Analysis, ArrayBindings, ArrayNode, ArraySource, Ref } from "../types.ts";

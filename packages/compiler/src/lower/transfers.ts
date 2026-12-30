@@ -1,4 +1,4 @@
-import type { Node } from "typescript/ast";
+import type { Node } from "tsrs/ast";
 
 import type { BusTransfer } from "../analysis/transfers.ts";
 import { unwrap } from "../ast.ts";

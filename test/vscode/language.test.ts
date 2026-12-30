@@ -4,13 +4,20 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { API } from "tsrs/async";
+
 import { type BoardId, getBoard } from "#boards";
 import { checkProject, generateBoardDts } from "#compiler";
 
+import { scriptKindFor } from "../../editors/vscode/src/language/ast.ts";
 import { completeAt } from "../../editors/vscode/src/language/completions.ts";
 import { hoverAt } from "../../editors/vscode/src/language/hover.ts";
 import { diagnoseSource } from "../../editors/vscode/src/language/subset.ts";
-import type { CompletionCandidate } from "../../editors/vscode/src/language/types.ts";
+import type {
+  CompletionCandidate,
+  SourceFileApi,
+  SourceParser,
+} from "../../editors/vscode/src/language/types.ts";
 import { linkPanio } from "../link-panio.ts";
 
 type Files = Readonly<Record<string, string>>;
@@ -21,13 +28,33 @@ const HEADER = `import { board } from "@0xp/panio/board";
 import { SSD1306, ST7789, Led } from "@0xp/panio/std";
 `;
 
+function createApiParser(api: Pick<SourceFileApi, "createSourceFile">): SourceParser {
+  return {
+    withSourceFile: async (fileName, text, use) => {
+      const retained = await api.createSourceFile(fileName, text, {
+        scriptKind: scriptKindFor(fileName),
+      });
+      try {
+        return use(retained.sourceFile);
+      } finally {
+        await retained.dispose();
+      }
+    },
+  };
+}
+
 let workDir: string;
+let api: API;
+let parser: SourceParser;
 
 beforeAll(async () => {
   workDir = await realpath(await mkdtemp(path.join(tmpdir(), "panio-vscode-lang-")));
+  api = new API();
+  parser = createApiParser(api);
 });
 
 afterAll(async () => {
+  await api.close();
   await rm(workDir, { recursive: true });
 });
 
@@ -73,14 +100,15 @@ async function open(files: Files) {
     root,
     readText: readDisk,
   });
-  const complete = (name = "src/main.ts") =>
-    completeAt(doc(name), cursors.get(name) ?? -1).toSorted(
+  const complete = async (name = "src/main.ts") =>
+    (await completeAt(doc(name), cursors.get(name) ?? -1, parser)).toSorted(
       (a, b) =>
         (a.sortText ?? "").localeCompare(b.sortText ?? "") || a.label.localeCompare(b.label),
     );
-  const hover = (name = "src/main.ts") => hoverAt(doc(name), cursors.get(name) ?? -1)?.text ?? "";
-  const diagnose = (name = "src/main.ts") =>
-    diagnoseSource(root, path.join(root, name), doc(name).text);
+  const hover = async (name = "src/main.ts") =>
+    (await hoverAt(doc(name), cursors.get(name) ?? -1, parser))?.text ?? "";
+  const diagnose = async (name = "src/main.ts") =>
+    diagnoseSource(root, path.join(root, name), doc(name).text, parser);
   return { root, complete, hover, diagnose };
 }
 
@@ -93,7 +121,7 @@ describe("completions", () => {
   test("list the pins a bus signal can use first and say why the others cannot", async () => {
     const source = `${HEADER}new SSD1306(board.i2c0, { sda: board.pins.${CURSOR} });`;
     const { complete } = await open(projectOn("pico", { "src/main.ts": source }));
-    const entries = complete();
+    const entries = await complete();
     const sda = ["GP0", "GP4", "GP8", "GP12", "GP16", "GP20", "GP28"];
 
     expect(entries.slice(0, sda.length).map(({ label }) => label)).toEqual(sda);
@@ -109,11 +137,11 @@ const bus = board.spi1;
 new ST7789(bus, { width: 1, height: 1, dc: pins.GP0, mosi: pins.GP11, sck: pins.G${CURSOR} });`;
     const { complete } = await open(projectOn("pico", { "src/main.ts": source }));
 
-    expect(
-      complete()
-        .slice(0, 3)
-        .map(({ label }) => label),
-    ).toEqual(["GP10", "GP14", "GP26"]);
+    expect((await complete()).slice(0, 3).map(({ label }) => label)).toEqual([
+      "GP10",
+      "GP14",
+      "GP26",
+    ]);
   });
 
   test("show the id and the bus routes of a pin outside of a bus", async () => {
@@ -121,28 +149,36 @@ new ST7789(bus, { width: 1, height: 1, dc: pins.GP0, mosi: pins.GP11, sck: pins.
     const pico = await open(projectOn("pico", { "src/main.ts": source }));
     const esp = await open(projectOn("esp32-c3", { "src/main.ts": source }));
 
-    expect(describeEntry(pico.complete(), "GP4")).toBe("4 · i2c0.sda spi0.miso uart1.tx");
-    expect(describeEntry(pico.complete(), "LED")).toBe("25");
-    expect(describeEntry(esp.complete(), "GPIO3")).toBe("3 · i2c0 spi0 uart0 uart1");
+    const picoEntries = await pico.complete();
+    const espEntries = await esp.complete();
+    expect(describeEntry(picoEntries, "GP4")).toBe("4 · i2c0.sda spi0.miso uart1.tx");
+    expect(describeEntry(picoEntries, "LED")).toBe("25");
+    expect(describeEntry(espEntries, "GPIO3")).toBe("3 · i2c0 spi0 uart0 uart1");
   });
 
   test("know the signal of a quoted option", async () => {
     const source = `${HEADER}new SSD1306(board.i2c0, { "sda": board.pins.${CURSOR} });`;
     const { complete } = await open(projectOn("pico", { "src/main.ts": source }));
-    expect(describeEntry(complete(), "GP2")).toContain("not routable on i2c0");
+    expect(describeEntry(await complete(), "GP2")).toContain("not routable on i2c0");
   });
 
   test("survive a file without a finished statement", async () => {
     const { complete } = await open(projectOn("pico", { "src/main.ts": `${CURSOR}import` }));
-    expect(complete()).toEqual([]);
+    expect(await complete()).toEqual([]);
   });
 
-  test("summarize the boards in panio.config.ts", async () => {
+  test("summarize the boards in panio.config.ts and panio.config.json", async () => {
     const config = `import { defineConfig } from "@0xp/panio";
 export default defineConfig({ board: "pico", targets: ["${CURSOR}"] });`;
     const { complete } = await open(projectOn("pico", { "panio.config.ts": config }));
 
-    expect(describeEntry(complete("panio.config.ts"), "pico")).toBe(
+    expect(describeEntry(await complete("panio.config.ts"), "pico")).toBe(
+      "rp2040 · 264 KB SRAM · 2 MB flash",
+    );
+
+    const json = `{ "board": "${CURSOR}" }`;
+    const jsonProject = await open(projectOn("pico", { "panio.config.json": json }));
+    expect(describeEntry(await jsonProject.complete("panio.config.json"), "pico")).toBe(
       "rp2040 · 264 KB SRAM · 2 MB flash",
     );
   });
@@ -203,14 +239,14 @@ describe("hover", () => {
       "src/comment.ts": `${HEADER}new Led(board.pins./* ${CURSOR} */LED);`,
     };
     const { hover } = await open(projectOn("pico", files));
-    expect(hover("src/space.ts")).toBe("");
-    expect(hover("src/comment.ts")).toBe("");
+    expect(await hover("src/space.ts")).toBe("");
+    expect(await hover("src/comment.ts")).toBe("");
   });
 
   test("a board id in panio.config.ts shows the board", async () => {
     const config = configFor("esp32-s3").replace("esp32-", `esp32${CURSOR}-`);
     const { hover } = await open(projectOn("esp32-s3", { "panio.config.ts": config }));
-    const card = hover("panio.config.ts");
+    const card = await hover("panio.config.ts");
     for (const fact of [
       "ESP32-S3-DevKitC-1",
       "esp32s3",
@@ -230,7 +266,7 @@ describe("hover", () => {
     const source = { "src/main.ts": `${HEADER}new Led(board.pins.LED${CURSOR});` };
     const generated = await open(projectOn("picow", source));
     await Bun.write(path.join(generated.root, "panio.config.ts"), configFor("pico"));
-    expect(generated.hover()).toContain("WL_LED");
+    expect(await generated.hover()).toContain("WL_LED");
 
     const config = `// board: "pico"\n${configFor("esp32-s3")}`.replace(
       "esp32-",
@@ -239,7 +275,7 @@ describe("hover", () => {
     const { ".panio/board.d.ts": _, ...files } = projectOn("esp32-s3", {
       "panio.config.ts": config,
     });
-    expect((await open(files)).hover("panio.config.ts")).toContain("xtensa-lx7");
+    expect(await (await open(files)).hover("panio.config.ts")).toContain("xtensa-lx7");
   });
 });
 
@@ -293,12 +329,11 @@ describe("diagnostics", () => {
     const expected = checked.diagnostics
       .filter(({ code }) => SUBSET_CODES.includes(code))
       .map(({ line, col, code, message }) => `${line}:${col} [${code}] ${message}`);
-    const found = diagnose().map(
-      ({ line, start, message }) => `${line + 1}:${start + 1} ${message}`,
-    );
+    const findings = await diagnose();
+    const found = findings.map(({ line, start, message }) => `${line + 1}:${start + 1} ${message}`);
 
     expect(found.toSorted()).toEqual(expected.toSorted());
-    const codes = new Set(diagnose().map(({ code }) => code));
+    const codes = new Set(findings.map(({ code }) => code));
     expect([...codes].toSorted()).toEqual(Array.from({ length: 19 }, (_, i) => 90_001 + i));
   });
 
@@ -308,14 +343,14 @@ function Function(): number { return 1; }
 export const values = [new Map(), Function()];`;
     const map = "export const Map = Bytes;";
     const project = projectOn("pico", { "src/main.ts": source, "src/map.ts": map });
-    expect((await open(project)).diagnose()).toEqual([]);
+    expect(await (await open(project)).diagnose()).toEqual([]);
   });
 
   test("cover only the sources in src/", async () => {
     const outside = projectOn("pico", { "src/types.d.ts": "declare const x: any;" });
     const { diagnose } = await open(outside);
-    expect(diagnose("panio.config.ts")).toEqual([]);
-    expect(diagnose(".panio/board.d.ts")).toEqual([]);
-    expect(diagnose("src/types.d.ts")).toEqual([]);
+    expect(await diagnose("panio.config.ts")).toEqual([]);
+    expect(await diagnose(".panio/board.d.ts")).toEqual([]);
+    expect(await diagnose("src/types.d.ts")).toEqual([]);
   });
 });

@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 /** Compiles the standalone binaries: `bun scripts/build-aot.ts [cli|sim|all] [--explain[=<mode>]]`. */
+import { existsSync, readFileSync } from "node:fs";
 import { cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -29,11 +30,21 @@ const SIM: Target = {
   assets: simAssets,
 };
 
-/** The platform package is a dependency of `typescript`, so it resolves from there only. */
-function typescriptLib(): string {
-  const typescript = Bun.resolveSync("typescript/package.json", ROOT);
-  const platformPackage = `@typescript/typescript-${process.platform}-${process.arch}/package.json`;
-  return path.join(path.dirname(Bun.resolveSync(platformPackage, path.dirname(typescript))), "lib");
+function tsrsPlatformPackage(): string {
+  if (process.platform !== "linux") {
+    return `@tsrs/${process.platform}-${process.arch}/package.json`;
+  }
+  const libc =
+    existsSync("/usr/bin/ldd") && readFileSync("/usr/bin/ldd", "utf8").includes("musl")
+      ? "musl"
+      : "gnu";
+  return `@tsrs/linux-${process.arch}-${libc}/package.json`;
+}
+
+/** The platform package is a dependency of `tsrs`, so it resolves from there only. */
+function tsrsLib(): string {
+  const tsrs = Bun.resolveSync("tsrs/package.json", ROOT);
+  return path.dirname(Bun.resolveSync(tsrsPlatformPackage(), path.dirname(tsrs)));
 }
 
 /**
@@ -42,7 +53,7 @@ function typescriptLib(): string {
  */
 async function cliAssets(stagingDir: string): Promise<readonly string[]> {
   const lib = path.join(stagingDir, "lib");
-  await cp(typescriptLib(), lib, { recursive: true });
+  await cp(tsrsLib(), lib, { recursive: true });
   if (!(await Bun.file(FLASHER).exists())) {
     console.log("panio-flasher is not built, so dist/panio looks for it beside itself");
     return ["runtime", lib];

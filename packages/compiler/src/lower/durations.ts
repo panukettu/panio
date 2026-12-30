@@ -1,4 +1,4 @@
-import { type Node, isConditionalExpression } from "typescript/ast";
+import { type Node, isConditionalExpression } from "tsrs/ast";
 
 import { evaluate } from "../analysis/constants.ts";
 import { reportDuration } from "../analysis/program.ts";

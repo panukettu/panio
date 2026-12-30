@@ -7,7 +7,7 @@ import {
   isCallExpression,
   isPropertyAccessExpression,
   isTemplateExpression,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { evaluate } from "../analysis/constants.ts";
 import { isConcatenation, isJoin, runsFunction, textOperands } from "../analysis/texts.ts";

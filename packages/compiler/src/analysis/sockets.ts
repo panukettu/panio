@@ -1,4 +1,4 @@
-import { type Node, isCallExpression, isPropertyAccessExpression } from "typescript/ast";
+import { type Node, isCallExpression, isPropertyAccessExpression } from "tsrs/ast";
 
 import { unwrap } from "../ast.ts";
 import { httpType } from "../facts.ts";

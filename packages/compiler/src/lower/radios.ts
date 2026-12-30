@@ -1,5 +1,5 @@
 import type { BleValueType } from "@0xp/panio/hal";
-import type { CallExpression, Node } from "typescript/ast";
+import type { CallExpression, Node } from "tsrs/ast";
 
 import { BOOL, F32, I32, STRING, U32, U8, VOID, arrayPointer, cIdentifier } from "../ctypes.ts";
 import type {

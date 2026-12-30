@@ -20,7 +20,7 @@ import {
   isSwitchStatement,
   isVariableDeclaration,
   isWhileStatement,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { children, isMemberName } from "../ast.ts";
 import { COMPARISONS } from "../lower/numbers.ts";

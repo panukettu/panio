@@ -12,7 +12,7 @@ import {
   isPropertyAccessExpression,
   isSpreadAssignment,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { bodyDescendants } from "../analysis/callbacks.ts";
 import { isWrittenAsJson } from "../analysis/json.ts";

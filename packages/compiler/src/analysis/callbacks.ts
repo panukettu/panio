@@ -5,7 +5,7 @@ import {
   SyntaxKind,
   isCallExpression,
   isPropertyAccessExpression,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { children, filledArray, isFunctionNode, outermost } from "../ast.ts";
 import type { FunctionNode, Project } from "../types.ts";

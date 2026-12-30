@@ -5,7 +5,7 @@ import {
   isBinaryExpression,
   isCallExpression,
   isForOfStatement,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { changeAt } from "../analysis/arrays.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback } from "../analysis/callbacks.ts";

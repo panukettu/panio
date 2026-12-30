@@ -9,7 +9,7 @@ import {
   isImportSpecifier,
   isPropertyAccessExpression,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { isConst, isMemberName, outermost, typedElements, writtenTarget } from "../ast.ts";
 import { resolveBinding } from "../scope.ts";

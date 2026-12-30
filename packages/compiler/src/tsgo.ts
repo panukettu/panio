@@ -2,12 +2,12 @@ import { chmod, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 
-import tsPkg from "typescript/package.json" with { type: "json" };
+import tsPkg from "tsrs/package.json" with { type: "json" };
 
 import type { NamedBlob } from "./types.ts";
 
 const EMBEDDED_ROOT = "lib";
-const EXE_NAME = process.platform === "win32" ? "tsc.exe" : "tsc";
+const EXE_NAME = process.platform === "win32" ? "tsrs.exe" : "tsrs";
 const READY_MARKER = ".ready";
 
 function isNamedBlob(blob: Blob): blob is NamedBlob {
@@ -61,7 +61,7 @@ async function extractEmbedded(): Promise<string | undefined> {
   return path.join(target, EXE_NAME);
 }
 
-/** Undefined leaves the lookup in `node_modules` to `typescript`. */
+/** Undefined leaves the lookup in `node_modules` to `tsrs`. */
 export async function resolveTsserverPath(): Promise<string | undefined> {
   const explicit = process.env["PANIO_TSGO_BIN"];
   if (explicit !== undefined && explicit !== "") {

@@ -1,4 +1,4 @@
-import type { Node } from "typescript/ast";
+import type { Node } from "tsrs/ast";
 
 import { conditionReads } from "./analysis/conditions.ts";
 import { isPolled } from "./analysis/usage.ts";

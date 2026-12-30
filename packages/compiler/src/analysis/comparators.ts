@@ -1,4 +1,4 @@
-import type { Node } from "typescript/ast";
+import type { Node } from "tsrs/ast";
 
 import type { Analysis, ArraySource, FunctionNode } from "../types.ts";
 import { arraySource, changeAt } from "./arrays.ts";

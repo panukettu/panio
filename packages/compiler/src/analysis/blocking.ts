@@ -23,7 +23,7 @@ import {
   isSwitchStatement,
   isVariableDeclaration,
   isWhileStatement,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import {
   contains,

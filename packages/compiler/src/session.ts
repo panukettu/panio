@@ -7,8 +7,8 @@ import {
   ModuleKind,
   ModuleResolutionKind,
   ScriptTarget,
-} from "typescript/async";
-import { createFileSystemLayer } from "typescript/fs";
+} from "tsrs/async";
+import { createFileSystemLayer } from "tsrs/fs";
 
 import { generateBoardDts } from "./board-dts.ts";
 import { modulePath, routePaths } from "./project.ts";

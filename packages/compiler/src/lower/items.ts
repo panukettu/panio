@@ -1,9 +1,4 @@
-import {
-  type Expression,
-  type Node,
-  isArrayLiteralExpression,
-  isSpreadElement,
-} from "typescript/ast";
+import { type Expression, type Node, isArrayLiteralExpression, isSpreadElement } from "tsrs/ast";
 
 import { isInlined } from "../analysis/arrays.ts";
 import { evaluate } from "../analysis/constants.ts";

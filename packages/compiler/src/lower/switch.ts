@@ -7,7 +7,7 @@ import {
   isBreakStatement,
   isCaseClause,
   type Node,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { isPure } from "../analysis/constants.ts";
 import { BOOL, countsUsers, declare } from "../ctypes.ts";

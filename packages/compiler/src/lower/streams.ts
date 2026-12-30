@@ -5,7 +5,7 @@ import {
   isArrowFunction,
   isAwaitExpression,
   isReturnStatement,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { bodyDescendants, isInlineCallback } from "../analysis/callbacks.ts";
 import { entryOf, propertyKey, resolveRef } from "../analysis/refs.ts";

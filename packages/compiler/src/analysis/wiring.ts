@@ -1,5 +1,5 @@
 import type { PinDefinition } from "@0xp/panio/hal";
-import type { Node } from "typescript/ast";
+import type { Node } from "tsrs/ast";
 
 import type {
   Analysis,

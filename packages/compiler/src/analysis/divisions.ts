@@ -5,7 +5,7 @@ import {
   isBinaryExpression,
   isBindingElement,
   isPropertyAccessExpression,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { descendants } from "../ast.ts";
 import type { Analysis } from "../types.ts";

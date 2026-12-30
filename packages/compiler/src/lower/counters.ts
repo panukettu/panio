@@ -10,7 +10,7 @@ import {
   isPostfixUnaryExpression,
   isPrefixUnaryExpression,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { evaluate } from "../analysis/constants.ts";
 import { descendants, unwrap, writtenTarget } from "../ast.ts";

@@ -9,7 +9,7 @@ import {
   isPropertyAssignment,
   type ParameterDeclaration,
   isParameterDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { bodyDescendants } from "../analysis/callbacks.ts";
 import { canBeOnHeap } from "../analysis/pointers.ts";

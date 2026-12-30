@@ -12,7 +12,7 @@ import {
   isForStatement,
   isIfStatement,
   isReturnStatement,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import {
   type NodeHandlers,

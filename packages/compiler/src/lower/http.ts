@@ -9,7 +9,7 @@ import {
   isConditionalExpression,
   isNewExpression,
   isPropertyAccessExpression,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { evaluate } from "../analysis/constants.ts";
 import { namedOption, optionName } from "../analysis/radios.ts";

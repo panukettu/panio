@@ -9,7 +9,7 @@ import {
   isPropertyAssignment,
   isTemplateExpression,
   isTemplateSpan,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import { descendants, isFunctionNode, outermost, unwrap } from "../ast.ts";
 import { isScalar, isString } from "../ctypes.ts";

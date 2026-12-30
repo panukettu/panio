@@ -19,7 +19,7 @@ import {
   isReturnStatement,
   isSpreadElement,
   isVariableDeclaration,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import {
   arrayElements,

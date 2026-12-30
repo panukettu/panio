@@ -1,4 +1,4 @@
-import { type CallExpression, type Expression, isSpreadElement } from "typescript/ast";
+import { type CallExpression, type Expression, isSpreadElement } from "tsrs/ast";
 
 import { evaluate } from "../analysis/constants.ts";
 import { U16, valueType } from "../ctypes.ts";

@@ -29,7 +29,7 @@ import {
   isReturnStatement,
   isSwitchStatement,
   isWhileStatement,
-} from "typescript/ast";
+} from "tsrs/ast";
 
 import {
   type NodeHandlers,
