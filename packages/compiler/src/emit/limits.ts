@@ -67,9 +67,9 @@ function isCore0Task({ registration, unit }: Handler): boolean {
   return registration.kind === "spawn" || (registration.kind !== "spawn1" && unit.suspends);
 }
 
-/** A `DigitalIn` that is only read needs no slot. */
+/** An `In` that is only read needs no slot. */
 function listenedPins(codegen: Codegen, device: Device): number {
-  return device.kind === "DigitalIn"
+  return device.kind === "In"
     ? Math.min(1, handledEvents(codegen, device).size)
     : (LISTENED_PINS[device.kind] ?? 0);
 }

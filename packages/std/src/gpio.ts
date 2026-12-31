@@ -1,28 +1,37 @@
 import {
+  HIGH,
+  LOW,
+  NONE,
   type EventEmitter,
   type EventSource,
   type GpioHal,
   type GpioPull,
   type Hal,
+  type InputPull,
   type Pin,
+  type PinLevel,
   type bool,
   createEventSource,
 } from "@0xp/panio/hal";
 
 import type { HalDevice } from "./types.ts";
 
-export interface DigitalOutOptions {
-  /** Level on attach; low by default. */
-  readonly initial?: bool;
+export { HIGH, LOW, NONE, type InputPull, type PinLevel } from "@0xp/panio/hal";
+
+function pullOf(pull: InputPull): GpioPull {
+  if (pull === NONE) {
+    return "none";
+  }
+  return pull ? "up" : "down";
 }
 
-export class DigitalOut implements HalDevice {
+export class Out implements HalDevice {
   readonly #pin: Pin<number, "gpio">;
-  readonly #initial: bool;
+  readonly #initial: PinLevel;
   #gpio: GpioHal | undefined;
-  #level: bool;
+  #level: PinLevel;
 
-  constructor(pin: Pin<number, "gpio">, { initial = false }: DigitalOutOptions = {}) {
+  constructor(pin: Pin<number, "gpio">, initial: PinLevel = LOW) {
     this.#pin = pin;
     this.#initial = initial;
     this.#level = initial;
@@ -44,11 +53,11 @@ export class DigitalOut implements HalDevice {
   }
 
   high(): void {
-    this.write(true);
+    this.write(HIGH);
   }
 
   low(): void {
-    this.write(false);
+    this.write(LOW);
   }
 
   toggle(): void {
@@ -61,13 +70,8 @@ export class DigitalOut implements HalDevice {
   }
 }
 
-export interface DigitalInOptions {
-  /** `"none"` by default. */
-  readonly pull?: GpioPull;
-}
-
 /** Reports every edge. `Button` debounces. */
-export class DigitalIn implements HalDevice {
+export class In implements HalDevice {
   readonly change: EventSource<bool>;
   readonly rise: EventSource;
   readonly fall: EventSource;
@@ -76,12 +80,14 @@ export class DigitalIn implements HalDevice {
   readonly #fall: EventEmitter;
   readonly #pin: Pin<number, "gpio">;
   readonly #pull: GpioPull;
+  readonly #activeLow: bool;
   #gpio: GpioHal | undefined;
   #unsubscribe: (() => void) | undefined;
 
-  constructor(pin: Pin<number, "gpio">, { pull = "none" }: DigitalInOptions = {}) {
+  constructor(pin: Pin<number, "gpio">, pull: InputPull = NONE) {
     this.#pin = pin;
-    this.#pull = pull;
+    this.#pull = pullOf(pull);
+    this.#activeLow = pull === HIGH;
     this.#change = createEventSource<bool>(`${pin.name}.change`);
     this.#rise = createEventSource(`${pin.name}.rise`);
     this.#fall = createEventSource(`${pin.name}.fall`);
@@ -108,6 +114,11 @@ export class DigitalIn implements HalDevice {
   /** Low while no HAL is attached. */
   read(): bool {
     return this.#gpio?.read(this.#pin) ?? false;
+  }
+
+  /** Polarity-aware level; false while no HAL is attached. */
+  active(): bool {
+    return this.#gpio === undefined ? false : this.#gpio.read(this.#pin) !== this.#activeLow;
   }
 
   async #onEdge(level: bool): Promise<void> {

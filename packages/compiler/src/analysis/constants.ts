@@ -41,7 +41,7 @@ import {
 } from "../ast.ts";
 import { intRange, isIntName } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
-import type { Analysis, ArrayNode, Constant, Ref } from "../types.ts";
+import type { Analysis, ArrayNode, Binding, Constant, Ref } from "../types.ts";
 import { declarationRef, isImmutable, propertyKey, recordProperty, resolveRef } from "./refs.ts";
 
 /** Array lengths are `uint16_t` and stay positive as `int16_t`, like those of channels. */
@@ -172,10 +172,25 @@ const GLOBAL_NUMBERS = new Map([
   ["NaN", Number.NaN],
 ]);
 
+const BUILTIN_CONSTANTS = new Map<string, Constant>([
+  ["HIGH", true],
+  ["LOW", false],
+  ["NONE", "none"],
+]);
+
+function evaluateExternal(binding: Binding | undefined, name: string): Constant | undefined {
+  if (binding === undefined) {
+    return GLOBAL_NUMBERS.get(name);
+  }
+  return binding.kind === "panio" && binding.module !== "@0xp/panio/board"
+    ? BUILTIN_CONSTANTS.get(binding.name)
+    : undefined;
+}
+
 function evaluateIdentifier(analysis: Analysis, node: Identifier): Constant | undefined {
   const binding = resolveBinding(analysis.project, node);
   if (binding?.kind !== "declaration") {
-    return binding === undefined ? GLOBAL_NUMBERS.get(node.text) : undefined;
+    return evaluateExternal(binding, node.text);
   }
   if (isBindingElement(binding.node)) {
     return evaluateElement(analysis, binding.node);

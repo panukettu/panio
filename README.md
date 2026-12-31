@@ -208,9 +208,9 @@ Import by name from `@0xp/panio/std` or a subpath. The [driver table](specs/spec
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `/core`                            | `Program`, `Channel`, `us`, `ms`, `sec`, `hz`, `sleep`, `log`, `now`, `nowUs`, `clamp`, `mapRange`                           |
 | `/sleep`                           | `deepSleep`, `wakeReason`                                                                                                    |
-| `/input`, `/led`, `/gpio`          | `Button`, `RotaryEncoder`, `Led`, `NeoPixel`, `DigitalIn`, `DigitalOut`                                                      |
+| `/input`, `/led`, `/gpio`          | `Button`, `RotaryEncoder`, `Led`, `NeoPixel`, `In`, `Out`, `HIGH`, `LOW`, `NONE`                                             |
 | `/bus`, `/shift`                   | `I2cDevice`, `SpiDevice`, `ShiftIn`, `ShiftOut`                                                                              |
-| `/analog`, `/uart`, `/ultrasonic`  | `AnalogInput`, `Uart`, `Ultrasonic`                                                                                          |
+| `/analog`, `/uart`, `/ultrasonic`  | `Analog`, `Uart`, `Ultrasonic`                                                                                               |
 | `/motor`, `/stepper`, `/buzzer`    | `Servo`, `Motor` (2 or 3 pins), `Stepper`, `Buzzer`                                                                          |
 | `/gfx`, `/jpeg`                    | `Canvas`, `rgb565`, `decodeJpegToCanvas`                                                                                     |
 | `/camera`, `/sd`                   | `Camera`, `SdCard`                                                                                                           |
@@ -221,7 +221,7 @@ Import by name from `@0xp/panio/std` or a subpath. The [driver table](specs/spec
 | `/drivers/` IMUs and GY-85         | `MPU6050`, `MPU6500`, `MPU9250`, `MPU9255`, `MPU6886`, `ADXL345`, `QMC5883L`, `ITG3205`, `BMP085`                            |
 | `/drivers/` clocks, memory and I/O | `DS3231`, `DS1307`, `BM8563`, `AT24C32`, `ADS1115`, `PCA9685`                                                                |
 | `/drivers/` power                  | `INA219`, `INA226`, `INA3221`, `AP33772S`, `FUSB302`, `IP2368`, `IP2366`, `IP2363`, `IP2369`, `SW2303`                       |
-| `/pulse`                           | `PulsePin`, `DShot`, `IrNec`, `DHT11`, `DS18B20`, `Ook433`                                                                   |
+| `/pulse`                           | `Pulse`, `DShot`, `IrNec`, `DHT11`, `DS18B20`, `Ook433`                                                                      |
 | `/ble-central`, `/audio`           | `BleCentral`, `AudioInput`, `AudioOutput`                                                                                    |
 
 `/pulse` and `/audio` run in the simulator and compile for ESP32 and RP2. `/ble-central` does the same on boards with BLE.

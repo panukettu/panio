@@ -23,7 +23,7 @@ const TRANSFERS: Readonly<Record<string, Readonly<Record<string, TransferShape>>
   ShiftIn: { read: ["rx"] },
   Camera: { capture: ["rx"] },
   SdCard: { read: ["at", "rx"], write: ["at", "tx"], append: ["at", "tx"] },
-  PulsePin: { tx: ["tx"], rx: ["other", "rx"], txRx: ["tx", "other", "rx"] },
+  Pulse: { tx: ["tx"], rx: ["other", "rx"], txRx: ["tx", "other", "rx"] },
   AudioInput: { read: ["rx"] },
   AudioOutput: { write: ["tx"] },
   BleCentral: {

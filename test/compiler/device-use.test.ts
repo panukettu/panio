@@ -7,7 +7,7 @@ import { compileProject } from "#compiler";
 import { compile } from "./c11.ts";
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
-import { ADXL345, Ble, BleCentral, Button, DigitalIn, HttpServer, ILI9486, MAX7219, NeoPixel, Program, RotaryEncoder, SSD1306, SdCard, UdpSocket, Wifi, decodeJpegToCanvas, log, ms, sec, sleep } from "@0xp/panio/std";
+import { ADXL345, Ble, BleCentral, Button, HIGH, HttpServer, ILI9486, In, LOW, MAX7219, NONE, NeoPixel, Program, RotaryEncoder, SSD1306, SdCard, UdpSocket, Wifi, decodeJpegToCanvas, log, ms, sec, sleep } from "@0xp/panio/std";
 `;
 
 const I2C = "sda: board.pins.GP4, scl: board.pins.GP5";
@@ -61,8 +61,14 @@ test.each<Warned>([
   [
     "FLOATING_INPUT",
     "esp32",
-    app("door: new DigitalIn(board.pins.GPIO34)"),
-    '`door` reads noise while nothing drives GPIO34, which has no pull resistors; add `pull: "none"` if the circuit has a resistor or always drives the pin',
+    app("door: new In(board.pins.GPIO34)"),
+    "`door` reads noise while nothing drives GPIO34, which has no pull resistors; pass `NONE` if the circuit has a resistor or always drives the pin",
+  ],
+  [
+    "FLOATING_INPUT",
+    "pico",
+    app("door: new In(board.pins.GP14)"),
+    "`door` reads noise while nothing drives GP14; pass `HIGH` or `LOW` to enable an internal pull, or `NONE` if the circuit has a resistor or always drives the pin",
   ],
   [
     "DEVICE_NOT_STARTED",
@@ -184,7 +190,9 @@ test.each<Case>([
     "inputs with a pull, or with a reason for none",
     "pico",
     app(`a: new Button(board.pins.GP15, { pull: "none" }),
-      b: new DigitalIn(board.pins.GP14, { pull: "down" }),
+      b: new In(board.pins.GP14, LOW),
+      c: new In(board.pins.GP11, HIGH),
+      d: new In(board.pins.GP10, NONE),
       knob: new RotaryEncoder(board.pins.GP12, board.pins.GP13)`),
   ],
   [

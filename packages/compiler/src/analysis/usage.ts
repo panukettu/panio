@@ -482,7 +482,7 @@ function busOf(device: ProgramDevice): BusRef | undefined {
 
 /** What all devices of a kind share, because the HAL has only one of it. */
 const SHARED_BY_KIND: Partial<Record<ProgramDevice["kind"], string>> = {
-  AnalogInput: "the ADC",
+  Analog: "the ADC",
   NeoPixel: "the NeoPixel output",
 };
 

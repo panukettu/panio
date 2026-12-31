@@ -166,9 +166,9 @@ describe("serverUrl", () => {
 test("async `watch` and `when` follow a sensor, and report a run that fails", async () => {
   const app = `import { board } from "@0xp/panio/board";
 import { Program, log, ms, now } from "@0xp/panio/std/core";
-import { AnalogInput } from "@0xp/panio/std/analog";
+import { Analog } from "@0xp/panio/std/analog";
 
-const program = new Program(board, { devices: { pot: new AnalogInput(board.pins.GP26) } });
+const program = new Program(board, { devices: { pot: new Analog(board.pins.GP26) } });
 const { pot } = program.devices;
 program.watch(async () => await pot.read(), (value, prev) => log(\`\${prev} -> \${value} @\${now()}\`));
 program.when(

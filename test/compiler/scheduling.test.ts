@@ -6,12 +6,12 @@ import { compile } from "./c11.ts";
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
 import { asU32, type f32, type i32, type u8, type u32 } from "@0xp/panio/hal";
-import { Button, Channel, DigitalIn, Led, Program, clamp, log, ms, now, nowUs, sleep } from "@0xp/panio/std";
+import { Button, Channel, HIGH, In, Led, Program, clamp, log, ms, now, nowUs, sleep } from "@0xp/panio/std";
 const program = new Program(board, {
   state: { a: 0, b: 0, page: 0 as u8, go: false, text: "off", deadline: 0 as u32, xs: [3, 1, 2], ys: [0], log: [] as number[] },
   devices: {
     button: new Button(board.pins.GP15, { pull: "up" }),
-    pin: new DigitalIn(board.pins.GP14, { pull: "up" }),
+    pin: new In(board.pins.GP14, HIGH),
     led: new Led(board.pins.LED),
   },
 });
@@ -136,6 +136,7 @@ test.each([
 
 test("BLOCKING_LOOP for a pin without a time limit", async () => {
   await expectWarnings("BLOCKING_LOOP", "over a limit", task("while (!pin.read()) {} //!"));
+  await expectWarnings("BLOCKING_LOOP", "over a limit", task("while (!pin.active()) {} //!"));
 });
 
 test("BLOCKING_LOOP for an array of the task, which nothing else can change", async () => {

@@ -1,7 +1,7 @@
 import type { NeoPixelOrder } from "@0xp/panio/hal";
 import type { NewExpression, Node } from "tsrs/ast";
 
-import type { Analysis, Device, PinPull, ProgramDevice } from "../types.ts";
+import type { Analysis, Constant, Device, PinPull, ProgramDevice } from "../types.ts";
 import {
   buildAds1115,
   buildGc9a01,
@@ -24,6 +24,7 @@ import {
   boolOption,
   checkedInt,
   choice,
+  constant,
   deviceBase,
   floatOption,
   hzOption,
@@ -38,7 +39,7 @@ import {
   buildAudioOutput,
   buildDShot,
   buildOok,
-  buildPulsePin,
+  buildPulse,
   pulseLine,
 } from "./signal-devices.ts";
 import { WAVE_BUILDERS } from "./wave-devices.ts";
@@ -55,26 +56,58 @@ const PULLS: readonly PinPull[] = ["none", "up", "down"];
 /** Clock pulses after a sample that select each gain. */
 const HX711_PULSES: Readonly<Record<number, number>> = { 128: 1, 32: 2, 64: 3 };
 
-function buildDigitalOut(context: DeviceContext): Device | undefined {
+function initialLevel(context: DeviceContext): boolean {
+  const arg = argument(context, 1);
+  if (arg === undefined) {
+    return false;
+  }
+  const value = constant(context, arg);
+  if (typeof value === "boolean") {
+    return value;
+  }
+  if (value !== undefined) {
+    context.analysis.reporter.error(arg, "DEVICE_OPTION", "`initial` must be `HIGH` or `LOW`");
+  }
+  return false;
+}
+
+const PULL_VALUES = new Map<Constant, PinPull>([
+  [true, "up"],
+  [false, "down"],
+  ["none", "none"],
+]);
+
+function inputPull(context: DeviceContext): PinPull {
+  const arg = argument(context, 1);
+  const value = arg && constant(context, arg);
+  const pull = value === undefined ? undefined : PULL_VALUES.get(value);
+  if (arg !== undefined && value !== undefined && pull === undefined) {
+    const message = "`pull` must be `HIGH`, `LOW` or `NONE`";
+    context.analysis.reporter.error(arg, "DEVICE_OPTION", message);
+  }
+  return pull ?? "none";
+}
+
+function buildOut(context: DeviceContext): Device | undefined {
   const pin = claim(context, argument(context, 0), "output");
   return (
     pin && {
       ...deviceBase(context, [pin]),
-      kind: "DigitalOut",
+      kind: "Out",
       pin: pin.pin.id,
-      initial: boolOption(context, "initial", false),
+      initial: initialLevel(context),
     }
   );
 }
 
-function buildDigitalIn(context: DeviceContext): Device | undefined {
+function buildIn(context: DeviceContext): Device | undefined {
   const pin = claim(context, argument(context, 0), "input");
   return (
     pin && {
       ...deviceBase(context, [pin]),
-      kind: "DigitalIn",
+      kind: "In",
       pin: pin.pin.id,
-      pull: choice(context, "pull", PULLS) ?? "none",
+      pull: inputPull(context),
     }
   );
 }
@@ -137,7 +170,7 @@ function buildAnalog(context: DeviceContext): Device | undefined {
   return (
     pin && {
       ...deviceBase(context, [pin]),
-      kind: "AnalogInput",
+      kind: "Analog",
       pin: pin.pin.id,
       samples: intOption(context, { key: "samples", min: 1, max: 64 }),
     }
@@ -260,8 +293,8 @@ function buildHx711(context: DeviceContext): Device | undefined {
 }
 
 const BUILDERS: Readonly<Record<string, DeviceBuilder>> = {
-  DigitalOut: buildDigitalOut,
-  DigitalIn: buildDigitalIn,
+  Out: buildOut,
+  In: buildIn,
   I2cDevice: buildRawI2c,
   SpiDevice: buildRawSpi,
   Led: buildLed,
@@ -271,7 +304,7 @@ const BUILDERS: Readonly<Record<string, DeviceBuilder>> = {
   ST7789: buildSt7789,
   GC9A01: buildGc9a01,
   BME280: plainChip("BME280", 0x76),
-  AnalogInput: buildAnalog,
+  Analog: buildAnalog,
   Uart: buildUart,
   Servo: buildServo,
   Motor: buildMotor,
@@ -293,7 +326,7 @@ const BUILDERS: Readonly<Record<string, DeviceBuilder>> = {
   Stepper: buildStepper,
   Camera: buildCamera,
   SdCard: buildSdCard,
-  PulsePin: buildPulsePin,
+  Pulse: buildPulse,
   DShot: buildDShot,
   IrNec: pulseLine("IrNec"),
   DHT11: pulseLine("DHT11"),
@@ -320,8 +353,10 @@ const OPTIONS_INDEX: Readonly<Record<string, number>> = {
   Camera: 0,
 };
 
+const POSITIONAL_OPTIONS = new Set(["DShot", "Out", "In"]);
+
 function optionsArgument(className: string, node: NewExpression): Node | undefined {
-  if (className === "DShot") {
+  if (POSITIONAL_OPTIONS.has(className)) {
     return undefined;
   }
   const isOptionsOnly = isTwoPinMotor(className, node) || (className === "SdCard" && isSdMmc(node));

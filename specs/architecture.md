@@ -202,7 +202,7 @@ These programs compile, but do not do what they say. When the compiler cannot te
 | `IGNORED_RESULT`     | The `Result` of `init`, `start`, `connect` and other setup calls is discarded                             | `const _ready = await oled.init();`, or a call of `isConnected()` or the like anywhere                                                              |
 | `DEVICE_NOT_STARTED` | A device is used, or a radio or server created, and nothing calls its start method                        | Devices that need no start                                                                                                                          |
 | `NOT_SHOWN`          | A canvas or strip is drawn on and nothing calls `flush()` or `show()`                                     | A canvas that another display copies                                                                                                                |
-| `FLOATING_INPUT`     | `Button` or `DigitalIn` without `pull`                                                                    | Any explicit `pull`, also `"none"`, and buttons that the board itself wires                                                                         |
+| `FLOATING_INPUT`     | `Button` without `pull`, or `In` without a pull argument                                                  | Any explicit `pull` (including `"none"`), `In` with `HIGH`/`LOW`/`NONE`, and buttons that the board itself wires                                    |
 | `BLOCKING_LOOP`      | A loop without `await` that never ends, or waits for the clock, a pin, or a value only other tasks change | Waits below 1 ms, pin waits with a `nowUs()` limit, values the other core writes, a lone `spawn1` task, and clock or pin waits in module-level code |
 | `CLOCK_WRAP`         | `now() < deadline` with `deadline = now() + n`, and `now() - since < n`                                   | `(now() - since) >>> 0 < n`                                                                                                                         |
 | `SLOW_HANDLER`       | An `every` handler whose certain, constant sleeps last at least as long as its interval                   | Sleeps that depend on a condition or a variable                                                                                                     |
@@ -233,7 +233,7 @@ On all RP2 and Xtensa boards, `.panio/board.d.ts` exposes `program.spawn1(...)`.
 
 - **RP2040 / RP2350**: Launches a second bare-metal `panio-rt` executor via `multicore_launch_core1()`. Cross-core wakeups use the SIO FIFO IRQ, or the target core's alarm IRQ when `persist` reserves the FIFO for flash lockout.
 - **Classic ESP32 and ESP32-S3** pin the core 1 executor via `xTaskCreatePinnedToCore(..., 1)`. Cross-core wakeups use `xTaskNotifyGive()`.
-- **Cross-core access** promotes primitive `program.state` fields used on core 1 to C11 `_Atomic` with cross-core dirty-bit wakeup. Use `Channel<T, N>` for streams. The compiler rejects sharing a device, bus, ADC or the NeoPixel output between cores, even across different `AnalogInput` pins or strips.
+- **Cross-core access** promotes primitive `program.state` fields used on core 1 to C11 `_Atomic` with cross-core dirty-bit wakeup. Use `Channel<T, N>` for streams. The compiler rejects sharing a device, bus, ADC or the NeoPixel output between cores, even across different `Analog` pins or strips.
 
 ### Static Memory Budget
 
@@ -266,7 +266,7 @@ boot -> panio_hal_init() -> init devices and tasks -> repeat:
 - Each async function of `watch` or `when` takes one task, and an async handler another one: there are 16 on RP2 and ESP32 and 8 on AVR. On the board, the first run starts after all module-level code. In the simulator, `watch` starts it at the call, so set state before the `watch` call. Without a heap, an async `watch` cannot give a text that the next one replaces, such as a UART line, an HTTP body, or the address or network name that a `Wifi` method gives (`BORROWED_TEXT`).
 - Runs of one function never overlap and block nothing else. They go on while a handler is running. That handler then runs once more with the latest value, and its `prev` is the value of its own last run. The function that `watch` and `when` return ends all of this: the result of a run that has not ended is dropped.
 - Other conditions and watched functions only see settled state: a cycle checks them after its tasks and watchers, and ends with the first handler or task that one of them starts. The next check goes on from there, so one that keeps changing its own condition leaves the others their turn.
-- A `DigitalIn` in one of them gets an edge interrupt. Writes to state that both cores use wake the executors of both. In Bun, `@0xp/panio/std` checks conditions once everything has settled after a state change, and every millisecond.
+- An `In` in one of them gets an edge interrupt. Writes to state that both cores use wake the executors of both. In Bun, `@0xp/panio/std` checks conditions once everything has settled after a state change, and every millisecond.
 
 ### Persistent state
 
@@ -300,7 +300,7 @@ Use this for settings. AVR EEPROM allows 100,000 writes per cell. RP2 and ESP32 
 Each `spawn`, `spawn1`, suspending handler and `Button` takes one task slot on its core. `HttpServer` reserves an additional `maxConnections` tasks on core 0. Event slots are counted per source.
 
 - One per `Button` or `Ultrasonic` and two per `RotaryEncoder`
-- One per `DigitalIn` with edge handlers
+- One per `In` with edge handlers
 - One per `Wifi` or `Ble` device with a `connected` or `disconnected` handler, shared by both events
 - One per BLE characteristic with a `write` handler, shared by all its handlers
 
@@ -369,7 +369,7 @@ All ESP32 and CYW43 boards support Wi-Fi. The pinned ESP-IDF build lacks NimBLE 
 
 | Feature                 | Runtime                                                                                                                                                                                              |
 | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `PANIO_USE_PULSE`       | `PulsePin` TX, RX and TX/RX use ESP32 RMT or RP2 PIO. `panio_pulse_proto` covers `DShot` 150/300/600 with bidirectional GCR and extended telemetry (EDT), `IrNec`, `DHT11`, `DS18B20` and `Ook433`.  |
+| `PANIO_USE_PULSE`       | `Pulse` TX, RX and TX/RX use ESP32 RMT or RP2 PIO. `panio_pulse_proto` covers `DShot` 150/300/600 with bidirectional GCR and extended telemetry (EDT), `IrNec`, `DHT11`, `DS18B20` and `Ook433`.     |
 | `PANIO_USE_BLE_CENTRAL` | `BleCentral` uses NimBLE GATTC on ESP32 and BTstack `gatt_client` on CYW43. Peripheral-only firmware incurs 0 B of central overhead.                                                                 |
 | `PANIO_USE_AUDIO`       | `AudioInput` and `AudioOutput` use ESP32 `esp_driver_i2s` or RP2 PIO with chained ping-pong DMA. I2S carries 16-bit PCM. Raw PDM input uses the shared third-order `panio_pdm_cic` decimator (64:1). |
 
@@ -387,9 +387,9 @@ The compiler registers [70 hardware drivers and five network devices](spec-v0.md
 
 - `@0xp/panio/std/core` provides `now()` and `nowUs()` for the HAL’s wrapping `u32` millisecond and microsecond clocks. `clamp` bounds a number. `mapRange` returns an `f32` and uses `outMin` when the input endpoints coincide.
 - `Math.exp`, `Math.log`, `Math.log10`, `Math.asin`, `Math.acos`, `Math.atan` and `Math.hypot` use single-precision math. `Math.sign` handles integers and floats. `Math.random()` uses a separate xorshift generator per core.
-- `AnalogInput` averages 1–64 ADC samples and returns a `u16` or a ratio. `Uart` reads bytes or lines and writes bytes or text using bounded buffers (§3 Strings).
+- `Analog` averages 1–64 ADC samples and returns a `u16` or a ratio. `Uart` reads bytes or lines and writes bytes or text using bounded buffers (§3 Strings).
 - `Servo`, `Motor` and `Buzzer` use PWM. `RotaryEncoder` decodes two GPIO inputs and emits `turn` deltas. `Ultrasonic` measures echo width from the low 16 bits of the microsecond timestamp in each GPIO edge event.
-- `I2cDevice` and `SpiDevice` expose raw bus transfers. `DigitalIn` and `DigitalOut` expose GPIO. `Motor` accepts two PWM inputs or a separate PWM pin and two direction inputs.
+- `I2cDevice` and `SpiDevice` expose raw bus transfers. `In` (`read` and polarity-aware `active`) and `Out` expose GPIO with `HIGH`, `LOW` and `NONE` constants. `Motor` accepts two PWM inputs or a separate PWM pin and two direction inputs.
 - Each I2C bus runs at the lowest frequency requested by its devices. Firmware drivers including `SSD1306`, `BME280`, `MPU6050`, `DS3231`, `INA219`, `ADS1115` and `PCA9685` retry a busy bus at 1 ms intervals up to 100 times before reporting a timeout. `NeoPixel.show()` waits the same way while the HAL sends another strip, and then gives the frame up. Waiting strips have no order, so strips that show frames without a pause can keep others from their turn. The 72×40 `SSD1306` uses internal IREF and centered columns.
 
 ### Compile-Time Pin Safety

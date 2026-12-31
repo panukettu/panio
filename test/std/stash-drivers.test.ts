@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 
+import * as hal from "@0xp/panio/hal";
 import { type Hal, type Result, err, hz, ms, ok, us } from "@0xp/panio/hal";
 import { type VirtualI2cDevice, createSimBoard } from "@0xp/panio/hal-sim";
 import * as std from "@0xp/panio/std";
@@ -13,7 +14,8 @@ import { LD2410C } from "@0xp/panio/std/drivers/ld2410c";
 import { MT6701 } from "@0xp/panio/std/drivers/mt6701";
 import { SSD1306 } from "@0xp/panio/std/drivers/ssd1306";
 import { ST7789 } from "@0xp/panio/std/drivers/st7789";
-import { DigitalIn, DigitalOut } from "@0xp/panio/std/gpio";
+import * as gpio from "@0xp/panio/std/gpio";
+import { HIGH, In, LOW, NONE, Out } from "@0xp/panio/std/gpio";
 import { Motor } from "@0xp/panio/std/motor";
 
 import { VirtualAS5600 } from "../../packages/hal-sim/src/devices/as5600.ts";
@@ -31,9 +33,12 @@ const wiring = { sda: pins.GP4, scl: pins.GP5 };
 
 test("std and its subpaths expose the same stash devices", () => {
   expect(std).toMatchObject({
-    ...{ I2cDevice, SpiDevice, DigitalIn, DigitalOut, Motor },
+    ...{ I2cDevice, SpiDevice, In, Out, HIGH, LOW, NONE, Motor },
     ...{ AS5600, GC9A01, HX711, INA226, INA3221, LD2410C, MT6701 },
   });
+  expect([hal.HIGH, hal.LOW, hal.NONE]).toEqual([true, false, "none"]);
+  expect([gpio.HIGH, gpio.LOW, gpio.NONE]).toEqual([true, false, "none"]);
+  expect([std.HIGH, std.LOW, std.NONE]).toEqual([true, false, "none"]);
 });
 
 interface Transfer {
@@ -201,42 +206,69 @@ test("SpiDevice exchanges the shorter length, bounds it and keeps empty transfer
   expect(await device.write([7])).toEqual(err("overrun"));
 });
 
-test("DigitalOut starts at its initial level and tracks what it writes", () => {
+test("Out starts at its initial level and tracks what it writes", () => {
   const mock = new MockHal();
-  const relay = new DigitalOut(pins.GP6, { initial: true });
+  const relay = new Out(pins.GP6, HIGH);
   relay.attachHal(mock.hal);
   expect(mock.gpioModes.get(6)).toBe("output");
   const levels = () => [mock.level(pins.GP6), relay.value()];
-  expect(levels()).toEqual([true, true]);
+  expect(levels()).toEqual([HIGH, HIGH]);
   relay.low();
-  expect(levels()).toEqual([false, false]);
+  expect(levels()).toEqual([LOW, LOW]);
   relay.toggle();
-  expect(levels()).toEqual([true, true]);
-  relay.write(false);
-  expect(levels()).toEqual([false, false]);
+  expect(levels()).toEqual([HIGH, HIGH]);
+  relay.write(LOW);
+  expect(levels()).toEqual([LOW, LOW]);
+  relay.write(HIGH);
+  expect(levels()).toEqual([HIGH, HIGH]);
+  relay.low();
   relay.high();
-  expect(levels()).toEqual([true, true]);
-  const quiet = new DigitalOut(pins.GP7);
-  quiet.attachHal(mock.hal);
-  expect([mock.level(pins.GP7), quiet.value()]).toEqual([false, false]);
+  expect(levels()).toEqual([HIGH, HIGH]);
+  const explicitLow = new Out(pins.GP7, LOW);
+  explicitLow.attachHal(mock.hal);
+  expect([mock.level(pins.GP7), explicitLow.value()]).toEqual([LOW, LOW]);
+  const defaulted = new Out(pins.GP8);
+  defaulted.attachHal(mock.hal);
+  expect([mock.level(pins.GP8), defaulted.value()]).toEqual([LOW, LOW]);
 });
 
-test("DigitalIn reports every edge until it is detached", async () => {
+test("In maps pull polarity, reports active() and every edge until detached", async () => {
   const mock = new MockHal();
-  const door = new DigitalIn(pins.GP6, { pull: "up" });
+  const activeLow = new In(pins.GP6, HIGH);
+  const activeHigh = new In(pins.GP7, LOW);
+  const floating = new In(pins.GP8, NONE);
   const events: unknown[] = [];
-  door.change.subscribe((level) => void events.push(level));
-  door.rise.subscribe(() => void events.push("rise"));
-  door.fall.subscribe(() => void events.push("fall"));
-  expect(door.read()).toBe(false);
-  door.attachHal(mock.hal);
-  expect(door.read()).toBe(true);
-  await mock.drive(pins.GP6, false);
-  expect(door.read()).toBe(false);
-  await mock.drive(pins.GP6, true);
-  expect(events).toEqual([false, "fall", true, "rise"]);
-  door.detachHal();
-  await mock.drive(pins.GP6, false);
+  activeLow.change.subscribe((level) => void events.push(level));
+  activeLow.rise.subscribe(() => void events.push("rise"));
+  activeLow.fall.subscribe(() => void events.push("fall"));
+  expect([activeLow.read(), activeLow.active()]).toEqual([false, false]);
+  expect([activeHigh.read(), activeHigh.active()]).toEqual([false, false]);
+  expect([floating.read(), floating.active()]).toEqual([false, false]);
+  activeLow.attachHal(mock.hal);
+  activeHigh.attachHal(mock.hal);
+  floating.attachHal(mock.hal);
+  expect([mock.gpioPulls.get(6), mock.gpioPulls.get(7), mock.gpioPulls.get(8)]).toEqual([
+    "up",
+    "down",
+    "none",
+  ]);
+  expect([activeLow.read(), activeLow.active()]).toEqual([HIGH, false]);
+  expect([activeHigh.read(), activeHigh.active()]).toEqual([LOW, false]);
+  expect([floating.read(), floating.active()]).toEqual([LOW, false]);
+  await mock.drive(pins.GP6, LOW);
+  expect([activeLow.read(), activeLow.active()]).toEqual([LOW, true]);
+  await mock.drive(pins.GP6, HIGH);
+  expect([activeLow.read(), activeLow.active()]).toEqual([HIGH, false]);
+  expect(events).toEqual([LOW, "fall", HIGH, "rise"]);
+  await mock.drive(pins.GP7, HIGH);
+  expect([activeHigh.read(), activeHigh.active()]).toEqual([HIGH, true]);
+  await mock.drive(pins.GP7, LOW);
+  expect([activeHigh.read(), activeHigh.active()]).toEqual([LOW, false]);
+  await mock.drive(pins.GP8, HIGH);
+  expect([floating.read(), floating.active()]).toEqual([HIGH, true]);
+  activeLow.detachHal();
+  expect([activeLow.read(), activeLow.active()]).toEqual([false, false]);
+  await mock.drive(pins.GP6, LOW);
   expect(events).toHaveLength(4);
 });
 

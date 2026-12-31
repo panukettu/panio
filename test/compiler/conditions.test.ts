@@ -7,7 +7,7 @@ import { compileProject } from "#compiler";
 import { type App, compile, execute } from "./c11.ts";
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
-import { Button, Channel, DigitalIn, Led, Program, Stepper, log, ms, now, sleep } from "@0xp/panio/std";
+import { Button, Channel, HIGH, In, Led, Program, Stepper, log, ms, now, sleep } from "@0xp/panio/std";
 const program = new Program(board, {
   state: { count: 0, go: false, xs: [1, 2], pump: { isOn: false, log: [0] } },
   devices: {
@@ -178,13 +178,13 @@ test("a loop in a condition is told to return, not to wait", async () => {
 
 test("inputs that only conditions read take no event slots", async () => {
   const pins = Array.from({ length: 13 }, (_, index) => `GP${index}`);
-  const inputs = pins.map((pin) => `${pin}: new DigitalIn(board.pins.${pin}, { pull: "up" })`);
+  const inputs = pins.map((pin) => `${pin}: new In(board.pins.${pin}, HIGH)`);
   const source = `import { board } from "@0xp/panio/board";
-import { DigitalIn, Program, log } from "@0xp/panio/std";
+import { HIGH, In, LOW, Program, log } from "@0xp/panio/std";
 const program = new Program(board, { devices: { ${inputs.join(", ")},
-  ${Array.from({ length: 7 }, (_, index) => `b${index}: new DigitalIn(board.pins.GP${index + 13}, { pull: "up" })`).join(", ")} } });
+  ${Array.from({ length: 7 }, (_, index) => `b${index}: new In(board.pins.GP${index + 13}, LOW)`).join(", ")} } });
 const { devices: d } = program;
-program.when(() => ${[...pins.map((pin) => `d.${pin}`), ...Array.from({ length: 7 }, (_, index) => `d.b${index}`)].map((name) => `${name}.read()`).join(" && ")}, () => log("all"));`;
+program.when(() => ${[...pins.map((pin) => `d.${pin}.read()`), ...Array.from({ length: 7 }, (_, index) => `d.b${index}.active()`)].join(" && ")}, () => log("all"));`;
   expect((await compile({ board: "pico", source })).diagnostics).toEqual([]);
 });
 

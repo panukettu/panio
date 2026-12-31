@@ -31,7 +31,7 @@ import {
 import { AudioInput, AudioOutput } from "../../packages/std/src/audio.ts";
 import { BleCentral } from "../../packages/std/src/ble-central.ts";
 import { Camera } from "../../packages/std/src/camera.ts";
-import { DHT11, DS18B20, DShot, IrNec, Ook433, PulsePin } from "../../packages/std/src/pulse.ts";
+import { DHT11, DS18B20, DShot, IrNec, Ook433, Pulse } from "../../packages/std/src/pulse.ts";
 import { SdCard } from "../../packages/std/src/sd.ts";
 import { Stepper } from "../../packages/std/src/stepper.ts";
 
@@ -71,7 +71,7 @@ function setup() {
     camera: createCamera(sim),
     sd: new SdCard({ cmd: pin(38), clk: pin(39), d0: pin(40) }),
     stepper: new Stepper(pin(1), pin(2), { enable: pin(3), maxSpeed: 1000 }),
-    line: new PulsePin(pin(45)),
+    line: new Pulse(pin(45)),
     esc: new DShot(pin(14)),
     ir: new IrNec(pin(21)),
     dht: new DHT11(pin(41)),
@@ -341,7 +341,7 @@ test("every boot after a deep sleep finds its devices closed and the outside unc
       camera: createCamera(sim),
       sd: new SdCard({ cmd: pin(38), clk: pin(39), d0: pin(40) }),
       stepper: new Stepper(pin(1), pin(2)),
-      line: new PulsePin(pin(45)),
+      line: new Pulse(pin(45)),
       mic: new AudioInput(0, { ...pcm, clkPin: pin(43), dataPin: pin(44) }),
     };
     new Program(board, { devices });

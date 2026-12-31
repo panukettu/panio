@@ -2,16 +2,16 @@ import { type Hal, type Pin, type f32, type u16, asU16 } from "@0xp/panio/hal";
 
 import type { HalDevice } from "./types.ts";
 
-export interface AnalogInputOptions {
+export interface AnalogOptions {
   readonly samples?: number;
 }
 
-export class AnalogInput implements HalDevice {
+export class Analog implements HalDevice {
   readonly #pin: Pin<number, "adc">;
   readonly #samples: number;
   #hal: Pick<Hal, "adc"> | undefined;
 
-  constructor(pin: Pin<number, "adc">, { samples = 1 }: AnalogInputOptions = {}) {
+  constructor(pin: Pin<number, "adc">, { samples = 1 }: AnalogOptions = {}) {
     this.#pin = pin;
     this.#samples = Math.max(1, Math.min(64, asU16(samples)));
   }

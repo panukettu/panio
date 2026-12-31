@@ -1,7 +1,7 @@
 // @ts-nocheck `@0xp/panio/board` only exists inside compiler.test.ts, which typechecks this file.
 import { board } from "@0xp/panio/board";
 import type { f32, u8 } from "@0xp/panio/hal";
-import { DigitalIn, Led, Program, log, ms, sleep, us } from "@0xp/panio/std";
+import { HIGH, In, Led, Program, log, ms, sleep, us } from "@0xp/panio/std";
 
 const program = new Program(board, {
   state: {
@@ -22,7 +22,7 @@ const program = new Program(board, {
   },
   devices: {
     led: new Led(board.pins.LED),
-    limit: new DigitalIn(board.pins.GP15, { pull: "up" }),
+    limit: new In(board.pins.GP15, HIGH),
   },
 });
 const { state, devices } = program;

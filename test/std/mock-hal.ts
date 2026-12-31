@@ -249,6 +249,7 @@ class MockBle {
 export class MockHal {
   readonly logs: string[] = [];
   readonly gpioModes = new Map<number, GpioMode>();
+  readonly gpioPulls = new Map<number, GpioPull>();
   readonly pwmFrequencies = new Map<number, number>();
   readonly pwmDuties = new Map<number, number>();
   readonly i2cConfigs: I2cConfig[] = [];
@@ -409,6 +410,7 @@ export class MockHal {
 
   #configureGpio(pin: GpioPin, mode: GpioMode, pull: GpioPull = "none"): void {
     this.gpioModes.set(pin.id, mode);
+    this.gpioPulls.set(pin.id, pull);
     if (mode === "input" && !this.#levels.has(pin.id)) {
       this.#levels.set(pin.id, pull === "up");
     }

@@ -40,7 +40,7 @@ const AUDIO_METHODS: Methods = { close: method("panio_audio_close") };
 export const SIGNAL_METHODS: Readonly<
   Record<SignalDevice["kind"], (structs: StructRegistry) => Methods>
 > = {
-  PulsePin: () => ({}),
+  Pulse: () => ({}),
   DShot: (structs) => ({
     sendThrottle: exchange(dshotOp(structs), "panio_dshot_send", [...THROTTLE, flag("telemetry")]),
     sendBidirectional: exchange(dshotReplyOp(structs), "panio_dshot_ask", THROTTLE),

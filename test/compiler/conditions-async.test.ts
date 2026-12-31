@@ -7,13 +7,13 @@ import { MockHal, createBoard } from "../std/mock-hal.ts";
 import { type App, compile, execute } from "./c11.ts";
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
-import { AnalogInput, Channel, Led, Program, Uart, log, ms, now, sleep } from "@0xp/panio/std";
+import { Analog, Channel, Led, Program, Uart, log, ms, now, sleep } from "@0xp/panio/std";
 import type { PollOptions } from "@0xp/panio/std/core";
 const program = new Program(board, {
   state: { count: 0, xs: [1, 2] },
   devices: {
     led: new Led(board.pins.LED),
-    pot: new AnalogInput(board.pins.GP26),
+    pot: new Analog(board.pins.GP26),
     serial: new Uart(board.uart1, { tx: board.pins.GP4, rx: board.pins.GP5, baud: 9600 }),
   },
 });

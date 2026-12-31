@@ -130,7 +130,7 @@ type Files = Readonly<Record<string, string>>;
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
 import { BME280, Ble, Button, Channel, Led, NeoPixel, Program, SSD1306, ST7789, Wifi, err, isErr, isOk, log, ms, ok, rgb565, sec, sleep, type Result } from "@0xp/panio/std";
-import { ADS1115, AnalogInput, Buzzer, DS3231, DigitalIn, DigitalOut, HX711, INA219, IP2363, IP2368, MPU6050, Motor, PCA9685, RotaryEncoder, Servo, Uart, Ultrasonic, XPT2046, hz } from "@0xp/panio/std";
+import { ADS1115, Analog, Buzzer, DS3231, HIGH, HX711, INA219, IP2363, IP2368, In, LOW, MPU6050, Motor, NONE, Out, PCA9685, RotaryEncoder, Servo, Uart, Ultrasonic, XPT2046, hz } from "@0xp/panio/std";
 import { asI16, asU8, type f32, type i32, type u8, type u16, type u32 } from "@0xp/panio/hal";
 `;
 
@@ -1234,7 +1234,7 @@ describe("Static Panio TS", () => {
     ...[
       "new Buzzer(board.pins.GP0, { volume: 1.5 })",
       "new Servo(board.pins.GP0, { rangeDeg: 0 })",
-      "new AnalogInput(board.pins.GP26, { samples: 65 })",
+      "new Analog(board.pins.GP26, { samples: 65 })",
       "new RotaryEncoder(board.pins.GP0, board.pins.GP1, { stepsPerDetent: 256 })",
       "new Ultrasonic(board.pins.GP0, board.pins.GP1, { maxDistanceCm: 1130 })",
       `new INA219(board.i2c0, { ${i2c}, shuntOhms: 0 })`,
@@ -1300,7 +1300,7 @@ describe("Static Panio TS", () => {
       source: `new Program(board, { devices: { btn: new Button(board.pins.WL_LED) } }); //!`,
     },
     ...[
-      "new DigitalOut(board.pins.GPIO34)",
+      "new Out(board.pins.GPIO34)",
       "new Led(board.pins.GPIO39)",
       "new Servo(board.pins.GPIO34)",
       "new Buzzer(board.pins.GPIO34)",
@@ -1308,7 +1308,7 @@ describe("Static Panio TS", () => {
       "new Motor(board.pins.GPIO25, { in1: board.pins.GPIO26, in2: board.pins.GPIO35 })",
       "new Ultrasonic(board.pins.GPIO34, board.pins.GPIO35)",
       `new IP2368(board.i2c0, { ${ESP32_I2C}, intPin: board.pins.GPIO34 })`,
-      'new DigitalIn(board.pins.GPIO36, { pull: "down" })',
+      "new In(board.pins.GPIO36, LOW)",
       'new Button(board.pins.GPIO34, { pull: "up" })',
       "new RotaryEncoder(board.pins.GPIO32, board.pins.GPIO34)",
       "new HX711(board.pins.GPIO34, board.pins.GPIO25)",
@@ -1346,7 +1346,7 @@ describe("Static Panio TS", () => {
     })),
     ...[
       "new Led(board.pins.GPIO4)",
-      "new DigitalIn(board.pins.POWER_HOLD)",
+      "new In(board.pins.POWER_HOLD)",
       "new Servo(board.pins.GPIO4)",
       "new SSD1306(board.i2c0, { sda: board.pins.GPIO4, scl: board.pins.GPIO22, width: 8, height: 8 })",
     ].map((device) => ({
@@ -1892,8 +1892,8 @@ describe("Static Panio TS", () => {
   test("rejects analog inputs on different cores that share the ADC", async () => {
     const app = `${PRELUDE}
       const p = new Program(board, { devices: {
-        left: new AnalogInput(board.pins.GP26),
-        right: new AnalogInput(board.pins.GP27),
+        left: new Analog(board.pins.GP26),
+        right: new Analog(board.pins.GP27),
       } });
       p.spawn(async () => { await p.devices.left.read(); });
       p.spawn1(async () => { await p.devices.right.readRatio(); });`;
@@ -1959,7 +1959,7 @@ describe("Static Panio TS", () => {
       `new Program(board, { devices: {
         btn: new Button(board.pins.GPIO34, { pull: "none" }),
         knob: new RotaryEncoder(board.pins.GPIO35, board.pins.GPIO36, { pull: "none" }),
-        level: new AnalogInput(board.pins.GPIO39),
+        level: new Analog(board.pins.GPIO39),
         port: new Uart(board.uart1, { tx: board.pins.GPIO4, rx: board.pins.GPIO33 }),
         echo: new Ultrasonic(board.pins.GPIO25, board.pins.GPIO32),
       } });`,
@@ -4250,7 +4250,7 @@ describe("generated C11", () => {
     const app = `${PRELUDE}
       const program = new Program(board, {
         devices: {
-          light: new AnalogInput(board.pins.GP26, { samples: 4 }),
+          light: new Analog(board.pins.GP26, { samples: 4 }),
           small: new Uart(board.uart0, {
             tx: board.pins.GP0, rx: board.pins.GP1, rxBufferSize: 8, txBufferSize: 4,
           }),

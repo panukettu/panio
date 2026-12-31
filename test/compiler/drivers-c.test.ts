@@ -312,7 +312,7 @@ typedef struct {
 } panio_spi_dev_op_t;
 
 typedef struct { uint8_t pin; bool level; } panio_digital_out_t;
-typedef struct { panio_rt_t *rt; void (*emit)(bool level); uint8_t pin; } panio_digital_in_t;
+typedef struct { panio_rt_t *rt; void (*emit)(bool level); uint8_t pin; bool active_low; } panio_digital_in_t;
 `;
 
 const HARNESS = String.raw`
@@ -1528,16 +1528,20 @@ static void check_gpio(void) {
   assert(!mock.levels[6]);
   panio_digital_out_high(&relay);
   assert(mock.levels[6]);
-  panio_digital_in_t door = {.rt = &rt, .pin = 7, .emit = on_edge}, quiet = {.pin = 8};
+  panio_digital_in_t door = {.rt = &rt, .pin = 7, .emit = on_edge, .active_low = true},
+                     quiet = {.pin = 8};
   panio_digital_in_init(&door, PANIO_GPIO_PULL_UP);
   panio_digital_in_init(&quiet, PANIO_GPIO_PULL_NONE);
   assert(panio_digital_in_read(&door) && !panio_digital_in_read(&quiet));
+  assert(!panio_digital_in_active(&door) && !panio_digital_in_active(&quiet));
   mock_gpio_edge(7, false);
   mock_gpio_edge(8, true);
   run(0);
   assert(!panio_digital_in_read(&door) && panio_digital_in_read(&quiet));
+  assert(panio_digital_in_active(&door) && panio_digital_in_active(&quiet));
   mock_gpio_edge(7, true);
   run(0);
+  assert(!panio_digital_in_active(&door));
   assert(edge_count == 2 && edges[0] == 0 && edges[1] == 1);
 }
 

@@ -44,8 +44,8 @@ import {
 const DEVICE_READS: Partial<Record<ProgramDevice["kind"], readonly string[]>> = {
   Ble: ["isConnected"],
   Button: ["isPressed"],
-  DigitalIn: ["read"],
-  DigitalOut: ["value"],
+  In: ["read", "active"],
+  Out: ["value"],
   HttpServer: ["isRunning", "port"],
   Led: ["isOn"],
   RotaryEncoder: ["position"],
@@ -317,6 +317,6 @@ export function conditionReads(
   );
   return {
     sharedFields: new Set(fields.filter((name) => sharedState.has(name))),
-    inputs: new Set(devices.filter(({ kind }) => kind === "DigitalIn")),
+    inputs: new Set(devices.filter(({ kind }) => kind === "In")),
   };
 }

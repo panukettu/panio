@@ -40,7 +40,7 @@ import type {
   Codegen,
   CoreId,
   Device,
-  DigitalInDevice,
+  InDevice,
   EncoderDevice,
   EventOrigin,
   EveryRegistration,
@@ -525,7 +525,7 @@ const EDGE_EVENTS: InputEvents = {
 /** An async handler can start later, when the argument of the emitter is gone. */
 function input(
   codegen: Codegen,
-  device: DigitalInDevice | EncoderDevice,
+  device: InDevice | EncoderDevice,
   { value, guards }: InputEvents,
   subscribers: readonly Subscriber[],
 ): readonly CodeUnit[] {
@@ -615,7 +615,7 @@ function eventUnits(
     case "RotaryEncoder": {
       return input(codegen, device, TURN_EVENTS, subscribers);
     }
-    case "DigitalIn": {
+    case "In": {
       return input(codegen, device, EDGE_EVENTS, subscribers);
     }
     case "Wifi": {

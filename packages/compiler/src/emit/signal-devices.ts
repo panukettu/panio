@@ -7,7 +7,7 @@ import { initializer } from "./format.ts";
 function pulseState(device: PulseDevice): DeviceState {
   const { pin } = device;
   switch (device.kind) {
-    case "PulsePin": {
+    case "Pulse": {
       const { tickHz, carrierHz, idleLevel } = device;
       const rates = { tick_hz: `${tickHz}u`, carrier_hz: `${carrierHz}u` };
       return [PULSE_PIN, { ...rates, pin, idle_level: idleLevel }];

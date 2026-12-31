@@ -45,3 +45,8 @@ static void panio_digital_in_init(panio_digital_in_t *dev, panio_gpio_pull_t pul
 static bool panio_digital_in_read(const panio_digital_in_t *dev) {
   return panio_hal_gpio_read(dev->pin);
 }
+
+/* @snippet panio_digital_in_active */
+static bool panio_digital_in_active(const panio_digital_in_t *dev) {
+  return panio_hal_gpio_read(dev->pin) != dev->active_low;
+}

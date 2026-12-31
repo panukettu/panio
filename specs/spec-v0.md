@@ -287,9 +287,9 @@ Import by name from `@0xp/panio/std` or its exported subpaths. The compiler supp
 | `/core`       | `Program`, `Channel`, `us`, `ms`, `sec`, `hz`, `sleep`, `now` (ms), `nowUs` (µs), `clamp`, `mapRange`, `log`, `Result`, `ok`, `err`, `isOk`, `isErr`. `timeout` has no firmware lowering. |
 | `/sleep`      | `wakeReason()`, `deepSleep({ after, pin, level })`                                                                                                                                        |
 | `/input`      | `Button` (debounced `press`, `release`, `change`, `longPress`), `RotaryEncoder` (`turn`, `position`, `reset`)                                                                             |
-| `/gpio`       | `DigitalOut` (`write`, `high`, `low`, `toggle`, `value`), `DigitalIn` (`read`, `change`, `rise`, `fall`)                                                                                  |
+| `/gpio`       | `Out` (`write`, `high`, `low`, `toggle`, `value`), `In` (`read`, polarity-aware `active`, `change`, `rise`, `fall`), `HIGH`, `LOW`, `NONE`                                                |
 | `/led`        | `Led` (on/off/toggle/PWM brightness), `NeoPixel` (RGB/HSV helpers)                                                                                                                        |
-| `/analog`     | `AnalogInput` (`read`, `readRatio`, optional sample averaging)                                                                                                                            |
+| `/analog`     | `Analog` (`read`, `readRatio`, optional sample averaging)                                                                                                                                 |
 | `/bus`        | `I2cDevice` (`write`, `read`, `writeRead`, `readReg`, `writeReg`), `SpiDevice` (`write`, `transfer`)                                                                                      |
 | `/shift`      | `ShiftOut` and `ShiftIn` for GPIO shift registers, MSB or LSB first                                                                                                                       |
 | `/uart`       | `Uart` (`write`, `writeByte`, `readByte`, `readLine`)                                                                                                                                     |
@@ -358,11 +358,11 @@ These modules live under `@0xp/panio/std/drivers/`. `@0xp/panio/hal-sim` exports
 
 These stdlib classes have virtual devices and C11 HAL implementations, and the firmware compiler lowers them from `program.devices`.
 
-| Subpath        | Classes                                                    | Availability                                                            |
-| -------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------- |
-| `/pulse`       | `PulsePin`, `DShot`, `IrNec`, `DHT11`, `DS18B20`, `Ook433` | ESP32 and RP2 pulse transmission and capture                            |
-| `/ble-central` | `BleCentral`                                               | BLE boards. Scan, connect, read, write and subscribe to one peripheral. |
-| `/audio`       | `AudioInput`, `AudioOutput`                                | ESP32 and RP2. I2S input and output, PDM input.                         |
+| Subpath        | Classes                                                 | Availability                                                            |
+| -------------- | ------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `/pulse`       | `Pulse`, `DShot`, `IrNec`, `DHT11`, `DS18B20`, `Ook433` | ESP32 and RP2 pulse transmission and capture                            |
+| `/ble-central` | `BleCentral`                                            | BLE boards. Scan, connect, read, write and subscribe to one peripheral. |
+| `/audio`       | `AudioInput`, `AudioOutput`                             | ESP32 and RP2. I2S input and output, PDM input.                         |
 
 `createSimBoard` exposes `sim.stepper` on all boards, `sim.camera` on Xtensa, `sim.sd`, `sim.pulse` and `sim.audio` on non-AVR boards, and `sim.bleCentral` on BLE boards. Use `sim.attachI2c`, `sim.attachSpi`, `sim.attachHx711` or `sim.attachLd2410c` for explicit wiring. The [workbench](architecture.md#virtual-hardware-simulator) recognizes a subset automatically.
 

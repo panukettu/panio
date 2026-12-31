@@ -272,7 +272,7 @@ function deviceEvent(device: Device, name: string): EventOrigin | undefined {
       const event = BUTTON_EVENTS.find((candidate) => candidate === name);
       return event && { kind: "button", device, event };
     }
-    case "DigitalIn": {
+    case "In": {
       const event = EDGE_EVENTS.find((candidate) => candidate === name);
       return event && { kind: "edge", device, event };
     }

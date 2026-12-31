@@ -2,7 +2,7 @@ import { afterEach, describe, expect, expectTypeOf, test } from "bun:test";
 
 import { asU8, type u8 } from "@0xp/panio/hal";
 import { Program, type Result, ms, now, sleep } from "@0xp/panio/std/core";
-import { DigitalIn } from "@0xp/panio/std/gpio";
+import { HIGH, In, LOW } from "@0xp/panio/std/gpio";
 import { Led } from "@0xp/panio/std/led";
 
 import { MockHal, createBoard } from "./mock-hal.ts";
@@ -14,7 +14,8 @@ function boot() {
     state: { count: 0, go: false },
     devices: {
       led: new Led(board.pins.LED),
-      limit: new DigitalIn(board.pins.GP15, { pull: "up" }),
+      limit: new In(board.pins.GP15, HIGH),
+      trigger: new In(board.pins.GP16, LOW),
     },
   });
   running.push(program);
@@ -91,12 +92,18 @@ describe("when", () => {
 
 describe("until", () => {
   test("waits for state that another task sets, and for a pin", async () => {
-    const { mock, board, program, seen, limit } = boot();
+    const { mock, board, program, seen, limit, trigger } = boot();
+    program.when(
+      () => trigger.active(),
+      () => void seen.push("trigger-active"),
+    );
     program.spawn(async () => {
       await program.until(() => program.state.go);
       seen.push("go");
-      await program.until(() => !limit.read());
+      await program.until(() => limit.active());
       seen.push("limit");
+      await program.until(() => trigger.active());
+      seen.push("trigger");
     });
     program.spawn(async () => {
       await sleep(ms(30));
@@ -106,9 +113,12 @@ describe("until", () => {
     expect(seen).toEqual([]);
     await mock.advance(5);
     expect(seen).toEqual(["go"]);
-    await mock.drive(board.pins.GP15, false);
+    await mock.drive(board.pins.GP15, LOW);
     await mock.advance(5);
     expect(seen).toEqual(["go", "limit"]);
+    await mock.drive(board.pins.GP16, HIGH);
+    await mock.advance(5);
+    expect(seen).toEqual(["go", "limit", "trigger-active", "trigger"]);
   });
 
   test("a timeout gives a result, which tells whether the condition was met", async () => {

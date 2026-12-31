@@ -901,14 +901,14 @@ export interface PwmUser {
   readonly timing: PwmTiming;
 }
 
-export interface DigitalOutDevice extends DeviceBase {
-  readonly kind: "DigitalOut";
+export interface OutDevice extends DeviceBase {
+  readonly kind: "Out";
   readonly pin: number;
   readonly initial: boolean;
 }
 
-export interface DigitalInDevice extends DeviceBase {
-  readonly kind: "DigitalIn";
+export interface InDevice extends DeviceBase {
+  readonly kind: "In";
   readonly pin: number;
   readonly pull: PinPull;
 }
@@ -973,7 +973,7 @@ export interface Bme280Device extends DeviceBase {
 }
 
 export interface AnalogDevice extends DeviceBase {
-  readonly kind: "AnalogInput";
+  readonly kind: "Analog";
   readonly pin: number;
   readonly samples: number;
 }
@@ -1322,8 +1322,8 @@ export type SdCardDevice = SdSpiDevice | SdMmcDevice;
 /** Devices whose driver is a part of the HAL. */
 export type HalDevice = StepperDevice | CameraDevice | SdCardDevice;
 
-export interface PulsePinDevice extends DeviceBase {
-  readonly kind: "PulsePin";
+export interface RawPulseDevice extends DeviceBase {
+  readonly kind: "Pulse";
   readonly pin: number;
   readonly tickHz: number;
   readonly carrierHz: number;
@@ -1351,7 +1351,7 @@ export interface OokDevice extends DeviceBase {
   readonly syncLowUs: number;
 }
 
-export type PulseDevice = PulsePinDevice | DShotDevice | PulseLineDevice | OokDevice;
+export type PulseDevice = RawPulseDevice | DShotDevice | PulseLineDevice | OokDevice;
 
 export interface AudioDevice extends DeviceBase {
   readonly kind: "AudioInput" | "AudioOutput";
@@ -1403,8 +1403,8 @@ export interface UdpSocketDevice extends DeviceBase, UdpConfig {
 }
 
 export type Device =
-  | DigitalOutDevice
-  | DigitalInDevice
+  | OutDevice
+  | InDevice
   | RawI2cDevice
   | RawSpiDevice
   | LedDevice
@@ -1484,7 +1484,7 @@ export type EdgeEvent = "change" | "rise" | "fall";
 
 export interface EdgeOrigin {
   readonly kind: "edge";
-  readonly device: DigitalInDevice;
+  readonly device: InDevice;
   readonly event: EdgeEvent;
 }
 

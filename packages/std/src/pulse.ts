@@ -19,7 +19,7 @@ import type { HalDevice } from "./types.ts";
 
 type Gpio = Pin<number, "gpio">;
 type Transfer<T> = Promise<Result<T, HalError>>;
-const HIGH = 0x80_00;
+const PULSE_HIGH = 0x80_00;
 const MASK = 0x7f_ff;
 
 export interface PulseOptions {
@@ -28,7 +28,7 @@ export interface PulseOptions {
   readonly idleLevel?: boolean;
 }
 
-export class PulsePin implements HalDevice {
+export class Pulse implements HalDevice {
   readonly #pin: Gpio;
   readonly #tick: u32;
   readonly #carrier: u32;
@@ -76,10 +76,10 @@ export class PulsePin implements HalDevice {
 }
 
 class Protocol implements HalDevice {
-  protected readonly line: PulsePin;
+  protected readonly line: Pulse;
 
   constructor(pin: Gpio, options: PulseOptions) {
-    this.line = new PulsePin(pin, options);
+    this.line = new Pulse(pin, options);
   }
 
   attachHal(hal: Hal): void {
@@ -96,7 +96,7 @@ function ticks(words: Uint16Array, i: number): number {
 }
 
 function high(words: Uint16Array, i: number): boolean {
-  return (words[i] ?? 0) >= HIGH;
+  return (words[i] ?? 0) >= PULSE_HIGH;
 }
 
 function matches(words: Uint16Array, i: number, level: boolean, us: number): boolean {
@@ -117,9 +117,9 @@ function dshotWords(frame: number, rate: number, bidir: boolean): Uint16Array {
   const width = DSHOT_HZ / rate;
   const words = new Uint16Array(32);
   for (let i = 0; i < 16; i += 1) {
-    const active = Math.round((width * 3) / ((frame & (HIGH >> i)) === 0 ? 8 : 4));
-    words[2 * i] = (bidir ? 0 : HIGH) | active;
-    words[2 * i + 1] = (bidir ? HIGH : 0) | (Math.round(width) - active);
+    const active = Math.round((width * 3) / ((frame & (PULSE_HIGH >> i)) === 0 ? 8 : 4));
+    words[2 * i] = (bidir ? 0 : PULSE_HIGH) | active;
+    words[2 * i + 1] = (bidir ? PULSE_HIGH : 0) | (Math.round(width) - active);
   }
   return words;
 }
@@ -129,7 +129,7 @@ const GCR = [25, 27, 18, 19, 29, 21, 22, 23, 26, 9, 10, 11, 30, 13, 14, 15];
 function gcrLine(words: Uint16Array, rate: number): number {
   let bits = 0;
   let left = 21;
-  const start = words.findIndex((word) => word < HIGH);
+  const start = words.findIndex((word) => word < PULSE_HIGH);
   const end = words.length - Number(ticks(words, words.length - 1) === 0);
   for (let i = Math.max(0, start); i < end; i += 1) {
     const run = Math.round((ticks(words, i) * 5 * rate) / (DSHOT_HZ * 4));
@@ -262,13 +262,13 @@ export class IrNec extends Protocol {
     const upper = extended ? (address >> 8) & 255 : low ^ 255;
     const data = low | (upper << 8) | ((command & 255) << 16) | ((command ^ 255) << 24);
     const words = new Uint16Array(67);
-    words[0] = HIGH | 9000;
+    words[0] = PULSE_HIGH | 9000;
     words[1] = 4500;
     for (let i = 0; i < 32; i += 1) {
-      words[2 + i * 2] = HIGH | 562;
+      words[2 + i * 2] = PULSE_HIGH | 562;
       words[3 + i * 2] = (data & (1 << i)) === 0 ? 562 : 1687;
     }
-    words[66] = HIGH | 562;
+    words[66] = PULSE_HIGH | 562;
     return this.line.tx(words);
   }
 
@@ -394,7 +394,7 @@ function skipRom(command: number): Uint16Array {
   for (let i = 0; i < 16; i += 1) {
     const low = (data & (1 << i)) === 0 ? 60 : 6;
     words[2 * i] = low;
-    words[2 * i + 1] = HIGH | (70 - low);
+    words[2 * i + 1] = PULSE_HIGH | (70 - low);
   }
   return words;
 }
@@ -501,11 +501,11 @@ export class Ook433 extends Protocol {
     const words = new Uint16Array(2 * bits + (this.#sync === 0 ? 0 : 2));
     for (let i = 0; i < bits; i += 1) {
       const one = ((code >>> (bits - i - 1)) & 1) === 1;
-      words[2 * i] = HIGH | (one ? this.#long : this.#short);
+      words[2 * i] = PULSE_HIGH | (one ? this.#long : this.#short);
       words[2 * i + 1] = one ? this.#short : this.#long;
     }
     if (this.#sync !== 0) {
-      words[2 * bits] = HIGH + this.#short;
+      words[2 * bits] = PULSE_HIGH + this.#short;
       words[2 * bits + 1] = this.#sync;
     }
     return this.line.tx(words);

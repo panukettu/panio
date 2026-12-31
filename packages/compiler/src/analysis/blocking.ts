@@ -68,12 +68,12 @@ type Kind =
   | ClockName;
 
 /** Methods that only read something. */
-const DEVICE_READS: Partial<Record<ProgramDevice["kind"], readonly [name: string, kind: Kind]>> = {
-  Ble: ["isConnected", "link"],
-  BleCentral: ["isConnected", "link"],
-  Button: ["isPressed", "shared"],
-  DigitalIn: ["read", "pin"],
-  Wifi: ["isConnected", "link"],
+const DEVICE_READS: Partial<Record<ProgramDevice["kind"], Readonly<Record<string, Kind>>>> = {
+  Ble: { isConnected: "link" },
+  BleCentral: { isConnected: "link" },
+  Button: { isPressed: "shared" },
+  In: { read: "pin", active: "pin" },
+  Wifi: { isConnected: "link" },
 };
 
 const CHANNEL_READS = new Set(["isEmpty", "isFull", "length"]);
@@ -99,8 +99,10 @@ function deviceKind(device: ProgramDevice | undefined, name: string): Kind {
   if (device === undefined) {
     return "open";
   }
-  const [read, kind] = DEVICE_READS[device.kind] ?? [];
-  return read === name && kind !== undefined ? kind : "deviceUse";
+  const reads = DEVICE_READS[device.kind];
+  return reads !== undefined && Object.hasOwn(reads, name)
+    ? (reads[name] ?? "deviceUse")
+    : "deviceUse";
 }
 
 function memberKind({ devices }: ProgramModel, { owner, name }: MemberRef): Kind | undefined {

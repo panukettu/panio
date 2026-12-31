@@ -2,22 +2,22 @@ import { expect, test } from "bun:test";
 
 import { createPin, err, hz, ms, ok } from "@0xp/panio/hal";
 import { createSimBoard } from "@0xp/panio/hal-sim";
-import { AnalogInput, Buzzer, Motor, RotaryEncoder, Servo, Uart, Ultrasonic } from "@0xp/panio/std";
+import { Analog, Buzzer, Motor, RotaryEncoder, Servo, Uart, Ultrasonic } from "@0xp/panio/std";
 
 import { createBoard, MockHal } from "./mock-hal.ts";
 
 const { GP4: pwm, GP6: a, GP7: b } = createBoard(new MockHal().hal, 2).pins;
 
-test("AnalogInput averages full-scale ADC samples and returns a unit ratio", async () => {
+test("Analog averages full-scale ADC samples and returns a unit ratio", async () => {
   const values = [0, 100, 200];
-  const adc = new AnalogInput(createPin(26, "GP26", ["adc"]), { samples: 3 });
+  const adc = new Analog(createPin(26, "GP26", ["adc"]), { samples: 3 });
   adc.attachHal({ ...new MockHal().hal, adc: { read: async () => values.shift() ?? 65535 } });
   expect(await adc.read()).toBe(100);
   expect(await adc.readRatio()).toBe(1);
 });
 
-test("AnalogInput drops a partial average across detach and reattach", async () => {
-  const adc = new AnalogInput(createPin(26, "GP26", ["adc"]), { samples: 2 });
+test("Analog drops a partial average across detach and reattach", async () => {
+  const adc = new Analog(createPin(26, "GP26", ["adc"]), { samples: 2 });
   const hal = { ...new MockHal().hal, adc: { read: async () => 100 } };
   adc.attachHal(hal);
   const reading = adc.read();

@@ -1,4 +1,4 @@
-export { AnalogInput, type AnalogInputOptions } from "./analog.ts";
+export { Analog, type AnalogOptions } from "./analog.ts";
 export { AudioInput, AudioOutput } from "./audio.ts";
 export type { AudioInputConfig, AudioOutputConfig } from "./audio.ts";
 export { BleCentral } from "./ble-central.ts";
@@ -134,8 +134,8 @@ export { XPT2046 } from "./drivers/xpt2046.ts";
 export type { XPT2046Options, Xpt2046Reading } from "./drivers/xpt2046.ts";
 export { Canvas, rgb565 } from "./gfx.ts";
 export type { PixelFormat } from "./gfx.ts";
-export { DigitalIn, DigitalOut } from "./gpio.ts";
-export type { DigitalInOptions, DigitalOutOptions } from "./gpio.ts";
+export { HIGH, In, LOW, NONE, Out } from "./gpio.ts";
+export type { InputPull, PinLevel } from "./gpio.ts";
 export { HttpServer, Response } from "./http.ts";
 export type {
   ChunkWriter,
@@ -160,7 +160,7 @@ export { Led, NeoPixel } from "./led.ts";
 export type { LedOptions, NeoPixelOptions } from "./led.ts";
 export { Motor, Servo } from "./motor.ts";
 export type { MotorOptions, ServoOptions, TwoPinMotorOptions } from "./motor.ts";
-export { DHT11, DS18B20, DShot, IrNec, Ook433, PulsePin } from "./pulse.ts";
+export { DHT11, DS18B20, DShot, IrNec, Ook433, Pulse } from "./pulse.ts";
 export type { DShotRate, DhtReading, NecFrame, OokOptions, PulseOptions } from "./pulse.ts";
 export { SdCard } from "./sd.ts";
 export type { SdData, SdError, SdMmcOptions, SdSpiOptions, SdStat } from "./sd.ts";

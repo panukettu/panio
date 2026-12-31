@@ -9,7 +9,7 @@ import type {
   Expr,
   FunctionScope,
   ParamSpec,
-  PulsePinDevice,
+  RawPulseDevice,
 } from "../types.ts";
 import { childFrame } from "./await.ts";
 import { isMissing, lowerOption } from "./devices.ts";
@@ -40,7 +40,7 @@ function sentFields(scope: FunctionScope, call: CallExpression, view: ArrayView)
   return [`.tx = ${sendingData(scope, call, view)}`, `.tx_len = ${lengthOf(view)}`];
 }
 
-function awaitPulseTx(scope: FunctionScope, call: CallExpression, { cName }: PulsePinDevice): Expr {
+function awaitPulseTx(scope: FunctionScope, call: CallExpression, { cName }: RawPulseDevice): Expr {
   const type = pulseTxOp(scope.codegen.analysis.project.structs);
   const view = sentArray(scope, call.arguments[0] ?? call, U16);
   if (view === undefined) {
@@ -67,7 +67,7 @@ interface Capture {
 /** The level that the line has before a capture. */
 function levelBefore(
   scope: FunctionScope,
-  { idleLevel }: PulsePinDevice,
+  { idleLevel }: RawPulseDevice,
   idle: Node | undefined,
 ): string {
   return isMissing(scope, idle) ? String(idleLevel) : lowerAs(scope, idle, BOOL);
@@ -103,7 +103,7 @@ function awaitCaptured(
 function awaitPulseRx(
   scope: FunctionScope,
   call: CallExpression,
-  device: PulsePinDevice,
+  device: RawPulseDevice,
   { args, pulses }: Listening,
 ): Expr {
   const [config = call, into = call, idle] = args;
@@ -121,7 +121,7 @@ function awaitPulseRx(
 export function awaitPulses(
   scope: FunctionScope,
   call: CallExpression,
-  device: PulsePinDevice,
+  device: RawPulseDevice,
   name: string,
 ): Expr | undefined {
   checkOperandOrder(scope, call, [...call.arguments].flatMap(optionValues));

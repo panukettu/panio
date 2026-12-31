@@ -35,7 +35,7 @@ const AK8963_ADDRESS = 0x0c;
 const RADIO_LED = "WL_LED";
 
 /** Devices that only switch their pin now and then, for which the radio chip is fast enough. */
-const SWITCHED_KINDS = new Set<Device["kind"]>(["Led", "DigitalOut"]);
+const SWITCHED_KINDS = new Set<Device["kind"]>(["Led", "Out"]);
 
 function busName({ bus, id }: BusRef): string {
   return `${bus}${id}`;
@@ -114,13 +114,19 @@ function pulledUpPin(device: Device): number | undefined {
   }
 }
 
+function noPullAdvice(device: Device, isFixed: boolean): string {
+  if (isFixed) {
+    return `\`${device.name}\` needs its pull-up, so use another pin`;
+  }
+  const none = device.kind === "In" ? "`NONE`" : '`pull: "none"`';
+  return `give \`${device.name}\` ${none} and add a resistor to the circuit`;
+}
+
 function checkPull({ reporter }: Analysis, { device, claim: { pin, node } }: OwnedClaim): void {
   const isFixed = pulledUpPin(device) === pin.id;
   const isChosen = "pull" in device && device.pull !== "none";
   if (pin.noPull === true && (isFixed || isChosen)) {
-    const advice = isFixed
-      ? `\`${device.name}\` needs its pull-up, so use another pin`
-      : `give \`${device.name}\` \`pull: "none"\` and add a resistor to the circuit`;
+    const advice = noPullAdvice(device, isFixed);
     reporter.error(node, "PIN_CAPABILITY", `${pin.name} has no pull resistors; ${advice}`);
   }
 }

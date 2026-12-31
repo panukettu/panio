@@ -11,7 +11,7 @@ import {
   type u8,
 } from "@0xp/panio/hal";
 import * as std from "@0xp/panio/std";
-import { AnalogInput } from "@0xp/panio/std/analog";
+import { Analog } from "@0xp/panio/std/analog";
 import { Ble } from "@0xp/panio/std/ble";
 import { Buzzer } from "@0xp/panio/std/buzzer";
 import {
@@ -483,7 +483,7 @@ test("std and its subpaths expose the same helpers, peripherals and drivers", ()
     nowUs,
     clamp,
     mapRange,
-    AnalogInput,
+    Analog,
     Buzzer,
     Motor,
     Servo,

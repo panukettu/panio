@@ -263,7 +263,7 @@ test.each(["return await", "return"])(
 
 /* ---- Raw pulses ---- */
 
-const LINE = `line: new PulsePin(board.pins.GP2, { tickHz: 2_000_000, carrierHz: 38_000, idleLevel: true })`;
+const LINE = `line: new Pulse(board.pins.GP2, { tickHz: 2_000_000, carrierHz: 38_000, idleLevel: HIGH })`;
 const BURST = "const BURST = new Uint16Array([0x8064, 50, 0x8064]);";
 
 /** Logs an array, because `join` is only for the arrays of TypeScript. */
@@ -659,7 +659,7 @@ const REJECTIONS: Readonly<Record<string, Rejection>> = {
     before: "function next(): number { p.state.count += 1; return p.state.count; }",
     task: "await p.devices.line.rx({ timeoutMs: next(), idleTicks: p.state.count }, p.state.got);",
   },
-  "raw pulses on an AVR": onNano(`new PulsePin(${NANO_PIN})`),
+  "raw pulses on an AVR": onNano(`new Pulse(${NANO_PIN})`),
   "DShot on an AVR": onNano(`new DShot(${NANO_PIN})`),
   "infrared on an AVR": onNano(`new IrNec(${NANO_PIN})`),
   "a DHT11 on an AVR": onNano(`new DHT11(${NANO_PIN})`),
@@ -683,7 +683,7 @@ const REJECTIONS: Readonly<Record<string, Rejection>> = {
   "pulses for the LED behind the radio": {
     code: "PIN_CAPABILITY",
     board: "picow",
-    devices: "line: new PulsePin(board.pins.LED)",
+    devices: "line: new Pulse(board.pins.LED)",
     before: BURST,
     task: "await p.devices.line.tx(BURST);",
   },
@@ -894,7 +894,7 @@ await testFirmwares({
   "esp32-c6": {
     symbols: [...CENTRAL_SYMBOLS, "panio_dshot_encode", "panio_hal_audio_read_async"],
     source: program({
-      devices: `${CENTRAL}, line: new PulsePin(board.pins.GPIO2), esc: new DShot(board.pins.GPIO3),
+      devices: `${CENTRAL}, line: new Pulse(board.pins.GPIO2), esc: new DShot(board.pins.GPIO3),
         air: new DHT11(board.pins.GPIO4), water: new DS18B20(board.pins.GPIO5),
         mic: new AudioInput(0, { mode: "i2s_rx", sampleRateHz: 16_000, channels: 1,
           clkPin: board.pins.GPIO6, wsPin: board.pins.GPIO7, dataPin: board.pins.GPIO10 })`,

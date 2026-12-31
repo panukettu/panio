@@ -7,7 +7,7 @@ import { type BoardId, getBoard } from "#boards";
 import { doctor } from "#builder";
 import { type CompileResult, compileProject } from "#compiler";
 
-import { spy } from "./c11.ts";
+import { execute as executeC11, spy } from "./c11.ts";
 
 const ROOT = join(import.meta.dir, "../..");
 const WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror"];
@@ -16,7 +16,7 @@ const { toolchains } = await doctor({ boards: ["arduino-nano"] });
 const avr = toolchains[0]?.installed?.root;
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
-import { AS5600, Button, DigitalIn, DigitalOut, GC9A01, HX711, I2cDevice, INA226, INA3221, LD2410C, Led, MT6701, Motor, Program, SSD1306, ST7789, Servo, SpiDevice, Uart, hz, log, ms, rgb565, sleep } from "@0xp/panio/std";
+import { AS5600, Analog, Button, GC9A01, HIGH, HX711, I2cDevice, INA226, INA3221, In, LD2410C, LOW, Led, MT6701, Motor, NONE, Out, Program, Pulse, SSD1306, ST7789, Servo, SpiDevice, Uart, hz, log, ms, rgb565, sleep } from "@0xp/panio/std";
 import type { u8 } from "@0xp/panio/hal";
 `;
 
@@ -48,8 +48,8 @@ const ST7789_ON_SPI0 = `new ST7789(board.spi0, { ${SPI}, cs: board.pins.GP17, dc
 const SENSORS = `
   const program = new Program(board, {
     devices: {
-      relay: new DigitalOut(board.pins.GP12, { initial: true }),
-      door: new DigitalIn(board.pins.GP13, { pull: "up" }),
+      relay: new Out(board.pins.GP12, HIGH),
+      door: new In(board.pins.GP13, HIGH),
       fan: new Motor({ in1: board.pins.GP10, in2: board.pins.GP11 }),
       scale: new HX711(board.pins.GP14, board.pins.GP15, { scale: 2, offset: -100 }),
       battery: new INA226(board.i2c0, { ${I2C} }),
@@ -309,8 +309,8 @@ const NANO_SENSORS = `
   const program = new Program(board, {
     devices: {
       radar: new LD2410C(board.uart0, { tx: board.pins.D1, rx: board.pins.D0 }),
-      door: new DigitalIn(board.pins.D2, { pull: "up" }),
-      relay: new DigitalOut(board.pins.D3),
+      door: new In(board.pins.D2, HIGH),
+      relay: new Out(board.pins.D3),
       scale: new HX711(board.pins.D4, board.pins.D5, { gain: 64 }),
       fan: new Motor({ in1: board.pins.D9, in2: board.pins.D10 }),
       battery: new INA226(board.i2c0, { ${NANO_I2C} }),
@@ -453,7 +453,7 @@ const REJECTIONS: Readonly<Record<string, Rejection>> = {
   "the radio LED as a digital input": {
     code: "INPUT_UNSUPPORTED",
     board: "picow",
-    source: devices("new DigitalIn(board.pins.WL_LED)"),
+    source: devices("new In(board.pins.WL_LED)"),
   },
   "a readonly array to read into": {
     code: "UNSUPPORTED",
@@ -489,6 +489,10 @@ const REJECTIONS: Readonly<Record<string, Rejection>> = {
       "new HX711(board.pins.GP14, board.pins.GP15, { scale: 0 })",
       "new HX711(board.pins.GP14, board.pins.GP15, { gain: 100 as 128 })",
       "new LD2410C(board.uart0, { tx: board.pins.GP0, rx: board.pins.GP1, baud: 0 })",
+      "new Out(board.pins.GP2, NONE as unknown as boolean)",
+      "new Out(board.pins.GP2, 1 as unknown as boolean)",
+      'new In(board.pins.GP3, "up" as unknown as typeof NONE)',
+      "new In(board.pins.GP3, 1 as unknown as typeof NONE)",
     ].map((device) => [
       `an option out of range in ${device}`,
       { code: "DEVICE_OPTION", source: devices(device) },
@@ -675,5 +679,64 @@ describe("generated C11", () => {
     const { dir } = await emit({ board: "pico", source: devices(RAW_SPI, ...others) });
     const flags = [...WARNINGS, "-DPANIO_HOST_TEST", ...INCLUDES, `-I${dir}`];
     await run(["cc", ...flags, "-c", join(dir, "app.c"), "-o", join(dir, "app.o")]);
+  });
+
+  test("executes Out, In, Analog, Pulse and HIGH/LOW/NONE constants in C11", async () => {
+    const source = `import { board } from "@0xp/panio/board";
+import { HIGH, LOW, NONE } from "@0xp/panio/hal";
+import { Analog, HIGH as HI, In, LOW as LO, NONE as NO_PULL, Out, Program, Pulse, log, ms, sleep } from "@0xp/panio/std";
+const LEVELS = { hi: HI, lo: LO, none: NO_PULL };
+const INITIAL = !LO;
+function set(level = HIGH): boolean {
+  return level;
+}
+const program = new Program(board, {
+  state: { lit: LOW },
+  devices: {
+    outLo: new Out(board.pins.GP2, LOW),
+    outHi: new Out(board.pins.GP3, INITIAL),
+    outDef: new Out(board.pins.GP4),
+    inLo: new In(board.pins.GP5, LEVELS.lo),
+    inHi: new In(board.pins.GP6, LEVELS.hi),
+    inNone: new In(board.pins.GP7, LEVELS.none),
+    adc: new Analog(board.pins.GP27, { samples: 20 }),
+    pulse: new Pulse(board.pins.GP0, { tickHz: 20, carrierHz: 25, idleLevel: HIGH }),
+  },
+});
+const { outLo, outHi, outDef, inLo, inHi, inNone, adc, pulse } = program.devices;
+const PULSE_WORDS = new Uint16Array([0x8005, 5]);
+const rxBuf = new Uint16Array(4);
+const lvl = HIGH;
+program.when(() => inLo.active(), () => log("when-lo;"));
+program.when(() => inHi.active(), () => log("when-hi;"));
+program.on(inNone.rise, () => log(\`none \${inNone.read() === HIGH} \${inNone.active()};\`));
+program.spawn(async () => {
+  log(\`init \${outLo.value()} \${outHi.value()} \${outDef.value()};\`);
+  log(\`in \${inLo.read()} \${inLo.active()} \${inHi.read()} \${inHi.active()} \${inNone.read()} \${inNone.active()};\`);
+  let level = HIGH;
+  level = LOW;
+  program.state.lit = HIGH;
+  log(\`widen \${program.state.lit} \${!program.state.lit} \${level} \${set()} \${set(LOW)};\`);
+  outLo.write(lvl);
+  outHi.write(LOW);
+  outDef.toggle();
+  log(\`out \${outLo.value()} \${outHi.value()} \${outDef.value()};\`);
+  const sample = await adc.read();
+  log(\`adc \${sample};\`);
+  await program.until(() => inLo.active());
+  log("until-lo;");
+  await program.until(() => inHi.active());
+  log("until-hi;");
+  await sleep(ms(10));
+  await pulse.tx(PULSE_WORDS);
+  await sleep(ms(15));
+  await pulse.rx({ idleTicks: 50, timeoutMs: 2 }, rxBuf, HIGH);
+});`;
+    await executeC11({
+      board: "pico",
+      source,
+      harness: "test/compiler/pin-devices.c",
+      spies: ["gpio_configure", "gpio_watch_edge"],
+    });
   });
 });

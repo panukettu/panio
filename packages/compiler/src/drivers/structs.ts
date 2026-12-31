@@ -75,6 +75,7 @@ export const DIGITAL_IN = struct("digital_in", {
   rt: RT,
   emit: pointer("void (*$)(bool level)"),
   pin: U8,
+  active_low: BOOL,
 });
 
 export const LED = struct("led", { pin: U8, active_low: BOOL, on: BOOL, pwm_active: BOOL });

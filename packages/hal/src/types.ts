@@ -186,6 +186,8 @@ export interface ClockHal {
   readonly settled: () => Promise<void>;
 }
 
+export type PinLevel = bool;
+export type InputPull = bool | "none";
 export type GpioMode = "input" | "output";
 export type GpioPull = "none" | "up" | "down";
 export type GpioEdge = "rise" | "fall" | "both";

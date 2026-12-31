@@ -61,15 +61,15 @@ import type {
   CoreId,
   Device,
   DeviceKind,
-  DigitalInDevice,
-  DigitalOutDevice,
   EncoderDevice,
   Hx711Device,
   I2cSettings,
+  InDevice,
   Ld2410cDevice,
   LedDevice,
   MotorDevice,
   NeoPixelDevice,
+  OutDevice,
   RadioDevice,
   RawI2cDevice,
   RawSpiDevice,
@@ -106,7 +106,7 @@ type ChipDevice = Exclude<
 type PinDevice =
   | AnalogDevice
   | BuzzerDevice
-  | DigitalOutDevice
+  | OutDevice
   | Hx711Device
   | LedDevice
   | MotorDevice
@@ -155,10 +155,13 @@ function buttonState(codegen: Codegen, device: ButtonDevice): DeviceState {
   return [BUTTON, values];
 }
 
-function digitalInState(codegen: Codegen, device: DigitalInDevice): DeviceState {
+function digitalInState(codegen: Codegen, device: InDevice): DeviceState {
   const isListened = handledEvents(codegen, device).size > 0;
   const emit = isListened ? emitterOf(device) : "NULL";
-  return [DIGITAL_IN, { rt: runtimeOf(codegen, device), emit, pin: device.pin }];
+  return [
+    DIGITAL_IN,
+    { rt: runtimeOf(codegen, device), emit, pin: device.pin, active_low: device.pull === "up" },
+  ];
 }
 
 function encoderState(codegen: Codegen, device: EncoderDevice): DeviceState {
@@ -311,13 +314,13 @@ function chipValues(device: ChipDevice): Values {
 
 function pinState(device: PinDevice): DeviceState {
   switch (device.kind) {
-    case "DigitalOut": {
+    case "Out": {
       return [DIGITAL_OUT, { pin: device.pin, level: device.initial }];
     }
     case "Led": {
       return [LED, { pin: device.pin, active_low: device.activeLow }];
     }
-    case "AnalogInput": {
+    case "Analog": {
       return [ANALOG, { pin: device.pin, samples: device.samples }];
     }
     case "Servo": {
@@ -342,7 +345,7 @@ function pinState(device: PinDevice): DeviceState {
 type PlainDevice =
   | ButtonDevice
   | ChipDevice
-  | DigitalInDevice
+  | InDevice
   | EncoderDevice
   | Ld2410cDevice
   | PinDevice
@@ -353,7 +356,7 @@ function stateOf(codegen: Codegen, device: PlainDevice): DeviceState {
     return [CHIPS[device.kind], { ...chipValues(device), ...i2cValues(device.i2c) }];
   }
   switch (device.kind) {
-    case "DigitalIn": {
+    case "In": {
       return digitalInState(codegen, device);
     }
     case "LD2410C": {
@@ -557,8 +560,8 @@ function configureBle(device: BleDevice): string {
 
 /** Sets up devices before the program starts; the others do that when they are first used. */
 const ATTACH: Readonly<Partial<Record<DeviceKind, string>>> = {
-  DigitalOut: "panio_digital_out_init",
-  DigitalIn: "panio_digital_in_init",
+  Out: "panio_digital_out_init",
+  In: "panio_digital_in_init",
   SpiDevice: "panio_spi_dev_init",
   Led: "panio_led_init",
   Button: "panio_button_init",
@@ -586,7 +589,7 @@ const ATTACH: Readonly<Partial<Record<DeviceKind, string>>> = {
 const UNATTACHED: ReadonlySet<DeviceKind> = new Set(["Wifi", "BleCentral"]);
 
 function attachOption(device: Device): readonly string[] {
-  if (device.kind === "DigitalOut") {
+  if (device.kind === "Out") {
     return [String(device.initial)];
   }
   return "pull" in device ? [`PANIO_GPIO_PULL_${device.pull.toUpperCase()}`] : [];
@@ -594,7 +597,7 @@ function attachOption(device: Device): readonly string[] {
 
 /** An input that only conditions read still has to wake the board. */
 function wakeUp(codegen: Codegen, device: Device): readonly string[] {
-  const isUnheard = device.kind === "DigitalIn" && handledEvents(codegen, device).size === 0;
+  const isUnheard = device.kind === "In" && handledEvents(codegen, device).size === 0;
   return isUnheard && codegen.conditions.inputs.has(device)
     ? [`panio_hal_gpio_watch_edge(${device.cName}.pin, PANIO_GPIO_EDGE_BOTH);`]
     : [];

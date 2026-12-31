@@ -9,7 +9,7 @@ const { toolchains } = await doctor({ boards: ["arduino-nano"] });
 const avr = toolchains[0]?.installed?.root;
 
 const PRELUDE = `import { board } from "@0xp/panio/board";
-import { ADXL345, type Ds1307Time, AP33772S, AT24C32, BM8563, BMP085, DS1307, DigitalIn, DigitalOut, FT6336U, FUSB302, ILI9341, ILI9486, IP2363, IP2366, IP2368, IP2369, ITG3205, Led, MAX7219, MLX90393, MMC5603, Motor, MPU6500, MPU6886, MPU9250, MPU9255, NeoPixel, Program, QMC5883L, RC522, SSD1680, ST7735S, SW2303, Servo, ShiftIn, ShiftOut, XPT2046, hz, log, ms, rgb565, sleep } from "@0xp/panio/std";
+import { ADXL345, type Ds1307Time, AP33772S, AT24C32, BM8563, BMP085, DS1307, FT6336U, FUSB302, ILI9341, ILI9486, IP2363, IP2366, IP2368, IP2369, ITG3205, In, Led, MAX7219, MLX90393, MMC5603, Motor, MPU6500, MPU6886, MPU9250, MPU9255, NONE, NeoPixel, Out, Program, QMC5883L, RC522, SSD1680, ST7735S, SW2303, Servo, ShiftIn, ShiftOut, XPT2046, hz, log, ms, rgb565, sleep } from "@0xp/panio/std";
 import type { f32, u16, u8 } from "@0xp/panio/hal";
 `;
 
@@ -696,7 +696,7 @@ const REJECTIONS: Readonly<Record<string, Rejection>> = {
   },
   ...Object.fromEntries(
     [
-      "new DigitalOut(board.pins.D12)",
+      "new Out(board.pins.D12)",
       "new ShiftOut(board.pins.D2, board.pins.D12)",
       "new IP2368(board.i2c0, { sda: board.pins.A4, scl: board.pins.A5, intPin: board.pins.D12 })",
     ].map((device) => [
@@ -786,10 +786,10 @@ test.each(Object.entries(REJECTIONS))("rejects %s", async (_, rejection) => {
 test.each([
   [
     "an input beside SPI",
-    'new DigitalIn(board.pins.D12, { pull: "none" })',
+    "new In(board.pins.D12, NONE)",
     `new MAX7219(board.spi0, { ${NANO_SPI}, cs: board.pins.D7 })`,
   ],
-  ["an output without SPI", "new DigitalOut(board.pins.D12)", "new DigitalOut(board.pins.D11)"],
+  ["an output without SPI", "new Out(board.pins.D12)", "new Out(board.pins.D11)"],
 ])("lets the MISO pin of an arduino-nano be %s", async (_, first, second) => {
   const { diagnostics } = await compile({ board: "arduino-nano", source: program(first, second) });
   expect(diagnostics).toEqual([]);

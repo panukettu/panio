@@ -228,7 +228,7 @@ function awaitOwn(
     case "SdCard": {
       return awaitCard(scope, call, device, name);
     }
-    case "PulsePin": {
+    case "Pulse": {
       return awaitPulses(scope, call, device, name);
     }
     case "AudioInput":

@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 
-import { createPin, err, ok, type Hal } from "@0xp/panio/hal";
+import { HIGH, createPin, err, ok, type Hal } from "@0xp/panio/hal";
 import { createSimBoard, type SimController } from "@0xp/panio/hal-sim";
 
 import { VirtualAudio } from "../../packages/hal-sim/src/audio.ts";
 import { VirtualPulse } from "../../packages/hal-sim/src/pulse.ts";
 import { AudioInput, AudioOutput } from "../../packages/std/src/audio.ts";
-import { DHT11, DS18B20, DShot, IrNec, Ook433, PulsePin } from "../../packages/std/src/pulse.ts";
+import { DHT11, DS18B20, DShot, IrNec, Ook433, Pulse } from "../../packages/std/src/pulse.ts";
 
 const pin = createPin(4, "GP4", ["gpio"]);
 const wsPin = createPin(5, "GP5", ["gpio"]);
@@ -31,8 +31,8 @@ afterEach(async () => {
   await sim.dispose();
 });
 
-test("PulsePin preserves odd halves, queued frames and the caller's receive capacity", async () => {
-  const line = new PulsePin(pin, { tickHz: 2_000_000, idleLevel: true });
+test("Pulse preserves odd halves, queued frames and the caller's receive capacity", async () => {
+  const line = new Pulse(pin, { tickHz: 2_000_000, idleLevel: HIGH });
   const into = new Uint16Array(3);
   const words = Uint16Array.of(50, high | 100, 0x7fff);
   line.attachHal(hal);
@@ -48,10 +48,14 @@ test("PulsePin preserves odd halves, queued frames and the caller's receive capa
   expect(await line.txRx(into, config, new Uint16Array(2))).toEqual(err("overrun"));
   line.detachHal();
   expect(await line.tx(into)).toEqual(err("invalid"));
+  const carrier = new Pulse(pin, { tickHz: 20, carrierHz: 25, idleLevel: HIGH });
+  carrier.attachHal(hal);
+  expect(await carrier.tx(Uint16Array.of(high | 5, 5))).toEqual(ok(undefined));
+  expect(pulse.sent.at(-1)).toMatchObject({ tickHz: 20, carrierHz: 25, idleLevel: true });
 });
 
 test("pending capture handles busy, late arrival, and timeout without consuming the next frame", async () => {
-  const line = new PulsePin(pin);
+  const line = new Pulse(pin);
   line.attachHal(hal);
   const into = new Uint16Array(3);
   const first = line.rx(config, into);

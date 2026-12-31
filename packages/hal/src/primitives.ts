@@ -17,6 +17,10 @@ import type {
   u8,
 } from "./types.ts";
 
+export const HIGH = true;
+export const LOW = false;
+export const NONE = "none" as const;
+
 function saturate(value: number, min: number, max: number): number {
   return Math.trunc(Math.min(max, Math.max(min, value))) || 0;
 }

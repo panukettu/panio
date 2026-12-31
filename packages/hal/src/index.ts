@@ -2,6 +2,9 @@ import type { SleepHal } from "./types.ts";
 
 export { Bytes, Channel, FixedString } from "./containers.ts";
 export {
+  HIGH,
+  LOW,
+  NONE,
   asF32,
   asI16,
   asI32,

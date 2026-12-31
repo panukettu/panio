@@ -10,7 +10,7 @@ import type {
   PinClaim,
   PinRole,
   PulseLineDevice,
-  PulsePinDevice,
+  RawPulseDevice,
   SignalDevice,
 } from "../types.ts";
 import {
@@ -65,13 +65,13 @@ function directionOf(context: DeviceContext): PinRole {
   return sends(context) ? "output" : "input";
 }
 
-export function buildPulsePin(context: DeviceContext): PulsePinDevice | undefined {
+export function buildPulse(context: DeviceContext): RawPulseDevice | undefined {
   const pin = linePin(context, directionOf(context));
   const hz = { max: MAX_U32 };
   return (
     pin && {
       ...deviceBase(context, [pin]),
-      kind: "PulsePin",
+      kind: "Pulse",
       pin: pin.pin.id,
       tickHz: intOption(context, { ...hz, key: "tickHz", min: 1, fallback: 1_000_000 }),
       carrierHz: intOption(context, { ...hz, key: "carrierHz", min: 0 }),

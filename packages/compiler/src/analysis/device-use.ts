@@ -16,8 +16,8 @@ import { isAsyncMethod } from "../lower/promises.ts";
 import type {
   Analysis,
   ButtonDevice,
-  DigitalInDevice,
   FunctionNode,
+  InDevice,
   MemberRef,
   ProgramDevice,
   ProgramModel,
@@ -354,16 +354,32 @@ function isWiredButton({ board }: Project, pin: number): boolean {
   );
 }
 
-function checkPull(analysis: Analysis, device: ButtonDevice | DigitalInDevice): void {
+function hasPull(analysis: Analysis, device: ButtonDevice | InDevice): boolean {
+  if (device.kind === "In") {
+    return device.node.arguments?.[1] !== undefined;
+  }
+  return hasPullOption(analysis, device.node);
+}
+
+function pullAdvice(device: ButtonDevice | InDevice, noPull: boolean): string {
+  if (device.kind === "In") {
+    return noPull
+      ? ", which has no pull resistors; pass `NONE`"
+      : "; pass `HIGH` or `LOW` to enable an internal pull, or `NONE`";
+  }
+  return noPull
+    ? ', which has no pull resistors; add `pull: "none"`'
+    : '; add `pull: "up"` for a switch to ground, or `pull: "none"`';
+}
+
+function checkPull(analysis: Analysis, device: ButtonDevice | InDevice): void {
   const pin = device.pins[0]?.pin;
   const isWired = pin?.noPull === true && isWiredButton(analysis.project, pin.id);
-  if (pin === undefined || isWired || hasPullOption(analysis, device.node)) {
+  if (pin === undefined || isWired || hasPull(analysis, device)) {
     return;
   }
-  const advice = pin.noPull
-    ? ", which has no pull resistors; add"
-    : '; add `pull: "up"` for a switch to ground, or';
-  const message = `\`${device.name}\` reads noise while nothing drives ${pin.name}${advice} \`pull: "none"\` if the circuit has a resistor or always drives the pin`;
+  const advice = pullAdvice(device, pin.noPull === true);
+  const message = `\`${device.name}\` reads noise while nothing drives ${pin.name}${advice} if the circuit has a resistor or always drives the pin`;
   analysis.reporter.warn(device.node, "FLOATING_INPUT", message);
 }
 
@@ -376,7 +392,7 @@ export function checkDeviceUse(analysis: Analysis, model: ProgramModel): void {
     checkStarted(analysis, use);
     checkResults(analysis, use);
     checkShown(analysis, model, use);
-    if (use.device.kind === "Button" || use.device.kind === "DigitalIn") {
+    if (use.device.kind === "Button" || use.device.kind === "In") {
       checkPull(analysis, use.device);
     }
   }

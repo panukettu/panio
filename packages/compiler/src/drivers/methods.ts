@@ -69,6 +69,7 @@ const DIGITAL_OUT_METHODS: Methods = {
 
 const DIGITAL_IN_METHODS: Methods = {
   read: method("panio_digital_in_read", {}, BOOL),
+  active: method("panio_digital_in_active", {}, BOOL),
 };
 
 const LED_METHODS: Methods = {
@@ -396,8 +397,8 @@ const UDP_METHODS: Methods = {
 const DEVICE_METHODS: Readonly<
   Record<Exclude<ProgramDevice["kind"], HalDevice["kind"]>, (structs: StructRegistry) => Methods>
 > = {
-  DigitalOut: () => DIGITAL_OUT_METHODS,
-  DigitalIn: () => DIGITAL_IN_METHODS,
+  Out: () => DIGITAL_OUT_METHODS,
+  In: () => DIGITAL_IN_METHODS,
   I2cDevice: i2cDevMethods,
   SpiDevice: () => ({}),
   Led: () => LED_METHODS,
@@ -407,7 +408,7 @@ const DEVICE_METHODS: Readonly<
   ST7789: st7789Methods,
   GC9A01: gc9a01Methods,
   BME280: bme280Methods,
-  AnalogInput: () => ANALOG_METHODS,
+  Analog: () => ANALOG_METHODS,
   Uart: uartMethods,
   Servo: () => SERVO_METHODS,
   Motor: () => MOTOR_METHODS,
