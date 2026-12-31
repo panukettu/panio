@@ -1381,6 +1381,13 @@ async function simulate(projectRoot: string): Promise<Server> {
   return { logs, stop: async () => sim.stop() };
 }
 
+const liveChildren = new Set<ReturnType<typeof Bun.spawn>>();
+process.once("exit", () => {
+  for (const child of liveChildren) {
+    child.kill("SIGKILL");
+  }
+});
+
 async function runC11(projectRoot: string, sources: readonly string[] = []): Promise<Server> {
   const result = await build({ projectRoot, target: "host", hostHalSources: HAL });
   if (!result.ok) {
@@ -1403,11 +1410,18 @@ async function runC11(projectRoot: string, sources: readonly string[] = []): Pro
   );
   expect(compiler.stderr.toString()).toBe("");
   const child = Bun.spawn([binary], { stderr: "pipe" });
+  liveChildren.add(child);
   const logs: string[] = [];
   void collect(child.stderr, logs);
+  let stopped: Promise<number> | null = null;
   const stop = async () => {
-    child.kill();
-    return child.exited;
+    if (!stopped) {
+      child.kill();
+      stopped = child.exited;
+    }
+    const code = await stopped;
+    liveChildren.delete(child);
+    return code;
   };
   return { logs, stop };
 }
@@ -1524,8 +1538,10 @@ describe.each([
   }, 60_000);
 
   afterAll(async () => {
-    await rm(projectRoot, { recursive: true });
     await server?.stop();
+    if (projectRoot) {
+      await rm(projectRoot, { recursive: true, force: true });
+    }
   });
 
   test.each(exchanges)("$name", async (exchange) => {
@@ -1707,15 +1723,19 @@ test.each(["req.path", "wrap(req).text"])(
       "probe.c": HEAP_PROBE,
     });
     const server = await runC11(projectRoot, [path.join(projectRoot, "probe.c")]);
-    const url = await serverUrl(server, 1);
-    const replies: string[] = [];
-    for (const method of ["PUT", "GET", "DELETE"]) {
-      const name = method === "PUT" ? "first" : "x".repeat(40);
-      replies.push(await (await fetch(`${url}/api/keep/${name}`, { method })).text());
+    try {
+      const url = await serverUrl(server, 1);
+      const replies: string[] = [];
+      for (const method of ["PUT", "GET", "DELETE"]) {
+        const name = method === "PUT" ? "first" : "x".repeat(40);
+        replies.push(await (await fetch(`${url}/api/keep/${name}`, { method })).text());
+      }
+      expect(replies).toEqual(["/api/keep/first", "/api/keep/first", "none"]);
+      expect(await server.stop()).toBe(0);
+    } finally {
+      await server.stop();
+      await rm(projectRoot, { recursive: true, force: true });
     }
-    expect(replies).toEqual(["/api/keep/first", "/api/keep/first", "none"]);
-    expect(await server.stop()).toBe(0);
-    await rm(projectRoot, { recursive: true });
   },
   60_000,
 );
@@ -1742,11 +1762,15 @@ test("a text that starts with a NUL is given back after something is added to it
     "probe.c": HEAP_PROBE,
   });
   const server = await runC11(projectRoot, [path.join(projectRoot, "probe.c")]);
-  const url = await serverUrl(server, 1);
-  const { status } = await fetch(`${url}/api/add`, { method: "POST", body: "\0text" });
-  expect(status).toBe(200);
-  expect(await server.stop()).toBe(0);
-  await rm(projectRoot, { recursive: true });
+  try {
+    const url = await serverUrl(server, 1);
+    const { status } = await fetch(`${url}/api/add`, { method: "POST", body: "\0text" });
+    expect(status).toBe(200);
+    expect(await server.stop()).toBe(0);
+  } finally {
+    await server.stop();
+    await rm(projectRoot, { recursive: true, force: true });
+  }
 }, 60_000);
 
 test("a heap that only holds what clients send gives it back, also when that does not fit", async () => {
@@ -1783,32 +1807,36 @@ test("a heap that only holds what clients send gives it back, also when that doe
     "probe.c": HEAP_PROBE,
   });
   const server = await runC11(projectRoot, [path.join(projectRoot, "probe.c")]);
-  const url = await serverUrl(server, 1);
-  const lists = `[${"[1],".repeat(150)}[1]]`;
-  const numbers = `[[${"1,".repeat(400)}1]]`;
-  const names = JSON.stringify(Array.from({ length: 20 }, () => "x".repeat(30)));
-  const bodies = [lists, numbers, "[[1, 2], [], [3]]", "[[1, 2], [3, null]]", "[[1], [2]", "[]"];
-  const requests = [
-    ...bodies.map(POST),
-    { method: "PUT", body: names },
-    { method: "PUT", body: '["a"]' },
-  ];
-  const replies: unknown[] = [];
-  for (const request of requests) {
-    replies.push(await (await fetch(`${url}/api/sum`, request)).json());
+  try {
+    const url = await serverUrl(server, 1);
+    const lists = `[${"[1],".repeat(150)}[1]]`;
+    const numbers = `[[${"1,".repeat(400)}1]]`;
+    const names = JSON.stringify(Array.from({ length: 20 }, () => "x".repeat(30)));
+    const bodies = [lists, numbers, "[[1, 2], [], [3]]", "[[1, 2], [3, null]]", "[[1], [2]", "[]"];
+    const requests = [
+      ...bodies.map(POST),
+      { method: "PUT", body: names },
+      { method: "PUT", body: '["a"]' },
+    ];
+    const replies: unknown[] = [];
+    for (const request of requests) {
+      replies.push(await (await fetch(`${url}/api/sum`, request)).json());
+    }
+    expect(replies).toEqual([
+      "buffer_overflow",
+      "buffer_overflow",
+      { sums: [103, 100, 103], rows: [[1, 2, 100], [100], [3, 100]] },
+      "type_mismatch",
+      "invalid_json",
+      { sums: [], rows: [] },
+      "buffer_overflow",
+      1,
+    ]);
+    expect(await server.stop()).toBe(0);
+  } finally {
+    await server.stop();
+    await rm(projectRoot, { recursive: true, force: true });
   }
-  expect(replies).toEqual([
-    "buffer_overflow",
-    "buffer_overflow",
-    { sums: [103, 100, 103], rows: [[1, 2, 100], [100], [3, 100]] },
-    "type_mismatch",
-    "invalid_json",
-    { sums: [], rows: [] },
-    "buffer_overflow",
-    1,
-  ]);
-  expect(await server.stop()).toBe(0);
-  await rm(projectRoot, { recursive: true });
 }, 60_000);
 
 test("streams give back what they keep on the heap, also when the client leaves", async () => {
@@ -1862,27 +1890,31 @@ test("streams give back what they keep on the heap, also when the client leaves"
     "probe.c": HEAP_PROBE,
   });
   const server = await runC11(projectRoot, [path.join(projectRoot, "probe.c")]);
-  const url = await serverUrl(server, 1);
-  const stream = await fetch(`${url}/api/ann`);
-  expect(stream.headers.get("x-greeting")).toBe("<hi ann>");
-  expect(await stream.text()).toBe("hi ann;a-hi ann;b-hi ann;hi ann!hi ann!");
-  const long = await fetch(`${url}/api/${"n".repeat(120)}`, { method: "HEAD" });
-  expect([long.status, await long.text()]).toEqual([200, ""]);
-  const sse = await fetch(`${url}/api/bob`, POST("x\ny"));
-  expect(await sse.text()).toBe(
-    events(
-      ["event: event-bob", "id: 4", "data: event-bob x", "data: y"],
-      ["event: event-bob", "id: 4", "data: event-bob?"],
-    ),
-  );
-  const client = new AbortController();
-  const live = await fetch(`${url}/api/live`, { ...POST(""), signal: client.signal });
-  await live.body?.getReader().read();
-  expect((await fetch(`${url}/api/ann`)).status).toBe(503);
-  client.abort();
-  await logged(server, /^ends$/u, 2);
-  expect(await server.stop()).toBe(0);
-  await rm(projectRoot, { recursive: true });
+  try {
+    const url = await serverUrl(server, 1);
+    const stream = await fetch(`${url}/api/ann`);
+    expect(stream.headers.get("x-greeting")).toBe("<hi ann>");
+    expect(await stream.text()).toBe("hi ann;a-hi ann;b-hi ann;hi ann!hi ann!");
+    const long = await fetch(`${url}/api/${"n".repeat(120)}`, { method: "HEAD" });
+    expect([long.status, await long.text()]).toEqual([200, ""]);
+    const sse = await fetch(`${url}/api/bob`, POST("x\ny"));
+    expect(await sse.text()).toBe(
+      events(
+        ["event: event-bob", "id: 4", "data: event-bob x", "data: y"],
+        ["event: event-bob", "id: 4", "data: event-bob?"],
+      ),
+    );
+    const client = new AbortController();
+    const live = await fetch(`${url}/api/live`, { ...POST(""), signal: client.signal });
+    await live.body?.getReader().read();
+    expect((await fetch(`${url}/api/ann`)).status).toBe(503);
+    client.abort();
+    await logged(server, /^ends$/u, 2);
+    expect(await server.stop()).toBe(0);
+  } finally {
+    await server.stop();
+    await rm(projectRoot, { recursive: true, force: true });
+  }
 }, 60_000);
 
 const { boards } = await doctor({ projectRoot: ROOT, boards: ["esp32-c6"] });

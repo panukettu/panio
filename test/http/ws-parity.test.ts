@@ -219,6 +219,13 @@ static void stop(int number) {
 __attribute__((constructor)) static void watch(void) { signal(SIGTERM, stop); }
 `;
 
+const liveChildren = new Set<ReturnType<typeof Bun.spawn>>();
+process.once("exit", () => {
+  for (const child of liveChildren) {
+    child.kill("SIGKILL");
+  }
+});
+
 async function runC11(projectRoot: string): Promise<Server> {
   const result = await build({ projectRoot, target: "host", hostHalSources: HAL });
   if (!result.ok) {
@@ -241,11 +248,18 @@ async function runC11(projectRoot: string): Promise<Server> {
   );
   expect(compiler.stderr.toString()).toBe("");
   const child = Bun.spawn([binary ?? ""], { stderr: "pipe" });
+  liveChildren.add(child);
   const logs: string[] = [];
   void collect(child.stderr, logs);
+  let stopped: Promise<number> | null = null;
   const stop = async () => {
-    child.kill();
-    return child.exited;
+    if (!stopped) {
+      child.kill();
+      stopped = child.exited;
+    }
+    const code = await stopped;
+    liveChildren.delete(child);
+    return code;
   };
   return { logs, stop };
 }
@@ -410,7 +424,10 @@ describe.each([
   }, 60_000);
 
   afterAll(async () => {
-    await rm(projectRoot, { recursive: true });
+    await server?.stop();
+    if (projectRoot) {
+      await rm(projectRoot, { recursive: true, force: true });
+    }
   });
 
   test("echoes texts to clients next to each other, with the room of each", async () => {
