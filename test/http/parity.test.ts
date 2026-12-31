@@ -374,6 +374,7 @@ const FILES: Files = {
       while (!program.state.restarting) {
         await sleep(ms(5));
       }
+      await sleep(ms(20));
       await server.stop();
       log(\`stopped \${server.isRunning()} \${server.port()}\`);
       await server.start();

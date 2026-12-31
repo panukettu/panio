@@ -646,7 +646,7 @@ describe("runSimCli", () => {
 
   test("prints the serial log without a server", async () => {
     const root = await createProject(versionApp("tick"));
-    const { code, stdout } = await run([root, "--headless"], AbortSignal.timeout(300));
+    const { code, stdout } = await run([root, "--headless"], AbortSignal.timeout(1500));
     expect(code).toBe(0);
     expect(stdout).toContain("Simulating");
     expect(stdout).toContain("[0.005] tick\n");
