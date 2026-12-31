@@ -1,0 +1,167 @@
+name: firmware-size
+
+on:
+  workflow_run:
+    workflows: ["release"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to measure and update (e.g. v0.7.1)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
+    permissions:
+      contents: write
+    concurrency:
+      group: firmware-size-${{ github.ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Resolve release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="v$(jq -r .version package.json)"
+          fi
+          commit=$(git rev-parse HEAD)
+          set +e
+          response=$(gh api -i "repos/$GH_REPO/releases/tags/$tag" 2>&1)
+          rc=$?
+          set -e
+          status=$(awk 'NR == 1 { print $2 }' <<<"$response")
+          if [ "$rc" -ne 0 ]; then
+            if [ "$status" = "404" ]; then
+              echo "::notice::Release $tag does not exist; skipping firmware size tracking"
+              echo "exists=false" >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+            printf '%s\n' "$response" >&2
+            exit "$rc"
+          fi
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            tag_sha=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)
+            if [ "$tag_sha" != "$commit" ]; then
+              echo "::notice::Release $tag points to $tag_sha, not $commit; skipping non-release push"
+              echo "exists=false" >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "exists=true" >>"$GITHUB_OUTPUT"
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+          echo "commit=$commit" >>"$GITHUB_OUTPUT"
+
+      - name: Fetch tracker script for backfilled tag
+        if: github.event_name == 'workflow_dispatch' && steps.release.outputs.exists == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p scripts
+          gh api -H 'Accept: application/vnd.github.raw' \
+            "repos/$GITHUB_REPOSITORY/contents/scripts/firmware-size.ts?ref=$GITHUB_SHA" \
+            > scripts/firmware-size.ts
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: steps.release.outputs.exists == 'true'
+        with:
+          bun-version: 1.5.0
+
+      - if: steps.release.outputs.exists == 'true'
+        run: bun install --frozen-lockfile
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.release.outputs.exists == 'true'
+        with:
+          path: ~/.panio/cache
+          key: panio-toolchains-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/builder/src/registry.ts') }}
+          restore-keys: |
+            panio-toolchains-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Download baseline size report
+        if: steps.release.outputs.exists == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -f /tmp/baseline.json
+          baseline_tag=$(
+            gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" \
+              | jq -r --arg current "$TAG" '
+                  add as $releases
+                  | ($releases | map(select(.tag_name == $current)) | .[0].published_at // "") as $cur_pub
+                  | $releases
+                  | map(select(
+                      .draft == false and
+                      .prerelease == false and
+                      .tag_name != $current and
+                      ($cur_pub == "" or (.published_at // "") <= $cur_pub) and
+                      any(.assets[]?; .name == "firmware-size.json")
+                    ))
+                  | .[0].tag_name // ""
+                '
+          )
+          if [ -n "$baseline_tag" ]; then
+            echo "Using baseline release: $baseline_tag"
+            gh release download "$baseline_tag" --pattern firmware-size.json --output /tmp/baseline.json --clobber
+          else
+            echo "No previous release with firmware-size.json found; recording baseline"
+          fi
+
+      - name: Measure firmware size
+        if: steps.release.outputs.exists == 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          COMMIT_SHA: ${{ steps.release.outputs.commit }}
+        run: |
+          set -euo pipefail
+          args=(
+            scripts/firmware-size.ts measure
+            --tag "$TAG"
+            --commit "$COMMIT_SHA"
+            --out /tmp/firmware-size.json
+            --markdown /tmp/firmware-size.md
+          )
+          if [ -f /tmp/baseline.json ]; then
+            args+=(--baseline /tmp/baseline.json)
+          fi
+          bun "${args[@]}"
+          cat /tmp/firmware-size.md >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Update GitHub Release
+        if: steps.release.outputs.exists == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" /tmp/firmware-size.json --clobber
+          gh release view "$TAG" --json body -q .body > /tmp/release-body-in.md
+          bun scripts/firmware-size.ts update-body \
+            --body /tmp/release-body-in.md \
+            --section /tmp/firmware-size.md \
+            --out /tmp/release-body-out.md
+          gh release edit "$TAG" --notes-file /tmp/release-body-out.md
