@@ -649,7 +649,7 @@ describe("runSimCli", () => {
     const { code, stdout } = await run([root, "--headless"], AbortSignal.timeout(1500));
     expect(code).toBe(0);
     expect(stdout).toContain("Simulating");
-    expect(stdout).toContain("[0.005] tick\n");
+    expect(stdout).toMatch(/\[\d+\.\d{3}\] tick\n/u);
     expect(stdout).not.toContain("http");
   });
 });

@@ -77,6 +77,8 @@ test("edits restart the app only with `watch`", async () => {
     watch: true,
     onMessage: record(seen.watching),
   });
+  await Promise.all([_ignoring.serverUrl(), _watching.serverUrl()]);
+  await Bun.sleep(20);
   await Bun.write(path.join(projectRoot, "src/main.ts"), `${serverApp()}// edited`);
   while (!seen.watching.includes("reloaded")) await Bun.sleep(5);
   expect(seen.ignoring).not.toContain("reloaded");
