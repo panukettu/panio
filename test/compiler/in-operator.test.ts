@@ -192,6 +192,260 @@ describe("inferred-return startup() shape union", () => {
     });
     expect(out).toBe("ok1 err:already_running ip:192.168.4.2");
   });
+
+  const partialCaller = `
+    program.spawn(async () => {
+      const s1 = await startup();
+      if (s1?.error) log(\`q1:\${s1.error} \`);
+      else log("q1:ok ");
+      if (s1.error) log(\`d1:\${s1.error} \`);
+      else log(\`d1:\${s1.ip ?? "none"} \`);
+
+      const s2 = await startup();
+      if (s2?.error) log(\`q2:\${s2.error} \`);
+      if (s2.error) log(\`d2:\${s2.error} \`);
+      log(\`cmp:\${s1.error !== undefined}:\${s1.error === undefined}:\${s2.error !== undefined}:\${s2.error === undefined} \`);
+
+      if ((await startup())?.error) log("aq:err ");
+      if ((await startup()).error) log("ad:err ");
+
+      const { error: e2, ip: ip2 } = await startup();
+      log(\`des2:\${e2 ?? "none"}:\${ip2 ?? "none"} \`);
+
+      await devices.server.stop();
+      const { error: e3, ip: ip3 } = await startup();
+      log(\`des3:\${e3 ?? "none"}:\${ip3 ?? "none"} \`);
+
+      await devices.server.stop();
+      if ((await startup())?.error) log("aq3:err");
+      else log("aq3:ok");
+    });
+  `;
+
+  test("supports partial field reads, optional chaining, and destructuring with heap", async () => {
+    const out = await execute({
+      board: "picow",
+      source: startupApp(partialCaller),
+      harness: "test/compiler/array-heap.c",
+      heapBytes: 2048,
+    });
+    expect(out).toBe(
+      "q1:ok d1:192.168.4.2 q2:already_running d2:already_running cmp:false:true:true:false aq:err ad:err des2:already_running:none des3:none:192.168.4.2 aq3:ok",
+    );
+  });
+
+  test("supports partial field reads, optional chaining, and destructuring without heap", async () => {
+    const out = await execute({
+      board: "picow",
+      source: startupApp(partialCaller),
+      harness: "test/compiler/arrays.c",
+    });
+    expect(out).toBe(
+      "q1:ok d1:192.168.4.2 q2:already_running d2:already_running cmp:false:true:true:false aq:err ad:err des2:already_running:none des3:none:192.168.4.2 aq3:ok",
+    );
+  });
+});
+
+describe("partial union field reads", () => {
+  test("lowers nullish coalescing, non-null assertion, optional fields, multi-variant, optional union, and empty symbol truthiness", async () => {
+    const out = await runApp(`
+      type Pair = { a: i32; b?: never } | { b: i32; a?: never };
+      type OptSide = { a: i32; note?: i32 } | { b: i32; note?: never };
+      type LitAbsent = { kind: "a"; y: i32 } | { kind: "b"; y?: undefined };
+      type Multi =
+        | { a: i32; x: i32; b?: never; c?: never }
+        | { b: i32; x: i32; a?: never; c?: never }
+        | { c: i32; a?: never; b?: never; x?: never };
+      type Code = "" | "err";
+      type Coded = { code: Code; ok?: never } | { ok: true; code?: never };
+
+      function makePair(flag: boolean): Pair {
+        return flag ? { a: 7 } : { b: 9 };
+      }
+
+      function getMulti(which: i32): Multi {
+        program.state.calls += 1;
+        if (which === 0) return { a: 1, x: 10 };
+        if (which === 1) return { b: 2, x: 20 };
+        return { c: 3 };
+      }
+
+      function makeErr(flag: boolean) {
+        if (flag) return { error: "bad" as const };
+        return { ip: "1.2.3.4" };
+      }
+
+      function showOptSide(r: OptSide): void {
+        const has = r.note !== undefined;
+        let val: i32 = -1;
+        if (r.note !== undefined) {
+          val = r.note;
+        }
+        log(\`\${r.note ?? 0}:\${has}:\${val} \`);
+      }
+
+      function showLit(u: LitAbsent): i32 {
+        return u.y ?? 99;
+      }
+
+      function showCoded(r: Coded): void {
+        let truthy = false;
+        if (r.code) {
+          truthy = true;
+        }
+        log(\`\${truthy}:\${r.code !== undefined} \`);
+      }
+
+      program.spawn(async () => {
+        const p1 = makePair(true);
+        const p2 = makePair(false);
+        log(\`p:\${p1.a ?? 99}:\${p2.a ?? 99}:\${p1.a!}:\${p2.a!} \`);
+
+        log("os:");
+        showOptSide({ a: 1, note: 42 });
+        showOptSide({ a: 2 });
+        showOptSide({ b: 3 });
+        log(\`lit:\${showLit({ kind: "a", y: 5 })}:\${showLit({ kind: "b" })} \`);
+
+        const m0 = getMulti(0).x ?? -1;
+        const m1 = getMulti(1).x ?? -1;
+        const m2 = getMulti(2).x ?? -1;
+        const mHas = getMulti(1).x !== undefined;
+        const mMiss = getMulti(2).x === undefined;
+        log(\`m:\${m0}:\${m1}:\${m2}:\${mHas}:\${mMiss}:\${program.state.calls} \`);
+
+        const uNone = program.state.calls > 100 ? makeErr(true) : undefined;
+        const uErr = program.state.calls > 0 ? makeErr(true) : undefined;
+        const uIp = program.state.calls > 0 ? makeErr(false) : undefined;
+        log(
+          \`opt:\${uNone?.error ?? "none"}:\${uErr?.error ?? "none"}:\${uIp?.error ?? "none"}:\${uNone?.error ? "T" : "F"}:\${uErr?.error ? "T" : "F"}:\${uIp?.error ? "T" : "F"} \`,
+        );
+
+        log("sym:");
+        showCoded({ code: "" });
+        showCoded({ code: "err" });
+        showCoded({ ok: true });
+      });
+    `);
+    expect(out).toBe(
+      "p:7:99:7:0 os:42:true:42 0:false:-1 0:false:-1 lit:5:99 m:10:20:-1:true:true:5 opt:none:bad:none:F:T:F sym:false:true true:true false:false ",
+    );
+  });
+
+  test("handles heap strings and heap arrays in partial union reads and destructuring without leaks", async () => {
+    const out = await runApp(
+      `
+      function makeText(flag: boolean, n: i32) {
+        if (flag) return { text: \`hi-\${n}\` };
+        return { num: n };
+      }
+
+      function makeList(flag: boolean, n: i32) {
+        if (flag) return { list: [n, n + 1] };
+        return { num: n };
+      }
+
+      function makeBoth(flag: boolean, n: i32) {
+        if (flag) return { text: \`t-\${n}\` };
+        return { list: [n * 10, n * 10 + 1] };
+      }
+
+      program.spawn(async () => {
+        const t1 = makeText(true, 1);
+        const t2 = makeText(false, 2);
+        const s1 = t1.text ?? "none";
+        const s2 = t2.text ?? "none";
+        log(\`t:\${s1}:\${s2} \`);
+
+        const l1 = makeList(true, 7);
+        const l2 = makeList(false, 8);
+        log(\`l:\${l1.list?.length ?? -1}:\${l1.list?.[0] ?? -1}:\${l2.list?.length ?? -1}:\${l2.list?.[0] ?? -1} \`);
+
+        const { text: bt1, list: bl1 } = makeBoth(true, 3);
+        const { text: bt2, list: bl2 } = makeBoth(false, 4);
+        log(
+          \`d:\${bt1 ?? "none"}:\${bt1 ? "T" : "F"}:\${bl1?.length ?? -1}:\${bt2 ?? "none"}:\${bl2 ? "T" : "F"}:\${bl2?.length ?? -1}:\${bl2?.[1] ?? -1}\`,
+        );
+      });
+    `,
+      2048,
+    );
+    expect(out).toBe("t:hi-1:none l:2:7:-1:-1 d:t-3:T:-1:none:T:2:41");
+  });
+
+  test("handles zero-valued symbol truthiness, mixed required/optional variants, and partial field equality", async () => {
+    const out = await runApp(`
+      type ErrOrIp = { error: "err" | "bad"; ip?: never } | { ip: string; error?: never };
+      type MixReqFirst = { kind: "a"; x: i32 } | { kind: "b"; x?: i32 };
+      type MixOptFirst = { kind: "b"; x?: i32 } | { kind: "a"; x: i32 };
+      type Mix3 = { kind: "a"; x: i32 } | { kind: "b"; x?: i32 } | { kind: "c"; x?: never };
+      type OptX = { a: i32; x: i32; b?: never } | { b: i32; x?: never; a?: never };
+
+      function checkSym(r: ErrOrIp): string {
+        const e = r.error!;
+        return e ? "T" : "F";
+      }
+
+      function showReqFirst(r: MixReqFirst): void {
+        const { x } = r;
+        log(\`\${r.x ?? -1}/\${x ?? -1} \`);
+      }
+
+      function showOptFirst(r: MixOptFirst): void {
+        const { x } = r;
+        log(\`\${r.x ?? -1}/\${x ?? -1} \`);
+      }
+
+      function readMix3(r: Mix3): i32 {
+        if (r.x !== undefined) return r.x;
+        return -1;
+      }
+
+      function cmpX(r1: OptX, r2: OptX): void {
+        log(\`\${r1.x === r2.x}:\${r1.x !== r2.x} \`);
+      }
+
+      program.spawn(async () => {
+        const cs: ("err" | "")[] = ["err", ""];
+        const c0 = cs[0]!;
+        const c1 = cs[1]!;
+        const oob = program.state.calls + 9;
+        const c9 = cs[oob]!;
+        log(
+          \`z:\${checkSym({ error: "err" })}:\${checkSym({ ip: "1.2.3.4" })}:\${c0 ? "T" : "F"}:\${c1 ? "T" : "F"}:\${c9 ? "T" : "F"} \`,
+        );
+
+        log("rf:");
+        showReqFirst({ kind: "a", x: 10 });
+        showReqFirst({ kind: "b", x: 20 });
+        showReqFirst({ kind: "b" });
+
+        log("of:");
+        showOptFirst({ kind: "a", x: 10 });
+        showOptFirst({ kind: "b", x: 20 });
+        showOptFirst({ kind: "b" });
+
+        log(
+          \`m3:\${readMix3({ kind: "a", x: 10 })}:\${readMix3({ kind: "b", x: 20 })}:\${readMix3({ kind: "b" })}:\${readMix3({ kind: "c" })} \`,
+        );
+
+        const p10: OptX = { a: 1, x: 10 };
+        const p10b: OptX = { a: 2, x: 10 };
+        const p20: OptX = { a: 1, x: 20 };
+        const ab1: OptX = { b: 1 };
+        const ab2: OptX = { b: 2 };
+        log("eq:");
+        cmpX(p10, p10b);
+        cmpX(p10, p20);
+        cmpX(p10, ab1);
+        cmpX(ab1, p10);
+        cmpX(ab1, ab2);
+      });
+    `);
+    expect(out).toBe(
+      "z:T:F:T:F:F rf:10/10 20/20 -1/-1 of:10/10 20/20 -1/-1 m3:10:20:-1:-1 eq:true:false false:true false:true false:true true:false ",
+    );
+  });
 });
 
 describe("shape-tagged object unions", () => {
@@ -363,14 +617,21 @@ describe("shape-tagged object unions", () => {
   });
 
   const avrSource = wrap(`
-    type U = { a: u8 } | { b: i32 };
+    type U = { a: u8; b?: never } | { b: i32; a?: never };
+    type ErrU = { error: "bad" | "timeout"; ok?: never } | { ok: true; error?: never };
     function show(u: U): void {
-      if ("a" in u) log(\`\${u.a}\`);
-      else log(\`\${u.b}\`);
+      const { a } = u;
+      if (u.a !== undefined) log(\`\${u.a}\`);
+      else log(\`\${a ?? 0}:\${u.b ?? 0}\`);
+    }
+    function showErr(r: ErrU): void {
+      if (r?.error) log(r.error);
     }
     program.spawn(async () => {
       show({ a: 1 });
       show({ b: 2 });
+      showErr({ error: "bad" });
+      showErr({ ok: true });
     });
   `);
 
@@ -603,90 +864,50 @@ describe("in operator and shape union compile diagnostics", () => {
       "replace the whole union value",
     ],
     [
-      "un-narrowed if (r.error) on normalized union",
-      `function make(flag: boolean) {
-        if (flag) return { error: "bad" as const };
-        return { ip: "1.2.3.4" };
-      }
+      "assigning field on unnarrowed literal-tagged union with optional counterpart",
+      `type T = { kind: "a"; y: i32 } | { kind: "b"; y?: i32 };
       program.spawn(async () => {
-        const r = make(false);
-        if (r.error) log(r.error);
+        let t: T = { kind: "a", y: 1 } as T;
+        t.y = 2;
+        log(\`\${t.y ?? 0}\`);
       });`,
-      "is not on every variant",
+      "replace the whole union value",
     ],
     [
-      "un-narrowed if (r.error !== undefined) on normalized union",
-      `function make(flag: boolean) {
-        if (flag) return { error: "bad" as const };
-        return { ip: "1.2.3.4" };
-      }
-      program.spawn(async () => {
-        const r = make(false);
-        if (r.error !== undefined) log(r.error);
-      });`,
-      "is not on every variant",
-    ],
-    [
-      "un-narrowed destructuring of normalized union",
-      `function make(flag: boolean) {
-        if (flag) return { error: "bad" as const };
-        return { ip: "1.2.3.4" };
-      }
-      program.spawn(async () => {
-        const { error, ip } = make(false);
-        log(\`\${error ?? ""} \${ip ?? ""}\`);
-      });`,
-      "is not on every variant",
-    ],
-    [
-      "un-narrowed nullish coalescing r.a ?? 99",
+      "unchecked partial union field in template",
       `function make(flag: boolean) {
         if (flag) return { a: 1 as i32 };
         return { b: 2 as i32 };
       }
       program.spawn(async () => {
         const r = make(false);
-        log(\`\${r.a ?? 99}\`);
+        log(\`\${r.a}\`);
       });`,
-      "is not on every variant",
+      "may be `undefined`; use `r.a ?? ...` or check it",
     ],
     [
-      "un-narrowed non-null assertion r.a!",
-      `function make(flag: boolean) {
-        if (flag) return { a: 1 as i32 };
-        return { b: 2 as i32 };
+      "partial union field with different types across variants",
+      `type U =
+        | { a: i32; x: i32; b?: never; c?: never }
+        | { b: i32; x: string; a?: never; c?: never }
+        | { c: i32; a?: never; b?: never; x?: never };
+      function show(r: U): void {
+        log(\`\${r.x ?? 0}\`);
       }
-      program.spawn(async () => {
-        const r = make(false);
-        log(\`\${r.a!}\`);
-      });`,
-      "is not on every variant",
+      program.spawn(async () => { show({ a: 1, x: 2 }); });`,
+      "has different types across variants",
     ],
     [
-      "un-narrowed optional chain r?.error on optional normalized union",
-      `function make(flag: boolean) {
-        if (flag) return { error: "bad" as const };
-        return { ip: "1.2.3.4" };
+      "optional-chained partial union field with different types across variants",
+      `type U =
+        | { a: i32; x: i32; b?: never; c?: never }
+        | { b: i32; x: string; a?: never; c?: never }
+        | { c: i32; a?: never; b?: never; x?: never };
+      function show(r: U): void {
+        log(\`\${r?.x ?? 0}\`);
       }
-      program.spawn(async () => {
-        const r = program.state.calls > 0 ? make(false) : undefined;
-        log(\`\${r?.error ?? "ok"}\`);
-      });`,
-      "is not on every variant",
-    ],
-    [
-      "un-narrowed optional field beside absent property",
-      `type U = { a: i32; note?: i32 } | { b: i32; note?: never };
-      function show(r: U): void { log(\`\${r.note ?? 0}\`); }
-      program.spawn(async () => { show({ b: 1 }); });`,
-      "is not on every variant",
-    ],
-    [
-      "un-narrowed literal-tagged union with absent property",
-      `type T = { kind: "a"; y: i32 } | { kind: "b"; y?: undefined };
-      function show(r: T): void { log(\`\${r.y ?? 0}\`); }
-      program.spawn(async () => { show({ kind: "b" }); });`,
-      "is not on every variant",
+      program.spawn(async () => { show({ a: 1, x: 2 }); });`,
+      "has different types across variants",
     ],
     [
       "explicit undefined for absent property in object literal",
@@ -751,30 +972,6 @@ describe("in operator and shape union compile diagnostics", () => {
         log(\`\${"0" in xs}\`);
       });`,
       "plain structs",
-    ],
-    [
-      "un-narrowed heap string r.text ?? none",
-      `function make(flag: boolean, n: i32) {
-        if (flag) return { text: \`hi-\${n}\` };
-        return { num: n };
-      }
-      program.spawn(async () => {
-        const r = make(false, 7);
-        log(r.text ?? "none");
-      });`,
-      "is not on every variant",
-    ],
-    [
-      "un-narrowed heap array r.list?.length ?? -1",
-      `function make(flag: boolean, n: i32) {
-        if (flag) return { list: [n, n + 1] };
-        return { num: n };
-      }
-      program.spawn(async () => {
-        const r = make(false, 7);
-        log(\`\${r.list?.length ?? -1}\`);
-      });`,
-      "is not on every variant",
     ],
   ])("rejects %s", async (_, body, snippet) => {
     const { diagnostics } = await compile({ board: "pico", heapBytes: 1024, source: wrap(body) });

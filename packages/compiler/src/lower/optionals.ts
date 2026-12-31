@@ -60,7 +60,7 @@ import { outcomeOf, returnsOptional } from "./methods.ts";
 import { commonNumber } from "./numbers.ts";
 import { isUndefined } from "./presence.ts";
 import { fits } from "./sizes.ts";
-import { fieldOf } from "./unions.ts";
+import { fieldOf, isPartialOptionalField, optionalUnionField } from "./unions.ts";
 import {
   INVALID,
   capture,
@@ -117,9 +117,16 @@ export function isOptionalField({ codegen }: FunctionScope, node: Node): boolean
   if (!isPropertyAccessExpression(node)) {
     return false;
   }
-  const fact = codegen.analysis.project.facts.ofNode.get(unwrap(node.expression));
+  const { ofNode } = codegen.analysis.project.facts;
+  const fact = ofNode.get(unwrap(node.expression));
   const owner = isOptional(fact) ? optionalPlace(fact) : fact;
-  return owner?.kind === "struct" && isOptional(memberType(owner, node.name.text));
+  if (owner?.kind !== "struct") {
+    return false;
+  }
+  return (
+    isOptional(memberType(owner, node.name.text)) ||
+    isPartialOptionalField(owner, node.name.text, ofNode.get(unwrap(node)))
+  );
 }
 
 /** Whether reading `node` needs a check first, judged without lowering it. */
@@ -158,20 +165,26 @@ function namedField(scope: FunctionScope, value: Node | undefined, type: CType):
     : { value: { code: lowerAs(scope, value, type), type } };
 }
 
+function lowerOptionalField(scope: FunctionScope, node: PropertyAccessExpression): OptionalExpr {
+  const known = memberValue(scope, resolveRef(scope.codegen.analysis, node));
+  if (known !== undefined) {
+    return fieldPart(scope, known);
+  }
+  const owner = lowerExpression(scope, node.expression);
+  const partial = optionalUnionField(scope, owner, node.name.text, node.expression, node);
+  return partial ?? fieldPart(scope, lowerField(scope, node, owner));
+}
+
 function optionalField(scope: FunctionScope, node: PropertyAccessExpression): OptionalExpr {
   const { analysis } = scope.codegen;
   const owner = resolveRef(analysis, node.expression);
-  if (owner?.kind === "record" && !hasSpread(owner.node)) {
-    const fact = analysis.project.facts.ofNode.get(unwrap(node.expression));
-    const type = fact?.kind === "struct" ? memberType(fact, node.name.text) : undefined;
-    const value = recordProperty(owner.node, node.name.text);
-    return namedField(scope, value, isOptional(type) ? optionalPlace(type) : VOID);
+  if (owner?.kind !== "record" || hasSpread(owner.node)) {
+    return lowerOptionalField(scope, node);
   }
-  const known = memberValue(scope, resolveRef(analysis, node));
-  return fieldPart(
-    scope,
-    known ?? lowerField(scope, node, lowerExpression(scope, node.expression)),
-  );
+  const fact = analysis.project.facts.ofNode.get(unwrap(node.expression));
+  const type = fact?.kind === "struct" ? memberType(fact, node.name.text) : undefined;
+  const value = recordProperty(owner.node, node.name.text);
+  return namedField(scope, value, isOptional(type) ? optionalPlace(type) : (type ?? VOID));
 }
 
 /** Where the struct is that gets another field, also if it is inside of optional ones. */
@@ -213,22 +226,46 @@ function chainElement(scope: FunctionScope, node: ElementAccessExpression): Opti
   return { ...element, isPresent: `(${owner.isPresent} && ${element.isPresent ?? "true"})` };
 }
 
-/** `a?.b`, where a missing `a` makes the whole chain missing. */
-function chainPart(scope: FunctionScope, node: PropertyAccessExpression): OptionalExpr {
-  const owner = optionalValue(scope, node.expression);
-  const array = node.name.text === "length" ? chainArray(scope, node, owner) : undefined;
-  if (array !== undefined) {
-    const value = { code: lengthOf(array.array), type: U16 };
-    return { isPresent: array.isPresent, value };
+function combineOptional(
+  ownerPresent: string | undefined,
+  { isPresent, value }: OptionalExpr,
+): OptionalExpr {
+  if (value === INVALID) {
+    return { value };
+  }
+  const tests = [ownerPresent, isPresent].filter((test) => test !== undefined);
+  const [first] = tests;
+  if (first === undefined) {
+    return { value };
+  }
+  return { isPresent: tests.length === 1 ? first : `(${tests.join(" && ")})`, value };
+}
+
+function chainMember(
+  scope: FunctionScope,
+  node: PropertyAccessExpression,
+  owner: OptionalExpr,
+): OptionalExpr {
+  const partial = optionalUnionField(scope, owner.value, node.name.text, node.expression, node);
+  if (partial !== undefined) {
+    return partial;
   }
   const field = fieldOf(scope, owner.value, node.name.text, node.expression, node);
   if (field === undefined) {
     const message = `\`${node.name.text}\` is not a plain field of a struct`;
     return owner.value === INVALID ? owner : { value: fail(scope, node, message) };
   }
-  const { isPresent, value } = fieldPart(scope, field);
-  const tests = [owner.isPresent, isPresent].filter((test) => test !== undefined);
-  return tests.length === 0 ? { value } : { isPresent: `(${tests.join(" && ")})`, value };
+  return fieldPart(scope, field);
+}
+
+/** `a?.b`, where a missing `a` makes the whole chain missing. */
+function chainPart(scope: FunctionScope, node: PropertyAccessExpression): OptionalExpr {
+  const owner = optionalValue(scope, node.expression);
+  const array = node.name.text === "length" ? chainArray(scope, node, owner) : undefined;
+  if (array !== undefined) {
+    return { isPresent: array.isPresent, value: { code: lengthOf(array.array), type: U16 } };
+  }
+  return combineOptional(owner.isPresent, chainMember(scope, node, owner));
 }
 
 function optionalMember(

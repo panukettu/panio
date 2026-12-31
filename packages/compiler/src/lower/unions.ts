@@ -10,6 +10,7 @@ import {
   isMaybe,
   isOptional,
   keyOf,
+  optionalOf,
   optionalPlace,
   sizedType,
   typeName,
@@ -18,6 +19,7 @@ import {
   isScalar,
   isSlice,
   isString,
+  valueType,
 } from "../ctypes.ts";
 import type {
   CType,
@@ -25,6 +27,7 @@ import type {
   Expr,
   Field,
   FunctionScope,
+  OptionalExpr,
   StructType,
   Tag,
   TypeFact,
@@ -35,6 +38,7 @@ import {
   INVALID,
   borrowedText,
   coerce,
+  emptyOptional,
   fail,
   floatLiteral,
   group,
@@ -208,17 +212,154 @@ interface FieldAccess {
   readonly accessNode: Node;
 }
 
-function isPartialRead(
-  scope: FunctionScope,
+interface VariantField {
+  readonly variant: Variant;
+  readonly field: Expr;
+}
+
+function innerType(type: CType): CType {
+  return isOptional(type) ? optionalPlace(type) : type;
+}
+
+function variantEntries(
+  union: StructType,
   variants: readonly Variant[],
-  present: readonly Expr[],
-  accessNode: Node,
+  place: string,
+  name: string,
+): readonly VariantField[] {
+  return variants.flatMap((variant) => {
+    const field = variantField(union, variant, place, name);
+    return field === undefined ? [] : [{ variant, field }];
+  });
+}
+
+function needsOptionalUnionField(
+  variants: readonly Variant[],
+  entries: readonly VariantField[],
 ): boolean {
-  if (present.length >= variants.length) {
+  if (entries.length === 0) {
     return false;
   }
-  const accessFact = scope.codegen.analysis.project.facts.ofNode.get(unwrap(accessNode));
-  return isMaybe(accessFact) || present.some((field) => isOptional(field.type));
+  if (entries.length < variants.length) {
+    return true;
+  }
+  const places = new Set(entries.map(({ field }) => field.code));
+  return places.size > 1 && entries.some(({ field }) => isOptional(field.type));
+}
+
+export function isPartialOptionalField(
+  owner: StructType,
+  property: string,
+  accessFact: TypeFact | undefined,
+): boolean {
+  if (owner.union === undefined) {
+    return false;
+  }
+  const name = cIdentifier(property);
+  const { variants } = owner.union;
+  const present = variantEntries(owner, variants, "", name);
+  if (!needsOptionalUnionField(variants, present)) {
+    return false;
+  }
+  return isMaybe(accessFact) || present.some(({ field }) => isOptional(field.type));
+}
+
+function optionalFieldTest(
+  codegen: Codegen,
+  union: StructType,
+  place: string,
+  entries: readonly VariantField[],
+): string {
+  const tests = entries.map(({ variant, field }) => {
+    const test = variantTest(codegen, union, place, variant);
+    return isOptional(field.type) ? `(${test} && ${field.code}.some)` : test;
+  });
+  return tests.length === 1 ? (tests[0] ?? "false") : `(${tests.join(" || ")})`;
+}
+
+function optionalFieldValue(
+  codegen: Codegen,
+  union: StructType,
+  source: Repeatable,
+  entries: readonly VariantField[],
+): string {
+  const places = entries.map(
+    ({ variant, field }) =>
+      [variant, isOptional(field.type) ? `${field.code}.value` : field.code] as const,
+  );
+  return places.length === 1
+    ? (places[0]?.[1] ?? "0")
+    : `(*${choosePlace(codegen, union, source, places)})`;
+}
+
+function commonInnerType(entries: readonly VariantField[]): CType | undefined {
+  const [first] = entries;
+  const inner = first && innerType(first.field.type);
+  const matches = entries.every(
+    ({ field }) => inner !== undefined && typeName(innerType(field.type)) === typeName(inner),
+  );
+  return matches ? inner : undefined;
+}
+
+function lowerOptionalUnionField(
+  scope: FunctionScope,
+  owner: Expr,
+  union: StructType,
+  variants: readonly Variant[],
+  name: string,
+  inner: CType,
+): OptionalExpr {
+  const source = repeatable(scope, owner);
+  const entries = variantEntries(union, variants, source.place, name);
+  const match = optionalFieldTest(scope.codegen, union, source.place, entries);
+  const code = optionalFieldValue(scope.codegen, union, source, entries);
+  return { isPresent: afterSetup(source, match), value: { code, type: valueType(inner) } };
+}
+
+export function optionalUnionField(
+  scope: FunctionScope,
+  owner: Expr,
+  property: string,
+  ownerNode: Node,
+  accessNode: Node,
+): OptionalExpr | undefined {
+  const { type } = owner;
+  if (owner === INVALID || type.kind !== "struct" || type.union === undefined) {
+    return undefined;
+  }
+  const name = cIdentifier(property);
+  const variants = possibleVariants(
+    type.union,
+    scope.codegen.analysis.project.facts.ofNode.get(unwrap(ownerNode)),
+  );
+  const probed = variantEntries(type, variants, "", name);
+  if (!needsOptionalUnionField(variants, probed)) {
+    return undefined;
+  }
+  const inner = commonInnerType(probed);
+  return inner === undefined
+    ? {
+        value: failUnionField(
+          scope,
+          type,
+          { name, ownerNode, accessNode },
+          "has different types across variants",
+        ),
+      }
+    : lowerOptionalUnionField(scope, owner, type, variants, name, inner);
+}
+
+export function materializeOptional(codegen: Codegen, { isPresent, value }: OptionalExpr): Expr {
+  if (value === INVALID) {
+    return INVALID;
+  }
+  const type = optionalOf(codegen.analysis.project.structs, value.type);
+  const some = `(${type.name}){.some = true, .value = ${value.code}}`;
+  return {
+    code:
+      isPresent === undefined ? some : `(${isPresent} ? ${some} : ${emptyOptional(codegen, type)})`,
+    type,
+  };
 }
 
 function chooseVariantField(
@@ -230,10 +371,9 @@ function chooseVariantField(
   type: CType,
 ): Expr {
   const source = repeatable(scope, owner);
-  const places = variants.flatMap((variant) => {
-    const place = variantField(union, variant, source.place, name);
-    return place === undefined ? [] : [[variant, place.code] as const];
-  });
+  const places = variantEntries(union, variants, source.place, name).map(
+    ({ variant, field }) => [variant, field.code] as const,
+  );
   return {
     code: afterSetup(source, `(*${choosePlace(scope.codegen, union, source, places)})`),
     type,
@@ -253,23 +393,14 @@ function unionField(
   scope: FunctionScope,
   owner: Expr,
   union: StructType,
+  shape: UnionShape,
   access: FieldAccess,
 ): Expr | undefined {
-  const { name, ownerNode, accessNode } = access;
-  const variants =
-    union.union === undefined
-      ? []
-      : possibleVariants(
-          union.union,
-          scope.codegen.analysis.project.facts.ofNode.get(unwrap(ownerNode)),
-        );
-  const present = variants.flatMap(
-    (variant) => variantField(union, variant, group(owner.code), name) ?? [],
-  );
-  if (isPartialRead(scope, variants, present, accessNode)) {
-    return failUnionField(scope, union, access, "is not on every variant");
-  }
-  const direct = new Map(present.map((field) => [field.code, field] as const));
+  const { name, ownerNode } = access;
+  const ownerFact = scope.codegen.analysis.project.facts.ofNode.get(unwrap(ownerNode));
+  const variants = possibleVariants(shape, ownerFact);
+  const entries = variantEntries(union, variants, group(owner.code), name);
+  const direct = new Map(entries.map(({ field }) => [field.code, field] as const));
   const [field] = direct.values();
   if (field === undefined || direct.size === 1) {
     return field;
@@ -320,7 +451,7 @@ export function fieldOf(
     return name === "length" ? textLength(scope.codegen, owner) : undefined;
   }
   if (type.union !== undefined) {
-    return unionField(scope, owner, type, { name, ownerNode, accessNode });
+    return unionField(scope, owner, type, type.union, { name, ownerNode, accessNode });
   }
   const field = type.fields.find((entry) => entry.name === name);
   return field === undefined

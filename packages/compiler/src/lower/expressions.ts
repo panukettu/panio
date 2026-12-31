@@ -487,9 +487,15 @@ function commonType(scope: FunctionScope, node: Node, left: Expr, right: Expr): 
 
 /** Numbers are true unless they are zero or `NaN`, and strings unless they are empty. */
 export function truthOf(scope: FunctionScope, node: Node, expr: Expr): string {
+  if (typeof expr.constant === "string") {
+    return String(expr.constant.length > 0);
+  }
   const length = isString(expr.type) ? fieldOf(scope, expr, "length", node) : undefined;
   if (length !== undefined) {
     return `(${length.code} > 0)`;
+  }
+  if (isScalar(expr.type, "symbol")) {
+    return `(${group(expr.code)} != ${symbolName(scope.codegen, "")})`;
   }
   if (isScalar(expr.type, "f32")) {
     return `${use(scope.codegen, "panio_bool_f32")}(${expr.code})`;

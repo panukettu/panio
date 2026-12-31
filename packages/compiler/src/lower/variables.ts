@@ -41,7 +41,12 @@ import { requestProperty } from "./http.ts";
 import { defineOwned, putValue } from "./managed.ts";
 import { definePointer, defineHeldName } from "./pointers.ts";
 import { placeType } from "./sizes.ts";
-import { fieldOf } from "./unions.ts";
+import {
+  fieldOf,
+  isPartialOptionalField,
+  materializeOptional,
+  optionalUnionField,
+} from "./unions.ts";
 import { INVALID, coerce, fail, localName, zeroOf } from "./values.ts";
 
 const LEXICAL_SCOPES = new Set([
@@ -216,13 +221,36 @@ function elementKey({ propertyName, name, initializer }: BindingElement): string
   return key && initializer === undefined ? propertyKey(key) : undefined;
 }
 
+function partialFieldValue(
+  scope: FunctionScope,
+  owner: Expr,
+  key: string,
+  ownerNode: Node,
+  accessNode: Node,
+): Expr | undefined {
+  if (owner.type.kind !== "struct") {
+    return undefined;
+  }
+  const accessFact = scope.codegen.analysis.project.facts.ofNode.get(unwrap(accessNode));
+  const optional = isPartialOptionalField(owner.type, key, accessFact)
+    ? optionalUnionField(scope, owner, key, ownerNode, accessNode)
+    : undefined;
+  return optional && materializeOptional(scope.codegen, optional);
+}
+
 function fieldValue(scope: FunctionScope, element: BindingElement, owner: Expr): Expr | undefined {
   const key = elementKey(element);
+  if (key === undefined) {
+    return undefined;
+  }
   const declaration = element.parent.parent;
-  const value = isVariableDeclaration(declaration) ? declaration.initializer : undefined;
-  return key === undefined
-    ? undefined
-    : fieldOf(scope, owner, key, value ?? declaration, element.name ?? element);
+  const ownerNode =
+    (isVariableDeclaration(declaration) ? declaration.initializer : undefined) ?? declaration;
+  const accessNode = element.name ?? element;
+  return (
+    partialFieldValue(scope, owner, key, ownerNode, accessNode) ??
+    fieldOf(scope, owner, key, ownerNode, accessNode)
+  );
 }
 
 function elementValue(
