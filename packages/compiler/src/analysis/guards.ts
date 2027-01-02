@@ -15,18 +15,17 @@ import {
   isIdentifier,
   isIfStatement,
   isNewExpression,
-  isPropertyAccessExpression,
   isPropertyAssignment,
   isSwitchStatement,
   isVariableDeclaration,
   isWhileStatement,
 } from "tsrs/ast";
 
-import { children, isMemberName } from "../ast.ts";
+import { children, isMemberName, isMemberNode } from "../ast.ts";
 import { COMPARISONS } from "../lower/numbers.ts";
 import { resolveBinding } from "../scope.ts";
 import type { Analysis } from "../types.ts";
-import { recordProperty, resolveRef } from "./refs.ts";
+import { accessKey, recordProperty, resolveRef } from "./refs.ts";
 import { projectNodes } from "./resizes.ts";
 
 export const DIVISIONS = new Set([
@@ -35,7 +34,12 @@ export const DIVISIONS = new Set([
   SyntaxKind.PercentToken,
   SyntaxKind.PercentEqualsToken,
 ]);
-const LOGICAL = new Set([SyntaxKind.AmpersandAmpersandToken, SyntaxKind.BarBarToken]);
+const LOGICAL = new Set([
+  SyntaxKind.AmpersandAmpersandToken,
+  SyntaxKind.BarBarToken,
+  SyntaxKind.AmpersandAmpersandEqualsToken,
+  SyntaxKind.BarBarEqualsToken,
+]);
 
 function isBranching(
   node: Node,
@@ -65,11 +69,11 @@ function conditionOf(node: Node): Node | undefined {
 
 /** What a constant record has for `config.pixel`, which says nothing about its other properties. */
 function propertyAt(analysis: Analysis, node: Node): Node | undefined {
-  const owner = isPropertyAccessExpression(node)
-    ? resolveRef(analysis, node.expression)
-    : undefined;
-  return isPropertyAccessExpression(node) && owner?.kind === "record"
-    ? recordProperty(owner.node, node.name.text)
+  const key = accessKey(analysis, node);
+  const owner =
+    key !== undefined && isMemberNode(node) ? resolveRef(analysis, node.expression) : undefined;
+  return owner?.kind === "record" && key !== undefined
+    ? recordProperty(owner.node, key, analysis)
     : undefined;
 }
 

@@ -1,12 +1,16 @@
 import {
   type AwaitExpression,
   type BinaryExpression,
+  type BindingElement,
+  type BreakStatement,
   type CallExpression,
+  type ContinueStatement,
   type DoStatement,
   type Expression,
   type ForOfStatement,
   type ForStatement,
   type IfStatement,
+  type LabeledStatement,
   type NewExpression,
   type Node,
   type ReturnStatement,
@@ -16,18 +20,23 @@ import {
   isArrayLiteralExpression,
   isAwaitExpression,
   isBinaryExpression,
+  isBindingElement,
   isBlock,
+  isBreakStatement,
   isCallExpression,
   isConditionalExpression,
+  isContinueStatement,
   isDoStatement,
   isForOfStatement,
   isForStatement,
   isIfStatement,
+  isLabeledStatement,
   isNewExpression,
   isPrefixUnaryExpression,
-  isPropertyAccessExpression,
   isReturnStatement,
   isSwitchStatement,
+  isVariableDeclaration,
+  isVoidExpression,
   isWhileStatement,
 } from "tsrs/ast";
 
@@ -36,8 +45,11 @@ import {
   children,
   handle,
   isArrayNode,
+  isComma,
   isCreatedArray,
   isFunctionNode,
+  isMemberNode,
+  peelLabels,
   unwrap,
 } from "../ast.ts";
 import { constantRounds } from "../lower/counters.ts";
@@ -67,6 +79,7 @@ import type {
   WhileStep,
 } from "../types.ts";
 import { arrayHome, arraySource, isDefaultValue, isFusedFilter } from "./arrays.ts";
+import { isUndefinedArg } from "./borrowed.ts";
 import { type ArrayCall, arrayCallAt, isInlineCallback } from "./callbacks.ts";
 import { MAX_ELEMENTS, arrayLength, evaluate } from "./constants.ts";
 import {
@@ -82,7 +95,7 @@ import {
 import { solveLengths } from "./length-solver.ts";
 import { innerSteps, testedSteps } from "./length-steps.ts";
 import { boundChar, readsBytes } from "./radios.ts";
-import { arrayName, resolveRef } from "./refs.ts";
+import { accessKey, arrayName, resolveRef } from "./refs.ts";
 import { returnedArray } from "./results.ts";
 import { routeHandlers } from "./routes.ts";
 import { liveBody } from "./streams.ts";
@@ -133,16 +146,24 @@ const MIRRORED: Readonly<Record<LengthOperator, LengthOperator>> = {
 /** Methods that return the new length of their array. */
 const COUNTING_METHODS = new Set(["push", "unshift"]);
 
-function lengthTerm(draft: Draft, node: Node): LengthTerm | undefined {
-  const target = unwrap(node);
+function directLengthTerm(draft: Draft, target: Node): LengthTerm | undefined {
   const call = arrayCallAt(draft.analysis.project, target);
   if (call !== undefined) {
     const array = COUNTING_METHODS.has(call.method) ? termOf(draft, call.receiver) : undefined;
     return array === undefined ? undefined : { array, steps: stepsOf(draft, target) };
   }
-  const isLength = isPropertyAccessExpression(target) && target.name.text === "length";
+  const isLength = isMemberNode(target) && accessKey(draft.analysis, target) === "length";
   const array = isLength ? measuredTerm(draft, target.expression) : undefined;
   return array === undefined ? undefined : { array, steps: childSteps(draft, target) };
+}
+
+function lengthTerm(draft: Draft, node: Node): LengthTerm | undefined {
+  const target = unwrap(node);
+  if (isComma(target)) {
+    const right = lengthTerm(draft, target.right);
+    return right && { array: right.array, steps: [...stepsOf(draft, target.left), ...right.steps] };
+  }
+  return directLengthTerm(draft, target);
 }
 
 /** The array that a `.length` is for, unless that is only a count. */
@@ -198,6 +219,12 @@ function constantTest(value: Constant): LengthTest {
 /** What a condition does, and what it says about lengths. */
 function testOf(draft: Draft, node: Node): LengthTest {
   const target = unwrap(node);
+  if (isComma(target)) {
+    return after(stepsOf(draft, target.left), testOf(draft, target.right));
+  }
+  if (isVoidExpression(target)) {
+    return after(stepsOf(draft, target.expression), { kind: "known", value: false });
+  }
   const value = evaluate(draft.analysis, target);
   if (value !== undefined) {
     return constantTest(value);
@@ -236,13 +263,16 @@ function branchSteps(
 function binarySteps(draft: Draft, node: BinaryExpression): LengthSteps {
   const { left, operatorToken, right } = node;
   switch (operatorToken.kind) {
-    case SyntaxKind.AmpersandAmpersandToken: {
+    case SyntaxKind.AmpersandAmpersandToken:
+    case SyntaxKind.AmpersandAmpersandEqualsToken: {
       return branchSteps(draft, testOf(draft, left), right, undefined);
     }
-    case SyntaxKind.BarBarToken: {
+    case SyntaxKind.BarBarToken:
+    case SyntaxKind.BarBarEqualsToken: {
       return branchSteps(draft, testOf(draft, left), undefined, right);
     }
-    case SyntaxKind.QuestionQuestionToken: {
+    case SyntaxKind.QuestionQuestionToken:
+    case SyntaxKind.QuestionQuestionEqualsToken: {
       return branchSteps(draft, after(stepsOf(draft, left), UNKNOWN), right, undefined);
     }
     default: {
@@ -251,17 +281,23 @@ function binarySteps(draft: Draft, node: BinaryExpression): LengthSteps {
   }
 }
 
-function forSteps(draft: Draft, node: ForStatement): LengthSteps {
+function forSteps(draft: Draft, node: ForStatement, labels?: readonly string[]): LengthSteps {
   const { initializer, condition, incrementor, statement } = node;
-  const before = initializer ? stepsOf(draft, initializer) : [];
+  const before = stepsOf(draft, initializer);
   const rounds = constantRounds(draft.analysis, node);
   const body = stepsOf(draft, statement);
-  if (rounds !== undefined) {
-    return [...before, ...nest({ kind: "count", rounds, body })];
+  const next = stepsOf(draft, incrementor);
+  const tag = labels ? { labels } : {};
+  if (rounds !== undefined && next.length === 0) {
+    const tested = stepsOf(draft, condition);
+    return [
+      ...before,
+      ...nest({ kind: "count", rounds, body: [...tested, ...body], ...tag }),
+      ...tested,
+    ];
   }
   const test: LengthTest = condition ? testOf(draft, condition) : { kind: "known", value: true };
-  const next = incrementor ? stepsOf(draft, incrementor) : [];
-  return [...before, ...nest({ kind: "while", test, body, next, startsWithBody: false })];
+  return [...before, ...nest({ kind: "while", test, body, next, startsWithBody: false, ...tag })];
 }
 
 /** The length of an array that never changes. */
@@ -271,21 +307,40 @@ function fixedLength({ analysis }: Draft, node: Node): number | undefined {
   return isFixed ? arrayLength(analysis, source) : undefined;
 }
 
-function forOfSteps(draft: Draft, node: ForOfStatement): LengthSteps {
-  const { expression, statement } = node;
+function forOfSteps(draft: Draft, node: ForOfStatement, labels?: readonly string[]): LengthSteps {
+  const { initializer, expression, statement } = node;
   const rounds = fixedLength(draft, expression);
-  const body = stepsOf(draft, statement);
+  const body = [...stepsOf(draft, initializer), ...stepsOf(draft, statement)];
+  const tag = labels ? { labels } : {};
   const loop =
     rounds === undefined
-      ? ({ kind: "each", over: termOf(draft, expression), body, isCallback: false, node } as const)
-      : ({ kind: "count", rounds, body } as const);
+      ? ({
+          kind: "each",
+          over: termOf(draft, expression),
+          body,
+          isCallback: false,
+          node,
+          ...tag,
+        } as const)
+      : ({ kind: "count", rounds, body, ...tag } as const);
   return [...stepsOf(draft, expression), ...nest(loop)];
 }
 
-function whileSteps(draft: Draft, node: DoStatement | WhileStatement): LengthSteps {
+function whileSteps(
+  draft: Draft,
+  node: DoStatement | WhileStatement,
+  labels?: readonly string[],
+): LengthSteps {
   const body = stepsOf(draft, node.statement);
   const test = testOf(draft, node.expression);
-  return nest({ kind: "while", test, body, next: [], startsWithBody: isDoStatement(node) });
+  return nest({
+    kind: "while",
+    test,
+    body,
+    next: [],
+    startsWithBody: isDoStatement(node),
+    ...(labels && { labels }),
+  });
 }
 
 /** Whether the value of `switch` equals one of the cases. */
@@ -310,7 +365,11 @@ function groupSteps(draft: Draft, group: CaseGroup | undefined): LengthSteps {
   return (group?.body ?? []).flatMap((statement) => stepsOf(draft, statement));
 }
 
-function switchSteps(draft: Draft, { expression, caseBlock }: SwitchStatement): LengthSteps {
+function switchSteps(
+  draft: Draft,
+  { expression, caseBlock }: SwitchStatement,
+  labels?: readonly string[],
+): LengthSteps {
   const groups = branchesOf([...caseBlock.clauses]);
   const cases = groups.filter(({ tests }) => tests.length > 0);
   const isPlain = cases
@@ -325,10 +384,32 @@ function switchSteps(draft: Draft, { expression, caseBlock }: SwitchStatement): 
     const test = caseTest(draft, subject, group.tests);
     body = nest({ kind: "branch", test, yes: groupSteps(draft, group), no: body });
   }
-  return [...stepsOf(draft, expression), ...nest({ kind: "block", body })];
+  const block: BlockStep = { kind: "block", isSwitch: true, body, ...(labels && { labels }) };
+  return [...stepsOf(draft, expression), ...nest(block)];
+}
+
+function labeledSteps(draft: Draft, node: LabeledStatement): LengthSteps {
+  const { labels, statement } = peelLabels(node);
+  if (isForStatement(statement)) {
+    return forSteps(draft, statement, labels);
+  }
+  if (isForOfStatement(statement)) {
+    return forOfSteps(draft, statement, labels);
+  }
+  if (isWhileStatement(statement) || isDoStatement(statement)) {
+    return whileSteps(draft, statement, labels);
+  }
+  if (isSwitchStatement(statement)) {
+    return switchSteps(draft, statement, labels);
+  }
+  return nest({ kind: "block", labels, body: stepsOf(draft, statement) });
 }
 
 /* ---- Calls ---- */
+
+function usesDefault(analysis: Analysis, value: Expression | undefined): boolean {
+  return value === undefined || isUndefinedArg(analysis, value);
+}
 
 /** The default values that a call evaluates for the arguments that it leaves out. */
 function defaultSteps(
@@ -336,7 +417,20 @@ function defaultSteps(
   { arguments: values }: CallExpression,
   { parameters }: FunctionNode,
 ): LengthSteps {
-  return parameters.slice(values.length).flatMap(({ initializer }) => stepsOf(draft, initializer));
+  return [...parameters].flatMap(({ initializer }, index) =>
+    usesDefault(draft.analysis, values[index]) ? stepsOf(draft, initializer) : [],
+  );
+}
+
+function paramBindingSteps(draft: Draft, { parameters }: FunctionNode): LengthSteps {
+  return [...parameters].flatMap(({ name }) => stepsOf(draft, name));
+}
+
+function inlineParamSteps(draft: Draft, { parameters }: FunctionNode): LengthSteps {
+  return [...parameters].flatMap(({ initializer, name }) => [
+    ...branchSteps(draft, UNKNOWN, initializer, undefined),
+    ...stepsOf(draft, name),
+  ]);
 }
 
 function helperOf(draft: Draft, node: FunctionNode): number {
@@ -348,8 +442,9 @@ function helperOf(draft: Draft, node: FunctionNode): number {
   }
   const index = bodies.push([]) - 1;
   helpers.set(node, index);
+  const bindings = paramBindingSteps(draft, node);
   const end = body === undefined || isBlock(body) ? [] : returnSteps(draft, body);
-  bodies[index] = [...stepsOf(draft, body), ...end];
+  bodies[index] = [...bindings, ...stepsOf(draft, body), ...end];
   return index;
 }
 
@@ -359,7 +454,7 @@ function argumentTerms(
   { parameters }: FunctionNode,
 ): readonly (ArrayTerm | undefined)[] {
   return [...parameters].map(({ initializer }, index) => {
-    const value = values[index] ?? initializer;
+    const value = usesDefault(draft.analysis, values[index]) ? initializer : values[index];
     return value && termOf(draft, value);
   });
 }
@@ -373,7 +468,7 @@ function callbackSteps(draft: Draft, node: Node): LengthSteps {
   }
   const { body, parameters } = ref.node;
   if (isInlineCallback(analysis.project, ref.node)) {
-    return stepsOf(draft, body);
+    return [...inlineParamSteps(draft, ref.node), ...stepsOf(draft, body)];
   }
   const elements = analysis.heap === undefined ? [] : [...parameters];
   const args = elements.map((parameter) =>
@@ -454,12 +549,28 @@ function awaitSteps(draft: Draft, node: AwaitExpression): LengthSteps {
   return [...childSteps(draft, node), { kind: "pause" }];
 }
 
+function bindingSteps(
+  draft: Draft,
+  { propertyName, initializer, name }: BindingElement,
+): LengthSteps {
+  return [
+    ...stepsOf(draft, propertyName),
+    ...branchSteps(draft, UNKNOWN, initializer, undefined),
+    ...stepsOf(draft, name),
+  ];
+}
+
 /* ---- Walking the source ---- */
 
 const HANDLERS: NodeHandlers<Draft, LengthSteps> = {
   [SyntaxKind.ArrayLiteralExpression]: handle(isArrayLiteralExpression, creationSteps),
   [SyntaxKind.AwaitExpression]: handle(isAwaitExpression, awaitSteps),
   [SyntaxKind.BinaryExpression]: handle(isBinaryExpression, binarySteps),
+  [SyntaxKind.BindingElement]: handle(isBindingElement, bindingSteps),
+  [SyntaxKind.VariableDeclaration]: handle(
+    isVariableDeclaration,
+    (draft, { name, initializer }) => [...stepsOf(draft, initializer), ...stepsOf(draft, name)],
+  ),
   [SyntaxKind.CallExpression]: handle(isCallExpression, callSteps),
   [SyntaxKind.NewExpression]: handle(isNewExpression, callSteps),
   [SyntaxKind.ConditionalExpression]: handle(
@@ -477,13 +588,21 @@ const HANDLERS: NodeHandlers<Draft, LengthSteps> = {
   [SyntaxKind.WhileStatement]: handle(isWhileStatement, whileSteps),
   [SyntaxKind.DoStatement]: handle(isDoStatement, whileSteps),
   [SyntaxKind.SwitchStatement]: handle(isSwitchStatement, switchSteps),
+  [SyntaxKind.LabeledStatement]: handle(isLabeledStatement, labeledSteps),
   [SyntaxKind.ReturnStatement]: handle(isReturnStatement, (draft, node: ReturnStatement) => [
     ...childSteps(draft, node),
     ...(node.expression ? returnSteps(draft, node.expression) : []),
     { kind: "return" },
   ]),
-  [SyntaxKind.BreakStatement]: () => [{ kind: "break" }],
-  [SyntaxKind.ContinueStatement]: () => [{ kind: "continue" }],
+  [SyntaxKind.BreakStatement]: handle(isBreakStatement, (_draft, { label }: BreakStatement) => [
+    { kind: "break", ...(label && { label: label.text }) },
+  ]),
+  [SyntaxKind.ContinueStatement]: handle(
+    isContinueStatement,
+    (_draft, { label }: ContinueStatement) => [
+      { kind: "continue", ...(label && { label: label.text }) },
+    ],
+  ),
 };
 
 function childSteps(draft: Draft, node: Node): LengthSteps {

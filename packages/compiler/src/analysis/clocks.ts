@@ -3,13 +3,21 @@ import {
   type Node,
   SyntaxKind,
   isBinaryExpression,
+  isBindingElement,
   isCallExpression,
   isIdentifier,
   isParameterDeclaration,
   isVariableDeclaration,
 } from "tsrs/ast";
 
-import { descendants, enclosingFunction, unwrap, writtenTarget } from "../ast.ts";
+import {
+  descendants,
+  enclosingFunction,
+  isComma,
+  isValueAssignment,
+  unwrap,
+  writtenTarget,
+} from "../ast.ts";
 import { isIntName } from "../ctypes.ts";
 import { resolveBinding, unalias } from "../scope.ts";
 import type { Analysis } from "../types.ts";
@@ -85,18 +93,34 @@ function sumAt(
   return isSum && time ? { ...time, isDeadline: true } : undefined;
 }
 
+function numberArgument(analysis: Analysis, node: Node): Node | undefined {
+  if (!isCallExpression(node) || node.arguments.length !== 1) {
+    return undefined;
+  }
+  const callee = resolveRef(analysis, node.expression);
+  return callee?.kind === "global" && callee.name === "Number" ? node.arguments[0] : undefined;
+}
+
+function binaryTime(clocks: Clocks, target: BinaryExpression): ClockTime | undefined {
+  const isWrapped =
+    target.operatorToken.kind === SyntaxKind.GreaterThanGreaterThanGreaterThanToken &&
+    evaluate(clocks.analysis, target.right) === 0;
+  return isWrapped ? timeAt(clocks, target.left) : sumAt(clocks, target);
+}
+
 function timeAt(clocks: Clocks, node: Node): ClockTime | undefined {
   const { analysis, times } = clocks;
   const target = unwrap(node);
+  const inner = isComma(target) ? target.right : numberArgument(analysis, target);
+  if (inner !== undefined) {
+    return timeAt(clocks, inner);
+  }
   const clock = clockAt(analysis, target);
   if (clock !== undefined) {
     return { clock, isDeadline: false };
   }
   if (isBinaryExpression(target)) {
-    const isWrapped =
-      target.operatorToken.kind === SyntaxKind.GreaterThanGreaterThanGreaterThanToken &&
-      evaluate(analysis, target.right) === 0;
-    return isWrapped ? timeAt(clocks, target.left) : sumAt(clocks, target);
+    return binaryTime(clocks, target);
   }
   const place = placeAt(analysis, target);
   return place === undefined ? undefined : times.get(place);
@@ -109,12 +133,12 @@ interface Store {
 }
 
 function storesAt(analysis: Analysis, node: Node): readonly Store[] {
-  if (isVariableDeclaration(node)) {
+  if (isVariableDeclaration(node) || isBindingElement(node)) {
     return node.initializer ? [{ place: node, value: node.initializer }] : [];
   }
   const target = writtenTarget(node);
   const place = target && placeAt(analysis, target);
-  const isPlain = isBinaryExpression(node) && node.operatorToken.kind === SyntaxKind.EqualsToken;
+  const isPlain = isBinaryExpression(node) && isValueAssignment(node.operatorToken.kind);
   return place === undefined ? [] : [{ place, value: isPlain ? node.right : node }];
 }
 
@@ -167,13 +191,22 @@ function startsOver({ project }: Analysis, node: Node): boolean {
   return fact?.kind === "scalar" && isIntName(fact.name);
 }
 
+function unwrappedDifference(analysis: Analysis, target: Node): Node | undefined {
+  if (isComma(target)) {
+    return target.right;
+  }
+  if (isCallExpression(target) && builtinAt(analysis, target) === "asU32") {
+    return target.arguments[0];
+  }
+  return numberArgument(analysis, target);
+}
+
 /** `now() - since` without `>>> 0`, also behind the name of a `const`. */
 function differenceAt(analysis: Analysis, node: Node): BinaryExpression | undefined {
   const target = unalias(analysis.project, node);
-  if (isCallExpression(target) && builtinAt(analysis, target) === "asU32") {
-    // It turns a negative difference into 0.
-    const [value] = target.arguments;
-    return value && differenceAt(analysis, value);
+  const inner = unwrappedDifference(analysis, target);
+  if (inner !== undefined) {
+    return differenceAt(analysis, inner);
   }
   const isDifference =
     isBinaryExpression(target) && target.operatorToken.kind === SyntaxKind.MinusToken;

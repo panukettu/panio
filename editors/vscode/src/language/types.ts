@@ -1,6 +1,7 @@
 import type {
   BindingElement,
   ClassDeclaration,
+  EnumDeclaration,
   FunctionDeclaration,
   ImportClause,
   ImportSpecifier,
@@ -29,7 +30,8 @@ export type Binding =
   | BindingElement
   | ParameterDeclaration
   | FunctionDeclaration
-  | ClassDeclaration;
+  | ClassDeclaration
+  | EnumDeclaration;
 
 export interface Finding {
   readonly node: Node;

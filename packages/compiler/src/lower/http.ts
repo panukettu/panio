@@ -7,6 +7,7 @@ import {
   isAwaitExpression,
   isCallExpression,
   isConditionalExpression,
+  isIdentifier,
   isNewExpression,
   isPropertyAccessExpression,
 } from "tsrs/ast";
@@ -107,7 +108,7 @@ export function httpParameter(
 ): CType | undefined {
   const { project } = analysis;
   if (isConnected(analysis, name)) {
-    return VOID;
+    return isIdentifier(name) ? VOID : undefined;
   }
   const first = isFunctionNode(parent) ? parent.parameters[0] : undefined;
   const names = project.facts.routeParams.get(name);

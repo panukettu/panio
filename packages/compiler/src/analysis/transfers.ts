@@ -4,11 +4,11 @@ import {
   type NewExpression,
   type Node,
   isCallExpression,
-  isPropertyAccessExpression,
 } from "tsrs/ast";
 
+import { isMemberNode, unwrap } from "../ast.ts";
 import type { Analysis, InstanceRef } from "../types.ts";
-import { resolveRef } from "./refs.ts";
+import { accessKey, resolveRef } from "./refs.ts";
 
 /** The array that a method sends or fills, and where its bytes are in a chip or on a card. */
 type TransferShape = readonly ("at" | "tx" | "rx" | "other")[];
@@ -67,12 +67,20 @@ export function packetSocket(analysis: Analysis, node: Node): NewExpression | un
   return transfer?.method === "recv" ? transfer.device : undefined;
 }
 
-export function transferAt(analysis: Analysis, node: Node): BusTransfer | undefined {
-  if (!isCallExpression(node) || !isPropertyAccessExpression(node.expression)) {
+function calledMethod(analysis: Analysis, node: Node): string | undefined {
+  if (!isCallExpression(node)) {
     return undefined;
   }
-  const method = node.expression.name.text;
-  const device = METHODS.has(method) ? calledDevice(analysis, node) : undefined;
+  const callee = unwrap(node.expression);
+  return isMemberNode(callee) ? accessKey(analysis, callee) : undefined;
+}
+
+export function transferAt(analysis: Analysis, node: Node): BusTransfer | undefined {
+  const method = calledMethod(analysis, node);
+  if (!isCallExpression(node) || method === undefined || !METHODS.has(method)) {
+    return undefined;
+  }
+  const device = calledDevice(analysis, node);
   const shape = device && TRANSFERS[device.className]?.[method];
   return (
     shape && {
@@ -98,11 +106,9 @@ function keepingDevice(
   node: Node,
   methods: KeepingMethods,
 ): NewExpression | undefined {
-  const method =
-    isCallExpression(node) && isPropertyAccessExpression(node.expression)
-      ? node.expression.name.text
-      : "";
-  const isRead = isCallExpression(node) && Object.values(methods).includes(method);
+  const method = calledMethod(analysis, node);
+  const isRead =
+    isCallExpression(node) && method !== undefined && Object.values(methods).includes(method);
   const device = isRead ? calledDevice(analysis, node) : undefined;
   return device !== undefined && methods[device.className] === method ? device.node : undefined;
 }
@@ -136,11 +142,10 @@ const RADIO_TEXTS: Readonly<Record<string, RadioText>> = {
 
 /** The radio buffer that `node` gets a text from, which the next call replaces. */
 export function radioText(analysis: Analysis, node: Node): RadioText | undefined {
-  if (!isCallExpression(node) || !isPropertyAccessExpression(node.expression)) {
-    return undefined;
-  }
-  const kind = RADIO_TEXTS[node.expression.name.text];
-  const device = kind === undefined ? undefined : calledDevice(analysis, node);
+  const method = calledMethod(analysis, node);
+  const kind = method === undefined ? undefined : RADIO_TEXTS[method];
+  const device =
+    isCallExpression(node) && kind !== undefined ? calledDevice(analysis, node) : undefined;
   return device?.className === "Wifi" ? kind : undefined;
 }
 

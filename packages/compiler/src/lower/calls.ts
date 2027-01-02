@@ -1,4 +1,9 @@
-import type { CallExpression, Node, ParameterDeclaration } from "tsrs/ast";
+import {
+  type CallExpression,
+  type Node,
+  type ParameterDeclaration,
+  isVoidExpression,
+} from "tsrs/ast";
 
 import { arraySource } from "../analysis/arrays.ts";
 import { arrayCallAt } from "../analysis/callbacks.ts";
@@ -6,9 +11,9 @@ import { evaluate, isPure } from "../analysis/constants.ts";
 import { isHeldRead } from "../analysis/held.ts";
 import { registrationMethod } from "../analysis/program.ts";
 import { boundChar } from "../analysis/radios.ts";
-import { resolveRef } from "../analysis/refs.ts";
+import { isUndefinedName, resolveRef } from "../analysis/refs.ts";
 import { returnedArray } from "../analysis/results.ts";
-import { unwrap } from "../ast.ts";
+import { isComma, unwrap } from "../ast.ts";
 import {
   BOOL,
   DURATION,
@@ -29,6 +34,7 @@ import {
   arrayPointer,
 } from "../ctypes.ts";
 import type {
+  Analysis,
   Codegen,
   ArrayView,
   CType,
@@ -47,6 +53,7 @@ import type {
   StructType,
 } from "../types.ts";
 import { restart, slotOf } from "./arrays.ts";
+import { lowerEffect } from "./assignments.ts";
 import { channelLength, channelOf, receivedType } from "./channels.ts";
 import { lowerCanvasCall, lowerDeviceCall } from "./devices.ts";
 import {
@@ -61,16 +68,23 @@ import { lowerAs, lowerExpression } from "./expressions.ts";
 import { unitOf } from "./functions.ts";
 import { lowerDeepSleep, lowerJpeg, lowerWakeReason } from "./hal-builtins.ts";
 import { connectionArgument, connectionCall, isLookup } from "./http.ts";
-import { ownValue } from "./managed.ts";
+import { ownValue, storeValue } from "./managed.ts";
 import { lowerMath } from "./math.ts";
 import { returnsOptional, lowerArrayCall } from "./methods.ts";
+import {
+  lowerArrayStaticCall,
+  lowerGlobalCall,
+  lowerNumberCall,
+  lowerObjectCall,
+} from "./number-builtins.ts";
 import { commonNumber } from "./numbers.ts";
 import { lowerPresent } from "./optionals.ts";
 import { checkOperandOrder } from "./order.ts";
 import { isPromiseCall } from "./promises.ts";
 import { lowerCharCall } from "./radios.ts";
-import { lowerLog } from "./text.ts";
-import { INVALID, capture, cast, coerce, fail, floatLiteral, temporary, use } from "./values.ts";
+import { isOptionalStringCall, lowerStringCall } from "./strings.ts";
+import { lowerFormatCall, lowerLog, lowerStringConversion, lowerStringStaticCall } from "./text.ts";
+import { INVALID, capture, cast, coerce, fail, floatLiteral, use } from "./values.ts";
 
 type BuiltinCall = (scope: FunctionScope, node: CallExpression, args: readonly Node[]) => Expr;
 
@@ -169,9 +183,42 @@ function lowerResultTest(isOk: boolean): BuiltinCall {
   };
 }
 
+function storeBuiltinExpr(scope: FunctionScope, node: Node, value: Expr): Expr {
+  if (value === INVALID || value.constant !== undefined || value.type.kind === "void") {
+    return value;
+  }
+  const code = storeValue(scope, "argument", { node, type: value.type, value: value.code });
+  return { code, type: value.type };
+}
+
+function storeBuiltinCode(scope: FunctionScope, node: Node, type: CType, code: string): string {
+  return evaluate(scope.codegen.analysis, node) !== undefined
+    ? code
+    : storeValue(scope, "argument", { node, type, value: code });
+}
+
+function lowerOrderedArgs<T>(
+  scope: FunctionScope,
+  args: readonly Node[],
+  lower: (node: Node) => T,
+  store: (node: Node, value: T) => T,
+): readonly T[] {
+  const entries = args.map((argument) => ({ argument, ...capture(scope, () => lower(argument)) }));
+  const lastSetup = entries.findLastIndex(({ setup }) => setup.length > 0);
+  return entries.map(({ argument, setup, value }, index) => {
+    scope.lines.push(...setup);
+    return index < lastSetup ? store(argument, value) : value;
+  });
+}
+
 function lowerRgb565(scope: FunctionScope, node: CallExpression, args: readonly Node[]): Expr {
   checkOperandOrder(scope, node, args);
-  const channels = args.map((argument) => lowerAs(scope, argument, U8));
+  const channels = lowerOrderedArgs(
+    scope,
+    args,
+    (argument) => lowerAs(scope, argument, U8),
+    (argument, code) => storeBuiltinCode(scope, argument, U8, code),
+  );
   return { code: `${use(scope.codegen, "panio_rgb565")}(${channels.join(", ")})`, type: U16 };
 }
 
@@ -195,7 +242,12 @@ function checkLimits(
 
 function lowerClamp(scope: FunctionScope, node: CallExpression, args: readonly Node[]): Expr {
   checkOperandOrder(scope, node, args);
-  const values = args.map((argument) => lowerExpression(scope, argument));
+  const values = lowerOrderedArgs(
+    scope,
+    args,
+    (argument) => lowerExpression(scope, argument),
+    (argument, value) => storeBuiltinExpr(scope, argument, value),
+  );
   if (!values.every(({ type }) => isNumeric(type))) {
     return fail(scope, node, "only numbers can be clamped");
   }
@@ -207,7 +259,12 @@ function lowerClamp(scope: FunctionScope, node: CallExpression, args: readonly N
 
 function lowerMapRange(scope: FunctionScope, node: CallExpression, args: readonly Node[]): Expr {
   checkOperandOrder(scope, node, args);
-  const values = args.map((argument) => lowerAs(scope, argument, F32));
+  const values = lowerOrderedArgs(
+    scope,
+    args,
+    (argument) => lowerAs(scope, argument, F32),
+    (argument, code) => storeBuiltinCode(scope, argument, F32, code),
+  );
   return { code: `${use(scope.codegen, "panio_map_range")}(${values.join(", ")})`, type: F32 };
 }
 
@@ -273,6 +330,9 @@ export function lowerResultCall(
 interface Argument {
   readonly parameter: ParameterDeclaration;
   readonly node: Node | undefined;
+  readonly isDefault: boolean;
+  /** Call-site argument that always evaluates to `undefined`, whose side effects still run. */
+  readonly effect?: Node;
   /** Set for a plain number next to an array, which decides what copy of the function is called. */
   readonly number?: Captured<Expr>;
   /** Set for an array out of another value, whose type decides the same. */
@@ -283,6 +343,52 @@ interface Argument {
 export interface PreparedCall {
   readonly unit: FunctionUnit;
   readonly args: readonly string[];
+}
+
+function isAlwaysUndefined(analysis: Analysis, node: Node): boolean {
+  const target = unwrap(node);
+  if (isUndefinedName(analysis, target) || isVoidExpression(target)) {
+    return true;
+  }
+  return isComma(target) && isAlwaysUndefined(analysis, target.right);
+}
+
+function lowerUndefinedEffect(scope: FunctionScope, node: Node): void {
+  const target = unwrap(node);
+  if (isUndefinedName(scope.codegen.analysis, target)) {
+    return;
+  }
+  if (isVoidExpression(target)) {
+    if (!isPure(scope.codegen.analysis, target.expression)) {
+      lowerEffect(scope, target.expression);
+    }
+    return;
+  }
+  if (isComma(target)) {
+    lowerEffect(scope, target.left);
+    lowerUndefinedEffect(scope, target.right);
+  }
+}
+
+function resolveArgument(
+  analysis: Analysis,
+  call: CallExpression,
+  parameter: ParameterDeclaration,
+  index: number,
+): Argument {
+  const passed = call.arguments[index];
+  const usesDefault =
+    parameter.initializer !== undefined &&
+    (passed === undefined || isAlwaysUndefined(analysis, passed));
+  if (usesDefault) {
+    return {
+      parameter,
+      node: parameter.initializer,
+      isDefault: true,
+      ...(passed && { effect: passed }),
+    };
+  }
+  return { parameter, node: passed, isDefault: false };
 }
 
 function argumentsOf(
@@ -297,16 +403,17 @@ function argumentsOf(
     returnedArray(analysis, callee)?.kind === "new" ||
     parameters.some(({ name }) => ofNode.get(name)?.kind === "sequence");
   return parameters.map((parameter, index) => {
-    const node = call.arguments[index] ?? parameter.initializer;
+    const base = resolveArgument(analysis, call, parameter, index);
+    const { node } = base;
     if (node === undefined) {
-      return { parameter, node };
+      return base;
     }
     if (isHeldRead(analysis, unwrap(node))) {
-      return { parameter, node, array: capture(scope, () => arrayView(scope, node)) };
+      return { ...base, array: capture(scope, () => arrayView(scope, node)) };
     }
     return hasArray && ofNode.get(parameter.name)?.kind === "number"
-      ? { parameter, node, number: capture(scope, () => lowerExpression(scope, node)) }
-      : { parameter, node };
+      ? { ...base, number: capture(scope, () => lowerExpression(scope, node)) }
+      : base;
   });
 }
 
@@ -326,16 +433,13 @@ function specializingType(
 
 /** Whether a missing argument stands for a value that the caller has to compute. */
 function computesDefault(
-  { codegen }: FunctionScope,
-  call: CallExpression,
-  { parameters }: FunctionNode,
+  { codegen: { analysis } }: FunctionScope,
+  values: readonly Argument[],
 ): boolean {
-  return parameters
-    .slice(call.arguments.length)
-    .some(
-      ({ initializer }) =>
-        initializer !== undefined && evaluate(codegen.analysis, initializer) === undefined,
-    );
+  return values.some(
+    ({ isDefault, node }) =>
+      isDefault && node !== undefined && evaluate(analysis, node) === undefined,
+  );
 }
 
 function lowerArgument(
@@ -364,7 +468,7 @@ function runsArray({ codegen: { analysis } }: FunctionScope, node: Node): boolea
   return arraySource(resolveRef(analysis, node)) !== undefined && !isPure(analysis, node);
 }
 
-/** Evaluates an argument before those that need statements. */
+/** Evaluates an argument before those that need statements or defaults. */
 function storeArgument(
   scope: FunctionScope,
   { node }: Argument,
@@ -375,9 +479,82 @@ function storeArgument(
   if (isConstant || type.kind === "pointer") {
     return code;
   }
-  const name = temporary(scope, "argument", valueType(type));
-  scope.lines.push(`${name} = ${code};`);
-  return name;
+  return storeValue(scope, "argument", { node, type: valueType(type), value: code });
+}
+
+type CallStep =
+  | { readonly kind: "effect"; readonly setup: readonly string[] }
+  | {
+      readonly kind: "value";
+      readonly index: number;
+      readonly argument: Argument;
+      readonly type: CType;
+      readonly lowered: Captured<string>;
+    };
+
+function suppliedSteps(
+  scope: FunctionScope,
+  values: readonly Argument[],
+  unit: FunctionUnit,
+): readonly CallStep[] {
+  return values.flatMap((argument, index): readonly CallStep[] => {
+    if (argument.isDefault) {
+      const { effect } = argument;
+      return effect === undefined
+        ? []
+        : [
+            {
+              kind: "effect",
+              setup: capture(scope, () => lowerUndefinedEffect(scope, effect)).setup,
+            },
+          ];
+    }
+    const type = unit.params[index]?.type ?? VOID;
+    if (type.kind === "void") {
+      return [];
+    }
+    const lowered = capture(scope, () => lowerArgument(scope, argument, unit, type));
+    return [{ kind: "value", index, argument, type, lowered }];
+  });
+}
+
+function defaultSteps(
+  scope: FunctionScope,
+  values: readonly Argument[],
+  unit: FunctionUnit,
+): readonly CallStep[] {
+  return values.flatMap((argument, index): readonly CallStep[] => {
+    const type = unit.params[index]?.type ?? VOID;
+    if (!argument.isDefault || type.kind === "void") {
+      return [];
+    }
+    const lowered = capture(scope, () => lowerArgument(scope, argument, unit, type));
+    return [{ kind: "value", index, argument, type, lowered }];
+  });
+}
+
+function stepSetup(step: CallStep): readonly string[] {
+  return step.kind === "effect" ? step.setup : step.lowered.setup;
+}
+
+function emitCallSteps(
+  scope: FunctionScope,
+  steps: readonly CallStep[],
+  isStored: boolean,
+): ReadonlyMap<number, string> {
+  const lastSetup = steps.findLastIndex((step) => stepSetup(step).length > 0);
+  const codes = new Map<number, string>();
+  for (const [stepIndex, step] of steps.entries()) {
+    scope.lines.push(...stepSetup(step));
+    if (step.kind === "value") {
+      const shouldStore = isStored || stepIndex < lastSetup;
+      const code = shouldStore
+        ? storeArgument(scope, step.argument, step.type, step.lowered.value)
+        : step.lowered.value;
+      codes.set(step.index, code);
+    }
+  }
+  return codes;
 }
 
 /** Prepares the room for a result, whose length the function that fills it sets itself. */
@@ -424,14 +601,11 @@ export function prepareCall(
   const values = argumentsOf(scope, call, node);
   const args = values.map((value) => specializingType(scope, value));
   const unit = unitOf(scope.codegen, node, { args, ...(slot && { out: slot.element }) });
-  const isStored = runsArrays || computesDefault(scope, call, node);
-  const codes = values.flatMap((value, index) => {
-    const type = unit.params[index]?.type ?? VOID;
-    if (type.kind === "void") {
-      return [];
-    }
-    const code = lowerArgument(scope, value, unit, type);
-    return [isStored ? storeArgument(scope, value, type, code) : code];
+  const steps = [...suppliedSteps(scope, values, unit), ...defaultSteps(scope, values, unit)];
+  const byIndex = emitCallSteps(scope, steps, runsArrays || computesDefault(scope, values));
+  const codes = values.flatMap((_, index) => {
+    const code = byIndex.get(index);
+    return code === undefined ? [] : [code];
   });
   const room = slot === undefined ? [] : [passSlot(scope, unit, slot)];
   return { unit, args: [...connectionArgument(scope, call, unit), ...codes, ...room] };
@@ -506,13 +680,37 @@ function lowerPartCall(
     : undefined;
 }
 
+function lowerGlobalMember(
+  scope: FunctionScope,
+  call: CallExpression,
+  owner: string,
+  name: string,
+): Expr | undefined {
+  if (owner === "Math") {
+    return lowerMath(scope, call, name);
+  }
+  if (owner === "Number") {
+    return lowerNumberCall(scope, call, name);
+  }
+  if (owner === "String") {
+    return lowerStringStaticCall(scope, call, name);
+  }
+  if (owner === "Array") {
+    return lowerArrayStaticCall(scope, call, name);
+  }
+  return owner === "Object" ? lowerObjectCall(scope, call, name) : undefined;
+}
+
 function lowerMemberCall(
   scope: FunctionScope,
   call: CallExpression,
   { owner, name }: MemberRef,
 ): Expr {
-  if (owner.kind === "global" && owner.name === "Math") {
-    return lowerMath(scope, call, name);
+  if (owner.kind === "global") {
+    const global = lowerGlobalMember(scope, call, owner.name, name);
+    if (global !== undefined) {
+      return global;
+    }
   }
   if (owner.kind === "instance") {
     return owner.className === "Channel"
@@ -551,10 +749,30 @@ function lowerCallee(scope: FunctionScope, node: CallExpression, callee: Ref): E
     case "builtin": {
       return builtinCall(callee.name)?.(scope, node, [...node.arguments]);
     }
+    case "global": {
+      return callee.name === "String"
+        ? lowerStringConversion(scope, node)
+        : lowerGlobalCall(scope, node, callee.name);
+    }
     default: {
       return undefined;
     }
   }
+}
+
+function lowerResolvedCall(scope: FunctionScope, node: CallExpression): Expr {
+  if (isOptionalStringCall(scope, node)) {
+    return lowerPresent(scope, node);
+  }
+  const formatted = lowerFormatCall(scope, node);
+  if (formatted !== undefined) {
+    return formatted;
+  }
+  const callee = resolveRef(scope.codegen.analysis, node.expression);
+  const lowered = callee ? lowerCallee(scope, node, callee) : lowerStringCall(scope, node);
+  return (
+    lowered ?? fail(scope, node, `\`${node.expression.getText()}\` cannot be called on the device`)
+  );
 }
 
 export function lowerCall(scope: FunctionScope, node: CallExpression): Expr {
@@ -574,9 +792,5 @@ export function lowerCall(scope: FunctionScope, node: CallExpression): Expr {
       ? lowerPresent(scope, node)
       : lowerArrayCall(scope, node, array.method);
   }
-  const callee = resolveRef(scope.codegen.analysis, node.expression);
-  const lowered = callee && lowerCallee(scope, node, callee);
-  return (
-    lowered ?? fail(scope, node, `\`${node.expression.getText()}\` cannot be called on the device`)
-  );
+  return lowerResolvedCall(scope, node);
 }

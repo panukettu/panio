@@ -1,10 +1,11 @@
 import {
   type BinaryExpression,
   type ConditionalExpression,
+  type ElementAccessExpression,
   type Identifier,
   type Node,
   type PrefixUnaryExpression,
-  type PropertyAccessExpression,
+  type VoidExpression,
   SyntaxKind,
   isAwaitExpression,
   isBinaryExpression,
@@ -16,15 +17,26 @@ import {
   isPrefixUnaryExpression,
   isPropertyAccessExpression,
   isTemplateExpression,
+  isVoidExpression,
 } from "tsrs/ast";
 
 import { arraySource } from "../analysis/arrays.ts";
-import { evaluate, isPure } from "../analysis/constants.ts";
-import { resolveRef } from "../analysis/refs.ts";
+import { evaluate, isPure, typedArrayBytes } from "../analysis/constants.ts";
+import { accessKey, isArrayOwner, resolveRef } from "../analysis/refs.ts";
 import { isConcatenation } from "../analysis/texts.ts";
-import { type NodeHandlers, handle, isOptionalChain, unwrap, outermost } from "../ast.ts";
+import {
+  type MemberNode,
+  type NodeHandlers,
+  handle,
+  isComma,
+  isMemberNode,
+  isOptionalChain,
+  unwrap,
+  outermost,
+} from "../ast.ts";
 import {
   BOOL,
+  F32,
   VOID,
   cIdentifier,
   isNumeric,
@@ -55,10 +67,17 @@ import type {
   StructType,
   TypeFact,
 } from "../types.ts";
+import { lowerEffect } from "./assignments.ts";
 import { lowerAwait } from "./await.ts";
 import { lowerCall, lowerResultCall } from "./calls.ts";
 import { channelLength, channelOf } from "./channels.ts";
-import { lowerLength, arrayView, headerPointer } from "./elements.ts";
+import {
+  lowerByteLength,
+  lowerBytesPerElement,
+  lowerLength,
+  arrayView,
+  headerPointer,
+} from "./elements.ts";
 import { requestProperty } from "./http.ts";
 import { holdValue } from "./managed.ts";
 import { lowerQuotient } from "./math.ts";
@@ -76,6 +95,7 @@ import {
 import { checkOperandOrder } from "./order.ts";
 import { isUndefined, lowerOptionalEquality, lowerPresence, optionalTruth } from "./presence.ts";
 import { lowerRecord } from "./records.ts";
+import { stringView } from "./strings.ts";
 import { lowerBuilt } from "./text.ts";
 import { IN_RHS_ERROR, fieldOf, lowerInStruct, recordsOf } from "./unions.ts";
 import {
@@ -90,6 +110,7 @@ import {
   group,
   plain,
   symbolName,
+  temporary,
   ungroup,
   use,
   isSameValue,
@@ -180,14 +201,13 @@ export function memberValue(scope: FunctionScope, ref: Ref | undefined): Expr | 
   return isCanvas ? canvasProperty(scope, owner.owner, name) : undefined;
 }
 
-function lowerProperty(scope: FunctionScope, node: PropertyAccessExpression): Expr {
+function lowerMember(scope: FunctionScope, node: MemberNode, key: string): Expr {
   const { analysis } = scope.codegen;
   if (isOptionalField(scope, node)) {
     return lowerPresent(scope, node);
   }
   const known =
-    memberValue(scope, resolveRef(analysis, node)) ??
-    requestProperty(scope, node.expression, node.name.text);
+    memberValue(scope, resolveRef(analysis, node)) ?? requestProperty(scope, node.expression, key);
   if (known !== undefined) {
     return known;
   }
@@ -197,27 +217,48 @@ function lowerProperty(scope: FunctionScope, node: PropertyAccessExpression): Ex
   const ref = resolveRef(analysis, node.expression);
   const fact = analysis.project.facts.ofNode.get(unwrap(node.expression));
   return ref === undefined || (fact && isString(fact))
-    ? lowerField(scope, node, lowerExpression(scope, node.expression))
-    : lowerNamedMember(scope, node, ref);
+    ? lowerField(scope, node, key, lowerExpression(scope, node.expression))
+    : lowerNamedMember(scope, node, key, ref);
 }
 
-/** A member of something that is not a value; only the length of an array is one. */
-function lowerNamedMember(scope: FunctionScope, node: PropertyAccessExpression, ref: Ref): Expr {
-  const isLength = node.name.text === "length" && arraySource(ref) !== undefined;
-  return isLength
-    ? lowerLength(scope, node.expression)
-    : fail(scope, node, `\`${node.getText()}\` cannot be read on the device`);
+function lowerElement(scope: FunctionScope, node: ElementAccessExpression): Expr {
+  const { analysis } = scope.codegen;
+  const key = accessKey(analysis, node);
+  if (key !== undefined) {
+    return lowerMember(scope, node, key);
+  }
+  return isArrayOwner(analysis, node.expression)
+    ? lowerPresent(scope, node)
+    : fail(scope, node, "bracket property keys must be compile-time constant strings or integers");
 }
 
-export function lowerField(
-  scope: FunctionScope,
-  node: PropertyAccessExpression,
-  owner: Expr,
-): Expr {
-  const field = fieldOf(scope, owner, node.name.text, node.expression, node);
+function lowerArrayMember(scope: FunctionScope, node: MemberNode, key: string): Expr | undefined {
+  if (key === "length") {
+    return lowerLength(scope, node.expression);
+  }
+  const bytes = typedArrayBytes(scope.codegen.analysis, node.expression);
+  if (bytes === undefined) {
+    return undefined;
+  }
+  if (key === "byteLength") {
+    return lowerByteLength(scope, node.expression, bytes);
+  }
+  return key === "BYTES_PER_ELEMENT"
+    ? lowerBytesPerElement(scope, node.expression, bytes)
+    : undefined;
+}
+
+/** A member of something that is not a value, such as array `length` or typed array metadata. */
+function lowerNamedMember(scope: FunctionScope, node: MemberNode, key: string, ref: Ref): Expr {
+  const member = arraySource(ref) === undefined ? undefined : lowerArrayMember(scope, node, key);
+  return member ?? fail(scope, node, `\`${node.getText()}\` cannot be read on the device`);
+}
+
+export function lowerField(scope: FunctionScope, node: MemberNode, key: string, owner: Expr): Expr {
+  const field = fieldOf(scope, owner, key, node.expression, node);
   return owner === INVALID || field !== undefined
     ? (field ?? INVALID)
-    : fail(scope, node, `\`${node.name.text}\` is not a field of a plain struct`);
+    : fail(scope, node, `\`${key}\` is not a field of a plain struct`);
 }
 
 /* ---- Operators ---- */
@@ -266,6 +307,23 @@ function compareTexts(
   return { code: `${operator === "==" ? "" : "!"}${equal}`, type: BOOL };
 }
 
+function compareTextOrder(
+  scope: FunctionScope,
+  operator: string,
+  { left, right }: OperandPair,
+): Expr | undefined {
+  if (!isText(left) || !isText(right)) {
+    return undefined;
+  }
+  const a = stringView(scope, left);
+  const b = stringView(scope, right);
+  if (a === undefined || b === undefined) {
+    return undefined;
+  }
+  const cmp = `${use(scope.codegen, "panio_str_compare")}(${a}, ${b})`;
+  return { code: `(${cmp} ${operator} 0)`, type: BOOL };
+}
+
 export function compareValues(
   scope: FunctionScope,
   node: Node,
@@ -277,8 +335,10 @@ export function compareValues(
     return compareNumbers(operator, operands);
   }
   const isEquality = operator === "==" || operator === "!=";
-  const equality = isEquality ? compareEqual(scope, node, operator, operands) : undefined;
-  return equality ?? failOperand(scope, node, operands);
+  const compared = isEquality
+    ? compareEqual(scope, node, operator, operands)
+    : compareTextOrder(scope, operator, operands);
+  return compared ?? failOperand(scope, node, operands);
 }
 
 function compareEqual(
@@ -328,9 +388,25 @@ const LOGICAL: Partial<Record<SyntaxKind, string>> = {
   [SyntaxKind.BarBarToken]: "||",
 };
 
+function materializeExpr(scope: FunctionScope, name: string, expr: Expr): Expr {
+  if (expr === INVALID || expr.constant !== undefined || expr.type.kind === "void") {
+    return expr;
+  }
+  const code = temporary(scope, name, expr.type);
+  scope.lines.push(`${code} = ${expr.code};`);
+  return { code, type: expr.type };
+}
+
 export function lowerOperands(scope: FunctionScope, node: BinaryExpression): OperandPair {
   checkOperandOrder(scope, node, [node.left, node.right]);
-  return { left: lowerExpression(scope, node.left), right: lowerExpression(scope, node.right) };
+  const left = lowerExpression(scope, node.left);
+  const right = capture(scope, () => lowerExpression(scope, node.right));
+  if (right.setup.length === 0) {
+    return { left, right: right.value };
+  }
+  const kept = materializeExpr(scope, "left", left);
+  scope.lines.push(...right.setup);
+  return { left: kept, right: right.value };
 }
 
 /** `a / b | 0` */
@@ -353,11 +429,14 @@ function typedStruct(fact: TypeFact | undefined): StructType | undefined {
   return type?.kind === "struct" ? type : undefined;
 }
 
-function lowerInRight(scope: FunctionScope, node: Node): Expr {
+function lowerInTarget(
+  scope: FunctionScope,
+  node: Node,
+  target: Node,
+  fact: TypeFact | undefined,
+): Expr {
   const { analysis } = scope.codegen;
-  const target = unwrap(node);
   const ref = resolveRef(analysis, target);
-  const fact = analysis.project.facts.ofNode.get(node);
   if (arraySource(ref) !== undefined || fact?.kind === "sequence") {
     return fail(scope, node, IN_RHS_ERROR);
   }
@@ -370,6 +449,16 @@ function lowerInRight(scope: FunctionScope, node: Node): Expr {
   return isConditionalExpression(target) && struct !== undefined
     ? { code: lowerAs(scope, node, struct), type: struct }
     : lowerExpression(scope, node);
+}
+
+function lowerInRight(scope: FunctionScope, node: Node, outerFact?: TypeFact): Expr {
+  const target = unwrap(node);
+  const fact = scope.codegen.analysis.project.facts.ofNode.get(node) ?? outerFact;
+  if (isComma(target)) {
+    lowerEffect(scope, target.left);
+    return lowerInRight(scope, target.right, fact);
+  }
+  return lowerInTarget(scope, node, target, fact);
 }
 
 function lowerIn(scope: FunctionScope, node: BinaryExpression): Expr {
@@ -388,18 +477,7 @@ function lowerComparison(scope: FunctionScope, node: BinaryExpression, compariso
   );
 }
 
-function lowerBinary(scope: FunctionScope, node: BinaryExpression): Expr {
-  const { kind } = node.operatorToken;
-  if (kind === SyntaxKind.InKeyword) {
-    return lowerIn(scope, node);
-  }
-  if (kind === SyntaxKind.QuestionQuestionToken) {
-    return lowerNullish(scope, node);
-  }
-  const logical = LOGICAL[kind];
-  if (logical !== undefined) {
-    return lowerLogical(scope, node, logical);
-  }
+function lowerBinaryValue(scope: FunctionScope, node: BinaryExpression, kind: SyntaxKind): Expr {
   if (isConcatenation(scope.codegen.analysis, node)) {
     return lowerBuilt(scope, node);
   }
@@ -408,6 +486,41 @@ function lowerBinary(scope: FunctionScope, node: BinaryExpression): Expr {
     ? (lowerTruncation(scope, node) ??
         combineNumbers(scope, node, kind, lowerOperands(scope, node)))
     : lowerComparison(scope, node, comparison);
+}
+
+export function isWholeArray(analysis: Analysis, node: Node): boolean {
+  const right = unwrap(node);
+  const kind = analysis.project.facts.ofNode.get(right)?.kind;
+  return (
+    kind === "sequence" ||
+    kind === "maybeArray" ||
+    arraySource(resolveRef(analysis, right)) !== undefined
+  );
+}
+
+function lowerComma(scope: FunctionScope, node: BinaryExpression): Expr {
+  if (isWholeArray(scope.codegen.analysis, node.right)) {
+    return fail(scope, node, "a comma expression cannot evaluate to a whole array");
+  }
+  lowerEffect(scope, node.left);
+  return lowerExpression(scope, node.right);
+}
+
+function lowerBinary(scope: FunctionScope, node: BinaryExpression): Expr {
+  const { kind } = node.operatorToken;
+  if (kind === SyntaxKind.CommaToken) {
+    return lowerComma(scope, node);
+  }
+  if (kind === SyntaxKind.InKeyword) {
+    return lowerIn(scope, node);
+  }
+  if (kind === SyntaxKind.QuestionQuestionToken) {
+    return lowerNullish(scope, node);
+  }
+  const logical = LOGICAL[kind];
+  return logical === undefined
+    ? lowerBinaryValue(scope, node, kind)
+    : lowerLogical(scope, node, logical);
 }
 
 export function combineNumbers(
@@ -423,6 +536,11 @@ export function combineNumbers(
     : failOperand(scope, node, operands);
 }
 
+function lowerVoid(scope: FunctionScope, node: VoidExpression): Expr {
+  lowerEffect(scope, node.expression);
+  return { code: "", type: VOID };
+}
+
 function lowerPrefix(scope: FunctionScope, node: PrefixUnaryExpression): Expr {
   if (node.operator === SyntaxKind.ExclamationToken) {
     return { code: `!${group(lowerCondition(scope, node.operand))}`, type: BOOL };
@@ -430,6 +548,9 @@ function lowerPrefix(scope: FunctionScope, node: PrefixUnaryExpression): Expr {
   const operand = lowerExpression(scope, node.operand);
   const zero = constantExpr(scope, 0);
   if (node.operator === SyntaxKind.MinusToken) {
+    if (isScalar(operand.type, "f32")) {
+      return { code: `(-${group(operand.code)})`, type: F32 };
+    }
     return combineNumbers(scope, node, SyntaxKind.MinusToken, { left: zero, right: operand });
   }
   if (node.operator === SyntaxKind.TildeToken) {
@@ -485,8 +606,7 @@ function commonType(scope: FunctionScope, node: Node, left: Expr, right: Expr): 
   return (isSame ? undefined : fact && sizedType(fact)) ?? left.type;
 }
 
-/** Numbers are true unless they are zero or `NaN`, and strings unless they are empty. */
-export function truthOf(scope: FunctionScope, node: Node, expr: Expr): string {
+function truthOfText(scope: FunctionScope, node: Node, expr: Expr): string | undefined {
   if (typeof expr.constant === "string") {
     return String(expr.constant.length > 0);
   }
@@ -494,32 +614,96 @@ export function truthOf(scope: FunctionScope, node: Node, expr: Expr): string {
   if (length !== undefined) {
     return `(${length.code} > 0)`;
   }
-  if (isScalar(expr.type, "symbol")) {
-    return `(${group(expr.code)} != ${symbolName(scope.codegen, "")})`;
+  return isScalar(expr.type, "symbol")
+    ? `(${group(expr.code)} != ${symbolName(scope.codegen, "")})`
+    : undefined;
+}
+
+function truthOfObject({ code, type }: Expr): string {
+  return isOptional(type) ? `${group(code)}.some` : `((void)${group(code)}, true)`;
+}
+
+/** Numbers are true unless they are zero or `NaN`, and strings unless they are empty. */
+export function truthOf(scope: FunctionScope, node: Node, expr: Expr): string {
+  if (expr === INVALID) {
+    return "false";
+  }
+  const text = truthOfText(scope, node, expr);
+  if (text !== undefined) {
+    return text;
   }
   if (isScalar(expr.type, "f32")) {
     return `${use(scope.codegen, "panio_bool_f32")}(${expr.code})`;
   }
+  if (expr.type.kind === "struct" || headerElement(expr.type) !== undefined) {
+    return truthOfObject(expr);
+  }
   return isNumeric(expr.type) ? `(${expr.code} != 0)` : coerce(scope, node, expr, BOOL);
 }
 
-export function lowerCondition(scope: FunctionScope, node: Node): string {
-  const target = unwrap(node);
+function arrayTruth(scope: FunctionScope, target: Node): string | undefined {
+  const { analysis } = scope.codegen;
+  if (arraySource(resolveRef(analysis, target)) === undefined) {
+    return undefined;
+  }
+  if (!isPure(analysis, target)) {
+    arrayView(scope, target);
+  }
+  return "true";
+}
+
+function lowerConditionValue(scope: FunctionScope, node: Node, target: Node): string {
+  const constant = evaluate(scope.codegen.analysis, target);
+  if (constant !== undefined) {
+    return truthOf(scope, node, constantExpr(scope, constant, node));
+  }
   const logical = isBinaryExpression(target) ? LOGICAL[target.operatorToken.kind] : undefined;
   if (isBinaryExpression(target) && logical !== undefined) {
     return lowerLogical(scope, target, logical, lowerCondition).code;
   }
-  return mayBeMissing(scope, node)
-    ? optionalTruth(scope, node, optionalValue(scope, node))
-    : truthOf(scope, node, lowerExpression(scope, node));
+  if (mayBeMissing(scope, node)) {
+    return optionalTruth(scope, node, optionalValue(scope, node));
+  }
+  return arrayTruth(scope, target) ?? truthOf(scope, node, lowerExpression(scope, node));
+}
+
+export function lowerCondition(scope: FunctionScope, node: Node): string {
+  const target = unwrap(node);
+  if (isUndefined(scope, target)) {
+    return "false";
+  }
+  if (isComma(target)) {
+    lowerEffect(scope, target.left);
+    return lowerCondition(scope, target.right);
+  }
+  if (isVoidExpression(target)) {
+    lowerEffect(scope, target.expression);
+    return "false";
+  }
+  return lowerConditionValue(scope, node, target);
 }
 
 /* ---- Structs ---- */
 
 function lowerOptional(scope: FunctionScope, node: Node, type: StructType): string {
-  return isUndefined(scope, node)
-    ? emptyOptional(scope.codegen, type)
-    : holdValue(scope, node, { code: lowerMaybe(scope, node, type), type }).code;
+  if (isUndefined(scope, node)) {
+    return emptyOptional(scope.codegen, type);
+  }
+  if (isVoidExpression(node)) {
+    lowerEffect(scope, node.expression);
+    return emptyOptional(scope.codegen, type);
+  }
+  return holdValue(scope, node, { code: lowerMaybe(scope, node, type), type }).code;
+}
+
+function holdsArray(type: CType): boolean {
+  if (headerElement(type) !== undefined) {
+    return true;
+  }
+  return (
+    (type.kind === "struct" || type.kind === "union") &&
+    type.fields.some((field) => holdsArray(field.type))
+  );
 }
 
 function lowerStruct(scope: FunctionScope, node: Node, type: StructType): string | undefined {
@@ -529,19 +713,44 @@ function lowerStruct(scope: FunctionScope, node: Node, type: StructType): string
   }
   const ref = resolveRef(scope.codegen.analysis, target);
   if (ref?.kind === "record") {
+    if (scope.codegen.analysis.heap === undefined && holdsArray(type)) {
+      const message =
+        "an array held by another value needs a heap. Set `memory.heap` in panio.config.ts";
+      scope.codegen.analysis.reporter.error(node, "DYNAMIC_ALLOC", message);
+      return INVALID.code;
+    }
     return lowerRecord(scope, ref.node, type);
   }
   return isCallExpression(target) ? lowerResultCall(scope, target, type) : undefined;
 }
 
+function lowerAsConditional(
+  scope: FunctionScope,
+  target: ConditionalExpression,
+  type: CType,
+): string {
+  const condition = lowerCondition(scope, target.condition);
+  const whenTrue = capture(scope, () => lowerAs(scope, target.whenTrue, type));
+  const whenFalse = capture(scope, () => lowerAs(scope, target.whenFalse, type));
+  return chooseCode(scope, type, condition, whenTrue, whenFalse);
+}
+
+function lowerAsComma(scope: FunctionScope, target: BinaryExpression, type: CType): string {
+  if (isWholeArray(scope.codegen.analysis, target.right)) {
+    return fail(scope, target, "a comma expression cannot evaluate to a whole array").code;
+  }
+  lowerEffect(scope, target.left);
+  return lowerAs(scope, target.right, type);
+}
+
 /** Lowers `node` for a place of the given type, which also types literals. */
 export function lowerAs(scope: FunctionScope, node: Node, type: CType): string {
   const target = unwrap(node);
-  if (isConditionalExpression(target)) {
-    const condition = lowerCondition(scope, target.condition);
-    const whenTrue = capture(scope, () => lowerAs(scope, target.whenTrue, type));
-    const whenFalse = capture(scope, () => lowerAs(scope, target.whenFalse, type));
-    return chooseCode(scope, type, condition, whenTrue, whenFalse);
+  if (isComma(target)) {
+    return lowerAsComma(scope, target, type);
+  }
+  if (isConditionalExpression(target) && evaluate(scope.codegen.analysis, target) === undefined) {
+    return lowerAsConditional(scope, target, type);
   }
   const element = headerElement(type);
   if (element !== undefined) {
@@ -553,10 +762,13 @@ export function lowerAs(scope: FunctionScope, node: Node, type: CType): string {
 
 const EXPRESSIONS: NodeHandlers<FunctionScope, Expr> = {
   [SyntaxKind.Identifier]: handle(isIdentifier, lowerIdentifier),
-  [SyntaxKind.PropertyAccessExpression]: handle(isPropertyAccessExpression, lowerProperty),
-  [SyntaxKind.ElementAccessExpression]: handle(isElementAccessExpression, lowerPresent),
+  [SyntaxKind.PropertyAccessExpression]: handle(isPropertyAccessExpression, (scope, node) =>
+    lowerMember(scope, node, node.name.text),
+  ),
+  [SyntaxKind.ElementAccessExpression]: handle(isElementAccessExpression, lowerElement),
   [SyntaxKind.BinaryExpression]: handle(isBinaryExpression, lowerBinary),
   [SyntaxKind.PrefixUnaryExpression]: handle(isPrefixUnaryExpression, lowerPrefix),
+  [SyntaxKind.VoidExpression]: handle(isVoidExpression, lowerVoid),
   [SyntaxKind.ConditionalExpression]: handle(isConditionalExpression, lowerConditional),
   [SyntaxKind.CallExpression]: handle(isCallExpression, lowerCall),
   [SyntaxKind.AwaitExpression]: handle(isAwaitExpression, lowerAwait),
@@ -577,15 +789,21 @@ const PLACES = new Set([
 ]);
 
 /** Whether only a part of the value is needed, which is then what has to stay. */
-function isOwner(node: Node): boolean {
+function isOwner(analysis: Analysis, node: Node): boolean {
   const expression = outermost(node);
   const { parent } = expression;
-  return isPropertyAccessExpression(parent) && parent.expression === expression;
+  return (
+    isMemberNode(parent) &&
+    parent.expression === expression &&
+    accessKey(analysis, parent) !== undefined
+  );
 }
 
 function heldRead(scope: FunctionScope, node: Node): Expr {
   const value = lowerRead(scope, node);
-  return PLACES.has(node.kind) && !isOwner(node) ? holdValue(scope, node, value) : value;
+  return PLACES.has(node.kind) && !isOwner(scope.codegen.analysis, node)
+    ? holdValue(scope, node, value)
+    : value;
 }
 
 export function lowerExpression(scope: FunctionScope, node: Node): Expr {

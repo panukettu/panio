@@ -1,5 +1,6 @@
 import {
   type BindingName,
+  type EnumDeclaration,
   type ExportDeclaration,
   type Identifier,
   type ImportDeclaration,
@@ -11,6 +12,7 @@ import {
   isBindingElement,
   isBlock,
   isCaseOrDefaultClause,
+  isEnumDeclaration,
   isExportDeclaration,
   isForInStatement,
   isForOfStatement,
@@ -20,6 +22,7 @@ import {
   isImportDeclaration,
   isNamedExports,
   isNamedImports,
+  isNoSubstitutionTemplateLiteral,
   isSourceFile,
   isStringLiteral,
   isVariableDeclaration,
@@ -28,7 +31,7 @@ import {
 } from "tsrs/ast";
 import type { Checker } from "tsrs/async";
 
-import { isConst, isFunctionNode, unwrap } from "./ast.ts";
+import { isConst, isFunctionNode, isLabelName, unwrap } from "./ast.ts";
 import type {
   Binding,
   LexicalDeclaration,
@@ -102,10 +105,19 @@ function bindVariables(names: Names, list: Node): void {
 function bindStatement(names: Names, statement: Statement): void {
   if (isVariableStatement(statement)) {
     bindVariables(names, statement.declarationList);
-  } else if (isFunctionDeclaration(statement)) {
+  } else if (isFunctionDeclaration(statement) || isEnumDeclaration(statement)) {
     bind(names, statement.name, statement);
   } else if (isImportDeclaration(statement)) {
     bindImports(names, statement);
+  }
+}
+
+function bindEnum(names: Names, node: EnumDeclaration): void {
+  for (const member of node.members) {
+    const { name } = member;
+    if (isIdentifier(name) || isStringLiteral(name) || isNoSubstitutionTemplateLiteral(name)) {
+      names.set(name.text, member);
+    }
   }
 }
 
@@ -127,6 +139,10 @@ function loopInitializer(scope: Node): Node | undefined {
 
 function collectNames(scope: Node): Names {
   const names: Names = new Map();
+  if (isEnumDeclaration(scope)) {
+    bindEnum(names, scope);
+    return names;
+  }
   if (isFunctionNode(scope)) {
     bindFunction(names, scope);
   }
@@ -303,6 +319,9 @@ export function resolveBinding(project: Project, id: Identifier): Binding | unde
 }
 
 function findBinding(project: Project, id: Identifier): Binding | undefined {
+  if (isLabelName(id)) {
+    return undefined;
+  }
   const module = moduleOf(project, id);
   if (module === undefined) {
     return undefined;

@@ -1,8 +1,10 @@
 import type {
   ArrayTerm,
+  BlockStep,
   CallStep,
   CountStep,
   EachStep,
+  ExitStep,
   LengthOperator,
   LengthProblem,
   LengthProgram,
@@ -36,12 +38,16 @@ import {
 /** The most elements that each array can have at one point of the program. */
 type Limits = readonly number[];
 
+type LabeledLimits = ReadonlyMap<string, Limits>;
+
 /** The limits by the way in which some steps end; absent for those that cannot happen. */
 interface Exits {
   readonly next?: Limits | undefined;
   readonly return?: Limits | undefined;
   readonly break?: Limits | undefined;
   readonly continue?: Limits | undefined;
+  readonly breaks?: LabeledLimits | undefined;
+  readonly continues?: LabeledLimits | undefined;
 }
 
 /** The limits when a condition holds, and when it does not. */
@@ -54,6 +60,8 @@ interface Outcome {
 interface EarlyExits {
   return?: Limits | undefined;
   break?: Limits | undefined;
+  breaks?: LabeledLimits | undefined;
+  continues?: LabeledLimits | undefined;
 }
 
 interface Solver {
@@ -118,6 +126,39 @@ function isWithin(limits: Limits, bounds: Limits): boolean {
   return limits.every((limit, array) => limit <= (bounds[array] ?? 0));
 }
 
+function joinLabeled(
+  a: LabeledLimits | undefined,
+  b: LabeledLimits | undefined,
+): LabeledLimits | undefined {
+  if (a === undefined || b === undefined) {
+    return a ?? b;
+  }
+  const merged = new Map(a);
+  for (const [label, limits] of b) {
+    merged.set(label, join(merged.get(label), limits) ?? limits);
+  }
+  return merged;
+}
+
+function takeLabels(
+  map: LabeledLimits | undefined,
+  labels: readonly string[] | undefined,
+): readonly [matched: Limits | undefined, rest: LabeledLimits | undefined] {
+  if (map === undefined || labels === undefined || labels.length === 0) {
+    return [undefined, map];
+  }
+  let matched: Limits | undefined;
+  const rest = new Map<string, Limits>();
+  for (const [label, limits] of map) {
+    if (labels.includes(label)) {
+      matched = join(matched, limits);
+    } else {
+      rest.set(label, limits);
+    }
+  }
+  return [matched, rest.size === 0 ? undefined : rest];
+}
+
 /** How `first` and then `second` end. */
 function followedBy(first: Exits, second: Exits): Exits {
   return {
@@ -125,6 +166,8 @@ function followedBy(first: Exits, second: Exits): Exits {
     return: join(first.return, second.return),
     break: join(first.break, second.break),
     continue: join(first.continue, second.continue),
+    breaks: joinLabeled(first.breaks, second.breaks),
+    continues: joinLabeled(first.continues, second.continues),
   };
 }
 
@@ -208,6 +251,26 @@ function walk(run: Run, steps: LengthSteps, start: Limits | undefined): Exits {
   return exits;
 }
 
+function walkBlock(run: Run, step: BlockStep, now: Limits): Exits {
+  const { next, break: left, breaks, ...exits } = walk(run, step.body, now);
+  const [labeled, rest] = takeLabels(breaks, step.labels);
+  const caught = step.isSwitch === true ? join(left, labeled) : labeled;
+  return {
+    ...exits,
+    ...(step.isSwitch === true ? {} : { break: left }),
+    breaks: rest,
+    next: join(next, caught),
+  };
+}
+
+function walkExit({ kind, label }: ExitStep, now: Limits): Exits {
+  if (label === undefined) {
+    return { [kind]: now };
+  }
+  const map = new Map([[label, now]]);
+  return kind === "continue" ? { continues: map } : { breaks: map };
+}
+
 function walkStep(run: Run, step: LengthStep, now: Limits): Exits {
   switch (step.kind) {
     case "resize": {
@@ -221,14 +284,13 @@ function walkStep(run: Run, step: LengthStep, now: Limits): Exits {
       return joinExits(walk(run, step.yes, yes), walk(run, step.no, no));
     }
     case "block": {
-      const { next, break: left, ...exits } = walk(run, step.body, now);
-      return { ...exits, next: join(next, left) };
+      return walkBlock(run, step, now);
     }
     case "call": {
       return { next: walkCall(run, step, now) };
     }
     default: {
-      return isLoop(step) ? walkLoop(run, step, now) : { [step.kind]: now };
+      return isLoop(step) ? walkLoop(run, step, now) : walkExit(step, now);
     }
   }
 }
@@ -386,16 +448,26 @@ function repeat(solver: Solver, rounds: number, start: Limits, round: Round): Li
   return now;
 }
 
+interface RoundStep {
+  readonly body: LengthSteps;
+  readonly isCallback: boolean;
+  readonly labels?: readonly string[] | undefined;
+}
+
 /** Runs a loop body once. Its `continue`, and `return` in a callback, only end this round. */
 function walkRound(
   run: Run,
-  { body, isCallback }: Pick<EachStep, "body" | "isCallback">,
+  { body, isCallback, labels }: RoundStep,
   start: Limits | undefined,
   early: EarlyExits,
 ): Limits | undefined {
   const exits = walk(run, body, start);
-  const end = join(exits.next, exits.continue);
-  early.break = join(early.break, exits.break);
+  const [ownBreak, outerBreaks] = takeLabels(exits.breaks, labels);
+  const [ownContinue, outerContinues] = takeLabels(exits.continues, labels);
+  const end = join(join(exits.next, exits.continue), ownContinue);
+  early.break = join(join(early.break, exits.break), ownBreak);
+  early.breaks = joinLabeled(early.breaks, outerBreaks);
+  early.continues = joinLabeled(early.continues, outerContinues);
   if (isCallback) {
     return join(end, exits.return);
   }
@@ -406,7 +478,12 @@ function walkRound(
 function walkLoop(run: Run, step: LoopStep, now: Limits): Exits {
   const early: EarlyExits = {};
   const next = walkRounds(run, step, now, early);
-  return { next: join(next, early.break), return: early.return };
+  return {
+    next: join(next, early.break),
+    return: early.return,
+    breaks: early.breaks,
+    continues: early.continues,
+  };
 }
 
 function walkRounds(run: Run, step: LoopStep, now: Limits, early: EarlyExits): Limits | undefined {
@@ -417,7 +494,7 @@ function walkRounds(run: Run, step: LoopStep, now: Limits, early: EarlyExits): L
 }
 
 function walkCount(run: Run, step: CountStep, now: Limits, early: EarlyExits): Limits | undefined {
-  const loop = { body: step.body, isCallback: false };
+  const loop = { body: step.body, isCallback: false, labels: step.labels };
   return repeat(run.solver, step.rounds, now, (start) => walkRound(run, loop, start, early));
 }
 
@@ -431,7 +508,7 @@ function walkEach(run: Run, step: EachStep, now: Limits, early: EarlyExits): Lim
 }
 
 function walkWhile(run: Run, step: WhileStep, now: Limits, early: EarlyExits): Limits | undefined {
-  const loop = { body: step.body, isCallback: false };
+  const loop = { body: step.body, isCallback: false, labels: step.labels };
   const round = (start: Limits | undefined): Limits | undefined =>
     walk(run, step.next, walkRound(run, loop, start, early)).next;
   const start = step.startsWithBody ? round(now) : now;

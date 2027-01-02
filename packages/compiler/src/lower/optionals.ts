@@ -1,7 +1,7 @@
 import {
   type BinaryExpression,
+  type ElementAccessExpression,
   type Node,
-  type PropertyAccessExpression,
   SyntaxKind,
   isAsExpression,
   isAwaitExpression,
@@ -11,17 +11,18 @@ import {
   isIdentifier,
   isNonNullExpression,
   isParenthesizedExpression,
-  isPropertyAccessExpression,
-  type ElementAccessExpression,
+  isVoidExpression,
 } from "tsrs/ast";
 
 import { arrayCallAt } from "../analysis/callbacks.ts";
-import { evaluate } from "../analysis/constants.ts";
+import { evaluate, isPure, typedArrayBytes } from "../analysis/constants.ts";
 import { isHeldRead } from "../analysis/held.ts";
-import { recordProperty, resolveRef } from "../analysis/refs.ts";
-import { isOptionalChain, unwrap } from "../ast.ts";
+import { accessKey, isArrayOwner, recordProperty, resolveRef } from "../analysis/refs.ts";
+import { type MemberNode, isComma, isMemberNode, isOptionalChain, unwrap } from "../ast.ts";
 import {
+  BOOL,
   bare,
+  countsUsers,
   isMaybe,
   isNumeric,
   isOptional,
@@ -44,9 +45,11 @@ import type {
   StructType,
   ArrayParam,
 } from "../types.ts";
+import { lowerEffect } from "./assignments.ts";
 import { hasSpread } from "./devices.ts";
-import { elementAt, lengthOf } from "./elements.ts";
+import { byteLengthFrom, elementAt, lengthOf } from "./elements.ts";
 import {
+  isWholeArray,
   lowerAs,
   lowerExpression,
   lowerField,
@@ -55,11 +58,12 @@ import {
   memberValue,
 } from "./expressions.ts";
 import { isLookup, lookUp } from "./http.ts";
-import { keepArray } from "./managed.ts";
+import { keepArray, putValue, statementVariable } from "./managed.ts";
 import { outcomeOf, returnsOptional } from "./methods.ts";
 import { commonNumber } from "./numbers.ts";
 import { isUndefined } from "./presence.ts";
 import { fits } from "./sizes.ts";
+import { isOptionalStringCall, lowerOptionalStringCall } from "./strings.ts";
 import { fieldOf, isPartialOptionalField, optionalUnionField } from "./unions.ts";
 import {
   INVALID,
@@ -71,6 +75,7 @@ import {
   fail,
   plain,
   temporary,
+  ungroup,
   zeroOf,
 } from "./values.ts";
 
@@ -84,10 +89,11 @@ export function optionalLocal(scope: FunctionScope, node: Node): Local | undefin
   return isOptional(local?.type) ? local : undefined;
 }
 
-/** Whether `reduce` collects a value that can be `undefined`. */
+/** Whether `reduce` or `reduceRight` collects a value that can be `undefined`. */
 function reducesToOptional({ codegen }: FunctionScope, node: Node): boolean {
   const { project } = codegen.analysis;
-  const isReduce = arrayCallAt(project, node)?.method === "reduce";
+  const method = arrayCallAt(project, node)?.method;
+  const isReduce = method === "reduce" || method === "reduceRight";
   return isReduce && isMaybe(project.facts.ofNode.get(node));
 }
 
@@ -109,12 +115,26 @@ export function returnsWhole(scope: FunctionScope, node: Node): boolean {
   }
 }
 
+function isAbsentField(
+  { codegen }: FunctionScope,
+  owner: StructType,
+  key: string,
+  node: Node,
+): boolean {
+  return (
+    memberType(owner, key) === undefined &&
+    codegen.analysis.project.facts.ofNode.get(unwrap(node))?.kind === "void"
+  );
+}
+
 /**
  * Whether `node` reads a field that its object can lack. After a check, the type of `node` itself does
  * not tell that any more.
  */
-export function isOptionalField({ codegen }: FunctionScope, node: Node): boolean {
-  if (!isPropertyAccessExpression(node)) {
+export function isOptionalField(scope: FunctionScope, node: Node): boolean {
+  const { codegen } = scope;
+  const key = accessKey(codegen.analysis, node);
+  if (key === undefined || !isMemberNode(node)) {
     return false;
   }
   const { ofNode } = codegen.analysis.project.facts;
@@ -124,21 +144,41 @@ export function isOptionalField({ codegen }: FunctionScope, node: Node): boolean
     return false;
   }
   return (
-    isOptional(memberType(owner, node.name.text)) ||
-    isPartialOptionalField(owner, node.name.text, ofNode.get(unwrap(node)))
+    isOptional(memberType(owner, key)) ||
+    isPartialOptionalField(owner, key, ofNode.get(unwrap(node))) ||
+    isAbsentField(scope, owner, key, node)
+  );
+}
+
+function isOptionalAccess(scope: FunctionScope, target: Node): boolean {
+  const isArrayIndex =
+    isElementAccessExpression(target) && accessKey(scope.codegen.analysis, target) === undefined;
+  return isArrayIndex || isOptionalChain(target) || isOptionalField(scope, target);
+}
+
+function isOptionalCall(scope: FunctionScope, target: Node): boolean {
+  return (
+    returnsOptional(scope, target) ||
+    returnsWhole(scope, target) ||
+    isLookup(scope.codegen.analysis, target) ||
+    isOptionalStringCall(scope, target)
   );
 }
 
 /** Whether reading `node` needs a check first, judged without lowering it. */
 export function mayBeMissing(scope: FunctionScope, node: Node): boolean {
   const target = unwrap(node);
-  const isAccess =
-    isElementAccessExpression(target) || isOptionalChain(target) || isOptionalField(scope, target);
-  const isCall =
-    returnsOptional(scope, target) ||
-    returnsWhole(scope, target) ||
-    isLookup(scope.codegen.analysis, target);
-  return isAccess || isCall || optionalLocal(scope, target) !== undefined;
+  if (isComma(target)) {
+    return mayBeMissing(scope, target.right);
+  }
+  if (isVoidExpression(target) || isUndefined(scope, target)) {
+    return true;
+  }
+  return (
+    isOptionalAccess(scope, target) ||
+    isOptionalCall(scope, target) ||
+    optionalLocal(scope, target) !== undefined
+  );
 }
 
 function heldPart(code: string, type: StructType): Expr {
@@ -151,7 +191,21 @@ function optionalPart(code: string, type: StructType): OptionalExpr {
 
 const PLACE = /^(?:f->)?[\w.]+$/u;
 
-function fieldPart(scope: FunctionScope, field: Expr): OptionalExpr {
+function failHeldArray(scope: FunctionScope, node: Node): OptionalExpr {
+  const message =
+    "an array held by another value needs a heap. Set `memory.heap` in panio.config.ts";
+  scope.codegen.analysis.reporter.error(node, "DYNAMIC_ALLOC", message);
+  return { value: INVALID };
+}
+
+function fieldPart(scope: FunctionScope, node: Node, field: Expr): OptionalExpr {
+  if (
+    scope.codegen.analysis.heap === undefined &&
+    isOptional(field.type) &&
+    headerElement(optionalPlace(field.type)) !== undefined
+  ) {
+    return failHeldArray(scope, node);
+  }
   return isOptional(field.type) && PLACE.test(field.code)
     ? optionalPart(field.code, field.type)
     : evaluatedOnce(scope, field);
@@ -165,42 +219,50 @@ function namedField(scope: FunctionScope, value: Node | undefined, type: CType):
     : { value: { code: lowerAs(scope, value, type), type } };
 }
 
-function lowerOptionalField(scope: FunctionScope, node: PropertyAccessExpression): OptionalExpr {
-  const known = memberValue(scope, resolveRef(scope.codegen.analysis, node));
+function lowerOptionalField(scope: FunctionScope, node: MemberNode, key: string): OptionalExpr {
+  const { analysis } = scope.codegen;
+  const known = memberValue(scope, resolveRef(analysis, node));
   if (known !== undefined) {
-    return fieldPart(scope, known);
+    return fieldPart(scope, node, known);
   }
   const owner = lowerExpression(scope, node.expression);
-  const partial = optionalUnionField(scope, owner, node.name.text, node.expression, node);
-  return partial ?? fieldPart(scope, lowerField(scope, node, owner));
+  if (owner.type.kind === "struct" && isAbsentField(scope, owner.type, key, node)) {
+    if (!isPure(analysis, node.expression)) {
+      scope.lines.push(`(void)${owner.code};`);
+    }
+    return MISSING;
+  }
+  const partial = optionalUnionField(scope, owner, key, node.expression, node);
+  return partial ?? fieldPart(scope, node, lowerField(scope, node, key, owner));
 }
 
-function optionalField(scope: FunctionScope, node: PropertyAccessExpression): OptionalExpr {
+function optionalField(scope: FunctionScope, node: MemberNode, key: string): OptionalExpr {
   const { analysis } = scope.codegen;
   const owner = resolveRef(analysis, node.expression);
   if (owner?.kind !== "record" || hasSpread(owner.node)) {
-    return lowerOptionalField(scope, node);
+    return lowerOptionalField(scope, node, key);
   }
   const fact = analysis.project.facts.ofNode.get(unwrap(node.expression));
-  const type = fact?.kind === "struct" ? memberType(fact, node.name.text) : undefined;
-  const value = recordProperty(owner.node, node.name.text);
+  const type = fact?.kind === "struct" ? memberType(fact, key) : undefined;
+  const value = recordProperty(owner.node, key, analysis);
   return namedField(scope, value, isOptional(type) ? optionalPlace(type) : (type ?? VOID));
 }
 
 /** Where the struct is that gets another field, also if it is inside of optional ones. */
 export function ownerPlace(scope: FunctionScope, node: Node): Expr {
   const target = unwrap(node);
-  if (!isPropertyAccessExpression(target)) {
+  const key = accessKey(scope.codegen.analysis, target);
+  if (key === undefined || !isMemberNode(target)) {
     return lowerExpression(scope, target);
   }
-  const { code, type } = lowerField(scope, target, ownerPlace(scope, target.expression));
+  const { code, type } = lowerField(scope, target, key, ownerPlace(scope, target.expression));
   return isOptional(type) ? heldPart(code, type) : { code, type };
 }
 
 /** The array that a chain leads to, for as long as the statement needs it. */
 function chainArray(
   scope: FunctionScope,
-  { expression }: ElementAccessExpression | PropertyAccessExpression,
+  { expression }: MemberNode,
   { isPresent = "true", value }: OptionalExpr,
 ): { readonly array: ArrayParam; readonly isPresent: string } | undefined {
   const element = headerElement(value.type);
@@ -209,11 +271,42 @@ function chainArray(
   }
   const { type } = value;
   const { code, store } = keepArray(scope, { node: expression, type, value: value.code });
-  const flags = { isReadonly: true, isHeap: true, isObserved: false };
+  const isHeap = scope.codegen.analysis.heap !== undefined;
+  const flags = { isReadonly: true, isHeap, isObserved: false };
   return {
     array: { ...flags, name: expression.getText(), element, storage: "param", code },
     isPresent: `(${isPresent} && (${store}, true))`,
   };
+}
+
+function guardedElement(
+  scope: FunctionScope,
+  node: ElementAccessExpression,
+  ownerPresent: string,
+  captured: Captured<OptionalExpr>,
+): OptionalExpr {
+  const { value, isPresent: elementPresent } = captured.value;
+  if (value === INVALID) {
+    return { value: INVALID };
+  }
+  const isPresent = temporary(scope, "present", BOOL);
+  const code = statementVariable(scope, "element", value.type);
+  const isCounted = countsUsers(scope.codegen.analysis, value.type);
+  const reset = isCounted ? [] : [`${code} = ${zeroOf(scope.codegen, value.type)};`];
+  const assign = `${putValue(scope.codegen, code, { node, type: value.type, value: value.code })};`;
+  scope.lines.push(
+    `${isPresent} = false;`,
+    ...reset,
+    `if (${ungroup(ownerPresent)}) {`,
+    ...captured.setup,
+    `${isPresent} = ${elementPresent ?? "true"};`,
+    `if (${isPresent}) {`,
+    assign,
+    "}",
+    "}",
+    `(void)${code};`,
+  );
+  return { isPresent, value: { code, type: value.type } };
 }
 
 /** `a?.[i]` */
@@ -222,8 +315,20 @@ function chainElement(scope: FunctionScope, node: ElementAccessExpression): Opti
   if (owner === undefined) {
     return elementAt(scope, node) ?? { value: INVALID };
   }
-  const element = elementAt(scope, node, owner.array) ?? { value: INVALID };
-  return { ...element, isPresent: `(${owner.isPresent} && ${element.isPresent ?? "true"})` };
+  const captured = capture(scope, () => elementAt(scope, node, owner.array));
+  if (captured.value === undefined) {
+    return { value: INVALID };
+  }
+  if (captured.setup.length === 0) {
+    return {
+      ...captured.value,
+      isPresent: `(${owner.isPresent} && ${captured.value.isPresent ?? "true"})`,
+    };
+  }
+  return guardedElement(scope, node, owner.isPresent, {
+    setup: captured.setup,
+    value: captured.value,
+  });
 }
 
 function combineOptional(
@@ -243,65 +348,137 @@ function combineOptional(
 
 function chainMember(
   scope: FunctionScope,
-  node: PropertyAccessExpression,
+  node: MemberNode,
+  key: string,
   owner: OptionalExpr,
 ): OptionalExpr {
-  const partial = optionalUnionField(scope, owner.value, node.name.text, node.expression, node);
+  const partial = optionalUnionField(scope, owner.value, key, node.expression, node);
   if (partial !== undefined) {
     return partial;
   }
-  const field = fieldOf(scope, owner.value, node.name.text, node.expression, node);
+  const field = fieldOf(scope, owner.value, key, node.expression, node);
   if (field === undefined) {
-    const message = `\`${node.name.text}\` is not a plain field of a struct`;
+    const message = `\`${key}\` is not a plain field of a struct`;
     return owner.value === INVALID ? owner : { value: fail(scope, node, message) };
   }
-  return fieldPart(scope, field);
+  return fieldPart(scope, node, field);
+}
+
+function chainArrayLength(
+  scope: FunctionScope,
+  node: MemberNode,
+  owner: OptionalExpr,
+  bytes: number | undefined,
+): OptionalExpr | undefined {
+  const array = chainArray(scope, node, owner);
+  if (array === undefined) {
+    return undefined;
+  }
+  const length: Expr = { code: lengthOf(array.array), type: U16 };
+  const value = bytes === undefined ? length : byteLengthFrom(scope, length, bytes);
+  return { isPresent: array.isPresent, value };
+}
+
+function chainArrayMember(
+  scope: FunctionScope,
+  node: MemberNode,
+  key: string,
+  owner: OptionalExpr,
+): OptionalExpr | undefined {
+  if (key === "length") {
+    return chainArrayLength(scope, node, owner, undefined);
+  }
+  const bytes = typedArrayBytes(scope.codegen.analysis, node.expression);
+  if (bytes === undefined) {
+    return undefined;
+  }
+  if (key === "byteLength") {
+    return chainArrayLength(scope, node, owner, bytes);
+  }
+  if (key !== "BYTES_PER_ELEMENT") {
+    return undefined;
+  }
+  return owner.value === INVALID
+    ? owner
+    : combineOptional(owner.isPresent, { value: constantExpr(scope, bytes) });
 }
 
 /** `a?.b`, where a missing `a` makes the whole chain missing. */
-function chainPart(scope: FunctionScope, node: PropertyAccessExpression): OptionalExpr {
+function chainPart(scope: FunctionScope, node: MemberNode, key: string): OptionalExpr {
   const owner = optionalValue(scope, node.expression);
-  const array = node.name.text === "length" ? chainArray(scope, node, owner) : undefined;
-  if (array !== undefined) {
-    return { isPresent: array.isPresent, value: { code: lengthOf(array.array), type: U16 } };
-  }
-  return combineOptional(owner.isPresent, chainMember(scope, node, owner));
+  return (
+    chainArrayMember(scope, node, key, owner) ??
+    combineOptional(owner.isPresent, chainMember(scope, node, key, owner))
+  );
 }
 
 function optionalMember(
   scope: FunctionScope,
-  node: PropertyAccessExpression,
+  node: MemberNode,
+  key: string,
 ): OptionalExpr | undefined {
   if (isOptionalChain(node)) {
-    return chainPart(scope, node);
+    return chainPart(scope, node, key);
   }
-  return isOptionalField(scope, node) ? optionalField(scope, node) : undefined;
+  return isOptionalField(scope, node) ? optionalField(scope, node, key) : undefined;
 }
 
 function elementValue(scope: FunctionScope, node: ElementAccessExpression): OptionalExpr {
+  if (!isArrayOwner(scope.codegen.analysis, node.expression)) {
+    const message = "bracket property keys must be compile-time constant strings or integers";
+    return { value: fail(scope, node, message) };
+  }
   return isOptionalChain(node)
     ? chainElement(scope, node)
     : (elementAt(scope, node) ?? { value: INVALID });
 }
 
-/** Any expression as a value that may be missing; one that never is has no condition. */
-export function optionalValue(scope: FunctionScope, node: Node): OptionalExpr {
-  const target = unwrap(node);
-  const constant = evaluate(scope.codegen.analysis, target);
+function optionalCall(scope: FunctionScope, target: Node): OptionalExpr | undefined {
+  if (isLookup(scope.codegen.analysis, target)) {
+    return lookUp(scope, target);
+  }
+  if (isOptionalStringCall(scope, target)) {
+    return lowerOptionalStringCall(scope, target);
+  }
+  return returnsOptional(scope, target) ? outcomeOf(scope, target) : undefined;
+}
+
+const MISSING: OptionalExpr = { isPresent: "false", value: { code: "0", type: VOID } };
+
+function resolvedOptional(scope: FunctionScope, node: Node, target: Node): OptionalExpr {
+  const { analysis } = scope.codegen;
+  const constant = evaluate(analysis, target);
   if (constant !== undefined) {
-    return { value: constantExpr(scope, constant) };
+    return { value: constantExpr(scope, constant, node) };
+  }
+  const key = accessKey(analysis, target);
+  if (key !== undefined && isMemberNode(target)) {
+    return optionalMember(scope, target, key) ?? wholeValue(scope, target);
   }
   if (isElementAccessExpression(target)) {
     return elementValue(scope, target);
   }
-  const member = isPropertyAccessExpression(target) ? optionalMember(scope, target) : undefined;
-  if (member !== undefined) {
-    return member;
+  return optionalCall(scope, target) ?? wholeValue(scope, target);
+}
+
+/** Any expression as a value that may be missing; one that never is has no condition. */
+export function optionalValue(scope: FunctionScope, node: Node): OptionalExpr {
+  const target = unwrap(node);
+  if (isUndefined(scope, target)) {
+    return MISSING;
   }
-  if (isLookup(scope.codegen.analysis, target)) {
-    return lookUp(scope, target);
+  if (isComma(target)) {
+    if (isWholeArray(scope.codegen.analysis, target.right)) {
+      return { value: fail(scope, target, "a comma expression cannot evaluate to a whole array") };
+    }
+    lowerEffect(scope, target.left);
+    return optionalValue(scope, target.right);
   }
-  return returnsOptional(scope, target) ? outcomeOf(scope, target) : wholeValue(scope, target);
+  if (isVoidExpression(target)) {
+    lowerEffect(scope, target.expression);
+    return MISSING;
+  }
+  return resolvedOptional(scope, node, target);
 }
 
 /** A variable is already stored; anything else is evaluated once. */
@@ -407,6 +584,9 @@ function lowerFirstPresent(scope: FunctionScope, node: Node, others: readonly No
   if (first.value === INVALID || next === undefined) {
     return first.value;
   }
+  if (first.isPresent === "false") {
+    return rest.length === 0 ? lowerExpression(scope, next) : lowerFirstPresent(scope, next, rest);
+  }
   const other = capture(scope, () =>
     rest.length === 0
       ? lowerFallback(scope, next, first.value.type)
@@ -432,6 +612,9 @@ function lowerFirstMaybe(
   const { isPresent, value } = optionalValue(scope, node);
   if (value === INVALID) {
     return emptyOptional(scope.codegen, type);
+  }
+  if (isPresent === "false") {
+    return lowerFirstMaybe(scope, others, type);
   }
   const some = plain(coerce(scope, node, value, type));
   if (isPresent === undefined) {

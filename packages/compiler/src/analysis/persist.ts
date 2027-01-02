@@ -64,7 +64,7 @@ function keyList(analysis: Analysis, program: NewExpression): readonly Node[] {
     analysis.reporter.error(spread, "PROGRAM_SHAPE", "write the options of `persist` one by one");
   }
   const value = options
-    ? recordProperty(options, "keys")
+    ? recordProperty(options, "keys", analysis)
     : configValue(analysis, program, "persist");
   if (!value) {
     return [];
@@ -105,7 +105,7 @@ function delayOf(
   options: ObjectLiteralExpression | undefined,
   name: "debounce" | "limit",
 ): number | undefined {
-  const node = options && recordProperty(options, name);
+  const node = options && recordProperty(options, name, analysis);
   if (node === undefined) {
     return undefined;
   }
@@ -127,7 +127,7 @@ export function saveDelay(analysis: Analysis, program: NewExpression): SaveDelay
   if (limitMs < debounceMs) {
     const message = `the \`limit\` of \`persist\` is shorter than its \`debounce\` of ${debounceMs} ms`;
     analysis.reporter.error(
-      (options && recordProperty(options, "limit")) ?? program,
+      (options && recordProperty(options, "limit", analysis)) ?? program,
       "DURATION_RANGE",
       message,
     );

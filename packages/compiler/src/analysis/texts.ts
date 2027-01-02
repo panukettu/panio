@@ -1,21 +1,34 @@
 import {
+  type CallExpression,
   type Node,
   SyntaxKind,
   isBinaryExpression,
   isCallExpression,
+  isConditionalExpression,
   isIdentifier,
   isNewExpression,
+  isNumericLiteral,
+  isPostfixUnaryExpression,
+  isPrefixUnaryExpression,
   isPropertyAccessExpression,
   isPropertyAssignment,
   isTemplateExpression,
   isTemplateSpan,
 } from "tsrs/ast";
 
-import { descendants, isFunctionNode, outermost, unwrap } from "../ast.ts";
-import { isScalar, isString } from "../ctypes.ts";
+import {
+  descendants,
+  isComma,
+  isFunctionNode,
+  isMemberNode,
+  isOptionalChain,
+  outermost,
+  unwrap,
+} from "../ast.ts";
+import { isNumeric, isOptional, isScalar, isString, optionalPlace } from "../ctypes.ts";
 import type { Analysis, TypeFact } from "../types.ts";
 import { arrayCallAt } from "./callbacks.ts";
-import { evaluate } from "./constants.ts";
+import { evaluate, isValidCodePoint } from "./constants.ts";
 import { isWrittenAsJson } from "./json.ts";
 import { isResponse, resolveRef, rootOf } from "./refs.ts";
 import { socketMethod } from "./sockets.ts";
@@ -24,6 +37,28 @@ import { textDevice, transferAt } from "./transfers.ts";
 
 export function isText(fact: TypeFact | undefined): boolean {
   return fact !== undefined && (isString(fact) || isScalar(fact, "symbol"));
+}
+
+export function isNumberFact(fact: TypeFact | undefined): boolean {
+  return (
+    fact !== undefined && (fact.kind === "number" || (fact.kind === "scalar" && isNumeric(fact)))
+  );
+}
+
+/** Whether `node` formats a number with `toFixed` or `toString`, which builds text at runtime. */
+export function isNumberFormat({ project }: Analysis, node: Node): boolean {
+  if (!isCallExpression(node) || !isPropertyAccessExpression(node.expression)) {
+    return false;
+  }
+  const { expression } = node;
+  if (isOptionalChain(expression)) {
+    return false;
+  }
+  const { text: method } = expression.name;
+  if (method !== "toFixed" && method !== "toString") {
+    return false;
+  }
+  return isNumberFact(project.facts.ofNode.get(expression.expression));
 }
 
 export function isConcatenation(
@@ -42,6 +77,147 @@ export function isJoin({ project }: Analysis, node: Node): boolean {
   return arrayCallAt(project, node)?.method === "join";
 }
 
+export function stringFactoryMethod(
+  analysis: Analysis,
+  node: Node,
+): "fromCharCode" | "fromCodePoint" | undefined {
+  if (!isCallExpression(node)) {
+    return undefined;
+  }
+  const callee = resolveRef(analysis, node.expression);
+  const isStringStatic =
+    callee?.kind === "member" && callee.owner.kind === "global" && callee.owner.name === "String";
+  if (!isStringStatic) {
+    return undefined;
+  }
+  return callee.name === "fromCharCode" || callee.name === "fromCodePoint"
+    ? callee.name
+    : undefined;
+}
+
+export function isGlobalStringCall(analysis: Analysis, node: Node): node is CallExpression {
+  if (!isCallExpression(node)) {
+    return false;
+  }
+  const callee = resolveRef(analysis, node.expression);
+  return callee?.kind === "global" && callee.name === "String";
+}
+
+export function stringConversionArg(analysis: Analysis, node: Node): Node | undefined {
+  return isGlobalStringCall(analysis, node) && node.arguments.length === 1
+    ? node.arguments[0]
+    : undefined;
+}
+
+function hasInvalidCodePoint(analysis: Analysis, node: CallExpression): boolean {
+  return node.arguments.some((arg) => {
+    const value = evaluate(analysis, arg);
+    return typeof value === "number" && !isValidCodePoint(value);
+  });
+}
+
+function isCodeFactory(analysis: Analysis, node: Node): boolean {
+  if (!isCallExpression(node)) {
+    return false;
+  }
+  const method = stringFactoryMethod(analysis, node);
+  if (method === "fromCharCode") {
+    return true;
+  }
+  return method === "fromCodePoint" && !hasInvalidCodePoint(analysis, node);
+}
+
+function isNumberOrOptional(fact: TypeFact | undefined): boolean {
+  if (fact === undefined) {
+    return false;
+  }
+  if (isNumberFact(fact) || fact.kind === "maybeNumber") {
+    return true;
+  }
+  return isOptional(fact) && isNumberFact(optionalPlace(fact));
+}
+
+const NUMERIC_BINARY_OPS = new Set([
+  SyntaxKind.MinusToken,
+  SyntaxKind.AsteriskToken,
+  SyntaxKind.SlashToken,
+  SyntaxKind.PercentToken,
+  SyntaxKind.AsteriskAsteriskToken,
+  SyntaxKind.LessThanLessThanToken,
+  SyntaxKind.GreaterThanGreaterThanToken,
+  SyntaxKind.GreaterThanGreaterThanGreaterThanToken,
+  SyntaxKind.AmpersandToken,
+  SyntaxKind.BarToken,
+  SyntaxKind.CaretToken,
+]);
+
+const LOGICAL_BINARY_OPS = new Set([
+  SyntaxKind.AmpersandAmpersandToken,
+  SyntaxKind.BarBarToken,
+  SyntaxKind.QuestionQuestionToken,
+]);
+
+function isNumericNode(analysis: Analysis, target: Node): boolean {
+  if (isNumericLiteral(target) || isPostfixUnaryExpression(target)) {
+    return true;
+  }
+  if (isPrefixUnaryExpression(target)) {
+    return target.operator !== SyntaxKind.ExclamationToken;
+  }
+  if (isBinaryExpression(target)) {
+    const { kind } = target.operatorToken;
+    return (
+      NUMERIC_BINARY_OPS.has(kind) ||
+      (kind === SyntaxKind.PlusToken && !isConcatenation(analysis, target))
+    );
+  }
+  return typeof evaluate(analysis, target) === "number";
+}
+
+function buildsInBranch(analysis: Analysis, target: Node): boolean | undefined {
+  if (isConditionalExpression(target)) {
+    return (
+      buildsInStringArg(analysis, target.whenTrue) || buildsInStringArg(analysis, target.whenFalse)
+    );
+  }
+  if (isComma(target)) {
+    return buildsInStringArg(analysis, target.right);
+  }
+  if (isBinaryExpression(target) && LOGICAL_BINARY_OPS.has(target.operatorToken.kind)) {
+    return buildsInStringArg(analysis, target.left) || buildsInStringArg(analysis, target.right);
+  }
+  return undefined;
+}
+
+function buildsInStringArg(analysis: Analysis, node: Node): boolean {
+  const target = unwrap(node);
+  const branched = buildsInBranch(analysis, target);
+  if (branched !== undefined) {
+    return branched;
+  }
+  const fact = analysis.project.facts.ofNode.get(node) ?? analysis.project.facts.ofNode.get(target);
+  const isNum = fact === undefined ? isNumericNode(analysis, target) : isNumberOrOptional(fact);
+  return isNum || isBuiltText(analysis, target);
+}
+
+function isStringCallBuild(analysis: Analysis, node: Node): boolean {
+  const arg = stringConversionArg(analysis, node);
+  return arg !== undefined && buildsInStringArg(analysis, arg);
+}
+
+/** Whether `node` formats text at runtime via template, concat, join, number format, or `String` factory. */
+export function isBuiltText(analysis: Analysis, node: Node): boolean {
+  const target = unwrap(node);
+  return (
+    isTemplateExpression(target) ||
+    isConcatenation(analysis, target) ||
+    isJoin(analysis, target) ||
+    isNumberFormat(analysis, target) ||
+    isCodeFactory(analysis, target) ||
+    isStringCallBuild(analysis, target)
+  );
+}
+
 /** What a text is made of, in the order in which it runs. */
 export function textOperands(analysis: Analysis, node: Node): readonly Node[] {
   const target = unwrap(node);
@@ -51,8 +227,15 @@ export function textOperands(analysis: Analysis, node: Node): readonly Node[] {
   if (isTemplateExpression(target)) {
     return target.templateSpans.flatMap(({ expression }) => textOperands(analysis, expression));
   }
-  return isBinaryExpression(target) && isConcatenation(analysis, target)
-    ? [target.left, target.right].flatMap((side) => textOperands(analysis, side))
+  if (isBinaryExpression(target) && isConcatenation(analysis, target)) {
+    return [target.left, target.right].flatMap((side) => textOperands(analysis, side));
+  }
+  const converted = stringConversionArg(analysis, target);
+  if (converted !== undefined) {
+    return textOperands(analysis, converted);
+  }
+  return isCallExpression(target) && stringFactoryMethod(analysis, target) !== undefined
+    ? [...target.arguments]
     : [target];
 }
 
@@ -61,7 +244,7 @@ export function runsFunction(analysis: Analysis, operand: Node): boolean {
   return [operand, ...descendants(operand)].some(
     (node) =>
       isFunctionNode(node) ||
-      ((isIdentifier(node) || isPropertyAccessExpression(node)) &&
+      ((isIdentifier(node) || isMemberNode(node)) &&
         resolveRef(analysis, node)?.kind === "function"),
   );
 }
@@ -83,13 +266,39 @@ export function heldOperands(analysis: Analysis, node: Node): readonly Node[] {
   return !isWhole && operands.some((operand) => runsFunction(analysis, operand)) ? operands : [];
 }
 
+function isStringArgStep(parent: Node, current: Node): boolean {
+  if (isConditionalExpression(parent)) {
+    return parent.whenTrue === current || parent.whenFalse === current;
+  }
+  return isComma(parent) && parent.right === current;
+}
+
+function enclosingStringCall(analysis: Analysis, node: Node): Node | undefined {
+  let current = outermost(node);
+  while (current.parent !== undefined) {
+    const { parent } = current;
+    if (stringConversionArg(analysis, parent) === current) {
+      return parent;
+    }
+    if (!isStringArgStep(parent, current)) {
+      return undefined;
+    }
+    current = outermost(parent);
+  }
+  return undefined;
+}
+
 /** The text that has `node` as one of its parts. */
 function enclosingText(analysis: Analysis, node: Node): Node | undefined {
-  const { parent } = outermost(node);
+  const outer = outermost(node);
+  const { parent } = outer;
   if (isTemplateSpan(parent)) {
     return parent.parent;
   }
-  return isConcatenation(analysis, parent) ? parent : undefined;
+  if (isConcatenation(analysis, parent)) {
+    return parent;
+  }
+  return enclosingStringCall(analysis, node);
 }
 
 /** What is around `node`, also if that is in an object literal such as the headers of a response. */
@@ -112,12 +321,13 @@ function isSent(analysis: Analysis, node: Node): boolean {
 }
 
 /** Whether the text goes into a message or a piece of a response, also as a field of an event. */
-function isWritten({ project }: Analysis, node: Node): boolean {
+function isWritten(analysis: Analysis, node: Node): boolean {
+  const { project } = analysis;
   const { parent } = outermost(node);
   if (socketMethod(project, parent) === "send") {
     return true;
   }
-  const isField = isPropertyAssignment(parent) && isPlainRecord(parent.parent);
+  const isField = isPropertyAssignment(parent) && isPlainRecord(analysis, parent.parent);
   return isWrite(project, isField ? outermost(parent.parent).parent : parent);
 }
 
@@ -157,7 +367,7 @@ export function isReadLine(analysis: Analysis, node: Node): boolean {
 /** Whether `node` is a whole text that is only known at runtime, and not a part of another. */
 function isBuilt(analysis: Analysis, node: Node): boolean {
   return (
-    (isTemplateExpression(node) || isConcatenation(analysis, node) || isJoin(analysis, node)) &&
+    isBuiltText(analysis, node) &&
     evaluate(analysis, node) === undefined &&
     enclosingText(analysis, node) === undefined
   );

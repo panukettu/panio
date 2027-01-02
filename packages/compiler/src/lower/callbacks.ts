@@ -168,7 +168,7 @@ function defineParameter(scope: FunctionScope, node: ParameterDeclaration, value
     defineFromValue(scope, name, node, value);
   } else if (isObjectBindingPattern(name)) {
     const source = readOnce(scope, value);
-    lowerPattern(scope, name, () => source);
+    inRegion(scope, "statement", node, () => lowerPattern(scope, name, () => source));
   } else {
     fail(scope, name, "array destructuring is not supported");
   }

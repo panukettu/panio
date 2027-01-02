@@ -15,6 +15,8 @@ import type {
   ArrowFunction,
   BindingElement,
   CallExpression,
+  EnumDeclaration,
+  EnumMember,
   Expression,
   FunctionDeclaration,
   FunctionExpression,
@@ -463,6 +465,7 @@ export interface SequenceFact {
   readonly kind: "sequence";
   readonly element: CType | NumberFact | SequenceFact;
   readonly isReadonly: boolean;
+  readonly isTyped?: true;
 }
 
 export type HttpValue = "Request" | "Response" | "ChunkWriter" | "SseWriter" | "WsSocket";
@@ -597,7 +600,9 @@ export type ValueDeclaration =
   | VariableDeclaration
   | BindingElement
   | ParameterDeclaration
-  | FunctionDeclaration;
+  | FunctionDeclaration
+  | EnumDeclaration
+  | EnumMember;
 
 export type LexicalDeclaration = ValueDeclaration | ImportSpecifier;
 
@@ -718,6 +723,11 @@ export interface FunctionRef {
   readonly node: FunctionNode;
 }
 
+export interface EnumRef {
+  readonly kind: "enum";
+  readonly node: EnumDeclaration;
+}
+
 /** What an expression denotes at compile time, independent of runtime values. */
 export type Ref =
   | GlobalRef
@@ -735,7 +745,8 @@ export type Ref =
   | ArrayRef
   | ArrayParamRef
   | ArrayPointerRef
-  | FunctionRef;
+  | FunctionRef
+  | EnumRef;
 
 /** What the `return`s of a function give. */
 export type ReturnedArray =
@@ -1658,6 +1669,7 @@ export interface PauseStep {
 
 export interface ExitStep {
   readonly kind: "return" | "break" | "continue";
+  readonly label?: string;
 }
 
 export interface BranchStep {
@@ -1667,10 +1679,12 @@ export interface BranchStep {
   readonly no: LengthSteps;
 }
 
-/** What `break` leaves besides a loop: a `switch`. */
+/** What `break` leaves besides a loop: a `switch` or a labeled statement. */
 export interface BlockStep {
   readonly kind: "block";
   readonly body: LengthSteps;
+  readonly isSwitch?: true;
+  readonly labels?: readonly string[];
 }
 
 /** A loop that runs exactly `rounds` times unless something leaves it. */
@@ -1678,6 +1692,7 @@ export interface CountStep {
   readonly kind: "count";
   readonly rounds: number;
   readonly body: LengthSteps;
+  readonly labels?: readonly string[];
 }
 
 /** A loop over an array, which can stop early if it is a callback. */
@@ -1687,6 +1702,7 @@ export interface EachStep {
   readonly body: LengthSteps;
   readonly isCallback: boolean;
   readonly node?: Node;
+  readonly labels?: readonly string[];
 }
 
 export interface WhileStep {
@@ -1697,6 +1713,7 @@ export interface WhileStep {
   readonly next: LengthSteps;
   /** `do ... while` */
   readonly startsWithBody: boolean;
+  readonly labels?: readonly string[];
 }
 
 export interface CallStep {
@@ -1991,16 +2008,20 @@ export interface Region {
   readonly drops: string[];
 }
 
-export interface LoopTarget {
-  readonly kind: "loop";
-  /** How many regions are around the body. */
+export interface BreakTarget {
+  readonly kind: "loop" | "switch" | "block";
+  /** How many regions are around what this target leaves. */
   readonly depth: number;
-  /** Where `continue` goes when the loop has code to run before its next test. */
+  /** Labels attached directly to this statement. */
+  readonly labels: readonly string[];
+  /** Where `goto` jumps to leave this target; emitted only when used. */
+  readonly end?: string;
+  /** Where `continue` goes when a plain `continue;` cannot reach it. */
   readonly next?: string;
-}
-
-export interface SwitchTarget {
-  readonly kind: "switch";
+  /** Set when the loop has code to run before its next test, even on unlabeled `continue;`. */
+  readonly needsNext?: true;
+  usedEnd?: boolean;
+  usedNext?: boolean;
 }
 
 export interface FunctionScope {
@@ -2020,7 +2041,7 @@ export interface FunctionScope {
   /** One entry per suspension point, so its size is the last `switch` state. */
   readonly suspensions: Node[];
   /** What `break` leaves, innermost last. */
-  readonly breakTargets: (LoopTarget | SwitchTarget)[];
+  readonly breakTargets: BreakTarget[];
   /** Inlined callbacks around the current statement, innermost last. */
   readonly callbacks: CallbackTarget[];
   /** The code around the current statement, innermost last. */
@@ -2065,7 +2086,17 @@ export interface TextList {
   readonly isConstant?: never;
 }
 
-export type TextPart = TextValue | TextList;
+/** Either of two formatted values, chosen at runtime. */
+export interface TextChoice {
+  readonly kind: "choice";
+  readonly setup?: readonly string[];
+  readonly condition: string;
+  readonly whenTrue: readonly TextPart[];
+  readonly whenFalse: readonly TextPart[];
+  readonly isConstant?: never;
+}
+
+export type TextPart = TextValue | TextList | TextChoice;
 
 /** Static memory that keeps a text while an operation runs. */
 export interface TextTarget {

@@ -5,7 +5,6 @@ import {
   isCallExpression,
   isIdentifier,
   isObjectLiteralExpression,
-  isPropertyAccessExpression,
   isVariableDeclaration,
 } from "tsrs/ast";
 
@@ -26,7 +25,7 @@ import { arraySource, changeAt } from "./arrays.ts";
 import { bodyDescendants } from "./callbacks.ts";
 import { pointerBindings } from "./pointers.ts";
 import { programMethod } from "./program.ts";
-import { resolveRef, rootOf } from "./refs.ts";
+import { memberRoot, resolveRef, rootOf } from "./refs.ts";
 import { projectNodes } from "./resizes.ts";
 import { socketMethod } from "./sockets.ts";
 import { isInvocation, writerMethod } from "./streams.ts";
@@ -240,12 +239,9 @@ function createsObject(node: Node): boolean {
 }
 
 /** Whether `target` is a variable of the condition, or a field of an object that it created. */
-function isOwnVariable({ project }: Analysis, code: readonly Node[], target: Node): boolean {
-  let root = target;
-  while (isPropertyAccessExpression(root)) {
-    root = unwrap(root.expression);
-  }
-  const binding = isIdentifier(root) ? resolveBinding(project, root) : undefined;
+function isOwnVariable(analysis: Analysis, code: readonly Node[], target: Node): boolean {
+  const root = memberRoot(analysis, target);
+  const binding = isIdentifier(root) ? resolveBinding(analysis.project, root) : undefined;
   const node = binding?.kind === "declaration" ? binding.node : undefined;
   return node !== undefined && code.includes(node) && (root === target || createsObject(node));
 }

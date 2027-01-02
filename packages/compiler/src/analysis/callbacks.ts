@@ -19,7 +19,7 @@ export interface ArrayCall {
 }
 
 /** Methods that change their array and return it. */
-export const IN_PLACE_METHODS = new Set(["fill", "reverse", "sort"]);
+export const IN_PLACE_METHODS = new Set(["fill", "reverse", "sort", "copyWithin"]);
 
 /** Methods whose result is a new array. */
 export const COPYING_METHODS = new Set(["map", "filter", "slice", "concat", "splice"]);

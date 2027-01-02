@@ -10,7 +10,6 @@ import {
   isElementAccessExpression,
   isIdentifier,
   isObjectLiteralExpression,
-  isPropertyAccessExpression,
   isPropertyAssignment,
   isSpreadElement,
   isTemplateExpression,
@@ -19,12 +18,14 @@ import {
 import { arrayHome, arraySource, changeAt } from "../analysis/arrays.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback } from "../analysis/callbacks.ts";
 import { evaluate } from "../analysis/constants.ts";
-import { entryOf, isImmutable, resolveRef } from "../analysis/refs.ts";
+import { accessKey, entryOf, isArrayIndex, isImmutable, resolveRef } from "../analysis/refs.ts";
 import { isWrite } from "../analysis/streams.ts";
 import {
   contains,
   isCreatedArray,
   isMemberName,
+  isMemberNode,
+  isValueAssignment,
   outermost,
   ownDescendants,
   unwrap,
@@ -97,9 +98,16 @@ function isPrivate({ analysis, ownership }: Codegen, source: ArraySource): boole
  * Passing an array on does not look at it, unless a state field can get another one. A length can be
  * one that never changes.
  */
-function isArrayRead({ project, resized }: Analysis, node: Node, source: ArraySource): boolean {
-  const { parent } = outermost(node);
-  const isLength = isPropertyAccessExpression(parent) && parent.name.text === "length";
+function isArrayRead(analysis: Analysis, node: Node, source: ArraySource): boolean {
+  const { project, resized } = analysis;
+  const outer = outermost(node);
+  const { parent } = outer;
+  const key =
+    isMemberNode(parent) && parent.expression === outer ? accessKey(analysis, parent) : undefined;
+  if (key === "BYTES_PER_ELEMENT") {
+    return false;
+  }
+  const isLength = key === "length" || key === "byteLength";
   const isPassed = isCallExpression(parent) && arrayCallAt(project, parent) === undefined;
   return isLength ? resized.has(source) : !isPassed || isPropertyAssignment(source);
 }
@@ -126,13 +134,21 @@ function namedBy(analysis: Analysis, node: Identifier): Node | undefined {
   return arraySource(resolveRef(analysis, node)) ?? declaration;
 }
 
+function localFieldOwner(analysis: Analysis, node: Node): Node | undefined {
+  const isField =
+    isMemberNode(node) &&
+    accessKey(analysis, node) !== undefined &&
+    resolveRef(analysis, node) === undefined;
+  return isField ? unwrap(node.expression) : undefined;
+}
+
 /**
  * The variable or array that `target` changes if only this function knows it, or if `operand` creates
  * it; `undefined` if it is shared.
  */
 function changedLocal(codegen: Codegen, operand: Node, target: Node): Node | undefined {
   const { analysis } = codegen;
-  const node = isElementAccessExpression(target) ? unwrap(target.expression) : target;
+  const node = isArrayIndex(analysis, target) ? unwrap(target.expression) : target;
   const array = arraySource(resolveRef(analysis, node));
   if (array !== undefined) {
     return isPrivate(codegen, array) || contains(operand, array) ? array : undefined;
@@ -140,8 +156,8 @@ function changedLocal(codegen: Codegen, operand: Node, target: Node): Node | und
   if (isIdentifier(node)) {
     return namedBy(analysis, node);
   }
-  const isField = isPropertyAccessExpression(node) && resolveRef(analysis, node) === undefined;
-  return isField ? changedLocal(codegen, operand, unwrap(node.expression)) : undefined;
+  const owner = localFieldOwner(analysis, node);
+  return owner && changedLocal(codegen, operand, owner);
 }
 
 function effectsOf(codegen: Codegen, operand: Node): Effects {
@@ -278,11 +294,10 @@ function isAwaitableOperand(analysis: Analysis, parent: Node, child: Node): bool
     return true;
   }
   const { kind } = parent.operatorToken;
-  const isShortCircuit = SHORT_CIRCUITS.has(kind);
-  return (
-    kind === SyntaxKind.EqualsToken ||
-    (!isShortCircuit && evaluate(analysis, parent.left) !== undefined)
-  );
+  if (kind === SyntaxKind.CommaToken || isValueAssignment(kind)) {
+    return true;
+  }
+  return !SHORT_CIRCUITS.has(kind) && evaluate(analysis, parent.left) !== undefined;
 }
 
 const isAllowed: AwaitParentRule = () => true;
@@ -301,6 +316,7 @@ const AWAIT_PARENTS: Partial<Record<SyntaxKind, AwaitParentRule>> = {
   [SyntaxKind.NonNullExpression]: isAllowed,
   [SyntaxKind.PropertyAccessExpression]: isAllowed,
   [SyntaxKind.PrefixUnaryExpression]: isAllowed,
+  [SyntaxKind.VoidExpression]: isAllowed,
   [SyntaxKind.SpreadElement]: isAllowed,
   [SyntaxKind.TemplateSpan]: isAllowed,
   [SyntaxKind.TemplateExpression]: isFirstSpan,

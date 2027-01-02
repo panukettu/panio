@@ -1,25 +1,34 @@
 import {
   type BinaryExpression,
+  type BindingElement,
+  type BreakStatement,
   type CallExpression,
+  type ContinueStatement,
   type DoStatement,
   type Expression,
   type ForStatement,
+  type LabeledStatement,
   type Node,
+  SyntaxKind,
   type WhileStatement,
   isAwaitExpression,
+  isBinaryExpression,
+  isBindingElement,
   isBlock,
   isBreakStatement,
   isCallExpression,
   isContinueStatement,
   isDoStatement,
+  isExpression,
   isForOfStatement,
   isForStatement,
   isIdentifier,
   isIfStatement,
+  isLabeledStatement,
   isParameterDeclaration,
   isPartOfTypeNode,
-  isPropertyAccessExpression,
   isReturnStatement,
+  isSourceFile,
   isSwitchStatement,
   isVariableDeclaration,
   isWhileStatement,
@@ -30,19 +39,20 @@ import {
   enclosingFunction,
   isAsync,
   isMemberName,
+  isMemberNode,
   ownDescendants,
   unwrap,
   writtenTarget,
 } from "../ast.ts";
 import { unalias } from "../scope.ts";
-import type { Analysis, CoreId, MemberRef, ProgramDevice, ProgramModel } from "../types.ts";
+import type { Analysis, CoreId, MemberRef, ProgramDevice, ProgramModel, Ref } from "../types.ts";
 import { arraySource, changeAt } from "./arrays.ts";
 import { arrayCallAt, bodyDescendants, ownerFunction } from "./callbacks.ts";
 import { type ClockName, type Place, clockAt, isOrderTest, placeAt } from "./clocks.ts";
 import { codeOf, conditionsOf } from "./conditions.ts";
 import { evaluate } from "./constants.ts";
 import { addAll } from "./length-steps.ts";
-import { resolveRef, rootOf } from "./refs.ts";
+import { accessKey, bindingElementRef, resolveRef, rootOf } from "./refs.ts";
 import { routeHandlers } from "./routes.ts";
 import { calledFunctions, registeredFunctions } from "./usage.ts";
 
@@ -118,12 +128,16 @@ function memberKind({ devices }: ProgramModel, { owner, name }: MemberRef): Kind
 
 /** Whether `node` calls a method of a string or an array, which can only change the array. */
 function isValueCall({ project }: Analysis, node: CallExpression): boolean {
-  const { expression: callee } = node;
-  const receiver = isPropertyAccessExpression(callee) ? callee.expression : callee;
+  const callee = unwrap(node.expression);
+  const receiver = isMemberNode(callee) ? unwrap(callee.expression) : callee;
   return (
     project.facts.ofNode.get(receiver)?.kind === "scalar" ||
     arrayCallAt(project, node) !== undefined
   );
+}
+
+function isPureCallee(callee: Ref | undefined): boolean {
+  return callee?.kind === "function" || callee?.kind === "global";
 }
 
 function callKind(analysis: Analysis, model: ProgramModel, node: CallExpression): Kind | undefined {
@@ -134,7 +148,7 @@ function callKind(analysis: Analysis, model: ProgramModel, node: CallExpression)
   if (callee?.kind === "member") {
     return memberKind(model, callee);
   }
-  return callee?.kind === "function" || isValueCall(analysis, node) ? undefined : "open";
+  return isPureCallee(callee) || isValueCall(analysis, node) ? undefined : "open";
 }
 
 /* ---- What code changes ---- */
@@ -155,7 +169,7 @@ function runNodes(analysis: Analysis, node: Node): readonly Node[] {
 /** What an assignment changes; for a field of an object, the variable that holds it. */
 function writtenPlace(analysis: Analysis, target: Node): Place | undefined {
   const place = placeAt(analysis, target);
-  return place === undefined && isPropertyAccessExpression(target)
+  return place === undefined && isMemberNode(target) && accessKey(analysis, target) !== undefined
     ? writtenPlace(analysis, unwrap(target.expression))
     : place;
 }
@@ -178,19 +192,46 @@ function isLoop(node: Node): node is Loop {
   return isWhileStatement(node) || isDoStatement(node) || isForStatement(node);
 }
 
+function lastExpression(node: Expression): Expression {
+  const inner = unwrap(node);
+  if (isBinaryExpression(inner) && inner.operatorToken.kind === SyntaxKind.CommaToken) {
+    return lastExpression(inner.right);
+  }
+  return isExpression(inner) ? inner : node;
+}
+
 /** What decides which way a statement goes on. */
 function conditionOf(node: Node): Expression | undefined {
   if (isForStatement(node)) {
-    return node.condition;
+    return node.condition && lastExpression(node.condition);
   }
   const hasCondition = isWhileStatement(node) || isDoStatement(node) || isIfStatement(node);
-  return hasCondition ? node.expression : undefined;
+  return hasCondition ? lastExpression(node.expression) : undefined;
 }
 
-/** Whether `node` is a `return`, or a `break` out of `loop` itself. */
-function isExit(loop: Loop, node: Node): boolean {
-  if (!isBreakStatement(node)) {
-    return isReturnStatement(node);
+function labeledAncestor(node: Node, label: string): LabeledStatement | undefined {
+  let current = node.parent;
+  while (!isSourceFile(current)) {
+    if (isLabeledStatement(current) && current.label.text === label) {
+      return current;
+    }
+    current = current.parent;
+  }
+  return undefined;
+}
+
+function sameLoop(labeled: LabeledStatement, loop: Loop): boolean {
+  let inner: Node = labeled.statement;
+  while (isLabeledStatement(inner)) {
+    inner = inner.statement;
+  }
+  return inner === loop;
+}
+
+function isBreakExit(loop: Loop, node: BreakStatement): boolean {
+  if (node.label !== undefined) {
+    const labeled = labeledAncestor(node, node.label.text);
+    return labeled !== undefined && contains(labeled, loop);
   }
   let target = node.parent;
   while (!isLoop(target) && !isForOfStatement(target) && !isSwitchStatement(target)) {
@@ -199,11 +240,32 @@ function isExit(loop: Loop, node: Node): boolean {
   return target === loop;
 }
 
+/** Whether `node` is a `return`, or a `break`/`continue` that leaves `loop`. */
+function isExit(loop: Loop, node: Node): boolean {
+  if (isContinueStatement(node)) {
+    const labeled = node.label && labeledAncestor(node, node.label.text);
+    return labeled !== undefined && contains(labeled, loop) && !sameLoop(labeled, loop);
+  }
+  return isBreakStatement(node) ? isBreakExit(loop, node) : isReturnStatement(node);
+}
+
+function breaksLabel(node: LabeledStatement): boolean {
+  const { text } = node.label;
+  return ownDescendants(node).some(
+    (child) => isBreakStatement(child) && child.label?.text === text,
+  );
+}
+
 /** Whether the loop is over on every way through `node`. */
 function alwaysEnds(loop: Loop, node: Node): boolean {
   if (isBlock(node)) {
-    const goesOn = ownDescendants(node).some(isContinueStatement);
+    const goesOn = ownDescendants(node).some(
+      (child) => isContinueStatement(child) && !isExit(loop, child),
+    );
     return !goesOn && node.statements.some((statement) => alwaysEnds(loop, statement));
+  }
+  if (isLabeledStatement(node)) {
+    return !breaksLabel(node) && alwaysEnds(loop, node.statement);
   }
   if (!isIfStatement(node)) {
     return isExit(loop, node);
@@ -225,11 +287,40 @@ function repeats(loop: Loop): boolean {
   return !isUnclear && pauses.every(isOnWayOut) && !alwaysEnds(loop, loop.statement);
 }
 
+function isLoopContinue(loop: Loop, node: ContinueStatement): boolean {
+  if (node.label !== undefined) {
+    const labeled = labeledAncestor(node, node.label.text);
+    return labeled !== undefined && sameLoop(labeled, loop);
+  }
+  let target = node.parent;
+  while (!isLoop(target) && !isForOfStatement(target)) {
+    target = target.parent;
+  }
+  return target === loop;
+}
+
+function isBypass(loop: Loop, exits: readonly Node[], node: Node): boolean {
+  if (isContinueStatement(node)) {
+    return isLoopContinue(loop, node);
+  }
+  if (!isBreakStatement(node) || node.label === undefined) {
+    return false;
+  }
+  const labeled = labeledAncestor(node, node.label.text);
+  return (
+    labeled !== undefined &&
+    contains(loop, labeled) &&
+    exits.some((exit) => contains(labeled, exit))
+  );
+}
+
 /** What decides whether a loop ends; `undefined` if nothing can end it. */
 function endConditions(analysis: Analysis, loop: Loop): readonly Expression[] | undefined {
   const nodes = ownDescendants(loop);
   const exits = nodes.filter((node) => isExit(loop, node));
-  const around = nodes.filter((node) => exits.some((exit) => contains(node, exit)));
+  const jumps =
+    exits.length === 0 ? [] : [...exits, ...nodes.filter((node) => isBypass(loop, exits, node))];
+  const around = nodes.filter((node) => jumps.some((jump) => contains(node, jump)));
   const inside = around.flatMap((node) => conditionOf(node) ?? []);
   const condition = conditionOf(loop);
   if (condition === undefined || Boolean(evaluate(analysis, condition))) {
@@ -259,33 +350,21 @@ function isHidden({ loop }: LoopScope, node: Node, variable: Node): boolean {
     : enclosingFunction(variable) !== undefined;
 }
 
-/** For a variable of the loop itself, the value that it gets in each round. */
-function readVariable(scope: LoopScope, node: Node): Kind | Node | undefined {
-  const { analysis, loop, own } = scope;
-  const variable = placeAt(analysis, node);
-  if (typeof variable !== "object" || isHidden(scope, node, variable)) {
-    return undefined;
-  }
-  if (own.places.has(variable)) {
-    return "changing";
-  }
-  const value = isVariableDeclaration(variable) ? variable.initializer : undefined;
-  return contains(loop.statement, variable) ? (value ?? "changing") : "fixed";
+interface Reading {
+  readonly kind?: Kind;
+  readonly nodes?: readonly Node[];
 }
 
-function readArray({ analysis, own }: LoopScope, array: Node): Kind {
-  if (own.changesArrays) {
-    return "changing";
+function bindingSourceNode(node: BindingElement): Node | undefined {
+  let current: Node = node;
+  while (isBindingElement(current)) {
+    current = current.parent.parent;
   }
-  return ownerFunction(analysis.project, array) === undefined ? "shared" : "fixed";
+  return isVariableDeclaration(current) ? current.initializer : undefined;
 }
 
-function readName(scope: LoopScope, node: Node): Kind | Node | undefined {
-  const { analysis, model, own, parallel } = scope;
-  const ref = resolveRef(analysis, node);
-  if (ref === undefined) {
-    return readVariable(scope, node);
-  }
+function readRef(scope: LoopScope, ref: Ref): Kind | undefined {
+  const { model, own, parallel } = scope;
   if (ref.kind === "member") {
     return memberKind(model, ref);
   }
@@ -297,14 +376,62 @@ function readName(scope: LoopScope, node: Node): Kind | Node | undefined {
   return array && readArray(scope, array);
 }
 
-/** What the value of `node` depends on, apart from its parts, or an expression that gives it. */
-function readingOf(scope: LoopScope, node: Node): Kind | Node | undefined {
+function readBinding(scope: LoopScope, node: BindingElement): Reading {
+  const ref = bindingElementRef(scope.analysis, node);
+  const kind = ref && readRef(scope, ref);
+  const source = kind === undefined ? bindingSourceNode(node) : undefined;
+  if (kind === undefined && source === undefined) {
+    return { kind: "changing" };
+  }
+  const nodes = [source, node.initializer].filter((part) => part !== undefined);
+  return { ...(kind !== undefined && { kind }), ...(nodes.length > 0 && { nodes }) };
+}
+
+/** For a variable of the loop itself, the value that it gets in each round. */
+function readVariable(scope: LoopScope, node: Node): Reading | undefined {
+  const { analysis, loop, own } = scope;
+  const variable = placeAt(analysis, node);
+  if (typeof variable !== "object" || isHidden(scope, node, variable)) {
+    return undefined;
+  }
+  if (own.places.has(variable)) {
+    return { kind: "changing" };
+  }
+  if (!contains(loop.statement, variable)) {
+    return { kind: "fixed" };
+  }
+  if (isBindingElement(variable)) {
+    return readBinding(scope, variable);
+  }
+  const value = isVariableDeclaration(variable) ? variable.initializer : undefined;
+  return value === undefined ? { kind: "changing" } : { nodes: [value] };
+}
+
+function readArray({ analysis, own }: LoopScope, array: Node): Kind {
+  if (own.changesArrays) {
+    return "changing";
+  }
+  return ownerFunction(analysis.project, array) === undefined ? "shared" : "fixed";
+}
+
+function readName(scope: LoopScope, node: Node): Reading | undefined {
+  const ref = resolveRef(scope.analysis, node);
+  if (ref === undefined) {
+    return readVariable(scope, node);
+  }
+  const kind = readRef(scope, ref);
+  return kind === undefined ? undefined : { kind };
+}
+
+/** What the value of `node` depends on, apart from its parts, or expressions that give it. */
+function readingOf(scope: LoopScope, node: Node): Reading | undefined {
   const { analysis, model } = scope;
   if (isCallExpression(node)) {
-    return callKind(analysis, model, node);
+    const kind = callKind(analysis, model, node);
+    return kind === undefined ? undefined : { kind };
   }
   const isName = isIdentifier(node) && !isMemberName(node) && !isPartOfTypeNode(node);
-  const isRead = isName || isPropertyAccessExpression(node);
+  const isRead = isName || isMemberNode(node);
   return isRead && evaluate(analysis, node) === undefined ? readName(scope, node) : undefined;
 }
 
@@ -320,10 +447,14 @@ function readingsOf(scope: LoopScope, conditions: readonly Node[]): Readings {
   const kinds = new Map<Kind, Node>();
   for (const node of nodes) {
     const reading = readingOf(scope, node);
-    if (typeof reading === "object") {
-      addAll(nodes, runNodes(scope.analysis, reading));
-    } else if (reading !== undefined && !kinds.has(reading)) {
-      kinds.set(reading, node);
+    if (reading?.nodes !== undefined) {
+      addAll(
+        nodes,
+        reading.nodes.flatMap((part) => runNodes(scope.analysis, part)),
+      );
+    }
+    if (reading?.kind !== undefined && !kinds.has(reading.kind)) {
+      kinds.set(reading.kind, node);
     }
   }
   return { kinds, tests: [...nodes].filter(isOrderTest) };

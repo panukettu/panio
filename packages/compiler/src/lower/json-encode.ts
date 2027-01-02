@@ -7,13 +7,12 @@ import {
   isArrayLiteralExpression,
   isConditionalExpression,
   isSpreadElement,
-  isTemplateExpression,
 } from "tsrs/ast";
 
 import { arraySource, isConstantArray } from "../analysis/arrays.ts";
 import { evaluate } from "../analysis/constants.ts";
 import { resolveRef } from "../analysis/refs.ts";
-import { isConcatenation, isJoin } from "../analysis/texts.ts";
+import { isBuiltText } from "../analysis/texts.ts";
 import { unwrap } from "../ast.ts";
 import {
   declare,
@@ -52,7 +51,6 @@ import {
   capture,
   constantExpr,
   fail,
-  group,
   stringLiteral,
   ungroup,
   uniqueName,
@@ -118,11 +116,12 @@ function scalarLine(codegen: Codegen, { name }: ScalarType, code: string): strin
   if (name === "slice") {
     return `${use(codegen, "panio_http_json_slice")}(w, ${code});`;
   }
-  const texts: Partial<Record<ScalarName, string>> = {
-    symbol: `${use(codegen, "panio_symbol_name")}(${code})`,
-    text: `${group(code)}.chars`,
-  };
-  return `panio_json_write_${WRITERS[name] ?? ""}(w, ${texts[name] ?? code});`;
+  if (name === "text") {
+    const bytes = use(codegen, "panio_string_bytes");
+    return `{ const panio_string_t panio_str = ${code}; panio_json_write_string_n(w, panio_str.chars, ${bytes}(panio_str)); }`;
+  }
+  const arg = name === "symbol" ? `${use(codegen, "panio_symbol_name")}(${code})` : code;
+  return `panio_json_write_${WRITERS[name] ?? ""}(w, ${arg});`;
 }
 
 /** A field that is missing has no key either. */
@@ -272,6 +271,9 @@ function optionalLines(
   { isPresent, value }: OptionalExpr,
   { before, missing = [] }: Spot,
 ): readonly string[] {
+  if (isPresent === "false") {
+    return missing;
+  }
   const lines = [...before, ...valueLines(scope, node, value)];
   return isPresent === undefined ? lines : chooseLines(isPresent, lines, missing);
 }
@@ -287,7 +289,7 @@ function plainPart(scope: FunctionScope, node: Node, spot: Spot): JsonPart {
 
 /** A value that the device computes. */
 function dynamicPart(scope: FunctionScope, node: Node, spot: Spot): JsonPart {
-  if (isBuilt(scope, node)) {
+  if (isBuiltText(scope.codegen.analysis, node)) {
     return textPart(scope, node, spot);
   }
   if (spot.missing === undefined || !mayBeMissing(scope, node)) {
@@ -295,10 +297,6 @@ function dynamicPart(scope: FunctionScope, node: Node, spot: Spot): JsonPart {
   }
   const { setup, value } = capture(scope, () => optionalValue(scope, node));
   return { setup, value: optionalLines(scope, node, value, spot) };
-}
-
-function isBuilt({ codegen: { analysis } }: FunctionScope, node: Node): boolean {
-  return isTemplateExpression(node) || isConcatenation(analysis, node) || isJoin(analysis, node);
 }
 
 /** The first of the operands of `??` that is there. */
@@ -411,24 +409,25 @@ function literalParts(
 function constantLines(
   scope: FunctionScope,
   node: Node,
+  target: Node,
   { before, missing }: Spot,
 ): readonly string[] | undefined {
-  if (node.kind === SyntaxKind.NullKeyword) {
+  if (target.kind === SyntaxKind.NullKeyword) {
     return [...before, NULL];
   }
-  if (missing !== undefined && isUndefined(scope, node)) {
+  if (missing !== undefined && isUndefined(scope, target)) {
     return missing;
   }
-  const value = evaluate(scope.codegen.analysis, node);
+  const value = evaluate(scope.codegen.analysis, target);
   return value === undefined
     ? undefined
-    : [...before, ...valueLines(scope, node, constantExpr(scope, value))];
+    : [...before, ...valueLines(scope, target, constantExpr(scope, value, node))];
 }
 
 /** The parts of the JSON for `node`, in the order in which they run. */
 function valueParts(scope: FunctionScope, node: Node, spot: Spot): readonly JsonPart[] {
   const target = unwrap(node);
-  const known = constantLines(scope, target, spot);
+  const known = constantLines(scope, node, target, spot);
   if (known !== undefined) {
     return [constant(known)];
   }

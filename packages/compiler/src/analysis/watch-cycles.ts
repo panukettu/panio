@@ -5,15 +5,15 @@ import {
   isBinaryExpression,
   isBlock,
   isCallExpression,
-  isElementAccessExpression,
   isExpression,
   isExpressionStatement,
   isPrefixUnaryExpression,
   isReturnStatement,
   isSpreadElement,
+  isVoidExpression,
 } from "tsrs/ast";
 
-import { contains, ownDescendants, unwrap, writtenTarget } from "../ast.ts";
+import { contains, isLogicalAssignment, ownDescendants, unwrap, writtenTarget } from "../ast.ts";
 import { integerAt, updateIn } from "../lower/counters.ts";
 import type {
   Analysis,
@@ -23,11 +23,11 @@ import type {
   WatchRegistration,
 } from "../types.ts";
 import { arraySource, changeAt } from "./arrays.ts";
-import { IN_PLACE_METHODS, arrayCallAt, bodyDescendants } from "./callbacks.ts";
+import { arrayCallAt, bodyDescendants } from "./callbacks.ts";
 import { type Place, placeAt } from "./clocks.ts";
 import { arrayLength, evaluate } from "./constants.ts";
 import { addAll } from "./length-steps.ts";
-import { resolveRef } from "./refs.ts";
+import { isArrayIndex, resolveRef } from "./refs.ts";
 import { calledFunctions, fieldSource } from "./usage.ts";
 
 type FieldWatcher = Pick<WatchRegistration, "field" | "handler">;
@@ -38,6 +38,24 @@ interface Move {
   readonly target: Place | undefined;
   readonly source: Place | undefined;
   readonly offset: number | "flip";
+}
+
+function expandEffect(analysis: Analysis, node: Node, seen: Set<FunctionNode>): readonly Node[] {
+  const effect = unwrap(node);
+  if (isVoidExpression(effect)) {
+    return expandEffect(analysis, effect.expression, seen);
+  }
+  if (isBinaryExpression(effect) && effect.operatorToken.kind === SyntaxKind.CommaToken) {
+    return [
+      ...expandEffect(analysis, effect.left, seen),
+      ...expandEffect(analysis, effect.right, seen),
+    ];
+  }
+  const callee = isCallExpression(effect) ? resolveRef(analysis, effect.expression) : undefined;
+  if (callee?.kind !== "function") {
+    return [effect];
+  }
+  return seen.has(callee.node) ? [] : certainEffects(analysis, callee.node, seen);
 }
 
 /** What a function does each time, before it waits or can end; `seen` holds each function once. */
@@ -54,14 +72,11 @@ function certainEffects(
       (child) => isReturnStatement(child) || isAwaitExpression(child),
     ),
   );
-  return parts.slice(0, end === -1 ? parts.length : end).flatMap((part) => {
-    const effect = unwrap(isExpressionStatement(part) ? part.expression : part);
-    const callee = isCallExpression(effect) ? resolveRef(analysis, effect.expression) : undefined;
-    if (callee?.kind !== "function") {
-      return [effect];
-    }
-    return seen.has(callee.node) ? [] : certainEffects(analysis, callee.node, seen);
-  });
+  return parts
+    .slice(0, end === -1 ? parts.length : end)
+    .flatMap((part) =>
+      expandEffect(analysis, isExpressionStatement(part) ? part.expression : part, seen),
+    );
 }
 
 function flipIn(analysis: Analysis, node: Node): Move | undefined {
@@ -110,13 +125,37 @@ function fixedLength(analysis: Analysis, array: ArrayNode): number {
   return analysis.resized.has(array) ? 0 : (arrayLength(analysis, array) ?? 0);
 }
 
+const REWRITE_METHODS = new Set(["fill", "reverse", "sort"]);
+
+function isCopyWithinWrite(analysis: Analysis, array: ArrayNode, values: readonly Node[]): boolean {
+  if (fixedLength(analysis, array) <= 1) {
+    return false;
+  }
+  const [target, start] = values;
+  const to = target && evaluate(analysis, target);
+  const from = start ? evaluate(analysis, start) : 0;
+  return to === undefined || from === undefined || to !== from;
+}
+
+function isInPlaceWrite(
+  analysis: Analysis,
+  array: ArrayNode,
+  method: string,
+  values: readonly Node[],
+): boolean {
+  if (method === "copyWithin") {
+    return isCopyWithinWrite(analysis, array, values);
+  }
+  return REWRITE_METHODS.has(method) && values.length < 2 && fixedLength(analysis, array) > 1;
+}
+
 /** Whether a method always writes to its array, which `sort` only does to two elements or more. */
 function isRewrite(analysis: Analysis, array: ArrayNode, node: Node): boolean {
   const { call, method = "" } = arrayCallAt(analysis.project, node) ?? {};
   const values = [...(call?.arguments ?? [])];
   return method === "push"
     ? !values.every(isSpreadElement)
-    : IN_PLACE_METHODS.has(method) && values.length < 2 && fixedLength(analysis, array) > 1;
+    : isInPlaceWrite(analysis, array, method, values);
 }
 
 /** Whether a change of `array` always is one, also to equal values. */
@@ -125,7 +164,10 @@ function isCertainWrite(analysis: Analysis, array: ArrayNode, node: Node): boole
   if (target === undefined || !isBinaryExpression(node)) {
     return isRewrite(analysis, array, node);
   }
-  if (isElementAccessExpression(target)) {
+  if (isLogicalAssignment(node.operatorToken.kind)) {
+    return false;
+  }
+  if (isArrayIndex(analysis, target)) {
     const index = evaluate(analysis, target.argumentExpression);
     return typeof index === "number" && index < fixedLength(analysis, array);
   }

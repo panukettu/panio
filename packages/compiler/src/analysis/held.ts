@@ -1,13 +1,17 @@
 import {
   type ArrayLiteralExpression,
   type BinaryExpression,
+  type BindingElement,
   type CallExpression,
   type Node,
   type ObjectLiteralExpression,
+  type ParameterDeclaration,
   type SourceFile,
   SyntaxKind,
+  type VariableDeclaration,
   isArrayLiteralExpression,
   isBinaryExpression,
+  isBindingElement,
   isCallExpression,
   isConditionalExpression,
   isElementAccessExpression,
@@ -22,7 +26,15 @@ import {
   isVariableDeclaration,
 } from "tsrs/ast";
 
-import { filledArray, isArrayNode, isFunctionNode, outermost, unwrap } from "../ast.ts";
+import {
+  filledArray,
+  isArrayNode,
+  isFunctionNode,
+  isMemberNode,
+  isValueAssignment,
+  outermost,
+  unwrap,
+} from "../ast.ts";
 import { isManaged, sizedType } from "../ctypes.ts";
 import type { Analysis, ArrayNode, Project, Ref } from "../types.ts";
 import { type ArrayCall, arrayCallAt, isInlineCallback, ownerFunction } from "./callbacks.ts";
@@ -92,7 +104,7 @@ function isGroup(analysis: Analysis, node: ObjectLiteralExpression): boolean {
   }
   return isVariableDeclaration(parent)
     ? ownerFunction(analysis.project, node) === undefined
-    : isPropertyAccessExpression(parent) || isNewExpression(parent);
+    : (isMemberNode(parent) && parent.expression === outermost(node)) || isNewExpression(parent);
 }
 
 /** Whether a property belongs to an object that only groups things. */
@@ -106,8 +118,10 @@ function valuesOf(node: ObjectLiteralExpression): readonly Node[] {
 
 /** Whether `node` is a name for something that the program needs as a value there. */
 function isNamedValue(node: Node): boolean {
-  const { parent } = outermost(node);
-  const isMember = isPropertyAccessExpression(parent) || isVariableDeclaration(parent);
+  const outer = outermost(node);
+  const { parent } = outer;
+  const isMember =
+    (isMemberNode(parent) && parent.expression === outer) || isVariableDeclaration(parent);
   const isName = isExpression(node) && !isObjectLiteralExpression(node) && unwrap(node) === node;
   return isName && !isMember;
 }
@@ -176,11 +190,17 @@ function valuesOfBinary(analysis: Analysis, node: BinaryExpression): readonly No
     isPropertyAccessExpression(target) ||
     isOptionalArray(analysis, target);
   const isStored =
-    operatorToken.kind === SyntaxKind.EqualsToken &&
+    isValueAssignment(operatorToken.kind) &&
     isPlace &&
     assignedPointer(analysis, node) === undefined &&
     replacedArray(analysis, node) === undefined;
   return isStored ? [right] : [];
+}
+
+function isOptionalDeclaration(
+  node: Node,
+): node is VariableDeclaration | ParameterDeclaration | BindingElement {
+  return isVariableDeclaration(node) || isParameterDeclaration(node) || isBindingElement(node);
 }
 
 function optionalValues(analysis: Analysis, node: Node): readonly Node[] {
@@ -190,10 +210,11 @@ function optionalValues(analysis: Analysis, node: Node): readonly Node[] {
   ) {
     return returnedValues(node);
   }
-  if (isVariableDeclaration(node) || isParameterDeclaration(node)) {
-    return node.initializer && isOptionalArray(analysis, node.name) ? [node.initializer] : [];
+  if (!isOptionalDeclaration(node)) {
+    return [];
   }
-  return [];
+  const { initializer, name } = node;
+  return initializer && name && isOptionalArray(analysis, name) ? [initializer] : [];
 }
 
 function literalValues(

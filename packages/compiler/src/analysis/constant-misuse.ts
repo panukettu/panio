@@ -1,7 +1,7 @@
 import { type CallExpression, type Node, isCallExpression } from "tsrs/ast";
 
 import type { Analysis, InstanceRef, MemberRef } from "../types.ts";
-import { evaluate } from "./constants.ts";
+import { evaluate, isValidCodePoint } from "./constants.ts";
 import { checkDivisions } from "./divisions.ts";
 import { isTested } from "./guards.ts";
 import { resolveRef } from "./refs.ts";
@@ -88,6 +88,19 @@ function checkRatio(
   }
 }
 
+function checkCodePoints(analysis: Analysis, call: CallExpression): void {
+  for (const arg of call.arguments) {
+    const value = numberAt(analysis, arg);
+    if (value !== undefined && !isValidCodePoint(value)) {
+      analysis.reporter.error(
+        arg,
+        "NUMBER_RANGE",
+        "`String.fromCodePoint` code point must be an integer in 0..0x10FFFF",
+      );
+    }
+  }
+}
+
 function checkMethod(analysis: Analysis, call: CallExpression, { owner, name }: MemberRef): void {
   if (owner.kind !== "instance") {
     return;
@@ -100,9 +113,20 @@ function checkMethod(analysis: Analysis, call: CallExpression, { owner, name }: 
   }
 }
 
+function checkGlobalMethod(
+  analysis: Analysis,
+  call: CallExpression,
+  { owner, name }: MemberRef,
+): void {
+  if (owner.kind === "global" && owner.name === "String" && name === "fromCodePoint") {
+    checkCodePoints(analysis, call);
+  }
+}
+
 function checkCall(analysis: Analysis, call: CallExpression): void {
   const callee = resolveRef(analysis, call.expression);
   if (callee?.kind === "member") {
+    checkGlobalMethod(analysis, call, callee);
     checkMethod(analysis, call, callee);
   }
 }

@@ -1,4 +1,5 @@
 import {
+  type BinaryExpression,
   type CallExpression,
   type Expression,
   type Node,
@@ -15,10 +16,10 @@ import {
   isObjectBindingPattern,
   isObjectLiteralExpression,
   isParameterDeclaration,
-  isPropertyAccessExpression,
   isReturnStatement,
   isSpreadElement,
   isVariableDeclaration,
+  isVoidExpression,
 } from "tsrs/ast";
 
 import {
@@ -29,6 +30,7 @@ import {
   isFunctionNode,
   isListed,
   isMemberName,
+  isMemberNode,
   outermost,
   unwrap,
   writtenTarget,
@@ -47,7 +49,15 @@ import type {
 import { type ArrayCall, IN_PLACE_METHODS, arrayCallAt, ownerFunction } from "./callbacks.ts";
 import { evaluate } from "./constants.ts";
 import { registrationMethod } from "./program.ts";
-import { entryOf, isImmutable, isOptionalArray, replacedArray, resolveRef } from "./refs.ts";
+import {
+  accessKey,
+  entryOf,
+  isImmutable,
+  isOptionalArray,
+  propertyKey,
+  replacedArray,
+  resolveRef,
+} from "./refs.ts";
 import { isElided } from "./results.ts";
 import { transferAt } from "./transfers.ts";
 
@@ -75,7 +85,11 @@ function isConstantValue(analysis: Analysis, node: Node): boolean {
     isObjectLiteralExpression(record) &&
     record.properties.every((property) => {
       const entry = entryOf(property);
-      return entry !== undefined && isConstantValue(analysis, entry.value);
+      return (
+        entry !== undefined &&
+        propertyKey(entry.name, analysis) !== undefined &&
+        isConstantValue(analysis, entry.value)
+      );
     })
   );
 }
@@ -135,13 +149,13 @@ export function arrayStorage(analysis: Analysis, node: ArrayNode): ArrayStorage 
 }
 
 /** Whether nothing but the length of the array that `node` stands for is read here. */
-function isMeasured(node: Node): boolean {
+function isMeasured(analysis: Analysis, node: Node): boolean {
   const array = outermost(node);
   const { parent } = array;
   const isLength =
-    isPropertyAccessExpression(parent) &&
+    isMemberNode(parent) &&
     parent.expression === array &&
-    parent.name.text === "length" &&
+    accessKey(analysis, parent) === "length" &&
     parent.questionDotToken === undefined;
   return isLength && writtenTarget(outermost(parent).parent) !== parent;
 }
@@ -166,7 +180,7 @@ function isOnlyMeasured(analysis: Analysis, declaration: VariableDeclaration): b
       const binding = resolveBinding(project, use);
       return binding?.kind === "declaration" && binding.node === declaration;
     })
-    .every((use) => isMeasured(use) && ownerFunction(project, use) === home);
+    .every((use) => isMeasured(analysis, use) && ownerFunction(project, use) === home);
 }
 
 /** Whether `node` is an `xs.filter(f)` that only needs to count, since nothing reads its elements. */
@@ -177,7 +191,7 @@ export function isFusedFilter(analysis: Analysis, node: Node): node is CallExpre
   const { parent } = outermost(node);
   return isVariableDeclaration(parent)
     ? isObjectBindingPattern(parent.name) || isOnlyMeasured(analysis, parent)
-    : isMeasured(node);
+    : isMeasured(analysis, node);
 }
 
 /** Whether an array has room of its own, instead of being a part or the result of something else. */
@@ -207,8 +221,8 @@ export function assignedLength(analysis: Analysis, node: Node): Expression | und
   const target = writtenTarget(node);
   const isLength =
     target !== undefined &&
-    isPropertyAccessExpression(target) &&
-    target.name.text === "length" &&
+    isMemberNode(target) &&
+    accessKey(analysis, target) === "length" &&
     arraySource(resolveRef(analysis, target.expression)) !== undefined;
   return isLength ? target.expression : undefined;
 }
@@ -222,7 +236,9 @@ function changeByMethod({ call, method, receiver }: ArrayCall): ArrayChange | un
 /** The array that an expression stores elements in, or that a device fills. */
 function filledArray(analysis: Analysis, node: Node): Expression | undefined {
   const target = writtenTarget(node);
-  return target !== undefined && isElementAccessExpression(target)
+  return target !== undefined &&
+    isElementAccessExpression(target) &&
+    accessKey(analysis, target) === undefined
     ? target.expression
     : transferAt(analysis, node)?.rx;
 }
@@ -256,15 +272,22 @@ function ignoresResult(analysis: Analysis, node: FunctionNode | undefined): bool
 
 const GUARDS = new Set([SyntaxKind.AmpersandAmpersandToken, SyntaxKind.BarBarToken]);
 
+function isBinaryEffect(analysis: Analysis, parent: BinaryExpression, expression: Node): boolean {
+  const { kind } = parent.operatorToken;
+  if (kind === SyntaxKind.CommaToken) {
+    return parent.left === expression || isEffect(analysis, parent);
+  }
+  return parent.right === expression && GUARDS.has(kind) && isEffect(analysis, parent);
+}
+
 function isEffect(analysis: Analysis, node: Node): boolean {
   const expression = outermost(node);
   const { parent } = expression;
+  if (isVoidExpression(parent)) {
+    return true;
+  }
   if (isBinaryExpression(parent)) {
-    return (
-      parent.right === expression &&
-      GUARDS.has(parent.operatorToken.kind) &&
-      isEffect(analysis, parent)
-    );
+    return isBinaryEffect(analysis, parent, expression);
   }
   if (isForStatement(parent)) {
     return parent.initializer === expression || parent.incrementor === expression;

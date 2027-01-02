@@ -21,8 +21,9 @@ function reject({ codegen }: FunctionScope, call: CallExpression, message: strin
 }
 
 function timeoutOf({ codegen }: FunctionScope, options: Node | undefined): Node | undefined {
-  const record = options && resolveRef(codegen.analysis, options);
-  return record?.kind === "record" ? recordProperty(record.node, "timeout") : undefined;
+  const { analysis } = codegen;
+  const record = options && resolveRef(analysis, options);
+  return record?.kind === "record" ? recordProperty(record.node, "timeout", analysis) : undefined;
 }
 
 /** The condition, which is checked where it is written. */

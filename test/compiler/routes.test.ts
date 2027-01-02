@@ -564,7 +564,7 @@ test.each([
 test("computed HTTP option names cannot bypass validation", async () => {
   const devices = 'web: new HttpServer(board.wifi, { ["port"]: -2, ["maxConnections"]: 0 })';
   const { diagnostics } = await compile({ devices });
-  expect(diagnostics.map(({ code }) => code)).toEqual(["NOT_CONSTANT", "NOT_CONSTANT"]);
+  expect(diagnostics.map(({ code }) => code)).toEqual(["DEVICE_OPTION", "DEVICE_OPTION"]);
 });
 
 test.each([
@@ -1029,7 +1029,7 @@ test.each([
 );
 
 test.each([
-  ['{ ["data"]: "hello" }', "UNSUPPORTED"],
+  ['{ [Math.random() > 0 ? "data" : "data"]: "hello" }', "UNSUPPORTED"],
   ['{ data: "hello", retryMs: -5 }', "NUMBER_RANGE"],
   ['{ data: "hello", retryMs: 1.5 }', "LOSSY_NUMBER"],
 ])("reject the event %s, whose value the device cannot send", async (event, code) => {

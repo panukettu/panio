@@ -32,6 +32,8 @@ interface Exits {
   return: Patch[];
   break: Patch[];
   continue: Patch[];
+  labeledBreak: Map<string, Patch[]>;
+  labeledContinue: Map<string, Patch[]>;
 }
 
 interface Outcome {
@@ -68,7 +70,13 @@ class Unit {
     steps: LengthSteps,
     slots: Slots,
   ) {
-    const exits: Exits = { return: [], break: [], continue: [] };
+    const exits: Exits = {
+      return: [],
+      break: [],
+      continue: [],
+      labeledBreak: new Map(),
+      labeledContinue: new Map(),
+    };
     this.steps(steps, slots, slots, exits);
     this.land(exits.return);
     this.put({ op: "end" });
@@ -108,10 +116,19 @@ class Unit {
         this.put({ op: "pause" });
         break;
       case "return":
-      case "break":
-      case "continue":
-        exits[step.kind].push(this.jump());
+        exits.return.push(this.jump());
         break;
+      case "break":
+      case "continue": {
+        const patch = this.jump();
+        if (step.label !== undefined) {
+          const table = step.kind === "break" ? exits.labeledBreak : exits.labeledContinue;
+          table.get(step.label)?.push(patch);
+        } else {
+          exits[step.kind].push(patch);
+        }
+        break;
+      }
       case "branch": {
         const { yes, no } = this.test(step.test, slots, params);
         this.land(yes);
@@ -123,9 +140,16 @@ class Unit {
         break;
       }
       case "block": {
-        const inner = { ...exits, break: [] };
+        const ownBreak: Patch[] = [];
+        const labeledBreak = new Map(exits.labeledBreak);
+        for (const label of step.labels ?? []) labeledBreak.set(label, ownBreak);
+        const inner: Exits = {
+          ...exits,
+          break: step.isSwitch === true ? ownBreak : exits.break,
+          labeledBreak,
+        };
         this.steps(step.body, slots, params, inner);
-        this.land(inner.break);
+        this.land(ownBreak);
         break;
       }
       case "call":
@@ -146,7 +170,13 @@ class Unit {
       return;
     }
     this.calls += 1;
-    const exits: Exits = { return: [], break: [], continue: [] };
+    const exits: Exits = {
+      return: [],
+      break: [],
+      continue: [],
+      labeledBreak: new Map(),
+      labeledContinue: new Map(),
+    };
     this.steps(this.program.helpers[helper]!, slots, params, exits);
     this.land(exits.return);
     this.calls -= 1;
@@ -176,14 +206,28 @@ class Unit {
     }
     this.land(skip);
     const isCallback = step.kind === "each" && step.isCallback;
-    const inner = { return: isCallback ? [] : exits.return, break: [], continue: [] };
+    const ownBreak: Patch[] = [];
+    const ownContinue: Patch[] = [];
+    const labeledBreak = new Map(isCallback ? [] : exits.labeledBreak);
+    const labeledContinue = new Map(isCallback ? [] : exits.labeledContinue);
+    for (const label of step.labels ?? []) {
+      labeledBreak.set(label, ownBreak);
+      labeledContinue.set(label, ownContinue);
+    }
+    const inner: Exits = {
+      return: isCallback ? [] : exits.return,
+      break: ownBreak,
+      continue: ownContinue,
+      labeledBreak,
+      labeledContinue,
+    };
     this.steps(step.body, slots, params, inner);
-    this.land(inner.continue);
+    this.land(ownContinue);
     if (isCallback) this.land(inner.return);
     if (step.kind === "while") this.steps(step.next, slots, params, exits);
     else this.put({ op: "next", counter });
     this.land([this.jump()], top);
-    this.land([...out, ...inner.break]);
+    this.land([...out, ...ownBreak]);
   }
 
   private test(test: LengthTest, slots: Slots, params: Slots): Outcome {
@@ -204,7 +248,13 @@ class Unit {
         return { yes: no, no: yes };
       }
       case "after":
-        this.steps(test.steps, slots, params, { return: [], break: [], continue: [] });
+        this.steps(test.steps, slots, params, {
+          return: [],
+          break: [],
+          continue: [],
+          labeledBreak: new Map(),
+          labeledContinue: new Map(),
+        });
         return this.test(test.test, slots, params);
       default: {
         const left = this.test(test.left, slots, params);
@@ -352,6 +402,8 @@ interface Shape {
   canPause: boolean;
   isLoop: boolean;
   isCallback: boolean;
+  breakLabels: readonly string[];
+  continueLabels: readonly string[];
 }
 
 const OPERATORS: LengthOperator[] = ["<", "<", "<=", ">", ">=", "===", "!=="];
@@ -423,6 +475,12 @@ class Generator {
       return { kind: "call", helper: this.pick(shape.helpers), args: [to, other] };
     }
     if (kind === 8 && this.below(2) && !shape.isCallback) {
+      if (shape.breakLabels.length > 0 && this.below(3) === 0) {
+        return { kind: "break", label: this.pick(shape.breakLabels) };
+      }
+      if (shape.continueLabels.length > 0 && this.below(3) === 0) {
+        return { kind: "continue", label: this.pick(shape.continueLabels) };
+      }
       return { kind: shape.isLoop ? this.pick(["break", "continue", "return"]) : "return" };
     }
     if (kind === 9) return { ...resize, from: [], add: this.below(2) };
@@ -436,21 +494,45 @@ class Generator {
       return { kind: "branch", test: this.test(2, shape), yes: this.block(depth, shape), no };
     }
     if (kind === 17) {
-      const exit: LengthStep = { kind: "break" };
-      const yes = [...this.block(depth, shape), exit];
+      const isSwitch = this.below(2) === 0;
+      const label = isSwitch ? undefined : `b${depth}`;
+      const blockShape: Shape =
+        label === undefined ? shape : { ...shape, breakLabels: [...shape.breakLabels, label] };
+      const exit: LengthStep = label === undefined ? { kind: "break" } : { kind: "break", label };
+      const yes = [...this.block(depth, blockShape), exit];
       const body: LengthStep[] = [{ kind: "branch", test: this.test(1, shape), yes, no: [] }];
-      return { kind: "block", body: [...body, ...this.block(depth, shape)] };
+      return {
+        kind: "block",
+        ...(isSwitch ? { isSwitch: true } : { labels: [label!] }),
+        body: [...body, ...this.block(depth, blockShape)],
+      };
     }
-    const body = this.block(depth, { ...shape, isLoop: !shape.isCallback });
-    if (kind === 18) return { kind: "count", rounds: this.below(4), body };
+    const loopLabel = !shape.isCallback && this.below(3) === 0 ? `l${depth}` : undefined;
+    const loopShape: Shape = {
+      ...shape,
+      isLoop: !shape.isCallback,
+      ...(loopLabel !== undefined && {
+        breakLabels: [...shape.breakLabels, loopLabel],
+        continueLabels: [...shape.continueLabels, loopLabel],
+      }),
+    };
+    const labels = loopLabel === undefined ? {} : { labels: [loopLabel] };
+    const body = this.block(depth, loopShape);
+    if (kind === 18) return { kind: "count", rounds: this.below(4), body, ...labels };
     if (kind < 21) {
       const next = this.below(3) ? [] : this.block(0, { ...shape, isCallback: true });
       const startsWithBody = this.below(3) === 0;
-      return { kind: "while", test: this.test(1, shape), body, next, startsWithBody };
+      return { kind: "while", test: this.test(1, shape), body, next, startsWithBody, ...labels };
     }
     const over = this.pick(shape.names);
-    if (kind === 21) return { kind: "each", over, body, isCallback: false };
-    const inner = { ...shape, canPause: false, isCallback: true };
+    if (kind === 21) return { kind: "each", over, body, isCallback: false, ...labels };
+    const inner = {
+      ...shape,
+      canPause: false,
+      isCallback: true,
+      breakLabels: [],
+      continueLabels: [],
+    };
     return { kind: "each", over, body: this.block(depth, inner), isCallback: true };
   }
 
@@ -460,7 +542,15 @@ class Generator {
     const hasLocal = this.below(3) === 0;
     const isRecursive = this.below(4) === 0;
     const count = this.below(3);
-    const plain = { names, helpers: [], canPause: false, isLoop: false, isCallback: false };
+    const plain = {
+      names,
+      helpers: [],
+      canPause: false,
+      isLoop: false,
+      isCallback: false,
+      breakLabels: [],
+      continueLabels: [],
+    };
     const helpers = Array.from({ length: count }, (_, helper) =>
       this.block(1, {
         ...plain,

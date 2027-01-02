@@ -17,6 +17,33 @@ static bool panio_f32_same(float a, float b) {
   return a != a ? b != b : memcmp(&a, &b, sizeof a) == 0;
 }
 
+/* @snippet panio_is_nan_f32 */
+static bool panio_is_nan_f32(float value) { return value != value; }
+
+/* @snippet panio_is_finite_f32 */
+static bool panio_is_finite_f32(float value) { return isfinite(value); }
+
+/* @snippet panio_is_integer_f32 */
+static bool panio_is_integer_f32(float value) { return isfinite(value) && truncf(value) == value; }
+
+/* @snippet panio_f32_same_i64 */
+/* Exact Object.is between f32 and an integer (no integer equals -0, NaN, Infinity or a fraction). */
+static bool panio_f32_same_i64(float f, int64_t i) {
+  if (!panio_is_integer_f32(f) || panio_f32_same(f, -0.0f)) return false;
+  if (f < -9223372036854775808.0f || f >= 9223372036854775808.0f) return false;
+  return (int64_t)f == i;
+}
+
+/* @snippet panio_is_safe_f32 */
+static bool panio_is_safe_f32(float value) {
+  return isfinite(value) && fabsf(value) < 9007199254740992.0f && truncf(value) == value;
+}
+
+/* @snippet panio_is_safe_i64 */
+static bool panio_is_safe_i64(int64_t value) {
+  return value >= INT64_C(-9007199254740991) && value <= INT64_C(9007199254740991);
+}
+
 /* @snippet panio_trunc_u32 */
 static uint32_t panio_trunc_u32(float value) {
   if (!(value > 0.0f)) return 0;
@@ -123,7 +150,10 @@ static int64_t panio_abs_i64(int64_t value) {
 }
 
 /* @snippet panio_abs_f32 */
-static float panio_abs_f32(float value) { return value < 0.0f ? -value : value; }
+static float panio_abs_f32(float value) {
+  if (value == 0.0f) return 0.0f;
+  return value < 0.0f ? -value : value;
+}
 
 /* @snippet panio_min_i32 */
 static int32_t panio_min_i32(int32_t a, int32_t b) { return a < b ? a : b; }
@@ -160,13 +190,25 @@ static bool panio_bool_f32(float value) { return value != 0.0f && value == value
 /* @snippet panio_min_f32 */
 static float panio_min_f32(float a, float b) {
   if (a != a) return a;
-  return b != b || b < a ? b : a;
+  if (b != b) return b;
+  if (a == 0.0f && b == 0.0f) {
+    uint32_t bits;
+    memcpy(&bits, &b, sizeof bits);
+    return (bits & UINT32_C(0x80000000)) != 0 ? b : a;
+  }
+  return b < a ? b : a;
 }
 
 /* @snippet panio_max_f32 */
 static float panio_max_f32(float a, float b) {
   if (a != a) return a;
-  return b != b || b > a ? b : a;
+  if (b != b) return b;
+  if (a == 0.0f && b == 0.0f) {
+    uint32_t bits;
+    memcpy(&bits, &a, sizeof bits);
+    return (bits & UINT32_C(0x80000000)) != 0 ? b : a;
+  }
+  return b > a ? b : a;
 }
 
 /* @snippet panio_clamp_i32 */
@@ -216,6 +258,118 @@ static float panio_sign_f32(float value) {
   return value < 0.0f ? -1.0f : value;
 }
 
+/* @snippet panio_to_u32_f32 */
+static uint32_t panio_to_u32_f32(float value) {
+  if (!isfinite(value) || value == 0.0f) return 0u;
+  float mod = fmodf(truncf(value), 4294967296.0f);
+  return mod < 0.0f ? 0u - (uint32_t)(-mod) : (uint32_t)mod;
+}
+
+/* @snippet panio_imul */
+static int32_t panio_imul(int32_t a, int32_t b) {
+  return (int32_t)((uint32_t)a * (uint32_t)b);
+}
+
+/* @snippet panio_clz32 */
+static int32_t panio_clz32(uint32_t value) {
+  if (value == 0) return 32;
+  int32_t count = 0;
+  if ((value & UINT32_C(0xFFFF0000)) == 0) { count += 16; value <<= 16; }
+  if ((value & UINT32_C(0xFF000000)) == 0) { count += 8; value <<= 8; }
+  if ((value & UINT32_C(0xF0000000)) == 0) { count += 4; value <<= 4; }
+  if ((value & UINT32_C(0xC0000000)) == 0) { count += 2; value <<= 2; }
+  if ((value & UINT32_C(0x80000000)) == 0) count += 1;
+  return count;
+}
+
+/* @snippet panio_log2_f32 */
+static float panio_log2_f32(float value) {
+#ifdef __AVR__
+  if (!(value > 0.0f) || isinf(value)) return logf(value);
+  int exp = 0;
+  float mantissa = frexpf(value, &exp) * 2.0f;
+  return (float)(exp - 1) + logf(mantissa) * 1.4426950408889634f;
+#else
+  return log2f(value);
+#endif
+}
+
+/* @snippet panio_expm1_f32 */
+static float panio_expm1_f32(float value) {
+#ifdef __AVR__
+  if (fabsf(value) < 0.05f) {
+    return value * (1.0f + value * (0.5f + value * (0.16666667f + value * 0.041666668f)));
+  }
+  return expf(value) - 1.0f;
+#else
+  return expm1f(value);
+#endif
+}
+
+/* @snippet panio_log1p_f32 */
+static float panio_log1p_f32(float value) {
+#ifdef __AVR__
+  if (fabsf(value) < 0.5f) {
+    float sum = 1.0f + value;
+    return sum == 1.0f ? value : logf(sum) * (value / (sum - 1.0f));
+  }
+  return logf(1.0f + value);
+#else
+  return log1pf(value);
+#endif
+}
+
+/* @snippet panio_asinh_f32 */
+static float panio_asinh_f32(float value) {
+#ifdef __AVR__
+  if (value != value || isinf(value) || value == 0.0f) return value;
+  float ax = fabsf(value);
+  float res;
+  if (ax >= 4096.0f) {
+    res = logf(ax) + 0.69314718f;
+  } else {
+    float u = ax + ax * ax / (1.0f + sqrtf(1.0f + ax * ax));
+    float sum = 1.0f + u;
+    res = sum == 1.0f ? u : u < 0.5f ? logf(sum) * (u / (sum - 1.0f)) : logf(sum);
+  }
+  return value < 0.0f ? -res : res;
+#else
+  return asinhf(value);
+#endif
+}
+
+/* @snippet panio_acosh_f32 */
+static float panio_acosh_f32(float value) {
+#ifdef __AVR__
+  if (value != value) return value;
+  if (value < 1.0f) return NAN;
+  if (isinf(value)) return INFINITY;
+  if (value >= 4096.0f) return logf(value) + 0.69314718f;
+  float t = value - 1.0f;
+  float u = t + sqrtf(2.0f * t + t * t);
+  float sum = 1.0f + u;
+  return sum == 1.0f ? u : u < 0.5f ? logf(sum) * (u / (sum - 1.0f)) : logf(sum);
+#else
+  return acoshf(value);
+#endif
+}
+
+/* @snippet panio_atanh_f32 */
+static float panio_atanh_f32(float value) {
+#ifdef __AVR__
+  if (value != value || value == 0.0f) return value;
+  float ax = fabsf(value);
+  if (ax > 1.0f) return NAN;
+  if (ax == 1.0f) return value < 0.0f ? -INFINITY : INFINITY;
+  float u = 2.0f * ax / (1.0f - ax);
+  float sum = 1.0f + u;
+  float res = 0.5f * (sum == 1.0f ? u : u < 0.5f ? logf(sum) * (u / (sum - 1.0f)) : logf(sum));
+  return value < 0.0f ? -res : res;
+#else
+  return atanhf(value);
+#endif
+}
+
 /* @snippet panio_random */
 /* A xorshift generator for each core, seeded when it is first used. */
 static float panio_random(void) {
@@ -252,6 +406,13 @@ static uint16_t panio_start_index(int32_t from, uint16_t length) {
   if (from >= 0) return from > length ? length : (uint16_t)from;
   uint32_t back = 0 - (uint32_t)from;
   return back > length ? 0 : (uint16_t)(length - back);
+}
+
+/* @snippet panio_last_index */
+static uint16_t panio_last_index(int32_t from, uint16_t length) {
+  if (from >= 0) return from >= length ? length : (uint16_t)(from + 1);
+  uint32_t back = 0 - (uint32_t)from;
+  return back > length ? 0 : (uint16_t)(length - back + 1);
 }
 
 /* @snippet panio_same_f32 */

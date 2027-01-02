@@ -6,14 +6,14 @@ import {
   isIdentifier,
   isObjectBindingPattern,
   isPartOfTypeNode,
-  isPropertyAccessExpression,
   isShorthandPropertyAssignment,
   isVariableDeclaration,
 } from "tsrs/ast";
 
-import { isConst, isMemberName, outermost, writtenTarget } from "../ast.ts";
+import { isConst, isMemberName, isMemberNode, outermost, writtenTarget } from "../ast.ts";
 import type { Analysis } from "../types.ts";
 import {
+  accessKey,
   bindingElementRef,
   bindingSource,
   groupsState,
@@ -54,15 +54,20 @@ function isGroup(analysis: Analysis, node: Node): boolean {
   if (isBindingElement(node)) {
     return bindsGroup(analysis, node);
   }
-  const canBeGroup = isIdentifier(node) || isPropertyAccessExpression(node);
+  const canBeGroup = isIdentifier(node) || isMemberNode(node);
   return canBeGroup && isRead(node) && resolveRef(analysis, node)?.kind === "stateGroup";
 }
 
 /** Whether the code around a group only reaches for its fields, or gives it another name. */
-function isAccess(node: Node): boolean {
-  const { parent } = outermost(node);
+function isAccess(analysis: Analysis, node: Node): boolean {
+  const outer = outermost(node);
+  const { parent } = outer;
+  const isField =
+    isMemberNode(parent) &&
+    parent.expression === outer &&
+    accessKey(analysis, parent) !== undefined;
   return (
-    isPropertyAccessExpression(parent) ||
+    isField ||
     (!isBindingElement(node) &&
       isVariableDeclaration(parent) &&
       (isConst(parent) || isObjectBindingPattern(parent.name)))
@@ -72,7 +77,7 @@ function isAccess(node: Node): boolean {
 /** Whether nothing needs a group of state fields as a value, which the device does not have. */
 export function checkStateGroups(analysis: Analysis): boolean {
   const misused = projectNodes(analysis).filter(
-    (node) => isGroup(analysis, node) && !isAccess(node),
+    (node) => isGroup(analysis, node) && !isAccess(analysis, node),
   );
   for (const node of misused) {
     const name = `\`${node.getText()}\` is a group of state fields`;

@@ -86,7 +86,7 @@ static panio_string_t panio_text_finish(panio_text_t *text) {
     return (panio_string_t){PANIO_STR(""), 0, 0};
   }
   char *chars = panio_heap_realloc(text->chars, text->len + 1u, text->file, text->line);
-  return panio_string_of(chars, PANIO_STR_HEAP);
+  return panio_string_of_n(chars, text->len, PANIO_STR_HEAP);
 }
 
 /* @snippet panio_text_resume */
@@ -100,7 +100,7 @@ static void panio_text_resume(panio_text_t *text, panio_string_t *slot, const ch
     return;
   }
   text->chars = chars;
-  text->len = (uint16_t)strlen(chars);
+  text->len = panio_string_bytes(*slot);
   text->cap = text->len + 1u;
   *slot = (panio_string_t){PANIO_STR(""), 0, 0};
 }
@@ -125,7 +125,7 @@ static bool panio_string_try_copy(const char *chars, uint16_t size, panio_string
   if (copy == NULL) return false;
   memcpy(copy, chars, size);
   copy[size] = '\0';
-  *out = panio_string_of(copy, PANIO_STR_HEAP);
+  *out = panio_string_of_n(copy, size, PANIO_STR_HEAP);
   return true;
 }
 

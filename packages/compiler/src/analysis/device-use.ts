@@ -2,13 +2,16 @@ import {
   type CallExpression,
   type NewExpression,
   type Node,
+  SyntaxKind,
   isAwaitExpression,
+  isBinaryExpression,
   isCallExpression,
   isExpressionStatement,
   isIdentifier,
   isIterationStatement,
   isPropertyAccessExpression,
   isVariableDeclaration,
+  isVoidExpression,
 } from "tsrs/ast";
 
 import { contains, enclosingFunction, isAsync, outermost, unwrap } from "../ast.ts";
@@ -174,13 +177,24 @@ function deviceCall(analysis: Analysis, member: Node, node: Node): DeviceCall | 
   return { owner: root.node, path: pathOf(ref), node, ...(receiver && { receiver }) };
 }
 
+function discardingParent(node: Node): Node | undefined {
+  const outer = outermost(node);
+  const { parent } = outer;
+  if (isExpressionStatement(parent) || isVoidExpression(parent)) {
+    return parent;
+  }
+  if (isBinaryExpression(parent) && parent.operatorToken.kind === SyntaxKind.CommaToken) {
+    return parent.left === outer ? outer : discardingParent(parent);
+  }
+  return undefined;
+}
+
 function discardingStatement({ facts }: Project, call: CallExpression): Node | undefined {
   const { parent } = outermost(call);
   const value = isAwaitExpression(parent) ? parent : call;
   const fact = facts.ofNode.get(value);
   const isResult = fact?.kind === "struct" && fact.role === "result";
-  const statement = outermost(value).parent;
-  return isResult && isExpressionStatement(statement) ? statement : undefined;
+  return isResult ? discardingParent(value) : undefined;
 }
 
 function passedCanvases(
@@ -344,7 +358,7 @@ function checkShown(analysis: Analysis, model: ProgramModel, use: DeviceUse): vo
 
 function hasPullOption(analysis: Analysis, { arguments: values }: NewExpression): boolean {
   const options = values?.[1] && resolveRef(analysis, values[1]);
-  return options?.kind === "record" && recordProperty(options.node, "pull") !== undefined;
+  return options?.kind === "record" && recordProperty(options.node, "pull", analysis) !== undefined;
 }
 
 /** The board has the resistor for a button of its own on a pad that has none. */

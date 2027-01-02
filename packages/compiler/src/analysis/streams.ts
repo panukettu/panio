@@ -17,8 +17,8 @@ import {
 import { outermost, unwrap } from "../ast.ts";
 import { httpType } from "../facts.ts";
 import { resolveBinding, unalias } from "../scope.ts";
-import type { FunctionNode, LiveBody, LiveKind, Project } from "../types.ts";
-import { entryOf, propertyKey, recordProperty } from "./refs.ts";
+import type { Analysis, FunctionNode, LiveBody, LiveKind, Project } from "../types.ts";
+import { entryOf, propertyKey, staticPropertyKey } from "./refs.ts";
 
 interface MemberAccess {
   readonly owner: Node;
@@ -35,7 +35,7 @@ export function memberAccess(project: Project, node: Node): MemberAccess | undef
   }
   const source = member.parent.parent;
   const key = member.propertyName ?? member.name;
-  const name = key && propertyKey(key);
+  const name = key && staticPropertyKey(key);
   const owner = isVariableDeclaration(source) && source.initializer;
   return owner && name ? { owner, name } : undefined;
 }
@@ -69,16 +69,27 @@ function calledBody(project: Project, node: CallExpression, write: Node): LiveBo
     : undefined;
 }
 
+function staticProperty(node: ObjectLiteralExpression, key: string): Node | undefined {
+  let found: Node | undefined;
+  for (const property of node.properties) {
+    const entry = entryOf(property);
+    if (entry !== undefined && staticPropertyKey(entry.name) === key) {
+      found = entry.value;
+    }
+  }
+  return found;
+}
+
 /** `new Response({ kind: "stream", write })` */
 function createdBody(project: Project, node: NewExpression, body: Node): LiveBody | undefined {
   const record = unalias(project, body);
   if (!isObjectLiteralExpression(record) || !isResponseClass(project, node.expression)) {
     return undefined;
   }
-  const named = recordProperty(record, "kind");
+  const named = staticProperty(record, "kind");
   const literal = named && unalias(project, named);
   const kind = literal && isStringLiteral(literal) ? literal.text : undefined;
-  return isLiveKind(kind) ? { kind, write: recordProperty(record, "write") } : undefined;
+  return isLiveKind(kind) ? { kind, write: staticProperty(record, "write") } : undefined;
 }
 
 /** What `node` sends if it creates a response that a function writes piece by piece. */
@@ -120,14 +131,17 @@ export function writerMethod(project: Project, node: Node): string | undefined {
   return isMethod ? callee.name.text : undefined;
 }
 
-function isNamedEntry(property: Node): boolean {
+function isNamedEntry(analysis: Analysis, property: Node): boolean {
   const entry = entryOf(property);
-  return entry !== undefined && propertyKey(entry.name) !== undefined;
+  return entry !== undefined && propertyKey(entry.name, analysis) !== undefined;
 }
 
 /** Whether an object literal shows all its fields by name. */
-export function isPlainRecord(node: Node): node is ObjectLiteralExpression {
-  return isObjectLiteralExpression(node) && node.properties.every(isNamedEntry);
+export function isPlainRecord(analysis: Analysis, node: Node): node is ObjectLiteralExpression {
+  return (
+    isObjectLiteralExpression(node) &&
+    node.properties.every((property) => isNamedEntry(analysis, property))
+  );
 }
 
 /** Whether `node` sends a piece of a response, for which the task has to wait. */

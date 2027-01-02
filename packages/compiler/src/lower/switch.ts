@@ -11,11 +11,11 @@ import {
 
 import { isPure } from "../analysis/constants.ts";
 import { BOOL, countsUsers, declare } from "../ctypes.ts";
-import type { Expr, FunctionScope, CType } from "../types.ts";
+import type { BreakTarget, Expr, FunctionScope, CType } from "../types.ts";
 import { compareValues, lowerExpression } from "./expressions.ts";
 import { defineOwned, putValue } from "./managed.ts";
 import { inRegion, openRegion, testInRegion } from "./regions.ts";
-import { lowerStatement } from "./statements.ts";
+import { emitEnd, lowerStatement } from "./statements.ts";
 import { capture, chooseCode, localName, plain, ungroup } from "./values.ts";
 
 /** Cases that share a body. */
@@ -29,7 +29,7 @@ export interface CaseGroup {
 function clauseBody(statements: readonly Statement[]): readonly Statement[] {
   const [first] = statements;
   const last = statements.at(-1);
-  if (last !== undefined && isBreakStatement(last)) {
+  if (last !== undefined && isBreakStatement(last) && last.label === undefined) {
     return clauseBody(statements.slice(0, -1));
   }
   return statements.length === 1 && first !== undefined && isBlock(first)
@@ -143,11 +143,36 @@ function storeSubject(
     : [`${declare(type, code)} = ${value};`, `(void)${code};`];
 }
 
+function lowerClauses(
+  scope: FunctionScope,
+  subject: Expr,
+  clauses: readonly CaseOrDefaultClause[],
+  labels: readonly string[],
+): void {
+  const target: BreakTarget = {
+    kind: "switch",
+    depth: scope.regions.length,
+    labels,
+    end: localName(scope, "done"),
+  };
+  scope.breakTargets.push(target);
+  const groups = branchesOf(clauses);
+  const cases = groups.filter(({ tests }) => tests.length > 0);
+  const fallback = groups.find(({ isDefault }) => isDefault);
+  lowerCases(scope, subject, cases, () => lowerBranch(scope, fallback));
+  scope.breakTargets.pop();
+  emitEnd(scope, target);
+}
+
 /**
  * Becomes an `if` chain: the `case` labels where a task resumes belong to the `switch` over its
  * state, so no other `switch` may enclose them.
  */
-export function lowerSwitch(scope: FunctionScope, node: SwitchStatement): void {
+export function lowerSwitch(
+  scope: FunctionScope,
+  node: SwitchStatement,
+  labels: readonly string[] = [],
+): void {
   const { expression } = node;
   const { value, drops } = openRegion(scope, "statement", expression, () =>
     lowerExpression(scope, expression),
@@ -155,11 +180,6 @@ export function lowerSwitch(scope: FunctionScope, node: SwitchStatement): void {
   const { code, type } = value;
   const subject = { code: subjectVariable(scope, type), type };
   scope.lines.push("{", ...storeSubject(scope, node, subject, code), ...drops);
-  scope.breakTargets.push({ kind: "switch" });
-  const groups = branchesOf([...node.caseBlock.clauses]);
-  const cases = groups.filter(({ tests }) => tests.length > 0);
-  const fallback = groups.find(({ isDefault }) => isDefault);
-  lowerCases(scope, subject, cases, () => lowerBranch(scope, fallback));
-  scope.breakTargets.pop();
+  lowerClauses(scope, subject, [...node.caseBlock.clauses], labels);
   scope.lines.push("}");
 }

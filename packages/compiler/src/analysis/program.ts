@@ -10,6 +10,7 @@ import {
   type VariableDeclaration,
   isBlock,
   isCallExpression,
+  isComputedPropertyName,
   isExpressionStatement,
   isNewExpression,
   isObjectLiteralExpression,
@@ -42,7 +43,7 @@ import type {
   TypeFact,
 } from "../types.ts";
 import { arraySource, isConstantArray } from "./arrays.ts";
-import { evaluate, isStaticVariable } from "./constants.ts";
+import { evaluate, isFloatConstant, isStaticVariable } from "./constants.ts";
 import { buildDevice } from "./devices.ts";
 import { persistedFields, saveDelay } from "./persist.ts";
 import { boundChar, checkSingleRadios, checkSockets } from "./radios.ts";
@@ -83,6 +84,7 @@ const DECLARATIONS = new Set([
   SyntaxKind.ExportDeclaration,
   SyntaxKind.InterfaceDeclaration,
   SyntaxKind.TypeAliasDeclaration,
+  SyntaxKind.EnumDeclaration,
   SyntaxKind.FunctionDeclaration,
   SyntaxKind.EmptyStatement,
 ]);
@@ -119,9 +121,13 @@ function storedScalar(type: ScalarType): ScalarType | undefined {
   return isIntName(type.name) || STATE_SCALARS.has(type.name) ? type : undefined;
 }
 
-function stateType(fact: TypeFact | undefined, initial: Constant): ScalarType | undefined {
+function stateType(
+  fact: TypeFact | undefined,
+  initial: Constant,
+  isFloat: boolean,
+): ScalarType | undefined {
   if (fact?.kind === "number") {
-    return Number.isInteger(initial) ? I32 : F32;
+    return isFloat || !Number.isInteger(initial) ? F32 : I32;
   }
   return fact?.kind === "scalar" ? storedScalar(fact) : undefined;
 }
@@ -139,6 +145,18 @@ function buildStateField(
     : buildStateScalar(analysis, base, entry);
 }
 
+function stateEntry(analysis: Analysis, property: Node): readonly [Entry, string] | undefined {
+  const entry = entryOf(property);
+  const key = entry && propertyKey(entry.name, analysis);
+  if (entry !== undefined && key !== undefined) {
+    return [entry, key];
+  }
+  if (entry === undefined || !isComputedPropertyName(entry.name)) {
+    analysis.reporter.error(property, "STATE_TYPE", "state fields must be listed individually");
+  }
+  return undefined;
+}
+
 /** The field that `property` is, or all fields of a group. */
 function buildStateFields(
   analysis: Analysis,
@@ -146,12 +164,11 @@ function buildStateFields(
   group?: string,
   root?: string,
 ): readonly StateField[] {
-  const entry = entryOf(property);
-  const key = entry && propertyKey(entry.name);
-  if (entry === undefined || key === undefined) {
-    analysis.reporter.error(property, "STATE_TYPE", "state fields must be listed individually");
+  const found = stateEntry(analysis, property);
+  if (found === undefined) {
     return [];
   }
+  const [entry, key] = found;
   const name = statePath(group, key);
   const created = unwrap(entry.value);
   if (isObjectLiteralExpression(created)) {
@@ -186,7 +203,7 @@ function buildStateScalar(
     reportInitial(analysis, value);
     return undefined;
   }
-  const type = stateType(project.facts.ofNode.get(name), initial);
+  const type = stateType(project.facts.ofNode.get(name), initial, isFloatConstant(analysis, value));
   if (type === undefined) {
     const message = "state fields must be booleans, numbers, strings or arrays";
     reporter.error(base.node, "STATE_TYPE", message);
@@ -233,7 +250,7 @@ function buildState(
 
 function buildDeviceEntry(analysis: Analysis, property: Node): ProgramDevice | undefined {
   const entry = entryOf(property);
-  const name = entry && propertyKey(entry.name);
+  const name = entry && propertyKey(entry.name, analysis);
   const ref = entry && resolveRef(analysis, entry.value);
   if (name === undefined || ref?.kind !== "instance") {
     const message = "devices must be listed as `name: new Device(...)`";
@@ -348,13 +365,15 @@ function pauseMs(analysis: Analysis, options: Node): number | undefined {
   const record = resolveRef(analysis, options);
   const isListed =
     record?.kind === "record" &&
-    record.node.properties.every((property) => propertyKey(entryOf(property)?.name ?? property));
+    record.node.properties.every((property) =>
+      propertyKey(entryOf(property)?.name ?? property, analysis),
+    );
   if (!isListed) {
     const message = "write the options in place: `{ interval: ms(20) }`";
     analysis.reporter.error(options, "PROGRAM_SHAPE", message);
     return undefined;
   }
-  const interval = recordProperty(record.node, "interval");
+  const interval = recordProperty(record.node, "interval", analysis);
   return interval ? intervalMs(analysis, interval) : DEFAULT_PAUSE_MS;
 }
 

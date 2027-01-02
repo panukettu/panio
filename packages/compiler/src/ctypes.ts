@@ -184,7 +184,8 @@ export function abiOf(hal: HalFamily): Abi {
 /** A valid C identifier for a TypeScript name. */
 export function cIdentifier(name: string): string {
   const safe = name.replaceAll(/\W/gu, (char) => `_${(char.codePointAt(0) ?? 0).toString(16)}`);
-  return C_KEYWORDS.has(safe) || MACRO_NAME.test(safe) ? `${safe}_` : safe;
+  const valid = safe === "" || /^\d/u.test(safe) ? `_${safe}` : safe;
+  return C_KEYWORDS.has(valid) || MACRO_NAME.test(valid) ? `${valid}_` : valid;
 }
 
 /** The field of a struct for a property of the source. */
@@ -605,6 +606,27 @@ export function isManaged(type: CType): boolean {
 /** Whether the program counts the users of what a value holds; without a heap, it borrows that. */
 export function countsUsers({ heap }: Pick<Analysis, "heap">, type: CType): boolean {
   return heap !== undefined && isManaged(type);
+}
+
+const TYPED_ELEMENT_BYTES: Readonly<Partial<Record<ScalarName, number>>> = {
+  i8: 1,
+  u8: 1,
+  i16: 2,
+  u16: 2,
+  i32: 4,
+  u32: 4,
+  f32: 4,
+};
+
+/** Element byte size for a typed array (or optional typed array); undefined for plain arrays. */
+export function typedElementBytes(fact: TypeFact | undefined): number | undefined {
+  const sequence = fact?.kind === "maybeArray" ? fact.array : fact;
+  if (sequence?.kind !== "sequence" || sequence.isTyped !== true) {
+    return undefined;
+  }
+  return sequence.element.kind === "scalar"
+    ? TYPED_ELEMENT_BYTES[sequence.element.name]
+    : undefined;
 }
 
 /** The C type of a fact; a plain `number` defaults to `i32`. */

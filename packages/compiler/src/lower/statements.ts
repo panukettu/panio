@@ -1,11 +1,13 @@
 import {
   type Block,
   type BreakStatement,
+  type ContinueStatement,
   type DoStatement,
   type Expression,
   type ExpressionStatement,
   type ForStatement,
   type IfStatement,
+  type LabeledStatement,
   type Node,
   type ReturnStatement,
   type Statement,
@@ -14,11 +16,13 @@ import {
   type WhileStatement,
   isBlock,
   isBreakStatement,
+  isContinueStatement,
   isDoStatement,
   isExpressionStatement,
   isForOfStatement,
   isForStatement,
   isIfStatement,
+  isLabeledStatement,
   isReturnStatement,
   isSwitchStatement,
   isVariableDeclarationList,
@@ -27,9 +31,9 @@ import {
 } from "tsrs/ast";
 
 import { returnsResponse } from "../analysis/streams.ts";
-import { type NodeHandlers, handle, unwrap } from "../ast.ts";
+import { type NodeHandlers, handle, peelLabels, unwrap } from "../ast.ts";
 import { VOID, countsUsers, valueType } from "../ctypes.ts";
-import type { Captured, FunctionScope } from "../types.ts";
+import type { BreakTarget, Captured, FunctionScope } from "../types.ts";
 import { lowerEffect } from "./assignments.ts";
 import { awaitCall } from "./await.ts";
 import { returnFromCallback } from "./callbacks.ts";
@@ -169,37 +173,98 @@ function lowerIf(scope: FunctionScope, node: IfStatement): void {
   scope.lines.push("}");
 }
 
-function lowerBreak(scope: FunctionScope, node: BreakStatement): void {
-  const target = scope.breakTargets.at(-1);
-  if (target?.kind === "switch") {
-    fail(scope, node, "`break` must be the last statement of a `case`");
+export function emitEnd(scope: FunctionScope, target: BreakTarget): void {
+  if (target.usedEnd === true && target.end !== undefined) {
+    scope.lines.push(`${target.end}:;`);
   }
-  const depth = target?.kind === "loop" ? target.depth : 0;
-  scope.lines.push(...dropsFrom(scope, depth), "break;");
 }
 
-function lowerContinue(scope: FunctionScope): void {
-  const loop = scope.breakTargets.findLast((target) => target.kind === "loop");
-  const leave = loop?.next === undefined ? "continue;" : `goto ${loop.next};`;
-  scope.lines.push(...dropsFrom(scope, loop?.depth), leave);
+function emitNext(scope: FunctionScope, target: BreakTarget): void {
+  if (target.usedNext === true && target.next !== undefined) {
+    scope.lines.push(`${target.next}:;`);
+  }
+}
+
+function breakTarget(scope: FunctionScope, label: string | undefined): BreakTarget | undefined {
+  return label === undefined
+    ? scope.breakTargets.findLast(({ kind }) => kind !== "block")
+    : scope.breakTargets.findLast(({ labels }) => labels.includes(label));
+}
+
+function lowerBreak(scope: FunctionScope, { label }: BreakStatement): void {
+  const target = breakTarget(scope, label?.text);
+  if (target === undefined) {
+    return;
+  }
+  const useGoto = label !== undefined || target.kind === "switch";
+  if (useGoto && target.end !== undefined) {
+    target.usedEnd = true;
+    scope.lines.push(...dropsFrom(scope, target.depth), `goto ${target.end};`);
+    return;
+  }
+  scope.lines.push(...dropsFrom(scope, target.depth), "break;");
+}
+
+function continueTarget(scope: FunctionScope, label: string | undefined): BreakTarget | undefined {
+  return scope.breakTargets.findLast(
+    ({ kind, labels }) => kind === "loop" && (label === undefined || labels.includes(label)),
+  );
+}
+
+function lowerContinue(scope: FunctionScope, { label }: ContinueStatement): void {
+  const loop = continueTarget(scope, label?.text);
+  if (loop === undefined) {
+    return;
+  }
+  const useGoto = label !== undefined || loop.needsNext === true;
+  if (useGoto && loop.next !== undefined) {
+    loop.usedNext = true;
+    scope.lines.push(...dropsFrom(scope, loop.depth), `goto ${loop.next};`);
+    return;
+  }
+  scope.lines.push(...dropsFrom(scope, loop.depth), "continue;");
 }
 
 /* ---- Loops ---- */
 
-export function lowerLoopBody(scope: FunctionScope, body: Statement): void {
-  scope.breakTargets.push({ kind: "loop", depth: scope.regions.length });
-  lowerBody(scope, body);
-  scope.breakTargets.pop();
+function loopTarget(
+  scope: FunctionScope,
+  labels: readonly string[],
+  needsNext: boolean,
+): BreakTarget {
+  const isLabeled = labels.length > 0;
+  return {
+    kind: "loop",
+    depth: scope.regions.length,
+    labels,
+    ...(isLabeled && { end: localName(scope, "done") }),
+    ...(isLabeled || needsNext ? { next: localName(scope, "next") } : {}),
+    ...(needsNext && { needsNext: true as const }),
+  };
 }
 
 /** Runs `end` after every round, also after a `continue`. */
-function lowerRound(scope: FunctionScope, body: Statement, end: readonly string[]): void {
-  const next = localName(scope, "next");
-  scope.breakTargets.push({ kind: "loop", depth: scope.regions.length, next });
-  const { setup } = capture(scope, () => lowerBody(scope, body));
+function lowerRound(
+  scope: FunctionScope,
+  body: Statement,
+  end: readonly string[],
+  labels: readonly string[] = [],
+): BreakTarget {
+  const target = loopTarget(scope, labels, end.length > 0);
+  scope.breakTargets.push(target);
+  lowerBody(scope, body);
   scope.breakTargets.pop();
-  const label = setup.includes(`goto ${next};`) ? [`${next}:;`] : [];
-  scope.lines.push(...setup, ...label, ...end);
+  emitNext(scope, target);
+  scope.lines.push(...end);
+  return target;
+}
+
+export function lowerLoopBody(
+  scope: FunctionScope,
+  body: Statement,
+  labels: readonly string[] = [],
+): BreakTarget {
+  return lowerRound(scope, body, [], labels);
 }
 
 /** The code before the body that leaves the loop once the condition is false. */
@@ -210,18 +275,24 @@ function loopTest(scope: FunctionScope, condition: Expression | undefined): Capt
     : { setup: [...setup, `if (!${group(value)}) break;`], value: "" };
 }
 
-function lowerWhile(scope: FunctionScope, node: WhileStatement): void {
+function lowerWhile(
+  scope: FunctionScope,
+  node: WhileStatement,
+  labels: readonly string[] = [],
+): void {
   const { setup, value } = loopTest(scope, node.expression);
   scope.lines.push(setup.length === 0 ? `while (${value}) {` : "for (;;) {", ...setup);
-  lowerLoopBody(scope, node.statement);
+  const target = lowerLoopBody(scope, node.statement, labels);
   scope.lines.push("}");
+  emitEnd(scope, target);
 }
 
-function lowerDo(scope: FunctionScope, node: DoStatement): void {
+function lowerDo(scope: FunctionScope, node: DoStatement, labels: readonly string[] = []): void {
   const { setup, value } = loopTest(scope, node.expression);
   scope.lines.push(setup.length === 0 ? "do {" : "for (;;) {");
-  lowerRound(scope, node.statement, setup);
+  const target = lowerRound(scope, node.statement, setup, labels);
   scope.lines.push(setup.length === 0 ? `} while (${value});` : "}");
+  emitEnd(scope, target);
 }
 
 function lowerForInitializer(scope: FunctionScope, node: Node): void {
@@ -237,7 +308,7 @@ function lowerForInitializer(scope: FunctionScope, node: Node): void {
 /** An assignment or a call that fits the head of a C loop. */
 const SINGLE_STEP = /^(?!if |\{)[^;]*;$/u;
 
-function lowerRounds(scope: FunctionScope, node: ForStatement): void {
+function lowerRounds(scope: FunctionScope, node: ForStatement, labels: readonly string[]): void {
   const { condition, incrementor, statement } = node;
   const { setup, value } = loopTest(scope, condition);
   const { setup: steps } = capture(scope, () => {
@@ -248,15 +319,14 @@ function lowerRounds(scope: FunctionScope, node: ForStatement): void {
   const [step = ";"] = steps;
   const isSingle = steps.length <= 1 && SINGLE_STEP.test(step);
   scope.lines.push(`for (; ${value}; ${isSingle ? step.slice(0, -1) : ""}) {`, ...setup);
-  if (isSingle) {
-    lowerLoopBody(scope, statement);
-  } else {
-    lowerRound(scope, statement, steps);
-  }
+  const target = isSingle
+    ? lowerLoopBody(scope, statement, labels)
+    : lowerRound(scope, statement, steps, labels);
   scope.lines.push("}");
+  emitEnd(scope, target);
 }
 
-function lowerFor(scope: FunctionScope, node: ForStatement): void {
+function lowerFor(scope: FunctionScope, node: ForStatement, labels: readonly string[] = []): void {
   const { initializer } = node;
   scope.lines.push("{");
   inRegion(scope, "block", node, () => {
@@ -264,9 +334,45 @@ function lowerFor(scope: FunctionScope, node: ForStatement): void {
       inRegion(scope, "statement", initializer, () => lowerForInitializer(scope, initializer));
     }
     checkCounter(scope, node);
-    lowerRounds(scope, node);
+    lowerRounds(scope, node, labels);
   });
   scope.lines.push("}");
+}
+
+/* ---- Labeled statements ---- */
+
+function lowerLabeledBlock(
+  scope: FunctionScope,
+  statement: Statement,
+  labels: readonly string[],
+): void {
+  const target: BreakTarget = {
+    kind: "block",
+    depth: scope.regions.length,
+    labels,
+    end: localName(scope, "done"),
+  };
+  scope.breakTargets.push(target);
+  lowerStatement(scope, statement);
+  scope.breakTargets.pop();
+  emitEnd(scope, target);
+}
+
+function lowerLabeled(scope: FunctionScope, node: LabeledStatement): void {
+  const { labels, statement } = peelLabels(node);
+  if (isWhileStatement(statement)) {
+    lowerWhile(scope, statement, labels);
+  } else if (isDoStatement(statement)) {
+    lowerDo(scope, statement, labels);
+  } else if (isForStatement(statement)) {
+    lowerFor(scope, statement, labels);
+  } else if (isForOfStatement(statement)) {
+    lowerForOf(scope, statement, labels);
+  } else if (isSwitchStatement(statement)) {
+    lowerSwitch(scope, statement, labels);
+  } else {
+    lowerLabeledBlock(scope, statement, labels);
+  }
 }
 
 /* ---- Statements ---- */
@@ -299,14 +405,16 @@ const STATEMENTS: NodeHandlers<FunctionScope, void> = {
   [SyntaxKind.ForStatement]: handle(isForStatement, lowerFor),
   [SyntaxKind.ForOfStatement]: handle(isForOfStatement, lowerForOf),
   [SyntaxKind.SwitchStatement]: handle(isSwitchStatement, lowerSwitch),
+  [SyntaxKind.LabeledStatement]: handle(isLabeledStatement, lowerLabeled),
   [SyntaxKind.ReturnStatement]: handle(isReturnStatement, lowerReturn),
   [SyntaxKind.BreakStatement]: handle(isBreakStatement, lowerBreak),
-  [SyntaxKind.ContinueStatement]: lowerContinue,
+  [SyntaxKind.ContinueStatement]: handle(isContinueStatement, lowerContinue),
   [SyntaxKind.Block]: handle(isBlock, lowerBlock),
   [SyntaxKind.EmptyStatement]: skip,
   [SyntaxKind.FunctionDeclaration]: skip,
   [SyntaxKind.InterfaceDeclaration]: skip,
   [SyntaxKind.TypeAliasDeclaration]: skip,
+  [SyntaxKind.EnumDeclaration]: skip,
 };
 
 export function lowerStatement(scope: FunctionScope, node: Node): void {

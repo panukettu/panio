@@ -35,6 +35,7 @@ import {
   writeItems,
   discardElements,
 } from "./items.ts";
+import { putValue } from "./managed.ts";
 import {
   type MethodCall,
   callbackArguments,
@@ -47,7 +48,7 @@ import { checkLateReads } from "./order.ts";
 import { isUndefined } from "./presence.ts";
 import { filter, map, slice } from "./rebuild.ts";
 import { placeType } from "./sizes.ts";
-import { INVALID, fail, localName, temporary, use } from "./values.ts";
+import { INVALID, constantExpr, fail, localName, temporary, use } from "./values.ts";
 
 /** Emits what a method does that creates the array `out`. */
 type Transform = (scope: FunctionScope, method: MethodCall, out: ArrayView) => void;
@@ -59,6 +60,9 @@ type Change = (scope: FunctionScope, method: MethodCall) => void;
 
 function positionOf(scope: FunctionScope, node: Node): OptionalExpr {
   const optional = mayBeMissing(scope, node) ? optionalValue(scope, node) : undefined;
+  if (optional?.isPresent === "false") {
+    return { isPresent: "false", value: constantExpr(scope, 0) };
+  }
   return { ...optional, value: integerIndex(scope, node, optional?.value) };
 }
 
@@ -381,7 +385,75 @@ function sort(scope: FunctionScope, method: MethodCall): void {
   scope.lines.push("}");
 }
 
-const CHANGES: Readonly<Record<string, Change>> = { fill, reverse, sort };
+interface CopySlice {
+  readonly to: string;
+  readonly from: string;
+  readonly count: string;
+}
+
+function lowerCopySlice(scope: FunctionScope, { call, array }: MethodCall): CopySlice {
+  const [targetArg, startArg, endArg] = call.arguments;
+  const targetPos = lowerPosition(scope, targetArg);
+  const startPos = lowerPosition(scope, startArg);
+  const endPos = lowerPosition(scope, endArg, lengthOf(array));
+  const length = lengthOf(array);
+  const to = slotAtPosition(scope, array, targetPos, "0");
+  const from = slotAtPosition(scope, array, startPos, "0");
+  const final = slotAtPosition(scope, array, endPos, length);
+  const count = temporary(scope, "count", U16);
+  scope.lines.push(
+    `${count} = ${final} > ${from} ? (uint16_t)(${final} - ${from}) : 0;`,
+    `if (${count} > (uint16_t)(${length} - ${to})) ${count} = (uint16_t)(${length} - ${to});`,
+  );
+  return { to, from, count };
+}
+
+function putElementAt(
+  scope: FunctionScope,
+  { call, array }: MethodCall,
+  { to, from }: CopySlice,
+  offset: string,
+): string {
+  const src = placeAt(array, `${from} + ${offset}`);
+  const dst = placeAt(array, `${to} + ${offset}`);
+  return `${putValue(scope.codegen, dst, { node: call, type: array.element, value: src })};`;
+}
+
+function copyManagedSlice(scope: FunctionScope, method: MethodCall, slice: CopySlice): void {
+  const index = localName(scope, "index");
+  const pos = localName(scope, "pos");
+  const { from, to, count } = slice;
+  scope.lines.push(
+    `if (${from} < ${to}) {`,
+    `for (uint16_t ${index} = ${count}; ${index} > 0; ${index}--) {`,
+    `uint16_t ${pos} = (uint16_t)(${index} - 1u);`,
+    putElementAt(scope, method, slice, pos),
+    "}",
+    "} else {",
+    `for (uint16_t ${index} = 0; ${index} < ${count}; ${index}++) {`,
+    putElementAt(scope, method, slice, index),
+    "}",
+    "}",
+  );
+}
+
+function copyWithin(scope: FunctionScope, method: MethodCall): void {
+  const { array } = method;
+  const slice = lowerCopySlice(scope, method);
+  const { to, from, count } = slice;
+  scope.lines.push(`if (${count} > 0 && ${to} != ${from}) {`);
+  if (countsUsers(scope.codegen.analysis, array.element)) {
+    copyManagedSlice(scope, method, slice);
+  } else {
+    const dst = `&${placeAt(array, to)}`;
+    const src = `&${placeAt(array, from)}`;
+    scope.lines.push(`memmove(${dst}, ${src}, (size_t)${count} * sizeof ${placeAt(array, "0")});`);
+  }
+  markIf(scope, array);
+  scope.lines.push("}");
+}
+
+const CHANGES: Readonly<Record<string, Change>> = { fill, reverse, sort, copyWithin };
 
 /* ---- Calls ---- */
 

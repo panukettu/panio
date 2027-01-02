@@ -10,7 +10,7 @@ import { transferAt } from "./transfers.ts";
 import { arraysFor } from "./usage.ts";
 
 /** Methods that move elements between slots, for which they have to be in one piece. */
-const MOVING_METHODS = new Set(["unshift", "splice", "sort"]);
+const MOVING_METHODS = new Set(["unshift", "splice", "sort", "copyWithin"]);
 
 /** The arrays that an expression can stand for, whatever name they have there. */
 function arraysAt(analysis: Analysis, node: Expression): readonly ArrayNode[] {

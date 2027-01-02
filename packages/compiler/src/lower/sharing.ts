@@ -1,6 +1,7 @@
 import {
   type BinaryExpression,
   type Node,
+  type ObjectBindingPattern,
   SyntaxKind,
   isBinaryExpression,
   isConditionalExpression,
@@ -9,18 +10,17 @@ import {
   isObjectBindingPattern,
   isObjectLiteralExpression,
   isPrefixUnaryExpression,
-  isPropertyAccessExpression,
   isSpreadAssignment,
   isVariableDeclaration,
 } from "tsrs/ast";
 
 import { bodyDescendants } from "../analysis/callbacks.ts";
 import { isWrittenAsJson } from "../analysis/json.ts";
-import { entryOf, propertyKey } from "../analysis/refs.ts";
-import { isMemberName, outermost, unwrap } from "../ast.ts";
+import { accessKey, entryOf, propertyKey } from "../analysis/refs.ts";
+import { isMemberName, isMemberNode, isValueAssignment, outermost, unwrap } from "../ast.ts";
 import { isOptional, optionalPlace } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
-import type { CType, FunctionScope, TypeFact } from "../types.ts";
+import type { Analysis, CType, FunctionScope, TypeFact } from "../types.ts";
 import { memberType } from "./expressions.ts";
 import { COMPARISONS } from "./numbers.ts";
 import { isUndefined } from "./presence.ts";
@@ -60,40 +60,58 @@ function isFresh(scope: FunctionScope, node: Node | undefined): boolean {
   });
 }
 
-/** The longest `a.b.c` that starts with the name, and its type. */
-function accessFrom(name: Node, declared: CType | undefined): readonly [Node, CType | undefined] {
+/** The longest `a.b.c` or `a[K]` chain that starts with the name, and its type. */
+function accessFrom(
+  analysis: Analysis,
+  name: Node,
+  declared: CType | undefined,
+): readonly [Node, CType | undefined] {
   let node = name;
   let type = declared;
-  while (isPropertyAccessExpression(node.parent) && node.parent.expression === node) {
+  while (isMemberNode(node.parent) && node.parent.expression === node) {
     const { parent } = node;
+    const key = accessKey(analysis, parent);
+    if (key === undefined) {
+      break;
+    }
     type = isOptional(type) ? optionalPlace(type) : type;
-    type &&= memberType(type, parent.name.text);
+    type &&= memberType(type, key);
     node = parent;
   }
   return [node, type];
 }
 
 function keepsPrivate(scope: FunctionScope, name: Node, declared: CType | undefined): boolean {
-  const [access, type] = accessFrom(name, declared);
+  const { analysis } = scope.codegen;
+  const [access, type] = accessFrom(analysis, name, declared);
   if (type === undefined || !isReference(type)) {
     return true;
   }
   return (
-    isCopied(access, type) ||
+    isCopied(analysis, access, type) ||
     isReplaced(scope, access) ||
-    isWrittenAsJson(scope.codegen.analysis, access) ||
+    isWrittenAsJson(analysis, access) ||
     isTested(scope, access)
   );
 }
 
+function isPatternCopied(analysis: Analysis, pattern: ObjectBindingPattern, type: CType): boolean {
+  const record = isOptional(type) ? optionalPlace(type) : type;
+  return pattern.elements.every((element) => {
+    const key = element.propertyName ?? element.name;
+    const field = memberType(record, (key && propertyKey(key, analysis)) ?? "");
+    if (element.name !== undefined && isObjectBindingPattern(element.name) && field !== undefined) {
+      return isPatternCopied(analysis, element.name, field);
+    }
+    return !isReference(field);
+  });
+}
+
 /** Reads that copy every value they take, which holds unless one of them is a struct. */
-function isCopied({ parent }: Node, type: CType): boolean {
+function isCopied(analysis: Analysis, { parent }: Node, type: CType): boolean {
   const record = isOptional(type) ? optionalPlace(type) : type;
   if (isVariableDeclaration(parent) && isObjectBindingPattern(parent.name)) {
-    return parent.name.elements.every((element) => {
-      const key = element.propertyName ?? element.name;
-      return !isReference(memberType(record, (key && propertyKey(key)) ?? ""));
-    });
+    return isPatternCopied(analysis, parent.name, record);
   }
   return isSpreadAssignment(parent) && !holdsReference(record);
 }
@@ -103,7 +121,7 @@ function isReplaced(scope: FunctionScope, access: Node): boolean {
   return (
     isBinaryExpression(parent) &&
     parent.left === access &&
-    parent.operatorToken.kind === SyntaxKind.EqualsToken &&
+    isValueAssignment(parent.operatorToken.kind) &&
     (isFresh(scope, parent.right) || isUndefined(scope, parent.right))
   );
 }

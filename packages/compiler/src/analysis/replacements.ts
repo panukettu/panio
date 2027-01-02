@@ -1,27 +1,37 @@
 import {
   type BinaryExpression,
+  type BindingElement,
+  type BreakStatement,
   type CallExpression,
   type ConditionalExpression,
+  type ContinueStatement,
+  type ElementAccessExpression,
   type ForOfStatement,
   type ForStatement,
   type Identifier,
   type IfStatement,
+  type LabeledStatement,
   type NewExpression,
   type Node,
+  type Statement,
   type SwitchStatement,
   SyntaxKind,
   isAwaitExpression,
   isBinaryExpression,
   isBindingElement,
+  isBreakStatement,
   isCallExpression,
   isCaseClause,
+  isComputedPropertyName,
   isConditionalExpression,
+  isContinueStatement,
   isDoStatement,
   isElementAccessExpression,
   isForOfStatement,
   isForStatement,
   isIdentifier,
   isIfStatement,
+  isLabeledStatement,
   isNewExpression,
   isParameterDeclaration,
   isPropertyAccessExpression,
@@ -38,8 +48,11 @@ import {
   handle,
   isTypedArray,
   isFunctionNode,
+  isLogicalAssignment,
   isMemberName,
+  isMemberNode,
   outermost,
+  peelLabels,
   unwrap,
   writtenTarget,
 } from "../ast.ts";
@@ -52,12 +65,21 @@ import {
   borrowedMessage,
   holdsBorrowed,
   isBorrowable,
+  isUndefinedArg,
   messageReads,
   readText,
 } from "./borrowed.ts";
 import { arrayCallAt, bodyDescendants, isInlineCallback, ownerFunction } from "./callbacks.ts";
 import { addAll } from "./length-steps.ts";
-import { arrayName, entryOf, recordProperty, replacedArray, resolveRef } from "./refs.ts";
+import {
+  accessKey,
+  arrayName,
+  entryOf,
+  memberRoot,
+  recordProperty,
+  replacedArray,
+  resolveRef,
+} from "./refs.ts";
 import { projectNodes } from "./resizes.ts";
 import { routeHandlers } from "./routes.ts";
 import { isInvocation, isLiveCallback, liveBody } from "./streams.ts";
@@ -113,13 +135,27 @@ function omittedDefaults(analysis: Analysis, call: CallExpression): readonly Nod
   if (callee?.kind !== "function") {
     return [];
   }
-  const omitted = callee.node.parameters.slice(call.arguments.length);
-  return omitted.flatMap(({ initializer }) => initializer ?? []);
+  return [...callee.node.parameters].flatMap(({ initializer }, index) => {
+    const passed = call.arguments[index];
+    const isOmitted = passed === undefined || isUndefinedArg(analysis, passed);
+    return isOmitted && initializer !== undefined ? [initializer] : [];
+  });
 }
 
-/** Defaults run at the call site. Only the body runs for every call. */
+function bindingDefaults(node: Node): readonly Node[] {
+  return descendants(node).flatMap((child) =>
+    isBindingElement(child) && child.initializer !== undefined ? [child.initializer] : [],
+  );
+}
+
+function calleeParts({ parameters, body }: FunctionNode): readonly Node[] {
+  const defaults = [...parameters].flatMap(({ name }) => bindingDefaults(name));
+  return body === undefined ? defaults : [...defaults, body];
+}
+
+/** Defaults run at the call site. Parameter destructuring and body run for every call. */
 function callParts(analysis: Analysis, call: CallExpression | NewExpression): readonly Node[] {
-  const bodies = callsAt(analysis, call).flatMap(({ callee }) => callee.body ?? []);
+  const bodies = callsAt(analysis, call).flatMap(({ callee }) => calleeParts(callee));
   return isCallExpression(call) ? [...omittedDefaults(analysis, call), ...bodies] : bodies;
 }
 
@@ -240,7 +276,7 @@ function holdsAt(analysis: Analysis, node: Node): readonly Hold[] {
     return callHolds(analysis, node);
   }
   if (isForOfStatement(node)) {
-    return [{ array: node.expression, during: [node.statement] }];
+    return [{ array: node.expression, during: [node.initializer, node.statement] }];
   }
   if (isElementAccessExpression(node)) {
     return [{ array: node.expression, during: [node.argumentExpression] }];
@@ -313,7 +349,8 @@ type Stale = ReadonlySet<Part> | undefined;
 
 /** What `break`, `continue` or the `return` of a callback leaves. */
 interface Target {
-  readonly kind: "loop" | "switch" | "callback";
+  readonly kind: "loop" | "switch" | "block" | "callback";
+  readonly labels?: readonly string[] | undefined;
   /** What is stale at the start of the next round. */
   next?: Stale;
   /** What is stale behind it. */
@@ -337,7 +374,9 @@ function declarationOf(analysis: Analysis, node: Identifier): Node | undefined {
     const owner = isPropertyAccessExpression(parent)
       ? resolveRef(analysis, parent.expression)
       : undefined;
-    return owner?.kind === "record" ? recordProperty(owner.node, node.text)?.parent : undefined;
+    return owner?.kind === "record"
+      ? recordProperty(owner.node, node.text, analysis)?.parent
+      : undefined;
   }
   const binding = resolveBinding(analysis.project, node);
   return binding?.kind === "declaration" ? binding.node : undefined;
@@ -369,11 +408,11 @@ interface Access extends Part {
 function accessOf(analysis: Analysis, node: Node, path: readonly string[] = []): Access {
   const outer = outermost(node);
   const { parent } = outer;
-  const isOwner =
-    isPropertyAccessExpression(parent) &&
-    parent.expression === outer &&
-    !isBorrowable(analysis, node);
-  return isOwner ? accessOf(analysis, parent, [...path, parent.name.text]) : { node, path };
+  const key =
+    isMemberNode(parent) && parent.expression === outer ? accessKey(analysis, parent) : undefined;
+  return key !== undefined && !isBorrowable(analysis, node)
+    ? accessOf(analysis, parent, [...path, key])
+    : { node, path };
 }
 
 function startsWith({ path }: Part, start: Part): boolean {
@@ -403,6 +442,27 @@ function walkName(walk: Walk, node: Identifier): Stale {
   return stale;
 }
 
+function elementDeclaration(analysis: Analysis, node: ElementAccessExpression): Node | undefined {
+  const key = accessKey(analysis, node);
+  const owner = key === undefined ? undefined : resolveRef(analysis, node.expression);
+  return owner?.kind === "record" && key !== undefined
+    ? recordProperty(owner.node, key, analysis)?.parent
+    : undefined;
+}
+
+function walkElementAccess(walk: Walk, node: ElementAccessExpression): Stale {
+  const stale = walkParts(walk, node);
+  if (stale === undefined) {
+    return undefined;
+  }
+  const declaration = elementDeclaration(walk.replacements.analysis, node);
+  const held = declaration && walk.names.get(declaration);
+  if (held !== undefined && isOutdated({ ...walk, stale }, node, held)) {
+    report(walk.replacements, node, held.replaced);
+  }
+  return stale;
+}
+
 /** Walks the nodes one after the other. */
 function follow(walk: Walk, nodes: readonly (Node | undefined)[], start: Stale): Stale {
   let now = start;
@@ -412,13 +472,33 @@ function follow(walk: Walk, nodes: readonly (Node | undefined)[], start: Stale):
   return now;
 }
 
+function walkOptional(walk: Walk, node: Node | undefined, start: Stale): Stale {
+  return start && node ? join(follow(walk, [node], start), start) : start;
+}
+
+function computedKeyExpression({ propertyName }: BindingElement): Node | undefined {
+  return propertyName !== undefined && isComputedPropertyName(propertyName)
+    ? propertyName.expression
+    : undefined;
+}
+
+function walkBindingElement(walk: Walk, node: BindingElement): Stale {
+  const afterKey = follow(walk, [computedKeyExpression(node)], walk.stale);
+  const afterDefault = walkOptional(walk, node.initializer, afterKey);
+  const nested = node.name && !isIdentifier(node.name) ? node.name : undefined;
+  const afterNested = follow(walk, [nested], afterDefault);
+  return afterNested?.difference(new Set(walk.names.get(node)?.parts));
+}
+
 /** The names get their arrays again when their declaration runs. */
 function walkDeclaration(walk: Walk, node: Node): Stale {
-  const isVariable = isVariableDeclaration(node);
-  const declared = isVariable ? [node, ...descendants(node.name)] : [node];
-  const fresh = declared.flatMap((name) => walk.names.get(name)?.parts ?? []);
-  const values = isVariable ? [node.initializer] : children(node);
-  return follow(walk, values, walk.stale)?.difference(new Set(fresh));
+  const fresh = walk.names.get(node)?.parts ?? [];
+  if (!isVariableDeclaration(node)) {
+    return follow(walk, children(node), walk.stale)?.difference(new Set(fresh));
+  }
+  const afterInit = follow(walk, [node.initializer], walk.stale);
+  const afterName = isIdentifier(node.name) ? afterInit : follow(walk, [node.name], afterInit);
+  return afterName?.difference(new Set(fresh));
 }
 
 /** Two rounds are enough: a name that the first one leaves alone stays as it is. */
@@ -427,11 +507,12 @@ function repeat(
   kind: Target["kind"],
   parts: readonly (Node | undefined)[],
   afterContinue?: Node,
+  labels?: readonly string[],
 ): Stale {
   let start: Stale = walk.stale;
   let end: Stale;
   for (let round = 0; round < 2; round += 1) {
-    const target: Target = { kind };
+    const target: Target = { kind, labels };
     walk.targets.push(target);
     const next = join(follow(walk, parts, start), target.next);
     start = join(start, follow(walk, [afterContinue], next));
@@ -449,10 +530,7 @@ function walkBranches(walk: Walk, test: Node, yes: Node | undefined, no: Node | 
 /** The parts that an assignment to `target` replaces: those of `box.last`, or all of `box`. */
 function storedParts({ replacements, names }: Walk, target: Node): readonly Part[] {
   const { analysis } = replacements;
-  let name = target;
-  while (isPropertyAccessExpression(name)) {
-    name = unwrap(name.expression);
-  }
+  const name = memberRoot(analysis, target);
   const declaration = isIdentifier(name) ? declarationOf(analysis, name) : undefined;
   const access = accessOf(analysis, name);
   const parts = declaration && access.node === target ? names.get(declaration)?.parts : undefined;
@@ -479,7 +557,7 @@ function walkBinary(walk: Walk, node: BinaryExpression): Stale {
   if (operatorToken.kind === SyntaxKind.EqualsToken) {
     return walkAssignment(walk, node);
   }
-  return SHORT_CIRCUITS.has(operatorToken.kind)
+  return SHORT_CIRCUITS.has(operatorToken.kind) || isLogicalAssignment(operatorToken.kind)
     ? walkBranches(walk, left, right, undefined)
     : walkParts(walk, node);
 }
@@ -497,10 +575,10 @@ function caseEntries(walk: Walk, { expression, caseBlock }: SwitchStatement) {
   return { matched, start };
 }
 
-function walkSwitch(walk: Walk, node: SwitchStatement): Stale {
+function walkSwitch(walk: Walk, node: SwitchStatement, labels?: readonly string[]): Stale {
   const { clauses } = node.caseBlock;
   const { matched, start } = caseEntries(walk, node);
-  const target: Target = { kind: "switch" };
+  const target: Target = { kind: "switch", labels };
   let stale: Stale;
   walk.targets.push(target);
   for (const clause of clauses) {
@@ -512,36 +590,84 @@ function walkSwitch(walk: Walk, node: SwitchStatement): Stale {
   return join(join(unmatched, stale), target.end);
 }
 
-function leave(kinds: readonly Target["kind"][], part: "next" | "end") {
-  return ({ targets, stale }: Walk): Stale => {
-    const target = targets.findLast(({ kind }) => kinds.includes(kind));
-    if (target !== undefined) {
-      target[part] = join(target[part], stale);
-    }
-    return undefined;
-  };
+function leaveTarget(
+  { targets, stale }: Walk,
+  kinds: readonly Target["kind"][],
+  part: "next" | "end",
+  label?: string,
+): Stale {
+  const target = targets.findLast(
+    ({ kind, labels }) =>
+      kinds.includes(kind) && (label === undefined || labels?.includes(label) === true),
+  );
+  if (target !== undefined) {
+    target[part] = join(target[part], stale);
+  }
+  return undefined;
 }
 
-const returnFrom = leave(["callback"], "next");
+function walkBreak(walk: Walk, { label }: BreakStatement): Stale {
+  const kinds: readonly Target["kind"][] =
+    label === undefined ? ["loop", "switch"] : ["loop", "switch", "block"];
+  return leaveTarget(walk, kinds, "end", label?.text);
+}
+
+function walkContinue(walk: Walk, { label }: ContinueStatement): Stale {
+  return leaveTarget(walk, ["loop"], "next", label?.text);
+}
 
 function walkReturn(walk: Walk, node: Node): Stale {
   const stale = follow(walk, children(node), walk.stale);
-  return stale && returnFrom({ ...walk, stale });
+  return stale && leaveTarget({ ...walk, stale }, ["callback"], "next");
 }
 
-function walkFor(walk: Walk, node: ForStatement): Stale {
+function walkFor(walk: Walk, node: ForStatement, labels?: readonly string[]): Stale {
   const { initializer, condition, statement, incrementor } = node;
   const stale = follow(walk, [initializer], walk.stale);
-  return stale && repeat({ ...walk, stale }, "loop", [condition, statement], incrementor);
+  return stale && repeat({ ...walk, stale }, "loop", [condition, statement], incrementor, labels);
 }
 
-function walkForOf(walk: Walk, { initializer, expression, statement }: ForOfStatement): Stale {
+function walkForOf(
+  walk: Walk,
+  { initializer, expression, statement }: ForOfStatement,
+  labels?: readonly string[],
+): Stale {
   const stale = follow(walk, [expression], walk.stale);
-  return stale && repeat({ ...walk, stale }, "loop", [initializer, statement]);
+  return stale && repeat({ ...walk, stale }, "loop", [initializer, statement], undefined, labels);
+}
+
+function walkLabeledBlock(walk: Walk, statement: Statement, labels: readonly string[]): Stale {
+  const target: Target = { kind: "block", labels };
+  walk.targets.push(target);
+  const stale = walkNode(walk, statement);
+  walk.targets.pop();
+  return join(stale, target.end);
+}
+
+function walkLabeled(walk: Walk, node: LabeledStatement): Stale {
+  const { labels, statement } = peelLabels(node);
+  if (isForStatement(statement)) {
+    return walkFor(walk, statement, labels);
+  }
+  if (isForOfStatement(statement)) {
+    return walkForOf(walk, statement, labels);
+  }
+  if (isWhileStatement(statement)) {
+    return repeat(walk, "loop", [statement.expression, statement.statement], undefined, labels);
+  }
+  if (isDoStatement(statement)) {
+    return repeat(walk, "loop", [statement.statement], statement.expression, labels);
+  }
+  if (isSwitchStatement(statement)) {
+    return walkSwitch(walk, statement, labels);
+  }
+  return walkLabeledBlock(walk, statement, labels);
 }
 
 const HANDLERS: NodeHandlers<Walk, Stale> = {
+  [SyntaxKind.ElementAccessExpression]: handle(isElementAccessExpression, walkElementAccess),
   [SyntaxKind.Identifier]: handle(isIdentifier, walkName),
+  [SyntaxKind.BindingElement]: handle(isBindingElement, walkBindingElement),
   [SyntaxKind.VariableDeclaration]: walkDeclaration,
   [SyntaxKind.PropertyAssignment]: walkDeclaration,
   [SyntaxKind.ShorthandPropertyAssignment]: walkDeclaration,
@@ -557,6 +683,7 @@ const HANDLERS: NodeHandlers<Walk, Stale> = {
       walkBranches(walk, expression, thenStatement, elseStatement),
   ),
   [SyntaxKind.SwitchStatement]: handle(isSwitchStatement, walkSwitch),
+  [SyntaxKind.LabeledStatement]: handle(isLabeledStatement, walkLabeled),
   [SyntaxKind.ForStatement]: handle(isForStatement, walkFor),
   [SyntaxKind.ForOfStatement]: handle(isForOfStatement, walkForOf),
   [SyntaxKind.WhileStatement]: handle(isWhileStatement, (walk, { expression, statement }) =>
@@ -566,8 +693,8 @@ const HANDLERS: NodeHandlers<Walk, Stale> = {
     repeat(walk, "loop", [statement], expression),
   ),
   [SyntaxKind.ReturnStatement]: walkReturn,
-  [SyntaxKind.BreakStatement]: leave(["loop", "switch"], "end"),
-  [SyntaxKind.ContinueStatement]: leave(["loop"], "next"),
+  [SyntaxKind.BreakStatement]: handle(isBreakStatement, walkBreak),
+  [SyntaxKind.ContinueStatement]: handle(isContinueStatement, walkContinue),
 };
 
 /** The names of what was replaced become stale too. */
@@ -596,6 +723,10 @@ function walkParts(walk: Walk, node: Node): Stale {
   return stale && outdate(walk, stale, replacedAt(walk.replacements, node));
 }
 
+function paramBindings({ parameters }: FunctionNode): readonly Node[] {
+  return [...parameters].flatMap(({ name }) => (isIdentifier(name) ? [] : [name]));
+}
+
 /** The head of a response goes out before the function runs that writes the rest, and `until` checks
  * its condition after a pause. */
 function walkCallback(walk: Walk, node: FunctionNode): Stale {
@@ -606,7 +737,7 @@ function walkCallback(walk: Walk, node: FunctionNode): Stale {
   const isLater =
     isLiveCallback(analysis.project, node) || analysis.project.facts.conditions.has(node);
   const stale = isLater ? outdate(walk, walk.stale, byHandlers) : walk.stale;
-  return repeat({ ...walk, stale }, "callback", [node.body]);
+  return repeat({ ...walk, stale }, "callback", [...paramBindings(node), node.body]);
 }
 
 function walkNode(walk: Walk, node: Node): Stale {
@@ -617,14 +748,28 @@ function walkNode(walk: Walk, node: Node): Stale {
   return handler === undefined ? walkParts(walk, node) : handler(walk, node);
 }
 
-function namesIn(replacements: Replacements, nodes: readonly Node[]): ReadonlyMap<Node, Held> {
+function nameEntry(
+  replacements: Replacements,
+  node: Identifier | ElementAccessExpression,
+): readonly [Node, Held] | undefined {
   const { analysis } = replacements;
-  const entries = nodes.filter(isIdentifier).flatMap((node) => {
-    const declaration = declarationOf(analysis, node);
-    const replaced = heldBy(replacements, isMemberName(node) ? node.parent : node);
-    return declaration === undefined || replaced.size === 0
-      ? []
-      : [[declaration, { replaced, parts: partsIn(analysis, declaration) }] as const];
+  const declaration = isIdentifier(node)
+    ? declarationOf(analysis, node)
+    : elementDeclaration(analysis, node);
+  const target = isIdentifier(node) && isMemberName(node) ? node.parent : node;
+  const replaced = heldBy(replacements, target);
+  return declaration === undefined || replaced.size === 0
+    ? undefined
+    : [declaration, { replaced, parts: partsIn(analysis, declaration) }];
+}
+
+function namesIn(replacements: Replacements, nodes: readonly Node[]): ReadonlyMap<Node, Held> {
+  const entries = nodes.flatMap((node) => {
+    if (!isIdentifier(node) && !isElementAccessExpression(node)) {
+      return [];
+    }
+    const entry = nameEntry(replacements, node);
+    return entry ? [entry] : [];
   });
   return new Map(entries);
 }
@@ -709,7 +854,7 @@ export function checkReplacements(analysis: Analysis, model: ProgramModel): void
   for (const node of nodes.filter(isFunctionNode)) {
     const { body } = node;
     if (body !== undefined && ownsNames(analysis, node)) {
-      checkNames(replacements, node, [body]);
+      checkNames(replacements, node, [...paramBindings(node), body]);
     }
   }
   const modules = [...analysis.project.modules.values()].map(({ file }) => file);

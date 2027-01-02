@@ -13,7 +13,7 @@ import { arrayView, hasHeader, lengthOf, readElement } from "./elements.ts";
 import { defineHeldName } from "./pointers.ts";
 import { canPause } from "./promises.ts";
 import { inRegion } from "./regions.ts";
-import { lowerLoopBody } from "./statements.ts";
+import { emitEnd, lowerLoopBody } from "./statements.ts";
 import { fail, localName } from "./values.ts";
 import { defineFromValue, lowerPattern } from "./variables.ts";
 
@@ -43,7 +43,7 @@ function defineElement(scope: FunctionScope, node: VariableDeclaration, value: E
     defineHeldName(scope, node, value);
   } else if (isObjectBindingPattern(name)) {
     const source = readOnce(scope, value);
-    lowerPattern(scope, name, () => source);
+    inRegion(scope, "statement", node, () => lowerPattern(scope, name, () => source));
   } else if (isIdentifier(name)) {
     defineFromValue(scope, name, name, value);
   } else {
@@ -55,6 +55,7 @@ function lowerElements(
   scope: FunctionScope,
   { expression, statement }: ForOfStatement,
   variable: VariableDeclaration,
+  labels: readonly string[],
 ): void {
   const array = arrayView(scope, expression);
   if (array === undefined) {
@@ -64,16 +65,21 @@ function lowerElements(
   const test = `${index} ${hasHeader(array) ? "<" : "!="} ${lengthOf(array)}`;
   scope.lines.push(`for (${start}; ${test}; ${index}++) {`);
   defineElement(scope, variable, readElement(scope, array, index));
-  lowerLoopBody(scope, statement);
+  const target = lowerLoopBody(scope, statement, labels);
   scope.lines.push("}");
+  emitEnd(scope, target);
 }
 
-export function lowerForOf(scope: FunctionScope, node: ForOfStatement): void {
+export function lowerForOf(
+  scope: FunctionScope,
+  node: ForOfStatement,
+  labels: readonly string[] = [],
+): void {
   const { initializer, awaitModifier } = node;
   const variable = isVariableDeclarationList(initializer) ? initializer.declarations[0] : undefined;
   if (awaitModifier !== undefined || variable === undefined) {
     fail(scope, node, "write this loop as `for (const value of values)`");
     return;
   }
-  inRegion(scope, "block", node, () => lowerElements(scope, node, variable));
+  inRegion(scope, "block", node, () => lowerElements(scope, node, variable, labels));
 }

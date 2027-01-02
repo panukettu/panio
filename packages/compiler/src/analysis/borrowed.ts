@@ -26,6 +26,7 @@ import {
   isSpreadAssignment,
   isSpreadElement,
   isVariableDeclaration,
+  isVoidExpression,
 } from "tsrs/ast";
 
 import {
@@ -34,9 +35,13 @@ import {
   enclosingFunction,
   handle,
   isArrayNode,
+  isComma,
   isTypedArray,
   isCreatedArray,
   isFunctionNode,
+  isMemberNode,
+  isOptionalChain,
+  isValueAssignment,
   unwrap,
 } from "../ast.ts";
 import {
@@ -49,12 +54,19 @@ import {
 } from "../ctypes.ts";
 import { httpType } from "../facts.ts";
 import { resolveBinding } from "../scope.ts";
-import type { Analysis, ArraySource, FunctionNode, TypeFact } from "../types.ts";
+import type { Analysis, ArraySource, FunctionNode, Ref, TypeFact } from "../types.ts";
 import { arrayHome, arraySource, changeAt } from "./arrays.ts";
 import { type ArrayCall, arrayCallAt } from "./callbacks.ts";
 import { registrationMethod } from "./program.ts";
 import { charText, writtenText } from "./radios.ts";
-import { type Entry, entryOf, propertyKey, resolveRef } from "./refs.ts";
+import {
+  type Entry,
+  accessKey,
+  entryOf,
+  isUndefinedName,
+  propertyKey,
+  resolveRef,
+} from "./refs.ts";
 import { isRouteInput } from "./sockets.ts";
 import { heldOperands } from "./texts.ts";
 import {
@@ -199,18 +211,35 @@ function borrowedMessages(analysis: Analysis, nodes: readonly Node[]): ReadonlyS
   return new Set(nodes.flatMap((node) => borrowedMessage(analysis, node) ?? []));
 }
 
+/** Whether an argument expression always evaluates to `undefined`, triggering a parameter default. */
+export function isUndefinedArg(analysis: Analysis, node: Node): boolean {
+  const target = unwrap(node);
+  if (isVoidExpression(target)) {
+    return true;
+  }
+  if (isComma(target)) {
+    return isUndefinedArg(analysis, target.right);
+  }
+  return isUndefinedName(analysis, target);
+}
+
+function isRequestCall(analysis: Analysis, node: Node): boolean {
+  const callee = isCallExpression(node) ? unwrap(node.expression) : undefined;
+  if (callee === undefined || !isMemberNode(callee)) {
+    return false;
+  }
+  const name = accessKey(analysis, callee);
+  const isText = (name !== undefined && REQUEST_METHODS.has(name)) || isTextJson(analysis, node);
+  return isText && isRequest(analysis, callee.expression);
+}
+
 /** Whether `node` reads a text of the request. */
 function isRequestText(analysis: Analysis, node: Node): boolean {
-  if (isPropertyAccessExpression(node)) {
-    return REQUEST_TEXTS.has(node.name.text) && isRequest(analysis, node.expression);
+  const key = accessKey(analysis, node);
+  if (key !== undefined && isMemberNode(node)) {
+    return REQUEST_TEXTS.has(key) && isRequest(analysis, node.expression);
   }
-  const callee = isCallExpression(node) ? node.expression : undefined;
-  return (
-    callee !== undefined &&
-    isPropertyAccessExpression(callee) &&
-    (REQUEST_METHODS.has(callee.name.text) || isTextJson(analysis, node)) &&
-    isRequest(analysis, callee.expression)
-  );
+  return isRequestCall(analysis, node);
 }
 
 function sourcesOfAll(analysis: Analysis, nodes: readonly Node[]): readonly Place[] {
@@ -235,14 +264,32 @@ function callbacksOf(analysis: Analysis, { call }: ArrayCall): readonly Function
   });
 }
 
+function toStringSources(analysis: Analysis, node: CallExpression): readonly Place[] {
+  const expression = unwrap(node.expression);
+  const isIdentity =
+    isMemberNode(expression) &&
+    !isOptionalChain(expression) &&
+    accessKey(analysis, expression) === "toString";
+  return isIdentity ? sourcesOf(analysis, expression.expression) : [];
+}
+
+function isPassthroughCall(callee: Ref | undefined): boolean {
+  return (
+    (callee?.kind === "builtin" && callee.name === "ok") ||
+    (callee?.kind === "global" && callee.name === "String")
+  );
+}
+
 /** `resultFlows` tells what the result of a call is made of. */
 function callSources(analysis: Analysis, node: CallExpression): readonly Place[] {
   const callee = resolveRef(analysis, node.expression);
   if (callee?.kind === "function" || arrayCallAt(analysis.project, node) !== undefined) {
     return [node];
   }
-  const isResult = callee?.kind === "builtin" && callee.name === "ok";
-  return isResult ? sourcesOfAll(analysis, [...node.arguments]) : [];
+  if (isPassthroughCall(callee)) {
+    return sourcesOfAll(analysis, [...node.arguments]);
+  }
+  return callee === undefined ? toStringSources(analysis, node) : [];
 }
 
 const CHOICES = new Set([
@@ -255,6 +302,9 @@ function choiceSources(
   analysis: Analysis,
   { left, right, operatorToken }: BinaryExpression,
 ): readonly Place[] {
+  if (operatorToken.kind === SyntaxKind.CommaToken) {
+    return sourcesOf(analysis, right);
+  }
   return CHOICES.has(operatorToken.kind) ? sourcesOfAll(analysis, [left, right]) : [];
 }
 
@@ -349,7 +399,7 @@ function isRequestField(
   const owner = parent.parent;
   const key = propertyName ?? name;
   const source = isVariableDeclaration(owner) ? owner.initializer : undefined;
-  const isText = key !== undefined && REQUEST_TEXTS.has(propertyKey(key) ?? "");
+  const isText = key !== undefined && REQUEST_TEXTS.has(propertyKey(key, analysis) ?? "");
   return isText && source !== undefined && isRequest(analysis, source);
 }
 
@@ -361,8 +411,9 @@ function bindingFlows(analysis: Analysis, node: Node): readonly TextFlow[] {
   if (fact !== undefined && fact.kind !== "sequence" && !holdsBorrowed(fact)) {
     return [];
   }
-  const from = isRequestField(analysis, node) ? "request" : node.parent.parent;
-  return [{ to: [node], node, from: [from] }];
+  const source = isRequestField(analysis, node) ? "request" : node.parent.parent;
+  const fallback = node.initializer ? sourcesOf(analysis, node.initializer) : [];
+  return [{ to: [node], node, from: [source, ...fallback] }];
 }
 
 /** The context of a route has texts of its URL. */
@@ -384,7 +435,7 @@ function writtenFlows(analysis: Analysis, node: Node): readonly TextFlow[] {
 }
 
 function assignedFlows(analysis: Analysis, node: Node): readonly TextFlow[] {
-  if (!isBinaryExpression(node) || node.operatorToken.kind !== SyntaxKind.EqualsToken) {
+  if (!isBinaryExpression(node) || !isValueAssignment(node.operatorToken.kind)) {
     return [];
   }
   return [flow(analysis, placesOf(analysis, node.left), node.right)];
@@ -397,12 +448,15 @@ function addedFlows(analysis: Analysis, { call, receiver }: ArrayCall): readonly
     : [...call.arguments].map((value) => flow(analysis, placesOf(analysis, receiver), value));
 }
 
-function isSend({ project }: Analysis, { expression }: CallExpression): boolean {
-  if (!isPropertyAccessExpression(expression)) {
+function isSend(analysis: Analysis, { expression }: CallExpression): boolean {
+  const callee = unwrap(expression);
+  if (!isMemberNode(callee)) {
     return false;
   }
-  const isChannel = project.facts.ofNode.get(unwrap(expression.expression))?.kind === "channel";
-  return isChannel && (expression.name.text === "send" || expression.name.text === "trySend");
+  const name = accessKey(analysis, callee);
+  const isChannel =
+    analysis.project.facts.ofNode.get(unwrap(callee.expression))?.kind === "channel";
+  return isChannel && (name === "send" || name === "trySend");
 }
 
 function callFlows(analysis: Analysis, node: Node): readonly TextFlow[] {
@@ -422,8 +476,9 @@ function callFlows(analysis: Analysis, node: Node): readonly TextFlow[] {
 function methodResults(analysis: Analysis, arrayCall: ArrayCall): readonly TextFlow[] {
   const { call: node, receiver, method } = arrayCall;
   const from = sourcesOfAll(analysis, [receiver, ...node.arguments]);
+  const isReduce = method === "reduce" || method === "reduceRight";
   const results = callbacksOf(analysis, arrayCall).map((callback) => {
-    const values = method === "reduce" ? [...from, callback] : from;
+    const values = isReduce ? [...from, callback] : from;
     const passed = new Map([...callback.parameters].map((parameter) => [parameter, values]));
     return { to: [node], node, from: [callback], passed };
   });
@@ -436,7 +491,9 @@ function passedTexts(
   { parameters }: FunctionNode,
 ): PassedTexts {
   const entries = [...parameters].map((parameter, index) => {
-    const value = node.arguments[index] ?? parameter.initializer;
+    const passed = node.arguments[index];
+    const value =
+      passed === undefined || isUndefinedArg(analysis, passed) ? parameter.initializer : passed;
     return [parameter, value === undefined ? [] : sourcesOf(analysis, value)] as const;
   });
   return new Map(entries);

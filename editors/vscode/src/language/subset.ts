@@ -1,14 +1,18 @@
 import path from "node:path";
 
 import {
+  type EnumDeclaration,
   type NewExpression,
   type Node,
   NodeFlags,
   type SourceFile,
   SyntaxKind,
   isBindingElement,
+  isBlock,
   isCallExpression,
+  isCaseOrDefaultClause,
   isClassDeclaration,
+  isEnumDeclaration,
   isFunctionDeclaration,
   isIdentifier,
   isImportClause,
@@ -16,6 +20,7 @@ import {
   isNewExpression,
   isParameterDeclaration,
   isPropertyAccessExpression,
+  isSourceFile as isAstSourceFile,
   isVariableDeclaration,
   isVariableDeclarationList,
 } from "tsrs/ast";
@@ -32,6 +37,7 @@ import type {
 } from "./types.ts";
 
 const DYNAMIC_CLASSES = new Set(["Array", "Map", "Set", "WeakMap", "WeakSet"]);
+const WRAPPER_CLASSES = new Set(["String", "Number", "Boolean"]);
 const DYNAMIC_CODE = new Set(["eval", "Function"]);
 
 function reject(code: number, name: string, message: string): SubsetRule {
@@ -57,7 +63,8 @@ function isBinding(node: Node): node is Binding {
     isBindingElement(node) ||
     isParameterDeclaration(node) ||
     isFunctionDeclaration(node) ||
-    isClassDeclaration(node)
+    isClassDeclaration(node) ||
+    isEnumDeclaration(node)
   );
 }
 
@@ -87,8 +94,17 @@ function globalCallee(node: Node): string | undefined {
     return undefined;
   }
   const { text } = node.expression;
-  const isKnown = DYNAMIC_CODE.has(text) || DYNAMIC_CLASSES.has(text);
+  const isKnown = DYNAMIC_CODE.has(text) || DYNAMIC_CLASSES.has(text) || WRAPPER_CLASSES.has(text);
   return isKnown && !isDeclared(node.getSourceFile(), text) ? text : undefined;
+}
+
+function rejectNew(node: Node, name: string): Finding | undefined {
+  if (WRAPPER_CLASSES.has(name)) {
+    const message = `\`new ${name}\` creates a boxed object; call \`${name}(...)\` without \`new\``;
+    return reject(PLUGIN_CODES.dynamicAlloc, "UNSUPPORTED", message)(node);
+  }
+  const message = `\`new ${name}\` allocates on the heap; all memory must be static`;
+  return reject(PLUGIN_CODES.dynamicAlloc, "DYNAMIC_ALLOC", message)(node);
 }
 
 function checkCallee(node: Node): Finding | undefined {
@@ -103,8 +119,32 @@ function checkCallee(node: Node): Finding | undefined {
   if (!isNewExpression(node) || (name === "Array" && isFilledArray(node))) {
     return undefined;
   }
-  const message = `\`new ${name}\` allocates on the heap; all memory must be static`;
-  return reject(PLUGIN_CODES.dynamicAlloc, "DYNAMIC_ALLOC", message)(node);
+  return rejectNew(node, name);
+}
+
+function isMergedEnum(node: EnumDeclaration): boolean {
+  const { parent } = node;
+  const statements =
+    isAstSourceFile(parent) || isBlock(parent) || isCaseOrDefaultClause(parent)
+      ? [...parent.statements]
+      : [];
+  const prior = statements.slice(0, Math.max(0, statements.indexOf(node)));
+  return prior.some((stmt) => isEnumDeclaration(stmt) && stmt.name.text === node.name.text);
+}
+
+function checkEnum(node: Node): Finding | undefined {
+  if (!isEnumDeclaration(node)) {
+    return undefined;
+  }
+  const isDeclare = node.getModifiers()?.some(({ kind }) => kind === SyntaxKind.DeclareKeyword);
+  if (isDeclare === true) {
+    return reject(PLUGIN_CODES.class, "UNSUPPORTED", "`declare enum` is not supported")(node);
+  }
+  if (isMergedEnum(node)) {
+    const message = "merged `enum` declarations are not supported";
+    return reject(PLUGIN_CODES.class, "UNSUPPORTED", message)(node);
+  }
+  return undefined;
 }
 
 function varList(node: Node): Node | undefined {
@@ -134,9 +174,7 @@ function syntaxRules(): readonly [SyntaxKind, SubsetRule][] {
   return [
     [SyntaxKind.ClassDeclaration, unsupported(PLUGIN_CODES.class, "`class`")],
     [SyntaxKind.ClassExpression, unsupported(PLUGIN_CODES.class, "`class`")],
-    [SyntaxKind.EnumDeclaration, unsupported(PLUGIN_CODES.enum, "`enum`")],
     [SyntaxKind.ForInStatement, unsupported(PLUGIN_CODES.forIn, "`for...in`")],
-    [SyntaxKind.LabeledStatement, unsupported(PLUGIN_CODES.label, "a labeled statement")],
     [SyntaxKind.WithStatement, unsupported(PLUGIN_CODES.with, "`with`")],
     [SyntaxKind.YieldExpression, unsupported(PLUGIN_CODES.yield, "`yield`")],
     [SyntaxKind.ThisKeyword, unsupported(PLUGIN_CODES.this, "`this`")],
@@ -182,6 +220,7 @@ const SUBSET_RULES: SubsetRules = new Map([
   ],
   [SyntaxKind.CallExpression, checkCallee],
   [SyntaxKind.NewExpression, checkCallee],
+  [SyntaxKind.EnumDeclaration, checkEnum],
 ]);
 
 export function isSourceFile(root: string, fileName: string): boolean {

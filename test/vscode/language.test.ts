@@ -18,6 +18,7 @@ import type {
   SourceFileApi,
   SourceParser,
 } from "../../editors/vscode/src/language/types.ts";
+import { PLUGIN_CODES } from "../../editors/vscode/src/shared/plugin-codes.ts";
 import { linkPanio } from "../link-panio.ts";
 
 type Files = Readonly<Record<string, string>>;
@@ -287,7 +288,9 @@ let a: any = 1;
 var b = 1;
 class C { x = this; }
 const D = class {};
-enum E { A }
+declare enum Declared { A = 1 }
+enum Merged { A = 1 }
+enum Merged { B = 2 }
 const re = /x/u;
 const big = 1n;
 const tag = String.raw\`x\`;
@@ -295,7 +298,6 @@ function f(o: { x?: number }) {
   try { throw 1; } catch {}
   delete o.x;
   for (const k in o) {}
-  outer: for (;;) { break outer; }
   with (o) {}
   const run = eval;
   eval("1");
@@ -304,7 +306,11 @@ function f(o: { x?: number }) {
   new Array(3);
   new Array<number>(3).fill(0);
   (new Array<number>(3)).fill(0);
-  return [new Map(), new Set(), new WeakMap(), new WeakSet()];
+  const s = new String("a");
+  const n = new Number(1);
+  const ok = new Boolean(true);
+  const plain = [String(1), Number("1"), Boolean(0)];
+  return [new Map(), new Set(), new WeakMap(), new WeakSet(), s, n, ok, plain];
 }
 function* g() { yield 1; }
 export default f;
@@ -334,7 +340,7 @@ describe("diagnostics", () => {
 
     expect(found.toSorted()).toEqual(expected.toSorted());
     const codes = new Set(findings.map(({ code }) => code));
-    expect([...codes].toSorted()).toEqual(Array.from({ length: 19 }, (_, i) => 90_001 + i));
+    expect([...codes].toSorted()).toEqual(Object.values(PLUGIN_CODES).toSorted());
   });
 
   test("leave names the file declares itself alone", async () => {

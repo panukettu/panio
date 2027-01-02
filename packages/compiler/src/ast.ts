@@ -1,10 +1,14 @@
 import {
   type ArrayLiteralExpression,
   type BinaryExpression,
+  type ElementAccessExpression,
   type Expression,
+  type LabeledStatement,
   type NewExpression,
   type Node,
   NodeFlags,
+  type PropertyAccessExpression,
+  type Statement,
   SyntaxKind,
   type VariableDeclaration,
   isArrayLiteralExpression,
@@ -13,12 +17,17 @@ import {
   isAwaitExpression,
   isBinaryExpression,
   isBindingElement,
+  isBreakStatement,
   isCallExpression,
   isConditionalExpression,
+  isContinueStatement,
   isElementAccessExpression,
+  isEnumDeclaration,
+  isEnumMember,
   isFunctionDeclaration,
   isFunctionExpression,
   isIdentifier,
+  isLabeledStatement,
   isNewExpression,
   isNonNullExpression,
   isParameterDeclaration,
@@ -47,11 +56,17 @@ export function handle<Context, Target extends Node, Result>(
   return (context, node) => (guard(node) ? run(context, node) : undefined);
 }
 
-export const TYPED_ARRAYS: ReadonlySet<string | undefined> = new Set([
-  "Uint8Array",
-  "Uint16Array",
-  "Int16Array",
+export const TYPED_ARRAY_BYTES: ReadonlyMap<string, number> = new Map([
+  ["Int8Array", 1],
+  ["Uint8Array", 1],
+  ["Int16Array", 2],
+  ["Uint16Array", 2],
+  ["Int32Array", 4],
+  ["Uint32Array", 4],
+  ["Float32Array", 4],
 ]);
+
+export const TYPED_ARRAYS: ReadonlySet<string | undefined> = new Set(TYPED_ARRAY_BYTES.keys());
 
 function constructsTyped(node: Node): node is NewExpression {
   return (
@@ -65,7 +80,7 @@ export function typedElements(node: Node): ArrayLiteralExpression | undefined {
   return elements && isArrayLiteralExpression(elements) ? elements : undefined;
 }
 
-function innerExpression(node: Node | undefined): Expression | undefined {
+function transparentExpression(node: Node | undefined): Expression | undefined {
   if (node === undefined) {
     return undefined;
   }
@@ -74,7 +89,22 @@ function innerExpression(node: Node | undefined): Expression | undefined {
     isAsExpression(node) ||
     isSatisfiesExpression(node) ||
     isNonNullExpression(node);
-  return isTransparent ? node.expression : typedElements(node);
+  return isTransparent ? node.expression : undefined;
+}
+
+function innerExpression(node: Node | undefined): Expression | undefined {
+  return transparentExpression(node) ?? (node && typedElements(node));
+}
+
+/** Strips parentheses, `as`, `satisfies` and `!`, keeping `new TypedArray([...])` intact. */
+export function unwrapSyntax(node: Node): Node {
+  let current = node;
+  let inner = transparentExpression(current);
+  while (inner !== undefined) {
+    current = inner;
+    inner = transparentExpression(current);
+  }
+  return current;
 }
 
 /** Strips parentheses, `as`, `satisfies` and `!`, and the typed array around a literal. */
@@ -153,11 +183,16 @@ export function arrayElements(node: ArrayNode): readonly Expression[] {
   return isArrayLiteralExpression(node) ? [...node.elements] : [...node.arguments];
 }
 
+export type MemberNode = PropertyAccessExpression | ElementAccessExpression;
+
+export function isMemberNode(node: Node): node is MemberNode {
+  return isPropertyAccessExpression(node) || isElementAccessExpression(node);
+}
+
 /** Whether `a?.b`, `a?.[i]` or `a?.b.c` can be `undefined` because of its `?.`. */
 export function isOptionalChain(node: Node): boolean {
   return (
-    (isPropertyAccessExpression(node) || isElementAccessExpression(node)) &&
-    (node.questionDotToken !== undefined || isOptionalChain(node.expression))
+    isMemberNode(node) && (node.questionDotToken !== undefined || isOptionalChain(node.expression))
   );
 }
 
@@ -217,6 +252,24 @@ export function containsAwait(root: Node): boolean {
 
 const STEPS = new Set([SyntaxKind.PlusPlusToken, SyntaxKind.MinusMinusToken]);
 
+const LOGICAL_ASSIGNMENTS = new Set([
+  SyntaxKind.AmpersandAmpersandEqualsToken,
+  SyntaxKind.BarBarEqualsToken,
+  SyntaxKind.QuestionQuestionEqualsToken,
+]);
+
+export function isLogicalAssignment(kind: SyntaxKind): boolean {
+  return LOGICAL_ASSIGNMENTS.has(kind);
+}
+
+export function isValueAssignment(kind: SyntaxKind): boolean {
+  return kind === SyntaxKind.EqualsToken || LOGICAL_ASSIGNMENTS.has(kind);
+}
+
+export function isComma(node: Node): node is BinaryExpression {
+  return isBinaryExpression(node) && node.operatorToken.kind === SyntaxKind.CommaToken;
+}
+
 function isAssignment(node: Node): node is BinaryExpression {
   const kind = isBinaryExpression(node) ? node.operatorToken.kind : SyntaxKind.Unknown;
   return kind >= SyntaxKind.FirstAssignment && kind <= SyntaxKind.LastAssignment;
@@ -245,12 +298,44 @@ export function enclosingFunction(node: Node): FunctionNode | undefined {
   return undefined;
 }
 
-/** The name of a member is not a reference to a variable that happens to share it. */
-export function isMemberName(node: Node): boolean {
+export interface LabeledTarget {
+  readonly labels: readonly string[];
+  readonly statement: Statement;
+}
+
+/** Collects stacked labels such as `a: b: for (...)` onto the statement they label. */
+export function peelLabels(node: LabeledStatement): LabeledTarget {
+  const labels: string[] = [];
+  let current: Statement = node;
+  while (isLabeledStatement(current)) {
+    labels.push(current.label.text);
+    current = current.statement;
+  }
+  return { labels, statement: current };
+}
+
+/** Whether `node` is the label identifier of a labeled statement, `break` or `continue`. */
+export function isLabelName(node: Node): boolean {
   const { parent } = node;
-  return isPropertyAccessExpression(parent) || isPropertyAssignment(parent)
-    ? parent.name === node
-    : isBindingElement(parent) && parent.propertyName === node;
+  const isJump = isBreakStatement(parent) || isContinueStatement(parent);
+  return (isLabeledStatement(parent) || isJump) && parent.label === node;
+}
+
+/** The name of a member or label is not a reference to a variable that happens to share it. */
+export function isMemberName(node: Node): boolean {
+  if (isLabelName(node)) {
+    return true;
+  }
+  const { parent } = node;
+  if (
+    isPropertyAccessExpression(parent) ||
+    isPropertyAssignment(parent) ||
+    isEnumDeclaration(parent) ||
+    isEnumMember(parent)
+  ) {
+    return parent.name === node;
+  }
+  return isBindingElement(parent) && parent.propertyName === node;
 }
 
 export function isConst(declaration: VariableDeclaration): boolean {

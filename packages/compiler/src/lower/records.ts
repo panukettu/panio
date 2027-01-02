@@ -129,7 +129,7 @@ function addSpread(scope: FunctionScope, draft: RecordDraft, node: Expression): 
 
 function addProperty(scope: FunctionScope, { values }: RecordDraft, property: Node): void {
   const entry = entryOf(property);
-  const key = entry && propertyKey(entry.name);
+  const key = entry && propertyKey(entry.name, scope.codegen.analysis);
   if (entry === undefined || key === undefined) {
     fail(scope, property, "an object literal must list every field as `name: value`");
   } else {
@@ -235,7 +235,7 @@ function lowerCopy(
   scope.temporaries.push(`${declare(type, copy)};`);
   const changes = others.map((property) => {
     const entry = entryOf(property);
-    const key = entry && propertyKey(entry.name);
+    const key = entry && propertyKey(entry.name, scope.codegen.analysis);
     const field =
       key === undefined
         ? undefined

@@ -5,6 +5,7 @@ import {
   type ParameterDeclaration,
   isBindingElement,
   isCallExpression,
+  isElementAccessExpression,
   isIdentifier,
   isNewExpression,
   isParameterDeclaration,
@@ -257,7 +258,8 @@ export function referenceAt(analysis: Analysis, node: Node): Ref | undefined {
   if (isBindingElement(node)) {
     return bindingElementRef(analysis, node);
   }
-  const isName = isIdentifier(node) || isPropertyAccessExpression(node);
+  const isName =
+    isIdentifier(node) || isPropertyAccessExpression(node) || isElementAccessExpression(node);
   return isName && isValueUse(node) ? resolveRef(analysis, node) : undefined;
 }
 

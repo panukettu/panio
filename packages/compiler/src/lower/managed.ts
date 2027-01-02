@@ -209,6 +209,7 @@ const STATEMENTS = new Set([
   SyntaxKind.ForOfStatement,
   SyntaxKind.ForStatement,
   SyntaxKind.IfStatement,
+  SyntaxKind.LabeledStatement,
   SyntaxKind.ReturnStatement,
   SyntaxKind.SourceFile,
   SyntaxKind.SwitchStatement,

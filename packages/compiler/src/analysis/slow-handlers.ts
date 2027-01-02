@@ -7,11 +7,15 @@ import {
   isAwaitExpression,
   isBinaryExpression,
   isBlock,
+  isBreakStatement,
   isCallExpression,
   isConditionalExpression,
+  isContinueStatement,
   isForStatement,
   isIfStatement,
+  isLabeledStatement,
   isReturnStatement,
+  isSwitchStatement,
 } from "tsrs/ast";
 
 import {
@@ -19,6 +23,7 @@ import {
   children,
   handle,
   isFunctionNode,
+  isLogicalAssignment,
   ownDescendants,
   unwrap,
 } from "../ast.ts";
@@ -64,17 +69,51 @@ function certainParts(node: Node): readonly Node[] {
   if (isFunctionNode(node) || UNCERTAIN.has(node.kind)) {
     return [];
   }
-  const isPartial = isBinaryExpression(node) && SHORT_CIRCUITS.has(node.operatorToken.kind);
+  const isPartial =
+    isBinaryExpression(node) &&
+    (SHORT_CIRCUITS.has(node.operatorToken.kind) || isLogicalAssignment(node.operatorToken.kind));
   return isPartial ? [node.left] : children(node);
 }
 
-function mayReturn(statement: Statement): boolean {
-  return [statement, ...ownDescendants(statement)].some(isReturnStatement);
+const LOOP_KINDS = new Set([
+  SyntaxKind.ForStatement,
+  SyntaxKind.WhileStatement,
+  SyntaxKind.DoStatement,
+  SyntaxKind.ForOfStatement,
+]);
+
+function catchesJump(container: Node, jump: Node): boolean {
+  const label = isBreakStatement(jump) || isContinueStatement(jump) ? jump.label?.text : undefined;
+  if (label !== undefined) {
+    return isLabeledStatement(container) && container.label.text === label;
+  }
+  return LOOP_KINDS.has(container.kind) || (isBreakStatement(jump) && isSwitchStatement(container));
 }
 
-/** Nothing counts behind a statement that can end the function. */
+function leavesStatement(statement: Statement, node: Node): boolean {
+  if (isReturnStatement(node)) {
+    return true;
+  }
+  if (!isBreakStatement(node) && !isContinueStatement(node)) {
+    return false;
+  }
+  let current: Node = node.parent;
+  while (current !== statement.parent) {
+    if (catchesJump(current, node)) {
+      return false;
+    }
+    current = current.parent;
+  }
+  return true;
+}
+
+function mayLeave(statement: Statement): boolean {
+  return [statement, ...ownDescendants(statement)].some((node) => leavesStatement(statement, node));
+}
+
+/** Nothing counts behind a statement that can leave the block or function. */
 function blockWait(walk: Walk, statements: readonly Statement[]): number {
-  const end = statements.findIndex(mayReturn);
+  const end = statements.findIndex(mayLeave);
   const passed = end === -1 ? statements : statements.slice(0, end + 1);
   return sum(passed.map((statement) => leastWait(walk, statement)));
 }
@@ -82,7 +121,8 @@ function blockWait(walk: Walk, statements: readonly Statement[]): number {
 function loopWait(walk: Walk, loop: ForStatement): number {
   const rounds = constantRounds(walk.analysis, loop);
   const canLeave = ownDescendants(loop).some(({ kind }) => LOOP_EXITS.has(kind));
-  return rounds === undefined || canLeave ? 0 : rounds * leastWait(walk, loop.statement);
+  const step = loop.incrementor ? leastWait(walk, loop.incrementor) : 0;
+  return rounds === undefined || canLeave ? 0 : rounds * (leastWait(walk, loop.statement) + step);
 }
 
 /** Whatever the condition is, one of the branches runs. */

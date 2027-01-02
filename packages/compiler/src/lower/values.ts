@@ -1,5 +1,6 @@
 import type { Node } from "tsrs/ast";
 
+import { isFloatConstant } from "../analysis/constants.ts";
 import { wholeMs } from "../analysis/program.ts";
 import {
   BOOL,
@@ -153,7 +154,9 @@ export function constantExpr(
   node: Node = scope.codegen.model.node,
 ): Expr {
   if (typeof value === "number") {
-    return numberExpr(value);
+    return isFloatConstant(scope.codegen.analysis, node)
+      ? { code: floatLiteral(value), type: F32, constant: value }
+      : numberExpr(value);
   }
   if (typeof value === "boolean") {
     return { code: String(value), type: BOOL, constant: value };

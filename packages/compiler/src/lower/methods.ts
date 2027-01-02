@@ -30,12 +30,15 @@ import {
 import { compareValues, lowerAs, lowerExpression } from "./expressions.ts";
 import { pop, push, shift } from "./growth.ts";
 import { defineOwned, putValue, storeValue } from "./managed.ts";
+import { mayBeMissing, optionalValue } from "./optionals.ts";
+import { isUndefined } from "./presence.ts";
 import { placeType, widenTotal } from "./sizes.ts";
 import { buildText, listPart } from "./text.ts";
 import { unshift } from "./transforms.ts";
 import {
   INVALID,
   coerce,
+  constantExpr,
   fail,
   localName,
   matchedElement,
@@ -88,6 +91,44 @@ export function eachElement(
   scope.lines.push("}");
 }
 
+interface ReverseOptions {
+  readonly limit?: string;
+  readonly clamp?: boolean;
+}
+
+function reverseElement(
+  scope: FunctionScope,
+  array: ArrayView,
+  index: string,
+  clamp: boolean,
+): Expr {
+  const read = readElement(scope, array, index);
+  if (clamp || !hasHeader(array)) {
+    return read;
+  }
+  const empty = zeroOf(scope.codegen, read.type);
+  return { code: `(${index} < ${lengthOf(array)} ? ${read.code} : ${empty})`, type: read.type };
+}
+
+/** Runs `body` for every element before `limit`, from the end down to index 0. */
+function eachElementReverse(
+  scope: FunctionScope,
+  array: ArrayView,
+  body: (round: Round) => void,
+  { limit = lengthOf(array), clamp = true }: ReverseOptions = {},
+): void {
+  const left = localName(scope, "left");
+  const index = localName(scope, "index");
+  scope.lines.push(`for (uint16_t ${left} = ${limit}; ${left} > 0; ${left}--) {`);
+  if (clamp && array.storage === "param" && array.isHeap) {
+    const length = lengthOf(array);
+    scope.lines.push(`if (${left} > ${length}) ${left} = ${length};`, `if (${left} == 0) break;`);
+  }
+  scope.lines.push(`uint16_t ${index} = ${left} - 1u;`);
+  body({ index, element: reverseElement(scope, array, index, clamp) });
+  scope.lines.push("}");
+}
+
 export function callbackArguments({ index, element }: Round): readonly Expr[] {
   return [element, { code: index, type: U16 }];
 }
@@ -117,12 +158,26 @@ interface Search {
   readonly found: (round: Round) => readonly string[];
   /** Keeps the element while the callback runs. */
   readonly keep?: (element: Expr) => Expr;
+  readonly reverse?: boolean;
+}
+
+function loopSearch(
+  scope: FunctionScope,
+  array: ArrayView,
+  reverse: boolean,
+  body: (round: Round) => void,
+): void {
+  if (reverse) {
+    eachElementReverse(scope, array, body, { clamp: false });
+  } else {
+    eachElement(scope, array, body);
+  }
 }
 
 function search(scope: FunctionScope, { call, array }: MethodCall, options: Search): void {
-  const { callback, end, found, keep } = options;
+  const { callback, end, found, keep, reverse = false } = options;
   const isMatch = temporary(scope, "match", BOOL);
-  eachElement(scope, array, (round) => {
+  loopSearch(scope, array, reverse, (round) => {
     const element = keep?.(round.element) ?? round.element;
     const args = callbackArguments({ ...round, element });
     const result: CallbackResult = { kind: "test", code: isMatch };
@@ -163,27 +218,34 @@ function testElements(end: boolean): Method {
   };
 }
 
-function findIndex(scope: FunctionScope, method: MethodCall): Expr {
-  const callback = callbackOf(scope, method, 2);
-  if (callback === undefined) {
-    return INVALID;
-  }
-  const result = temporary(scope, "found", I32);
-  scope.lines.push(`${result} = ${NOT_FOUND};`);
-  search(scope, method, { callback, end: true, found: ({ index }) => [`${result} = ${index};`] });
-  return { code: result, type: I32 };
+function indexSearch(reverse: boolean): Method {
+  return (scope, method) => {
+    const callback = callbackOf(scope, method, 2);
+    if (callback === undefined) {
+      return INVALID;
+    }
+    const result = temporary(scope, "found", I32);
+    scope.lines.push(`${result} = ${NOT_FOUND};`);
+    search(scope, method, {
+      callback,
+      end: true,
+      reverse,
+      found: ({ index }) => [`${result} = ${index};`],
+    });
+    return { code: result, type: I32 };
+  };
 }
 
 /** The value that `reduce` starts with, in the variable that collects the result. */
-function initialResult(scope: FunctionScope, call: CallExpression): Expr {
+function initialResult(scope: FunctionScope, call: CallExpression, method: string): Expr {
   const [, initial] = call.arguments;
   const { codegen, unit } = scope;
   const fact = codegen.analysis.project.facts.ofNode.get(call) ?? VOID;
   const type = placeType(codegen, { node: call, key: unit?.key ?? "", fact, isAnnotated: false });
   if (initial === undefined || type === undefined || type.kind === "void") {
     const message = initial
-      ? "`reduce` can only result in a number, a boolean, a string or a struct"
-      : "`reduce` needs an initial value; without one, an empty array throws";
+      ? `\`${method}\` can only result in a number, a boolean, a string or a struct`
+      : `\`${method}\` needs an initial value; without one, an empty array throws`;
     return fail(scope, call, message);
   }
   const value = lowerAs(scope, initial, type);
@@ -191,21 +253,24 @@ function initialResult(scope: FunctionScope, call: CallExpression): Expr {
   return { code, type };
 }
 
-function reduce(scope: FunctionScope, method: MethodCall): Expr {
-  const { call, array } = method;
-  const callback = callbackOf(scope, method, 3);
-  const result = callback === undefined ? INVALID : initialResult(scope, call);
-  if (callback === undefined || result === INVALID) {
-    return INVALID;
-  }
-  const { code, type } = result;
-  const value = { code, type: valueType(type) };
-  eachElement(scope, array, (round) => {
-    const args = [value, ...callbackArguments(round)];
-    runCallback(scope, { callback, node: call, args, result: { kind: "value", code, type } });
-  });
-  widenTotal(type);
-  return value;
+function reduceElements(reverse: boolean): Method {
+  return (scope, method) => {
+    const { call, array } = method;
+    const callback = callbackOf(scope, method, 3);
+    const result = callback === undefined ? INVALID : initialResult(scope, call, method.method);
+    if (callback === undefined || result === INVALID) {
+      return INVALID;
+    }
+    const { code, type } = result;
+    const value = { code, type: valueType(type) };
+    const loop = reverse ? eachElementReverse : eachElement;
+    loop(scope, array, (round) => {
+      const args = [value, ...callbackArguments(round)];
+      runCallback(scope, { callback, node: call, args, result: { kind: "value", code, type } });
+    });
+    widenTotal(type);
+    return value;
+  };
 }
 
 /* ---- Methods that compare ---- */
@@ -239,11 +304,51 @@ function startIndex(scope: FunctionScope, array: ArrayView, node: Node | undefin
   return start;
 }
 
+function fromPosition(scope: FunctionScope, node: Node): OptionalExpr {
+  const optional = mayBeMissing(scope, node) ? optionalValue(scope, node) : undefined;
+  if (optional?.isPresent === "false") {
+    return { isPresent: "false", value: constantExpr(scope, 0) };
+  }
+  return { ...optional, value: integerIndex(scope, node, optional?.value) };
+}
+
+function clampLastIndex(scope: FunctionScope, array: ArrayView, fromExpr: string): string {
+  const from = temporary(scope, "from", I32);
+  const limit = temporary(scope, "limit", U16);
+  const helper = use(scope.codegen, "panio_last_index");
+  scope.lines.push(`${from} = ${fromExpr};`, `${limit} = ${helper}(${from}, ${lengthOf(array)});`);
+  return limit;
+}
+
+/** Where a reverse search ends (exclusive), counting negative positions from the end. */
+function endIndex(scope: FunctionScope, array: ArrayView, node: Node | undefined): string {
+  if (node === undefined) {
+    return lengthOf(array);
+  }
+  if (isUndefined(scope, node)) {
+    return `${use(scope.codegen, "panio_last_index")}(0, ${lengthOf(array)})`;
+  }
+  const { value: position, isPresent } = fromPosition(scope, node);
+  if (position === INVALID) {
+    return "0";
+  }
+  const code = saturate(scope, position, "i32");
+  return clampLastIndex(
+    scope,
+    array,
+    isPresent === undefined ? code : `${isPresent} ? ${code} : 0`,
+  );
+}
+
+function strictEqual(scope: FunctionScope, node: Node, left: Expr, right: Expr): string {
+  return compareValues(scope, node, "==", { left, right }).code;
+}
+
 /** `includes` finds `NaN`, unlike `===`. */
 function sameValue(scope: FunctionScope, node: Node, element: Expr, sought: Expr): string {
   return isScalar(element.type, "f32") && isNumeric(sought.type)
     ? `${use(scope.codegen, "panio_same_f32")}(${element.code}, ${coerce(scope, node, sought, element.type)})`
-    : compareValues(scope, node, "==", { left: element, right: sought }).code;
+    : strictEqual(scope, node, element, sought);
 }
 
 interface Match {
@@ -251,28 +356,39 @@ interface Match {
   readonly missing: string;
   readonly found: (index: string) => string;
   readonly isEqual: (scope: FunctionScope, node: Node, element: Expr, sought: Expr) => string;
+  readonly reverse?: boolean;
 }
 
-function lookUp({ type, missing, found, isEqual }: Match): Method {
+function loopMatch(
+  scope: FunctionScope,
+  array: ArrayView,
+  bound: string,
+  reverse: boolean,
+  body: (round: Round) => void,
+): void {
+  if (reverse) {
+    eachElementReverse(scope, array, body, { limit: bound });
+  } else {
+    eachElement(scope, array, body, bound);
+  }
+}
+
+function lookUp({ type, missing, found, isEqual, reverse = false }: Match): Method {
   return (scope, { array, call, method }) => {
     const [value, from] = call.arguments;
     if (value === undefined || array.element.kind === "struct") {
-      const message = `\`${method}\` compares objects by identity, which the device does not have; use \`some\` or \`findIndex\``;
+      const alt = reverse ? "findLastIndex" : "findIndex";
+      const message = `\`${method}\` compares objects by identity, which the device does not have; use \`some\` or \`${alt}\``;
       return fail(scope, call, message);
     }
     const sought = soughtValue(scope, value);
-    const start = startIndex(scope, array, from);
+    const bound = reverse ? endIndex(scope, array, from) : startIndex(scope, array, from);
     const result = temporary(scope, "found", type);
     scope.lines.push(`${result} = ${missing};`);
-    eachElement(
-      scope,
-      array,
-      ({ index, element }) => {
-        const test = isEqual(scope, value, element, sought);
-        scope.lines.push(`if (${ungroup(test)}) {`, `${result} = ${found(index)};`, "break;", "}");
-      },
-      start,
-    );
+    loopMatch(scope, array, bound, reverse, ({ index, element }) => {
+      const test = isEqual(scope, value, element, sought);
+      scope.lines.push(`if (${ungroup(test)}) {`, `${result} = ${found(index)};`, "break;", "}");
+    });
     return { code: result, type };
   };
 }
@@ -287,32 +403,49 @@ const METHODS: Readonly<Record<string, Method>> = {
   forEach,
   some: testElements(true),
   every: testElements(false),
-  findIndex,
-  reduce,
+  findIndex: indexSearch(false),
+  findLastIndex: indexSearch(true),
+  reduce: reduceElements(false),
+  reduceRight: reduceElements(true),
   includes: lookUp({ type: BOOL, missing: "false", found: () => "true", isEqual: sameValue }),
   indexOf: lookUp({
     type: I32,
     missing: String(NOT_FOUND),
     found: (index) => index,
-    isEqual: (scope, node, left, right) => compareValues(scope, node, "==", { left, right }).code,
+    isEqual: strictEqual,
+  }),
+  lastIndexOf: lookUp({
+    type: I32,
+    missing: String(NOT_FOUND),
+    found: (index) => index,
+    isEqual: strictEqual,
+    reverse: true,
   }),
 };
 
 /* ---- Methods that may return nothing ---- */
 
-function find(scope: FunctionScope, method: MethodCall): OptionalExpr {
-  const callback = callbackOf(scope, method, 2);
-  if (callback === undefined) {
-    return { value: INVALID };
-  }
-  const type = valueType(method.array.element);
-  const keep = keptElement(scope, method.call, method.array);
-  const isFound = temporary(scope, "found", BOOL);
-  const { code } = keep({ code: zeroOf(scope.codegen, type), type });
-  scope.lines.push(`${isFound} = false;`);
-  search(scope, method, { callback, end: true, keep, found: () => [`${isFound} = true;`] });
-  scope.lines.push(`(void)${code};`);
-  return { isPresent: isFound, value: matchedElement(scope, method.call, { code, type }) };
+function findElement(reverse: boolean): OptionalMethod {
+  return (scope, method) => {
+    const callback = callbackOf(scope, method, 2);
+    if (callback === undefined) {
+      return { value: INVALID };
+    }
+    const type = valueType(method.array.element);
+    const keep = keptElement(scope, method.call, method.array);
+    const isFound = temporary(scope, "found", BOOL);
+    const { code } = keep({ code: zeroOf(scope.codegen, type), type });
+    scope.lines.push(`${isFound} = false;`);
+    search(scope, method, {
+      callback,
+      end: true,
+      reverse,
+      keep,
+      found: () => [`${isFound} = true;`],
+    });
+    scope.lines.push(`(void)${code};`);
+    return { isPresent: isFound, value: matchedElement(scope, method.call, { code, type }) };
+  };
 }
 
 function headerAt(scope: FunctionScope, array: ArrayView, position: number): OptionalExpr {
@@ -364,7 +497,8 @@ type OptionalMethod = (scope: FunctionScope, call: MethodCall) => OptionalExpr;
 
 const OPTIONAL_METHODS: Readonly<Record<string, OptionalMethod>> = {
   at,
-  find,
+  find: findElement(false),
+  findLast: findElement(true),
   pop: (scope, { array }) => pop(scope, array),
   shift: (scope, { array }) => shift(scope, array),
 };

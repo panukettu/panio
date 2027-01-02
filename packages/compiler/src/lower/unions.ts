@@ -316,6 +316,19 @@ function lowerOptionalUnionField(
   return { isPresent: afterSetup(source, match), value: { code, type: valueType(inner) } };
 }
 
+function absentUnionField(
+  codegen: Codegen,
+  union: StructType,
+  variants: readonly Variant[],
+  name: string,
+): OptionalExpr | undefined {
+  const all = variantEntries(union, variants, "", name);
+  const inner = all.length > 0 ? commonInnerType(all) : undefined;
+  return (
+    inner && { isPresent: "false", value: { code: zeroOf(codegen, inner), type: valueType(inner) } }
+  );
+}
+
 export function optionalUnionField(
   scope: FunctionScope,
   owner: Expr,
@@ -333,6 +346,9 @@ export function optionalUnionField(
     scope.codegen.analysis.project.facts.ofNode.get(unwrap(ownerNode)),
   );
   const probed = variantEntries(type, variants, "", name);
+  if (probed.length === 0) {
+    return absentUnionField(scope.codegen, type, type.union.variants, name);
+  }
   if (!needsOptionalUnionField(variants, probed)) {
     return undefined;
   }
@@ -419,6 +435,12 @@ function textLength(codegen: Codegen, { type, code, constant }: Expr): Expr | un
   }
   if (isSlice(type)) {
     return { code: `${use(codegen, "panio_slice_length")}(${code})`, type: U16 };
+  }
+  if (isScalar(type, "symbol")) {
+    return {
+      code: `${use(codegen, "panio_text_length")}(${use(codegen, "panio_symbol_name")}(${code}))`,
+      type: U16,
+    };
   }
   if (!isScalar(type, "string")) {
     return undefined;

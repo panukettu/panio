@@ -59,8 +59,8 @@ export function argument({ node }: DeviceContext, index: number): Node | undefin
   return node.arguments?.[index];
 }
 
-export function option({ options }: OptionContext, key: string): Node | undefined {
-  return options && recordProperty(options, key);
+export function option({ analysis, options }: OptionContext, key: string): Node | undefined {
+  return options && recordProperty(options, key, analysis);
 }
 
 export function constant(

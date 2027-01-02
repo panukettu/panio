@@ -4,14 +4,20 @@ import {
   type ObjectLiteralExpression,
   isIdentifier,
   isObjectLiteralExpression,
-  isPropertyAccessExpression,
   isVariableDeclaration,
 } from "tsrs/ast";
 
-import { outermost, unwrap } from "../ast.ts";
+import { isMemberNode, outermost, unwrap } from "../ast.ts";
 import type { Analysis } from "../types.ts";
 import { findPrograms } from "./program.ts";
-import { configValue, declarationRef, programConfig, recordProperty, resolveRef } from "./refs.ts";
+import {
+  accessKey,
+  configValue,
+  declarationRef,
+  programConfig,
+  recordProperty,
+  resolveRef,
+} from "./refs.ts";
 import { projectNodes } from "./resizes.ts";
 import { isRead } from "./state-groups.ts";
 
@@ -37,7 +43,7 @@ function initialUses(
   fields: ObjectLiteralExpression,
 ): readonly Node[] {
   return projectNodes(analysis)
-    .filter((node) => isIdentifier(node) || isPropertyAccessExpression(node))
+    .filter((node) => isIdentifier(node) || isMemberNode(node))
     .filter((node) => {
       const ref = isRead(node) ? resolveRef(analysis, node) : undefined;
       return ref?.kind === "record" && ref.node === fields;
@@ -46,15 +52,15 @@ function initialUses(
 }
 
 /** The `.led.isOn` in `state.led.isOn` for the name `state`, as far as these are state fields. */
-function memberPath(node: Node, fields: ObjectLiteralExpression): string {
+function memberPath(analysis: Analysis, node: Node, fields: ObjectLiteralExpression): string {
   const { parent } = outermost(node);
-  const key = isPropertyAccessExpression(parent) ? parent.name.text : "";
-  const value = recordProperty(fields, key);
+  const key = accessKey(analysis, parent) ?? "";
+  const value = recordProperty(fields, key, analysis);
   if (value === undefined) {
     return "";
   }
   const group = unwrap(value);
-  return `.${key}${isObjectLiteralExpression(group) ? memberPath(parent, group) : ""}`;
+  return `.${key}${isObjectLiteralExpression(group) ? memberPath(analysis, parent, group) : ""}`;
 }
 
 function programName(program: NewExpression): string {
@@ -71,7 +77,7 @@ export function checkInitialState(analysis: Analysis): boolean {
   }
   const uses = initialUses(analysis, program, fields);
   for (const node of uses) {
-    const live = `${programName(program)}.state${memberPath(node, fields)}`;
+    const live = `${programName(program)}.state${memberPath(analysis, node, fields)}`;
     const message = `\`${node.getText()}\` only holds the initial values; use \`${live}\``;
     analysis.reporter.error(node, "STATE_TYPE", message);
   }

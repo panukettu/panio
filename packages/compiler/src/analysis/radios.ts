@@ -5,7 +5,6 @@ import {
   type Node,
   type ParameterDeclaration,
   isCallExpression,
-  isComputedPropertyName,
 } from "tsrs/ast";
 
 import { isString } from "../ctypes.ts";
@@ -144,8 +143,8 @@ export function namedOption(analysis: Analysis, node: Node, name: string): Node 
   return namedEntry(analysis, node, name)?.value;
 }
 
-export function optionName(analysis: Analysis, { name }: Entry) {
-  return isComputedPropertyName(name) ? evaluate(analysis, name.expression) : propertyKey(name);
+export function optionName(analysis: Analysis, { name }: Entry): string | undefined {
+  return propertyKey(name, analysis);
 }
 
 export function checkStartAp(analysis: Analysis, call: CallExpression): void {
@@ -169,16 +168,6 @@ export function checkStartAp(analysis: Analysis, call: CallExpression): void {
 
 export function buildHttpServer(context: DeviceContext): HttpServerDevice {
   checkRadio(context, "wifi");
-  for (const property of context.options?.properties ?? []) {
-    const name = entryOf(property)?.name;
-    if (name && isComputedPropertyName(name)) {
-      context.analysis.reporter.error(
-        name,
-        "NOT_CONSTANT",
-        "HttpServer options must have plain names",
-      );
-    }
-  }
   return {
     ...deviceBase(context, []),
     kind: "HttpServer",
@@ -232,7 +221,7 @@ function buildChar(
   id: number,
   service: string,
 ): BleChar {
-  const key = propertyKey(name);
+  const key = propertyKey(name, analysis);
   if (key === undefined) {
     analysis.reporter.error(name, "NOT_CONSTANT", "characteristics must have plain names");
   }

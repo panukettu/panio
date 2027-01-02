@@ -1,6 +1,7 @@
 import {
   type Node,
   type ParameterDeclaration,
+  isArrayBindingPattern,
   isBlock,
   isFunctionDeclaration,
   isIdentifier,
@@ -20,6 +21,7 @@ import {
   bare,
   byAlignment,
   cIdentifier,
+  claimName,
   countsUsers,
   headerElement,
   headerOf,
@@ -42,6 +44,7 @@ import type {
   LoweredFunction,
   OutParam,
   StructType,
+  TypeFact,
   Analysis,
 } from "../types.ts";
 import { lowerEffect } from "./assignments.ts";
@@ -76,20 +79,25 @@ function unitKey(
   return [names.join(","), ...(out === undefined ? [] : [typeName(out)])].join("->");
 }
 
-function isPlainName({ name, dotDotDotToken }: ParameterDeclaration): boolean {
-  return isIdentifier(name) && dotDotDotToken === undefined;
+function isSupportedParam({ name, dotDotDotToken }: ParameterDeclaration): boolean {
+  return dotDotDotToken === undefined && (isIdentifier(name) || isObjectBindingPattern(name));
+}
+
+function unsupportedParamMessage(node: ParameterDeclaration): string {
+  if (node.dotDotDotToken !== undefined) {
+    return "rest parameters are not supported";
+  }
+  if (isArrayBindingPattern(node.name)) {
+    return "array destructuring is not supported";
+  }
+  return `\`${node.getText()}\` has no fixed-size C layout; refer to devices and channels by name`;
 }
 
 function unsupportedParameter(
   { analysis: { reporter } }: Codegen,
   node: ParameterDeclaration,
 ): undefined {
-  const message = `\`${node.getText()}\` has no fixed-size C layout; refer to devices and channels by name`;
-  reporter.error(
-    node,
-    "UNSUPPORTED",
-    isPlainName(node) ? message : "parameters must be plain names",
-  );
+  reporter.error(node, "UNSUPPORTED", unsupportedParamMessage(node));
 }
 
 /** A parameter, the copy of the function that it belongs to, and the type that this copy is for. */
@@ -106,14 +114,19 @@ function recordArgument(param: CType | undefined, argument: CType | undefined): 
   }
 }
 
+function paramFact(analysis: Analysis, node: ParameterDeclaration): TypeFact | undefined {
+  const fact = isSupportedParam(node) ? analysis.project.facts.ofNode.get(node.name) : undefined;
+  return isObjectBindingPattern(node.name) && fact?.kind !== "struct" ? undefined : fact;
+}
+
 /** One C function has one element type, so arrays of another one get a copy of the function. */
 function paramType(codegen: Codegen, { node, key, argument }: ParamSource): CType | undefined {
   const http = httpParameter(codegen.analysis, node);
   if (http !== undefined) {
     return http;
   }
-  const fact = codegen.analysis.project.facts.ofNode.get(node.name);
-  if (!isPlainName(node) || fact === undefined) {
+  const fact = paramFact(codegen.analysis, node);
+  if (fact === undefined) {
     return undefined;
   }
   if (fact.kind === "sequence") {
@@ -124,11 +137,13 @@ function paramType(codegen: Codegen, { node, key, argument }: ParamSource): CTyp
   return type;
 }
 
-function lowerParameter(codegen: Codegen, source: ParamSource): Field {
+function lowerParameter(codegen: Codegen, source: ParamSource, taken: Set<string>): Field {
   const { node } = source;
   const type = paramType(codegen, source) ?? unsupportedParameter(codegen, node) ?? U8;
-  const name = isIdentifier(node.name) ? node.name.text : "param";
-  return { name: `v_${cIdentifier(name)}`, type };
+  const name = isIdentifier(node.name)
+    ? `v_${cIdentifier(node.name.text)}`
+    : claimName(taken, "v_param");
+  return { name, type };
 }
 
 function returnType(codegen: Codegen, node: FunctionNode, key: string): CType {
@@ -231,8 +246,13 @@ function createUnit(
   key: string,
   role: FunctionRole,
 ): FunctionUnit {
+  const taken = new Set(
+    [...node.parameters].flatMap(({ name }) =>
+      isIdentifier(name) ? [`v_${cIdentifier(name.text)}`] : [],
+    ),
+  );
   const params = [...node.parameters].map((parameter, index) =>
-    lowerParameter(codegen, { node: parameter, key, argument: role.args[index] }),
+    lowerParameter(codegen, { node: parameter, key, argument: role.args[index] }, taken),
   );
   const name = declaredName(node);
   const suspends = canSuspend(codegen.analysis, node);
@@ -316,12 +336,13 @@ function ownParameters(scope: FunctionScope, { parameters }: FunctionNode, body:
   }
 }
 
-/** The context of a route can be taken apart where the function gets it. */
+/** Unpacks destructured object parameters into local bindings. */
 function unpackParameters(scope: FunctionScope, { parameters }: FunctionNode): void {
   for (const parameter of parameters) {
     const passed = scope.locals.get(parameter);
     if (passed !== undefined && isObjectBindingPattern(parameter.name)) {
-      lowerPattern(scope, parameter.name, () => passed);
+      const { name } = parameter;
+      inRegion(scope, "statement", parameter, () => lowerPattern(scope, name, () => passed));
     }
   }
 }

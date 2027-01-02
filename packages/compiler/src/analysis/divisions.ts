@@ -4,29 +4,28 @@ import {
   SyntaxKind,
   isBinaryExpression,
   isBindingElement,
-  isPropertyAccessExpression,
 } from "tsrs/ast";
 
 import { descendants } from "../ast.ts";
 import type { Analysis } from "../types.ts";
 import { evaluate } from "./constants.ts";
 import { DIVISIONS, isTested, sourcesOf } from "./guards.ts";
+import { accessKey, elementKey } from "./refs.ts";
 
 const QUOTIENTS = new Set([SyntaxKind.SlashToken, SyntaxKind.SlashEqualsToken]);
 
 /** `xs.length`, or `length` in `const { length } = xs`. */
-function isLength(node: Node): boolean {
-  if (isBindingElement(node)) {
-    return (node.propertyName ?? node.name)?.getText() === "length";
-  }
-  return isPropertyAccessExpression(node) && node.name.text === "length";
+function isLength(analysis: Analysis, node: Node): boolean {
+  return isBindingElement(node)
+    ? elementKey(node, analysis) === "length"
+    : accessKey(analysis, node) === "length";
 }
 
 /** Nothing divides by the length of an empty array while the array is empty on purpose. */
 function readsLength(analysis: Analysis, divisor: Node): boolean {
   return [...sourcesOf(analysis, [divisor])]
     .flatMap((source) => [source, ...descendants(source)])
-    .some(isLength);
+    .some((node) => isLength(analysis, node));
 }
 
 /** People write `1 / 0` on purpose, for infinity. */

@@ -1,5 +1,6 @@
-import { type CallExpression, isCallExpression, isPropertyAccessExpression } from "tsrs/ast";
+import { type CallExpression, isCallExpression } from "tsrs/ast";
 
+import { isMemberNode, unwrap } from "../ast.ts";
 import { isAudioDevice, isSignalDevice } from "../drivers/signal-methods.ts";
 import type {
   Analysis,
@@ -24,6 +25,7 @@ import {
   intOption,
   option,
 } from "./options.ts";
+import { accessKey } from "./refs.ts";
 import { projectNodes } from "./resizes.ts";
 import { calledDevice } from "./transfers.ts";
 import { claim } from "./wiring.ts";
@@ -46,15 +48,17 @@ const LAST_AUDIO_SLOT = 1;
 
 const SENDING_METHODS = new Set(["tx", "txRx", "send"]);
 
-function isSending({ expression }: CallExpression): boolean {
-  return isPropertyAccessExpression(expression) && SENDING_METHODS.has(expression.name.text);
+function isSending(analysis: Analysis, { expression }: CallExpression): boolean {
+  const callee = unwrap(expression);
+  const name = isMemberNode(callee) ? accessKey(analysis, callee) : undefined;
+  return name !== undefined && SENDING_METHODS.has(name);
 }
 
 /** Whether the program sends anything through the device, for which the pin has to be an output. */
 function sends({ analysis, node }: DeviceContext): boolean {
   return projectNodes(analysis)
     .filter(isCallExpression)
-    .some((call) => isSending(call) && calledDevice(analysis, call)?.node === node);
+    .some((call) => isSending(analysis, call) && calledDevice(analysis, call)?.node === node);
 }
 
 function linePin(context: DeviceContext, role: PinRole): PinClaim | undefined {

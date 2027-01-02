@@ -1,13 +1,14 @@
 import type { BinaryExpression, Node } from "tsrs/ast";
 
+import { isPure } from "../analysis/constants.ts";
 import { isUndefinedName } from "../analysis/refs.ts";
 import { containsCall } from "../ast.ts";
 import { BOOL, headerElement } from "../ctypes.ts";
-import type { Expr, FunctionScope, OptionalExpr } from "../types.ts";
+import type { Captured, Expr, FunctionScope, OperandPair, OptionalExpr } from "../types.ts";
 import { compareValues, truthOf } from "./expressions.ts";
 import { mayBeMissing, optionalValue } from "./optionals.ts";
 import { checkOperandOrder } from "./order.ts";
-import { INVALID, fail, temporary } from "./values.ts";
+import { INVALID, capture, fail, group, temporary, zeroOf } from "./values.ts";
 
 interface OptionalPair {
   readonly left: OptionalExpr;
@@ -33,6 +34,9 @@ function testPresence(
   isAbsence: boolean,
 ): Expr {
   const { isPresent, value } = optionalValue(scope, operand);
+  if (isPresent === "false") {
+    return { code: String(isAbsence), type: BOOL };
+  }
   if (isPresent !== undefined) {
     return { code: `${isAbsence ? "!" : ""}${isPresent}`, type: BOOL };
   }
@@ -56,17 +60,77 @@ export function lowerPresence(
     : undefined;
 }
 
-/** A call runs even if the other side is missing, so its result is computed first. */
-function comparedValue(scope: FunctionScope, node: Node, setup: string[]): OptionalExpr {
-  const optional = optionalValue(scope, node);
-  const { code, type, constant } = optional.value;
-  const isAlwaysRun = optional.isPresent !== undefined || constant !== undefined;
-  if (isAlwaysRun || optional.value === INVALID || !containsCall(node)) {
+function discardSide(scope: FunctionScope, node: Node, { value }: OptionalExpr): void {
+  if (value === INVALID || value.type.kind === "void" || value.constant !== undefined) {
+    return;
+  }
+  if (!isPure(scope.codegen.analysis, node)) {
+    scope.lines.push(`(void)${group(value.code)};`);
+  }
+}
+
+function storeOther(scope: FunctionScope, { value }: OptionalExpr): OptionalExpr {
+  const name = temporary(scope, "other", value.type);
+  scope.lines.push(`${name} = ${value.code};`);
+  return { value: { code: name, type: value.type } };
+}
+
+function materializePresent(
+  scope: FunctionScope,
+  optional: OptionalExpr,
+  needsValue: boolean,
+): OptionalExpr {
+  const { isPresent, value } = optional;
+  if (isPresent === "false" || value === INVALID) {
     return optional;
   }
-  const name = temporary(scope, "other", type);
-  setup.push(`${name} = ${code}`);
-  return { value: { code: name, type } };
+  if (isPresent === undefined) {
+    return !needsValue || value.constant !== undefined ? optional : storeOther(scope, optional);
+  }
+  const flag = temporary(scope, "present", BOOL);
+  scope.lines.push(`${flag} = ${isPresent};`);
+  if (!needsValue || value.constant !== undefined) {
+    return { isPresent: flag, value };
+  }
+  const held = temporary(scope, "other", value.type);
+  scope.lines.push(`${held} = ${flag} ? ${value.code} : ${zeroOf(scope.codegen, value.type)};`);
+  return { isPresent: flag, value: { code: held, type: value.type } };
+}
+
+/** A call runs even if the other side is missing, so its result is computed first. */
+function storeCallOperand(
+  scope: FunctionScope,
+  node: Node,
+  optional: OptionalExpr,
+  otherMissing: boolean,
+): OptionalExpr {
+  if (optional.isPresent !== undefined || optional.value === INVALID) {
+    return optional;
+  }
+  if (otherMissing) {
+    discardSide(scope, node, optional);
+    return optional;
+  }
+  return optional.value.constant !== undefined || !containsCall(node)
+    ? optional
+    : storeOther(scope, optional);
+}
+
+function prepareLeft(
+  scope: FunctionScope,
+  node: Node,
+  left: OptionalExpr,
+  right: Captured<OptionalExpr>,
+): OptionalExpr {
+  const rightMissing = right.value.isPresent === "false";
+  if (right.setup.length === 0) {
+    return storeCallOperand(scope, node, left, rightMissing);
+  }
+  if (rightMissing && left.isPresent === undefined) {
+    discardSide(scope, node, left);
+    return left;
+  }
+  return materializePresent(scope, left, !rightMissing);
 }
 
 /** A missing value equals nothing but another missing value. */
@@ -76,6 +140,49 @@ function equalityCode({ left, right }: OptionalPair, equal: string, isNegated: b
   }
   const isMissing = `${isNegated ? "" : "!"}${right.isPresent}`;
   return `(${left.isPresent} ? ${whenPresent(right, equal, isNegated)} : ${isMissing})`;
+}
+
+export interface OptionalComparison {
+  readonly node: Node;
+  readonly left: Node;
+  readonly right: Node;
+  readonly isNegated?: boolean;
+  readonly compare: (operands: OperandPair) => Expr;
+}
+
+function missingEquality({ left, right }: OptionalPair, isNegated: boolean): string | undefined {
+  if (left.isPresent !== "false" && right.isPresent !== "false") {
+    return undefined;
+  }
+  const other = left.isPresent === "false" ? right : left;
+  if (other.isPresent === "false") {
+    return String(!isNegated);
+  }
+  if (other.isPresent === undefined) {
+    return String(isNegated);
+  }
+  return isNegated ? other.isPresent : `!${group(other.isPresent)}`;
+}
+
+export function lowerOptionalComparison(
+  scope: FunctionScope,
+  { node, left, right, isNegated = false, compare }: OptionalComparison,
+): Expr {
+  checkOperandOrder(scope, node, [left, right]);
+  const rawLeft = optionalValue(scope, left);
+  const rawRight = capture(scope, () => optionalValue(scope, right));
+  const leftVal = prepareLeft(scope, left, rawLeft, rawRight);
+  scope.lines.push(...rawRight.setup);
+  const rightVal = storeCallOperand(scope, right, rawRight.value, leftVal.isPresent === "false");
+  const pair = { left: leftVal, right: rightVal };
+  const missing = missingEquality(pair, isNegated);
+  if (missing !== undefined) {
+    return { code: missing, type: BOOL };
+  }
+  const equal = compare({ left: pair.left.value, right: pair.right.value });
+  return equal === INVALID
+    ? INVALID
+    : { ...equal, code: equalityCode(pair, equal.code, isNegated) };
 }
 
 /** `a === b` where a side can be `undefined`. */
@@ -88,20 +195,20 @@ export function lowerOptionalEquality(
   if (!isEquality || ![node.left, node.right].some((side) => mayBeMissing(scope, side))) {
     return undefined;
   }
-  checkOperandOrder(scope, node, [node.left, node.right]);
-  const setup: string[] = [];
-  const pair = {
-    left: comparedValue(scope, node.left, setup),
-    right: comparedValue(scope, node.right, setup),
-  };
-  const operands = { left: pair.left.value, right: pair.right.value };
-  const equal = compareValues(scope, node, operator, operands);
-  const code = equalityCode(pair, equal.code, operator === "!=");
-  return { ...equal, code: setup.length === 0 ? code : `(${[...setup, code].join(", ")})` };
+  return lowerOptionalComparison(scope, {
+    node,
+    left: node.left,
+    right: node.right,
+    isNegated: operator === "!=",
+    compare: (operands) => compareValues(scope, node, operator, operands),
+  });
 }
 
 /** A missing value is false, and so is a zero; a struct that exists is true. */
 export function optionalTruth(scope: FunctionScope, node: Node, optional: OptionalExpr): string {
+  if (optional.isPresent === "false") {
+    return "false";
+  }
   const { type } = optional.value;
   return type.kind === "struct" || headerElement(type) !== undefined
     ? (optional.isPresent ?? "true")

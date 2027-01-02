@@ -12,7 +12,7 @@ import type { Codegen, Expr, FunctionScope, OperandPair } from "../types.ts";
 import { combineNumbers, lowerExpression, lowerOperands } from "./expressions.ts";
 import { commonNumber, isWide } from "./numbers.ts";
 import { checkOperandOrder } from "./order.ts";
-import { INVALID, cast, fail, use } from "./values.ts";
+import { INVALID, cast, fail, group, intLiteral, use } from "./values.ts";
 
 type ExprPair = readonly [Expr, Expr];
 type MathLowering = (
@@ -141,6 +141,48 @@ function lowerHypot(
   return { code: others.length === 0 ? `${use(codegen, "fabsf")}(${code})` : code, type: F32 };
 }
 
+function lowerFround(
+  _: FunctionScope,
+  __: CallExpression,
+  [value]: readonly Expr[],
+): Expr | undefined {
+  return value === undefined ? undefined : { code: cast(value, F32), type: F32 };
+}
+
+function toUint32Code(codegen: Codegen, expr: Expr): string {
+  if (typeof expr.constant === "number") {
+    return intLiteral(expr.constant >>> 0, "u32");
+  }
+  if (isScalar(expr.type, "f32")) {
+    return `${use(codegen, "panio_to_u32_f32")}(${expr.code})`;
+  }
+  return cast(expr, U32);
+}
+
+function lowerImul(
+  { codegen }: FunctionScope,
+  _: CallExpression,
+  [left, right]: readonly Expr[],
+): Expr | undefined {
+  if (left === undefined || right === undefined) {
+    return undefined;
+  }
+  const a = `(int32_t)${group(toUint32Code(codegen, left))}`;
+  const b = `(int32_t)${group(toUint32Code(codegen, right))}`;
+  return { code: `${use(codegen, "panio_imul")}(${a}, ${b})`, type: I32 };
+}
+
+function lowerClz32(
+  { codegen }: FunctionScope,
+  _: CallExpression,
+  [value]: readonly Expr[],
+): Expr | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  return { code: `${use(codegen, "panio_clz32")}(${toUint32Code(codegen, value)})`, type: I32 };
+}
+
 const MATH: Readonly<Record<string, MathLowering>> = {
   floor: rounding("panio_floor_i32"),
   ceil: rounding("panio_ceil_i32"),
@@ -149,7 +191,11 @@ const MATH: Readonly<Record<string, MathLowering>> = {
   min: extremum("min"),
   max: extremum("max"),
   abs: lowerAbs,
+  fround: lowerFround,
+  imul: lowerImul,
+  clz32: lowerClz32,
   sqrt: libm("sqrtf"),
+  cbrt: libm("cbrtf"),
   sin: libm("sinf"),
   cos: libm("cosf"),
   tan: libm("tanf"),
@@ -157,9 +203,18 @@ const MATH: Readonly<Record<string, MathLowering>> = {
   acos: libm("acosf"),
   atan: libm("atanf"),
   atan2: libm("atan2f"),
+  sinh: libm("sinhf"),
+  cosh: libm("coshf"),
+  tanh: libm("tanhf"),
+  asinh: libm("panio_asinh_f32"),
+  acosh: libm("panio_acosh_f32"),
+  atanh: libm("panio_atanh_f32"),
   pow: libm("powf"),
   exp: libm("expf"),
+  expm1: libm("panio_expm1_f32"),
   log: libm("logf"),
+  log1p: libm("panio_log1p_f32"),
+  log2: libm("panio_log2_f32"),
   log10: libm("log10f"),
   hypot: lowerHypot,
   sign: lowerSign,
@@ -168,6 +223,7 @@ const MATH: Readonly<Record<string, MathLowering>> = {
 
 export const LIBM_FUNCTIONS = [
   "sqrtf",
+  "cbrtf",
   "sinf",
   "cosf",
   "tanf",
@@ -175,6 +231,9 @@ export const LIBM_FUNCTIONS = [
   "acosf",
   "atanf",
   "atan2f",
+  "sinhf",
+  "coshf",
+  "tanhf",
   "powf",
   "expf",
   "logf",
@@ -182,6 +241,20 @@ export const LIBM_FUNCTIONS = [
   "hypotf",
   "fabsf",
   "fmodf",
+  "panio_log2_f32",
+  "panio_expm1_f32",
+  "panio_log1p_f32",
+  "panio_asinh_f32",
+  "panio_acosh_f32",
+  "panio_atanh_f32",
+  "panio_is_finite_f32",
+  "panio_is_integer_f32",
+  "panio_is_safe_f32",
+  "panio_f32_same_i64",
+  "panio_str_char_code_at",
+  "panio_to_u16_f32",
+  "panio_to_u32_f32",
+  "panio_text_codepoint_f32",
 ];
 
 export function lowerMath(scope: FunctionScope, node: CallExpression, name: string): Expr {

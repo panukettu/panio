@@ -176,7 +176,7 @@ function literalParts(scope: FunctionScope, name: string, value: Node): readonly
 function literalValues(scope: FunctionScope, node: ObjectLiteralExpression): EventValues {
   const entries = node.properties
     .flatMap((property) => entryOf(property) ?? [])
-    .map(({ name, value }) => [propertyKey(name) ?? "", value] as const);
+    .map(({ name, value }) => [propertyKey(name, scope.codegen.analysis) ?? "", value] as const);
   const names = new Set(entries.map(([name]) => name));
   const sent = [...EVENT_FIELDS.keys()].filter((name) => names.has(name));
   if (sent.join(",") !== [...names].join(",")) {
@@ -249,7 +249,7 @@ function fieldLines(codegen: Codegen, values: EventValues): readonly string[] {
 
 function eventLines(scope: FunctionScope, node: Node): readonly string[] {
   const event = unwrap(node);
-  const events = isPlainRecord(event)
+  const events = isPlainRecord(scope.codegen.analysis, event)
     ? [{ values: literalValues(scope, event) }]
     : heldEvents(scope, node);
   return events.flatMap(({ test, values }: HeldEvent) =>

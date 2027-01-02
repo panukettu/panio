@@ -1,20 +1,39 @@
 import {
   type CallExpression,
+  type ConditionalExpression,
   type Node,
   SyntaxKind,
   type TemplateExpression,
   isBinaryExpression,
   isCallExpression,
+  isConditionalExpression,
+  isObjectLiteralExpression,
   isPropertyAccessExpression,
+  isSpreadElement,
   isTemplateExpression,
+  isVoidExpression,
 } from "tsrs/ast";
 
-import { evaluate } from "../analysis/constants.ts";
-import { isConcatenation, isJoin, runsFunction, textOperands } from "../analysis/texts.ts";
-import { descendants, unwrap } from "../ast.ts";
+import { arraySource } from "../analysis/arrays.ts";
+import { evaluate, isValidCodePoint } from "../analysis/constants.ts";
+import { resolveRef } from "../analysis/refs.ts";
 import {
+  isBuiltText,
+  isConcatenation,
+  isGlobalStringCall,
+  isJoin,
+  isNumberFact,
+  isText,
+  runsFunction,
+  stringFactoryMethod,
+  textOperands,
+} from "../analysis/texts.ts";
+import { descendants, isComma, isOptionalChain, unwrap } from "../ast.ts";
+import {
+  BOOL,
   F32,
   STRING,
+  U16,
   VOID,
   intOf,
   isFlagged,
@@ -29,8 +48,12 @@ import {
   valueType,
 } from "../ctypes.ts";
 import type {
+  Analysis,
+  Captured,
   Expr,
   FunctionScope,
+  OptionalExpr,
+  TextChoice,
   TextPart,
   TextSink,
   TextTarget,
@@ -40,8 +63,9 @@ import type {
   Constant,
   ScalarType,
 } from "../types.ts";
+import { lowerEffect } from "./assignments.ts";
 import { lengthOf, readElement } from "./elements.ts";
-import { lowerExpression, lowerAs } from "./expressions.ts";
+import { lowerCondition, lowerExpression, lowerAs } from "./expressions.ts";
 import { appendArray, heapPlace } from "./items.ts";
 import { defineOwned, moveValue, storeValue } from "./managed.ts";
 import { methodCall, type MethodCall } from "./methods.ts";
@@ -55,10 +79,14 @@ import {
   borrowedText,
   capture,
   cast,
+  chooseCode,
   coerce,
   constantExpr,
   fail,
+  group,
   stringLiteral,
+  temporary,
+  ungroup,
   use,
   localName,
 } from "./values.ts";
@@ -71,14 +99,14 @@ const STACK_TEXT_BYTES = 64;
 /** The largest stack buffer for a message of `log`, including the NUL. */
 const LOG_BYTES = { avr: STACK_TEXT_BYTES, rp2: 256, esp32: 256 };
 
-/** The longest text of each number: `panio_text_f32` cuts off at 4294967040. */
+/** The longest text of each number; `panio_text_f32` prints up to `-FLT_MAX` (sign + 39 digits). */
 const NUMBER_BYTES: Partial<Record<ScalarType["name"], number>> = {
   u32: 10,
   i32: 11,
   i33: 11,
   i64: 20,
 };
-const WHOLE_FLOAT_BYTES = 11;
+const WHOLE_FLOAT_BYTES = 40;
 
 /** Adds a string that knows whether it is in flash. */
 const STRING_HELPER = "panio_text_string";
@@ -86,11 +114,15 @@ const STRING_HELPER = "panio_text_string";
 const SLICE_HELPER = "panio_text_slice";
 
 export function flashPart(text: string): readonly TextValue[] {
-  const args = `PANIO_STR(${stringLiteral(text)})`;
+  if (text === "") {
+    return [];
+  }
+  const literal = `PANIO_STR(${stringLiteral(text)})`;
   const { length: bytes } = new TextEncoder().encode(text);
-  return text === ""
-    ? []
-    : [{ kind: "value", helper: "panio_text_flash", args, isConstant: true, bytes }];
+  const hasNul = text.includes("\0");
+  const helper = hasNul ? "panio_text_flash_n" : "panio_text_flash";
+  const args = hasNul ? `${literal}, ${bytes}u` : literal;
+  return [{ kind: "value", helper, args, isConstant: true, bytes }];
 }
 
 function floatPart(code: string, decimals: number, isTrimmed: boolean): TextValue {
@@ -99,16 +131,32 @@ function floatPart(code: string, decimals: number, isTrimmed: boolean): TextValu
   return { kind: "value", helper: "panio_text_f32", args, bytes };
 }
 
-function numberPart(expr: Expr): TextValue {
+function radixBytes(name: ScalarType["name"], radix: number): number | undefined {
+  if (radix === 10) {
+    return NUMBER_BYTES[name];
+  }
+  if (name === "u32") {
+    return Math.ceil(32 / Math.log2(radix));
+  }
+  if (name === "i32" || name === "i33") {
+    return Math.ceil(32 / Math.log2(radix)) + 1;
+  }
+  return name === "i64" ? Math.ceil(64 / Math.log2(radix)) + 1 : undefined;
+}
+
+function numberPart(expr: Expr, radix = 10): TextValue {
   if (isScalar(expr.type, "f32")) {
     return floatPart(expr.code, 3, true);
   }
   const size = commonNumber([expr]);
-  const bytes = NUMBER_BYTES[size.name];
+  const bytes = radixBytes(size.name, radix);
+  const value = cast(expr, size);
+  const helper = radix === 10 ? `panio_text_${size.name}` : `panio_text_radix_${size.name}`;
+  const args = radix === 10 ? value : `${value}, ${radix}u`;
   return {
     kind: "value",
-    helper: `panio_text_${size.name}`,
-    args: cast(expr, size),
+    helper,
+    args,
     ...(bytes !== undefined && { bytes }),
   };
 }
@@ -146,9 +194,34 @@ export function valuePart(scope: FunctionScope, node: Node, expr: Expr): TextVal
 
 /** The constant `digits` of `toFixed(digits)`, if the text helper supports it. */
 function digitsOf(scope: FunctionScope, argument: Node | undefined): number | undefined {
-  const digits = argument === undefined ? 0 : evaluate(scope.codegen.analysis, argument);
-  const isValid = typeof digits === "number" && digits >= 0 && digits <= MAX_DECIMALS;
+  if (argument === undefined || isUndefined(scope, argument)) {
+    return 0;
+  }
+  const digits = evaluate(scope.codegen.analysis, argument);
+  const isValid =
+    typeof digits === "number" && Number.isInteger(digits) && digits >= 0 && digits <= MAX_DECIMALS;
   return isValid ? digits : undefined;
+}
+
+function radixOf(scope: FunctionScope, node: CallExpression): number | undefined {
+  const [argument] = node.arguments;
+  if (argument === undefined || isUndefined(scope, argument)) {
+    return 10;
+  }
+  const radix = evaluate(scope.codegen.analysis, argument);
+  if (typeof radix === "number") {
+    if (Number.isInteger(radix) && radix >= 2 && radix <= 36) {
+      return radix;
+    }
+    scope.codegen.analysis.reporter.error(
+      argument,
+      "NUMBER_RANGE",
+      "`toString` radix must be an integer in 2..36",
+    );
+    return undefined;
+  }
+  fail(scope, argument, "`toString` takes a constant integer radix in 2..36");
+  return undefined;
 }
 
 /** A value for later. With a heap, a string that a device keeps is copied if it can change. */
@@ -175,20 +248,640 @@ function readPart(scope: FunctionScope, node: Node, late?: LateEffects): Expr {
   return late === undefined ? lowerExpression(scope, node) : storedValue(scope, node, late);
 }
 
-function toFixedPart(scope: FunctionScope, node: Node, late?: LateEffects): TextValue | undefined {
-  if (!isCallExpression(node) || !isPropertyAccessExpression(node.expression)) {
-    return undefined;
+function intFixedPart(expr: Expr, digits: number): TextValue {
+  if (digits === 0) {
+    return numberPart(expr);
   }
-  const { name, expression } = node.expression;
-  if (name.text !== "toFixed") {
-    return undefined;
+  const size = commonNumber([expr]);
+  const whole = NUMBER_BYTES[size.name];
+  return {
+    kind: "value",
+    helper: `panio_text_${size.name}_fixed`,
+    args: `${cast(expr, size)}, ${digits}u`,
+    ...(whole !== undefined && { bytes: whole + 1 + digits }),
+  };
+}
+
+function toFixedValue(scope: FunctionScope, node: CallExpression, value: Expr): TextValue {
+  if (value === INVALID) {
+    return floatPart(INVALID.code, 0, false);
   }
   const digits = digitsOf(scope, node.arguments[0]);
-  const value = readPart(scope, expression, late);
   if (digits === undefined || !isNumeric(value.type)) {
     fail(scope, node, `\`toFixed\` takes a constant number of digits in 0..${MAX_DECIMALS}`);
+    return floatPart(INVALID.code, 0, false);
   }
-  return floatPart(cast(value, F32), digits ?? 0, false);
+  return intOf(value.type) !== undefined
+    ? intFixedPart(value, digits)
+    : floatPart(cast(value, F32), digits, false);
+}
+
+function numberToStringValue(scope: FunctionScope, node: CallExpression, value: Expr): TextValue {
+  const radix = radixOf(scope, node);
+  if (radix === undefined) {
+    return numberPart(value);
+  }
+  if (radix !== 10 && isScalar(value.type, "f32")) {
+    fail(scope, node, "`toString` with a non-10 radix is only supported on integers");
+    return numberPart(value);
+  }
+  return numberPart(value, radix);
+}
+
+interface FormatTarget {
+  readonly method: "toFixed" | "toString";
+  readonly receiver: Node;
+}
+
+function formatTarget(node: CallExpression): FormatTarget | undefined {
+  const { expression } = node;
+  if (!isPropertyAccessExpression(expression) || isOptionalChain(expression)) {
+    return undefined;
+  }
+  const { text } = expression.name;
+  return text === "toFixed" || text === "toString"
+    ? { method: text, receiver: expression.expression }
+    : undefined;
+}
+
+function toStringPart(
+  scope: FunctionScope,
+  node: CallExpression,
+  receiver: Node,
+  late?: LateEffects,
+): TextValue | undefined {
+  const fact = scope.codegen.analysis.project.facts.ofNode.get(receiver);
+  if (!isNumberFact(fact) && !isScalar(fact ?? VOID, "bool")) {
+    return undefined;
+  }
+  const value = readPart(scope, receiver, late);
+  if (value === INVALID || isScalar(value.type, "bool")) {
+    return valuePart(scope, node, value);
+  }
+  return numberToStringValue(scope, node, value);
+}
+
+function formatPart(scope: FunctionScope, node: Node, late?: LateEffects): TextValue | undefined {
+  if (!isCallExpression(node)) {
+    return undefined;
+  }
+  const target = formatTarget(node);
+  if (target === undefined) {
+    return undefined;
+  }
+  return target.method === "toFixed"
+    ? toFixedValue(scope, node, readPart(scope, target.receiver, late))
+    : toStringPart(scope, node, target.receiver, late);
+}
+
+function lowerBoolToString(scope: FunctionScope, value: Expr): Expr {
+  const yes = constantExpr(scope, "true");
+  const no = constantExpr(scope, "false");
+  return { code: `(${group(value.code)} ? ${yes.code} : ${no.code})`, type: yes.type };
+}
+
+function lowerNumberBuild(
+  scope: FunctionScope,
+  node: CallExpression,
+  receiver: Node,
+  format: (scope: FunctionScope, call: CallExpression, value: Expr) => TextValue,
+): Expr {
+  const value = lowerExpression(scope, receiver);
+  return value === INVALID ? INVALID : buildText(scope, node, [format(scope, node, value)]);
+}
+
+function lowerToStringCall(
+  scope: FunctionScope,
+  node: CallExpression,
+  receiver: Node,
+): Expr | undefined {
+  const fact = scope.codegen.analysis.project.facts.ofNode.get(receiver);
+  if (isNumberFact(fact)) {
+    return lowerNumberBuild(scope, node, receiver, numberToStringValue);
+  }
+  if (isScalar(fact ?? VOID, "bool")) {
+    const value = lowerExpression(scope, receiver);
+    return value === INVALID ? INVALID : lowerBoolToString(scope, value);
+  }
+  return isText(fact) ? lowerExpression(scope, receiver) : undefined;
+}
+
+const STRING_ARG_ERROR = "`String` only supports strings, numbers, booleans and `undefined`";
+
+function isStaticNonText(analysis: Analysis, node: Node): boolean {
+  const target = unwrap(node);
+  const ref = resolveRef(analysis, target);
+  return (
+    (ref?.kind === "record" && isObjectLiteralExpression(target)) || arraySource(ref) !== undefined
+  );
+}
+
+function toUint16Code(scope: FunctionScope, arg: Node, expr: Expr): string {
+  if (expr === INVALID) {
+    return "0u";
+  }
+  if (!isNumeric(expr.type)) {
+    fail(scope, arg, "`String.fromCharCode` only accepts numbers");
+    return "0u";
+  }
+  if (typeof expr.constant === "number") {
+    const masked = Number.isFinite(expr.constant) ? Math.trunc(expr.constant) & 0xff_ff : 0;
+    return `${masked}u`;
+  }
+  return isScalar(expr.type, "f32")
+    ? `${use(scope.codegen, "panio_to_u16_f32")}(${expr.code})`
+    : `(uint16_t)${group(expr.code)}`;
+}
+
+function lowerCharCodeUnit(
+  scope: FunctionScope,
+  arg: Node,
+  storeTemp: boolean,
+  late?: LateEffects,
+): string | undefined {
+  if (isSpreadElement(arg)) {
+    fail(scope, arg, "spread arguments are not supported in `String.fromCharCode`");
+    return undefined;
+  }
+  const expr = readPart(scope, arg, late);
+  const unit = toUint16Code(scope, arg, expr);
+  if (!storeTemp || expr.constant !== undefined) {
+    return unit;
+  }
+  const tmp = temporary(scope, "code", U16);
+  scope.lines.push(`${tmp} = ${unit};`);
+  return tmp;
+}
+
+function fromCharCodeParts(
+  scope: FunctionScope,
+  node: CallExpression,
+  late?: LateEffects,
+): readonly TextPart[] {
+  const args = [...node.arguments];
+  if (args.length === 0) {
+    return [];
+  }
+  const { setup, value: codes } = capture(scope, () =>
+    args.map((arg) => lowerCharCodeUnit(scope, arg, args.length > 1, late)),
+  );
+  if (codes.includes(undefined)) {
+    return [];
+  }
+  const part: TextValue =
+    codes.length === 1
+      ? {
+          kind: "value",
+          helper: "panio_text_codepoint",
+          args: `(uint32_t)${codes[0] ?? "0u"}`,
+          bytes: 3,
+        }
+      : {
+          kind: "value",
+          helper: "panio_text_char_codes",
+          args: `(const uint16_t[]){${codes.join(", ")}}, ${codes.length}u`,
+          bytes: codes.length * 3,
+        };
+  return [setup.length === 0 ? part : { ...part, setup }];
+}
+
+function constantCodePointValue(scope: FunctionScope, arg: Node, value: number): TextValue {
+  if (!isValidCodePoint(value)) {
+    scope.codegen.analysis.reporter.error(
+      arg,
+      "NUMBER_RANGE",
+      "`String.fromCodePoint` code point must be an integer in 0..0x10FFFF",
+    );
+  }
+  const code = isValidCodePoint(value) ? `UINT32_C(${value})` : "0xFFFDu";
+  return { kind: "value", helper: "panio_text_codepoint", args: code, bytes: 4 };
+}
+
+function codePointTextValue(scope: FunctionScope, arg: Node, expr: Expr): TextValue {
+  if (expr === INVALID) {
+    return { kind: "value", helper: "panio_text_codepoint", args: "0u", bytes: 4 };
+  }
+  if (!isNumeric(expr.type)) {
+    fail(scope, arg, "`String.fromCodePoint` only accepts numbers");
+    return { kind: "value", helper: "panio_text_codepoint", args: "0u", bytes: 4 };
+  }
+  if (typeof expr.constant === "number") {
+    return constantCodePointValue(scope, arg, expr.constant);
+  }
+  if (isScalar(expr.type, "f32")) {
+    return { kind: "value", helper: "panio_text_codepoint_f32", args: expr.code, bytes: 4 };
+  }
+  const helper =
+    isScalar(expr.type, "i33") || isScalar(expr.type, "i64")
+      ? "panio_text_codepoint_i64"
+      : "panio_text_codepoint";
+  const args = helper === "panio_text_codepoint" ? `(uint32_t)${group(expr.code)}` : expr.code;
+  return { kind: "value", helper, args, bytes: 4 };
+}
+
+function codePointPart(scope: FunctionScope, arg: Node, late?: LateEffects): TextPart | undefined {
+  if (isSpreadElement(arg)) {
+    fail(scope, arg, "spread arguments are not supported in `String.fromCodePoint`");
+    return undefined;
+  }
+  const { setup, value } = capture(scope, () =>
+    codePointTextValue(scope, arg, readPart(scope, arg, late)),
+  );
+  return setup.length === 0 ? value : { ...value, setup };
+}
+
+function fromCodePointParts(
+  scope: FunctionScope,
+  node: CallExpression,
+  late?: LateEffects,
+): readonly TextPart[] {
+  return [...node.arguments]
+    .map((arg) => codePointPart(scope, arg, late))
+    .filter((part) => part !== undefined);
+}
+
+function stringFactoryParts(
+  scope: FunctionScope,
+  node: CallExpression,
+  method: "fromCharCode" | "fromCodePoint",
+  late?: LateEffects,
+): readonly TextPart[] {
+  return method === "fromCharCode"
+    ? fromCharCodeParts(scope, node, late)
+    : fromCodePointParts(scope, node, late);
+}
+
+export function lowerStringStaticCall(
+  scope: FunctionScope,
+  call: CallExpression,
+  name: string,
+): Expr | undefined {
+  if (name !== "fromCharCode" && name !== "fromCodePoint") {
+    return undefined;
+  }
+  if (call.arguments.length === 0) {
+    return constantExpr(scope, "");
+  }
+  return buildText(scope, call, stringFactoryParts(scope, call, name));
+}
+
+function withSetup(parts: readonly TextPart[], setup: readonly string[]): readonly TextPart[] {
+  if (setup.length === 0) {
+    return parts;
+  }
+  const [first, ...rest] = parts;
+  return first === undefined
+    ? []
+    : [{ ...first, setup: [...setup, ...(first.setup ?? [])] }, ...rest];
+}
+
+function lowerOptionalTextValue(
+  scope: FunctionScope,
+  node: Node,
+  arg: Node,
+  isPresent: string,
+  value: Expr,
+): Expr {
+  const undef = constantExpr(scope, "undefined");
+  if (isScalar(value.type, "bool")) {
+    const boolCode = lowerBoolToString(scope, value).code;
+    return { code: `(${isPresent} ? ${boolCode} : ${undef.code})`, type: undef.type };
+  }
+  if (isString(value.type) || isScalar(value.type, "symbol")) {
+    const present = coerce(scope, arg, value, undef.type);
+    return { code: `(${isPresent} ? ${present} : ${undef.code})`, type: undef.type };
+  }
+  return fail(scope, node, STRING_ARG_ERROR);
+}
+
+function optionalNumberChoice(
+  scope: FunctionScope,
+  node: Node,
+  isPresent: string,
+  value: Expr,
+  late?: LateEffects,
+): TextChoice {
+  const undef = flashPart("undefined");
+  if (late === undefined) {
+    return {
+      kind: "choice",
+      condition: isPresent,
+      whenTrue: [valuePart(scope, node, value)],
+      whenFalse: undef,
+    };
+  }
+  const has = temporary(scope, "has", BOOL);
+  const val = temporary(scope, "part", valueType(value.type));
+  scope.lines.push(`${has} = ${isPresent};`, `if (${has}) ${val} = ${value.code};`);
+  return {
+    kind: "choice",
+    condition: has,
+    whenTrue: [valuePart(scope, node, { code: val, type: value.type })],
+    whenFalse: undef,
+  };
+}
+
+function optionalTextPart(
+  scope: FunctionScope,
+  node: Node,
+  arg: Node,
+  isPresent: string,
+  value: Expr,
+  late?: LateEffects,
+): readonly TextPart[] {
+  const expr = lowerOptionalTextValue(scope, node, arg, isPresent, value);
+  if (late === undefined || expr === INVALID) {
+    return [valuePart(scope, node, expr)];
+  }
+  const code = storeValue(scope, "part", { node, type: valueType(expr.type), value: expr.code });
+  return [valuePart(scope, node, { ...expr, code })];
+}
+
+function optionalStringParts(
+  scope: FunctionScope,
+  node: Node,
+  arg: Node,
+  { isPresent, value }: OptionalExpr,
+  late?: LateEffects,
+): readonly TextPart[] {
+  if (value === INVALID) {
+    return [valuePart(scope, node, INVALID)];
+  }
+  if (isPresent === "false") {
+    return flashPart("undefined");
+  }
+  if (isPresent === undefined) {
+    return presentStringParts(scope, node, value);
+  }
+  return isNumeric(value.type)
+    ? [optionalNumberChoice(scope, node, isPresent, value, late)]
+    : optionalTextPart(scope, node, arg, isPresent, value, late);
+}
+
+function presentStringParts(scope: FunctionScope, node: Node, value: Expr): readonly TextPart[] {
+  if (value === INVALID) {
+    return [valuePart(scope, node, INVALID)];
+  }
+  if (isString(value.type) || isScalar(value.type, "symbol") || isNumeric(value.type)) {
+    return [valuePart(scope, node, value)];
+  }
+  if (isScalar(value.type, "bool")) {
+    return [valuePart(scope, node, value)];
+  }
+  fail(scope, node, STRING_ARG_ERROR);
+  return [];
+}
+
+function hoistParts(parts: readonly TextPart[]): {
+  readonly setup: readonly string[];
+  readonly clean: readonly TextPart[];
+} {
+  return {
+    setup: parts.flatMap(({ setup }) => setup ?? []),
+    clean: parts.map((part) => (part.setup?.length ? { ...part, setup: [] } : part)),
+  };
+}
+
+function conditionalSetup(
+  cond: string,
+  whenTrue: readonly string[],
+  whenFalse: readonly string[],
+): readonly string[] {
+  if (whenTrue.length === 0 && whenFalse.length === 0) {
+    return [];
+  }
+  const rest = whenFalse.length > 0 ? ["} else {", ...whenFalse, "}"] : ["}"];
+  return [`if (${cond}) {`, ...whenTrue, ...rest];
+}
+
+function conditionalStringParts(
+  scope: FunctionScope,
+  node: Node,
+  target: ConditionalExpression,
+  late?: LateEffects,
+): readonly TextPart[] {
+  const { setup, value: choice } = capture(scope, () => {
+    const rawCond = lowerCondition(scope, target.condition);
+    const whenTrue = stringArgParts(scope, node, target.whenTrue, late);
+    const whenFalse = stringArgParts(scope, node, target.whenFalse, late);
+    if (late === undefined) {
+      const part: TextChoice = { kind: "choice", condition: rawCond, whenTrue, whenFalse };
+      return part;
+    }
+    const cond = temporary(scope, "cond", BOOL);
+    const t = hoistParts(whenTrue);
+    const f = hoistParts(whenFalse);
+    scope.lines.push(`${cond} = ${rawCond};`, ...conditionalSetup(cond, t.setup, f.setup));
+    const part: TextChoice = {
+      kind: "choice",
+      condition: cond,
+      whenTrue: t.clean,
+      whenFalse: f.clean,
+    };
+    return part;
+  });
+  return [setup.length === 0 ? choice : { ...choice, setup }];
+}
+
+function presentArgParts(
+  scope: FunctionScope,
+  node: Node,
+  arg: Node,
+  late?: LateEffects,
+): readonly TextPart[] {
+  if (isBuiltText(scope.codegen.analysis, arg)) {
+    return textParts(scope, arg, late);
+  }
+  if (isStaticNonText(scope.codegen.analysis, arg)) {
+    fail(scope, node, STRING_ARG_ERROR);
+    return [];
+  }
+  const { setup, value } = capture(scope, () =>
+    presentStringParts(scope, node, readPart(scope, arg, late)),
+  );
+  return withSetup(value, setup);
+}
+
+function definedStringArgParts(
+  scope: FunctionScope,
+  node: Node,
+  arg: Node,
+  target: Node,
+  late?: LateEffects,
+): readonly TextPart[] {
+  if (isConditionalExpression(target)) {
+    return conditionalStringParts(scope, node, target, late);
+  }
+  if (!mayBeMissing(scope, arg)) {
+    return presentArgParts(scope, node, arg, late);
+  }
+  const { setup, value } = capture(scope, () =>
+    optionalStringParts(scope, node, arg, optionalValue(scope, arg), late),
+  );
+  return withSetup(value, setup);
+}
+
+function stringArgParts(
+  scope: FunctionScope,
+  node: Node,
+  arg: Node,
+  late?: LateEffects,
+): readonly TextPart[] {
+  const target = unwrap(arg);
+  if (isUndefined(scope, target)) {
+    return flashPart("undefined");
+  }
+  if (isVoidExpression(target)) {
+    const { setup } = capture(scope, () => lowerEffect(scope, target.expression));
+    return withSetup(flashPart("undefined"), setup);
+  }
+  if (isComma(target)) {
+    const { setup } = capture(scope, () => lowerEffect(scope, target.left));
+    return withSetup(stringArgParts(scope, node, target.right, late), setup);
+  }
+  return definedStringArgParts(scope, node, arg, target, late);
+}
+
+function stringConversionParts(
+  scope: FunctionScope,
+  node: CallExpression,
+  late?: LateEffects,
+): readonly TextPart[] {
+  if (node.arguments.length === 0) {
+    return [];
+  }
+  const [arg] = node.arguments;
+  if (node.arguments.length > 1 || arg === undefined) {
+    fail(scope, node, "`String` takes at most one argument");
+    return [];
+  }
+  return stringArgParts(scope, node, arg, late);
+}
+
+function lowerStringPresent(scope: FunctionScope, call: CallExpression, value: Expr): Expr {
+  if (value === INVALID) {
+    return INVALID;
+  }
+  if (isString(value.type) || isScalar(value.type, "symbol")) {
+    return value;
+  }
+  if (isScalar(value.type, "bool")) {
+    return lowerBoolToString(scope, value);
+  }
+  if (isNumeric(value.type)) {
+    return buildText(scope, call, [valuePart(scope, call, value)]);
+  }
+  return fail(scope, call, STRING_ARG_ERROR);
+}
+
+function lowerStringOptional(scope: FunctionScope, call: CallExpression, arg: Node): Expr {
+  const { isPresent, value } = optionalValue(scope, arg);
+  if (value === INVALID) {
+    return INVALID;
+  }
+  if (isPresent === "false") {
+    return constantExpr(scope, "undefined");
+  }
+  if (isPresent === undefined) {
+    return lowerStringPresent(scope, call, value);
+  }
+  if (isNumeric(value.type)) {
+    return buildText(scope, call, [optionalNumberChoice(scope, call, isPresent, value)]);
+  }
+  return lowerOptionalTextValue(scope, call, arg, isPresent, value);
+}
+
+function lowerStringBranch(
+  scope: FunctionScope,
+  call: CallExpression,
+  side: Node,
+): Captured<string | undefined> {
+  const { text } = scope.codegen.analysis.project.facts;
+  return capture(scope, () => {
+    const lowered = lowerStringArg(scope, call, side);
+    return lowered === INVALID ? undefined : coerce(scope, side, lowered, text);
+  });
+}
+
+function lowerStringConditional(
+  scope: FunctionScope,
+  call: CallExpression,
+  target: ConditionalExpression,
+): Expr {
+  const condition = lowerCondition(scope, target.condition);
+  const whenTrue = lowerStringBranch(scope, call, target.whenTrue);
+  const whenFalse = lowerStringBranch(scope, call, target.whenFalse);
+  if (whenTrue.value === undefined || whenFalse.value === undefined) {
+    return INVALID;
+  }
+  const { text } = scope.codegen.analysis.project.facts;
+  const code = chooseCode(
+    scope,
+    text,
+    condition,
+    { setup: whenTrue.setup, value: whenTrue.value },
+    { setup: whenFalse.setup, value: whenFalse.value },
+  );
+  return { code, type: text };
+}
+
+function lowerDefinedStringArg(
+  scope: FunctionScope,
+  call: CallExpression,
+  arg: Node,
+  target: Node,
+): Expr {
+  if (isConditionalExpression(target)) {
+    return lowerStringConditional(scope, call, target);
+  }
+  if (mayBeMissing(scope, arg)) {
+    return lowerStringOptional(scope, call, arg);
+  }
+  if (isStaticNonText(scope.codegen.analysis, arg)) {
+    return fail(scope, call, STRING_ARG_ERROR);
+  }
+  return lowerStringPresent(scope, call, lowerExpression(scope, arg));
+}
+
+function lowerStringArg(scope: FunctionScope, call: CallExpression, arg: Node): Expr {
+  const target = unwrap(arg);
+  if (isUndefined(scope, target)) {
+    return constantExpr(scope, "undefined");
+  }
+  if (isVoidExpression(target)) {
+    lowerEffect(scope, target.expression);
+    return constantExpr(scope, "undefined");
+  }
+  if (isComma(target)) {
+    lowerEffect(scope, target.left);
+    return lowerStringArg(scope, call, target.right);
+  }
+  return lowerDefinedStringArg(scope, call, arg, target);
+}
+
+export function lowerStringConversion(scope: FunctionScope, call: CallExpression): Expr {
+  if (call.arguments.length === 0) {
+    return constantExpr(scope, "");
+  }
+  const [arg] = call.arguments;
+  if (call.arguments.length > 1 || arg === undefined) {
+    return fail(scope, call, "`String` takes at most one argument");
+  }
+  return lowerStringArg(scope, call, arg);
+}
+
+export function lowerFormatCall(scope: FunctionScope, node: CallExpression): Expr | undefined {
+  const target = formatTarget(node);
+  if (target === undefined) {
+    return undefined;
+  }
+  if (target.method === "toString") {
+    return lowerToStringCall(scope, node, target.receiver);
+  }
+  const fact = scope.codegen.analysis.project.facts.ofNode.get(target.receiver);
+  return isNumberFact(fact)
+    ? lowerNumberBuild(scope, node, target.receiver, toFixedValue)
+    : undefined;
 }
 
 /** JavaScript would print `undefined` where the device has no text for it. */
@@ -217,7 +910,7 @@ function missingPart(scope: FunctionScope, node: Node): TextValue {
 function devicePart(scope: FunctionScope, node: Node, late?: LateEffects): TextPart {
   const { setup, value } = capture(
     scope,
-    () => toFixedPart(scope, node, late) ?? valuePart(scope, node, readPart(scope, node, late)),
+    () => formatPart(scope, node, late) ?? valuePart(scope, node, readPart(scope, node, late)),
   );
   return setup.length === 0 ? value : { ...value, setup };
 }
@@ -228,6 +921,9 @@ function separatorCode(scope: FunctionScope, node: Node): string {
     return lowerAs(scope, node, text);
   }
   const { value, isPresent } = optionalValue(scope, node);
+  if (isPresent === "false") {
+    return constantExpr(scope, ",").code;
+  }
   const code = coerce(scope, node, value, text);
   return isPresent === undefined
     ? code
@@ -293,9 +989,29 @@ function joinPart(scope: FunctionScope, node: CallExpression, late?: LateEffects
 }
 
 function constantParts(scope: FunctionScope, node: Node, constant: Constant): readonly TextValue[] {
-  return typeof constant === "string"
-    ? flashPart(constant)
-    : [{ ...valuePart(scope, node, constantExpr(scope, constant)), isConstant: true }];
+  if (typeof constant === "string") {
+    return flashPart(constant);
+  }
+  const expr = constantExpr(scope, constant, node);
+  return [{ ...valuePart(scope, node, expr), isConstant: true }];
+}
+
+function callTextParts(
+  scope: FunctionScope,
+  target: CallExpression,
+  late?: LateEffects,
+): readonly TextPart[] | undefined {
+  const { analysis } = scope.codegen;
+  if (isJoin(analysis, target)) {
+    return [joinPart(scope, target, late)];
+  }
+  const factory = stringFactoryMethod(analysis, target);
+  if (factory !== undefined) {
+    return stringFactoryParts(scope, target, factory, late);
+  }
+  return isGlobalStringCall(analysis, target)
+    ? stringConversionParts(scope, target, late)
+    : undefined;
 }
 
 export function textParts(
@@ -306,7 +1022,7 @@ export function textParts(
   const target = unwrap(node);
   const constant = evaluate(scope.codegen.analysis, target);
   if (constant !== undefined) {
-    return constantParts(scope, target, constant);
+    return constantParts(scope, node, constant);
   }
   if (isTemplateExpression(target)) {
     return templateParts(scope, target, late);
@@ -314,10 +1030,12 @@ export function textParts(
   if (isBinaryExpression(target) && isConcatenation(scope.codegen.analysis, target)) {
     return [target.left, target.right].flatMap((side) => textParts(scope, side, late));
   }
-  if (isCallExpression(target) && isJoin(scope.codegen.analysis, target)) {
-    return [joinPart(scope, target, late)];
-  }
-  return [isUnchecked(scope, node) ? missingPart(scope, target) : devicePart(scope, target, late)];
+  const called = isCallExpression(target) ? callTextParts(scope, target, late) : undefined;
+  return (
+    called ?? [
+      isUnchecked(scope, node) ? missingPart(scope, target) : devicePart(scope, target, late),
+    ]
+  );
 }
 
 /**
@@ -345,12 +1063,32 @@ function listLines(
   ];
 }
 
+function choiceLines(
+  codegen: Codegen,
+  { condition, whenTrue, whenFalse }: TextChoice,
+): readonly string[] {
+  return [
+    `if (${ungroup(condition)}) {`,
+    ...formatText(codegen, whenTrue),
+    "} else {",
+    ...formatText(codegen, whenFalse),
+    "}",
+  ];
+}
+
 /** Adds a part to the text that is being formatted. */
 export function appendPart(codegen: Codegen, part: TextPart): readonly string[] {
   const append = ({ helper, args }: TextValue): readonly string[] => [
     `${use(codegen, helper)}(&text, ${args});`,
   ];
-  const lines = part.kind === "list" ? listLines(part, append) : append(part);
+  let lines: readonly string[];
+  if (part.kind === "list") {
+    lines = listLines(part, append);
+  } else if (part.kind === "choice") {
+    lines = choiceLines(codegen, part);
+  } else {
+    lines = append(part);
+  }
   return [...(part.setup ?? []), ...lines];
 }
 
@@ -542,13 +1280,25 @@ interface LogBuffer {
   readonly canFill: boolean;
 }
 
+function partsBytes(codegen: Codegen, parts: readonly TextPart[], most: number): number {
+  let bytes = 0;
+  for (const part of parts) {
+    if (part.kind === "choice") {
+      bytes += Math.max(
+        partsBytes(codegen, part.whenTrue, most),
+        partsBytes(codegen, part.whenFalse, most),
+      );
+    } else {
+      const size = part.kind === "value" ? part.bytes : undefined;
+      bytes += size === "symbol" ? codegen.symbolBytes : (size ?? most);
+    }
+  }
+  return bytes;
+}
+
 function logBuffer({ codegen }: FunctionScope, parts: readonly TextPart[]): LogBuffer {
   const most = LOG_BYTES[codegen.analysis.project.board.hal];
-  let bytes = 1;
-  for (const part of parts) {
-    const size = part.kind === "value" ? part.bytes : undefined;
-    bytes += size === "symbol" ? codegen.symbolBytes : (size ?? most);
-  }
+  const bytes = 1 + partsBytes(codegen, parts, most);
   return { size: Math.min(bytes, most), canFill: bytes > most };
 }
 

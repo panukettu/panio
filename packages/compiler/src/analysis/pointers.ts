@@ -1,4 +1,5 @@
 import {
+  type BindingElement,
   type ConditionalExpression,
   type Node,
   type ObjectLiteralExpression,
@@ -106,14 +107,22 @@ function heldFlow({ project }: Analysis, to: ArrayFlow["to"]): readonly ArrayFlo
   return from === undefined ? [] : [{ to, from, value: to }];
 }
 
+function bindingPointerFlows(analysis: Analysis, node: BindingElement): readonly ArrayFlow[] {
+  const ref = bindingElementRef(analysis, node);
+  const primary = ref ? flowTo(node, node, ref) : heldFlow(analysis, node);
+  const fallback = node.initializer
+    ? flowTo(node, node.initializer, resolveRef(analysis, node.initializer))
+    : [];
+  return [...primary, ...fallback];
+}
+
 function declaredFlows(analysis: Analysis, node: Node): readonly ArrayFlow[] {
   const isName = isVariableDeclaration(node) || isBindingElement(node);
   if (!isName || declarationRef(analysis, node)?.kind !== "arrayPointer") {
     return [];
   }
   if (isBindingElement(node)) {
-    const ref = bindingElementRef(analysis, node);
-    return ref ? flowTo(node, node, ref) : heldFlow(analysis, node);
+    return bindingPointerFlows(analysis, node);
   }
   const { initializer } = node;
   return initializer

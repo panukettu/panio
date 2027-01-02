@@ -33,6 +33,7 @@ import {
 } from "tsrs/async";
 
 import {
+  TYPED_ARRAYS,
   descendants,
   isArrayNode,
   isFunctionNode,
@@ -45,8 +46,11 @@ import {
   DURATION,
   F32,
   I16,
+  I32,
+  I8,
   SYMBOL,
   U16,
+  U32,
   U8,
   VOID,
   cIdentifier,
@@ -426,9 +430,13 @@ async function convertData(
 
 const KNOWN_OBJECTS: ReadonlyMap<string | undefined, TypeFact> = new Map<string, TypeFact>([
   ["Duration", DURATION],
-  ["Uint8Array", { kind: "sequence", element: U8, isReadonly: false }],
-  ["Uint16Array", { kind: "sequence", element: U16, isReadonly: false }],
-  ["Int16Array", { kind: "sequence", element: I16, isReadonly: false }],
+  ["Int8Array", { kind: "sequence", element: I8, isReadonly: false, isTyped: true }],
+  ["Uint8Array", { kind: "sequence", element: U8, isReadonly: false, isTyped: true }],
+  ["Int16Array", { kind: "sequence", element: I16, isReadonly: false, isTyped: true }],
+  ["Uint16Array", { kind: "sequence", element: U16, isReadonly: false, isTyped: true }],
+  ["Int32Array", { kind: "sequence", element: I32, isReadonly: false, isTyped: true }],
+  ["Uint32Array", { kind: "sequence", element: U32, isReadonly: false, isTyped: true }],
+  ["Float32Array", { kind: "sequence", element: F32, isReadonly: false, isTyped: true }],
 ]);
 
 async function convertObject(conversion: Conversion, type: Type): Promise<TypeFact> {
@@ -521,11 +529,25 @@ function typedBinary(node: BinaryExpression): readonly Node[] {
   if (kind === SyntaxKind.InKeyword) {
     return [node.right];
   }
-  if (kind === SyntaxKind.QuestionQuestionToken) {
+  if (kind === SyntaxKind.QuestionQuestionToken || kind === SyntaxKind.CommaToken) {
     return [node];
   }
   const isSum = kind === SyntaxKind.PlusToken || kind === SyntaxKind.PlusEqualsToken;
   return isSum ? [node.left, node.right] : [];
+}
+
+function typedCall(node: CallExpression): readonly Node[] {
+  const { expression } = node;
+  if (
+    isPropertyAccessExpression(expression) &&
+    (expression.name.text === "toString" || expression.name.text === "toFixed")
+  ) {
+    return [node, expression.expression];
+  }
+  const isConversion =
+    isIdentifier(expression) && (expression.text === "String" || expression.text === "Number");
+  const [first] = node.arguments;
+  return isConversion && first !== undefined ? [node, first] : [node];
 }
 
 /** Values whose type tells whether they were checked for `undefined`, or how they are laid out. */
@@ -535,6 +557,9 @@ function typedValues(node: Node): readonly Node[] {
   }
   if (isBinaryExpression(node)) {
     return typedBinary(node);
+  }
+  if (isCallExpression(node)) {
+    return typedCall(node);
   }
   return TYPED_VALUES.some((isTyped) => isTyped(node)) ? [node] : [];
 }
@@ -561,7 +586,7 @@ async function matchedStrings(
     return [];
   }
   const method = node.expression.name.text;
-  if (method !== "find" && method !== "filter") {
+  if (method !== "find" && method !== "findLast" && method !== "filter") {
     return [];
   }
   const [element] =
@@ -714,15 +739,21 @@ function callReceiver(node: Node): Node | undefined {
     : undefined;
 }
 
+async function isArrayReceiver(checker: Checker, type: Type): Promise<boolean> {
+  if (type.isTupleType() || (await checker.isArrayType(type))) {
+    return true;
+  }
+  const symbol = await type.getSymbol();
+  return TYPED_ARRAYS.has(symbol?.name);
+}
+
 async function arrayReceivers(
   checker: Checker,
   nodes: readonly Node[],
 ): Promise<ReadonlySet<Node>> {
   const receivers = nodes.map(callReceiver).filter((receiver) => receiver !== undefined);
   const types = await checker.getTypeAtLocation(receivers);
-  const isArray = await Promise.all(
-    types.map(async (type) => type.isTupleType() || checker.isArrayType(type)),
-  );
+  const isArray = await Promise.all(types.map(async (type) => isArrayReceiver(checker, type)));
   return new Set(receivers.filter((_, index) => isArray[index]));
 }
 

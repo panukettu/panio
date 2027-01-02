@@ -13,7 +13,7 @@ import {
 } from "tsrs/ast";
 
 import { evaluate } from "../analysis/constants.ts";
-import { descendants, unwrap, writtenTarget } from "../ast.ts";
+import { descendants, isComma, unwrap, writtenTarget } from "../ast.ts";
 import { intOf, intRange, isOptional, optionalPlace } from "../ctypes.ts";
 import { resolveBinding } from "../scope.ts";
 import type { Analysis, FunctionScope, IntName } from "../types.ts";
@@ -94,7 +94,7 @@ function comparisonIn(
 }
 
 /** Splits `i++`, `i -= 2` and `i = i + 1`. */
-export function updateIn(node: Expression): Update | undefined {
+export function updateIn(node: Node): Update | undefined {
   if (isPrefixUnaryExpression(node) || isPostfixUnaryExpression(node)) {
     return { variables: [node.operand], sign: STEPS[node.operator] };
   }
@@ -115,14 +115,43 @@ export function updateIn(node: Expression): Update | undefined {
     : undefined;
 }
 
+function commaParts(node: Node): readonly Node[] {
+  const target = unwrap(node);
+  return isComma(target) ? [...commaParts(target.left), ...commaParts(target.right)] : [target];
+}
+
+function writesCounter(analysis: Analysis, node: Node, counter: VariableDeclaration): boolean {
+  return [node, ...descendants(node)].some((child) => {
+    const target = writtenTarget(child);
+    return target !== undefined && variableAt(analysis, target) === counter;
+  });
+}
+
+function partStep(
+  analysis: Analysis,
+  node: Node,
+  counter: VariableDeclaration,
+): number | undefined {
+  const update = updateIn(node);
+  if (update?.variables.every((target) => variableAt(analysis, target) === counter) === true) {
+    const { sign, amount } = update;
+    const delta = amount === undefined ? 1 : integerAt(analysis, amount);
+    return sign === undefined || delta === undefined ? undefined : sign * delta;
+  }
+  return writesCounter(analysis, node, counter) ? undefined : 0;
+}
+
 /** The constant that `node` adds to the counter, or 0. */
 function stepOf(analysis: Analysis, node: Expression, counter: VariableDeclaration): number {
-  const update = updateIn(node);
-  if (update?.variables.every((target) => variableAt(analysis, target) === counter) !== true) {
-    return 0;
+  let total = 0;
+  for (const part of commaParts(node)) {
+    const delta = partStep(analysis, part, counter);
+    if (delta === undefined) {
+      return 0;
+    }
+    total += delta;
   }
-  const { sign, amount } = update;
-  return (sign ?? 0) * (amount === undefined ? 1 : (integerAt(analysis, amount) ?? 0));
+  return total;
 }
 
 /** The constant that a counter starts with in the header of its loop. */
@@ -178,21 +207,29 @@ function checkExit(scope: FunctionScope, loop: ForStatement, comparison: Compari
   }
 }
 
+function finalCondition(node: Node | undefined): Node | undefined {
+  let current = node && unwrap(node);
+  while (current !== undefined && isComma(current)) {
+    current = unwrap(current.right);
+  }
+  return current;
+}
+
 function comparisonOf(
   analysis: Analysis,
   { condition: node }: ForStatement,
 ): Comparison | undefined {
-  const condition = node && unwrap(node);
+  const condition = finalCondition(node);
   return condition && isBinaryExpression(condition) ? comparisonIn(analysis, condition) : undefined;
 }
 
 /** Whether the body of a loop changes its counter, or another variable of the header does. */
 function isWrittenBy(
   analysis: Analysis,
-  { initializer, statement }: ForStatement,
+  { initializer, condition, statement }: ForStatement,
   counter: VariableDeclaration,
 ): boolean {
-  const parts = initializer === undefined ? [statement] : [initializer, statement];
+  const parts = [initializer, condition, statement].filter((part) => part !== undefined);
   return parts
     .flatMap((part) => [part, ...descendants(part)])
     .some((node) => {

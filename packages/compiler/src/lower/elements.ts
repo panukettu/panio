@@ -10,15 +10,22 @@ import {
   isConditionalExpression,
   isExpression,
   isIdentifier,
-  isPropertyAccessExpression,
 } from "tsrs/ast";
 
 import { arraySource, isFusedFilter } from "../analysis/arrays.ts";
 import { MAX_ELEMENTS, evaluate } from "../analysis/constants.ts";
 import { isHeldRead } from "../analysis/held.ts";
-import { isImmutable, namesReadonly, resolveRef } from "../analysis/refs.ts";
+import { accessKey, isImmutable, namesReadonly, resolveRef } from "../analysis/refs.ts";
 import { canBeSame } from "../analysis/resizes.ts";
-import { descendants, isArrayNode, isFunctionNode, outermost, unwrap } from "../ast.ts";
+import {
+  descendants,
+  isArrayNode,
+  isFunctionNode,
+  isMemberNode,
+  outermost,
+  unwrap,
+  writtenTarget,
+} from "../ast.ts";
 import {
   I64,
   U16,
@@ -53,7 +60,7 @@ import { checkOperandOrder } from "./order.ts";
 import { chosenArray, currentArray, describePointer, findSlot, heldView } from "./pointers.ts";
 import { calledArray } from "./results.ts";
 import { countMatches } from "./transforms.ts";
-import { INVALID, cast, constantExpr, fail, group, temporary, use } from "./values.ts";
+import { INVALID, capture, cast, constantExpr, fail, group, temporary, use } from "./values.ts";
 
 /** A checked position in an array. */
 interface Slot {
@@ -176,6 +183,27 @@ export function lowerLength(scope: FunctionScope, node: Node): Expr {
     : constantExpr(scope, view.length);
 }
 
+/** Byte length of a typed array from its element count, widened to `u32` when element size > 1. */
+export function byteLengthFrom(scope: FunctionScope, length: Expr, bytes: number): Expr {
+  if (length === INVALID) {
+    return INVALID;
+  }
+  if (typeof length.constant === "number") {
+    return constantExpr(scope, length.constant * bytes);
+  }
+  return bytes === 1
+    ? length
+    : { code: `((uint32_t)${group(length.code)} * ${bytes}u)`, type: U32 };
+}
+
+export function lowerByteLength(scope: FunctionScope, node: Node, bytes: number): Expr {
+  return byteLengthFrom(scope, lowerLength(scope, node), bytes);
+}
+
+export function lowerBytesPerElement(scope: FunctionScope, node: Node, bytes: number): Expr {
+  return arrayView(scope, node) === undefined ? INVALID : constantExpr(scope, bytes);
+}
+
 /** The variable with the slot of the first element, if that is not always the first slot. */
 export function headOf(view: ArrayView): string | undefined {
   return view.storage === "param" ? undefined : view.head;
@@ -253,6 +281,16 @@ function unsignedType(type: CType): ScalarType {
 
 const EXACT = new Set([SyntaxKind.PlusToken, SyntaxKind.MinusToken, SyntaxKind.AsteriskToken]);
 
+function storeIndexLeft(scope: FunctionScope, left: Expr, setup: readonly string[]): Expr {
+  const isKept = left !== INVALID && left.constant === undefined && left.type.kind !== "void";
+  const kept = isKept ? temporary(scope, "left", left.type) : undefined;
+  if (kept !== undefined) {
+    scope.lines.push(`${kept} = ${left.code};`);
+  }
+  scope.lines.push(...setup);
+  return kept === undefined ? left : { code: kept, type: left.type };
+}
+
 /** Calculates with a `u32` in 64 bits: a sum that wrapped could name an existing element. */
 function lowerIndex(scope: FunctionScope, node: Node): Expr {
   const target = unwrap(node);
@@ -262,9 +300,13 @@ function lowerIndex(scope: FunctionScope, node: Node): Expr {
   }
   checkOperandOrder(scope, target, [target.left, target.right]);
   const left = lowerIndex(scope, target.left);
-  const right = lowerIndex(scope, target.right);
-  const isUnsigned = commonNumber([left, right]).name === "u32";
-  const operands = { left: isUnsigned ? { code: cast(left, I64), type: I64 } : left, right };
+  const right = capture(scope, () => lowerIndex(scope, target.right));
+  const kept = right.setup.length === 0 ? left : storeIndexLeft(scope, left, right.setup);
+  const isUnsigned = commonNumber([kept, right.value]).name === "u32";
+  const operands = {
+    left: isUnsigned ? { code: cast(kept, I64), type: I64 } : kept,
+    right: right.value,
+  };
   return combineNumbers(scope, target, target.operatorToken.kind, operands);
 }
 
@@ -288,12 +330,17 @@ function narrowIndex(scope: FunctionScope, index: Expr): Expr {
     : index;
 }
 
-/** Whether a callback in the value that will be stored at `index` can change the index. */
+/** Whether a callback or assignment in the stored value can change the index. */
 function canStillChange(index: Node): boolean {
   const target = outermost(index.parent);
   const { parent } = target;
   const isTarget = isBinaryExpression(parent) && parent.left === target;
-  return isTarget && descendants(parent.right).some(isFunctionNode);
+  return (
+    isTarget &&
+    [parent.right, ...descendants(parent.right)].some(
+      (node) => isFunctionNode(node) || writtenTarget(node) !== undefined,
+    )
+  );
 }
 
 /**
@@ -384,7 +431,7 @@ export function isWritable(
 /** Whether `node` is written as the length of the array that `array` can name in some call. */
 function isLengthOf({ codegen: { analysis } }: FunctionScope, node: Node, array: Node): boolean {
   const target = unwrap(node);
-  const isLength = isPropertyAccessExpression(target) && target.name.text === "length";
+  const isLength = isMemberNode(target) && accessKey(analysis, target) === "length";
   const measured = isLength ? arraySource(resolveRef(analysis, target.expression)) : undefined;
   const written = arraySource(resolveRef(analysis, array));
   return measured !== undefined && written !== undefined && canBeSame(analysis, measured, written);

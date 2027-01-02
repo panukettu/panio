@@ -189,9 +189,12 @@ function staticVariant(
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-function staticEntries(record: ObjectLiteralExpression): ReadonlyMap<string, Node> {
+function staticEntries(
+  analysis: Analysis,
+  record: ObjectLiteralExpression,
+): ReadonlyMap<string, Node> {
   const entries = record.properties.map(entryOf).filter((entry) => entry !== undefined);
-  return new Map(entries.map(({ name, value }) => [propertyKey(name) ?? "", value]));
+  return new Map(entries.map(({ name, value }) => [propertyKey(name, analysis) ?? "", value]));
 }
 
 function checkStaticExtra(
@@ -236,7 +239,7 @@ function staticRecordLiteral(
   record: ObjectLiteralExpression,
   type: StructType,
 ): string {
-  const values = staticEntries(record);
+  const values = staticEntries(scope.codegen.analysis, record);
   const variant = type.union && staticVariant(scope, type.union, values);
   if (type.union !== undefined && variant === undefined) {
     return missingStaticVariant(scope, record, type.union);

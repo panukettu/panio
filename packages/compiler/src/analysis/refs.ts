@@ -1,29 +1,37 @@
 import type { BusKind } from "@0xp/panio/hal";
 import {
+  type BinaryExpression,
   type BindingElement,
   type CallExpression,
+  type ComputedPropertyName,
   type ConditionalExpression,
+  type ElementAccessExpression,
   type Expression,
   type Identifier,
   type NewExpression,
   type Node,
   type ObjectLiteralExpression,
   type ParameterDeclaration,
-  type PropertyAccessExpression,
   type PropertyAssignment,
   type PropertyName,
   type ShorthandPropertyAssignment,
   SyntaxKind,
   type VariableDeclaration,
+  type VoidExpression,
   isArrowFunction,
   isAwaitExpression,
   isBinaryExpression,
   isBindingElement,
   isCallExpression,
+  isComputedPropertyName,
   isConditionalExpression,
+  isElementAccessExpression,
+  isEnumDeclaration,
   isExpression,
   isIdentifier,
   isNewExpression,
+  isNoSubstitutionTemplateLiteral,
+  isNumericLiteral,
   isObjectLiteralExpression,
   isParameterDeclaration,
   isPropertyAccessExpression,
@@ -31,23 +39,28 @@ import {
   isReturnStatement,
   isShorthandPropertyAssignment,
   isSourceFile,
+  isSpreadAssignment,
   isStringLiteral,
   isVariableDeclaration,
+  isVoidExpression,
 } from "tsrs/ast";
 
 import { getPinByName } from "#boards";
 
 import {
+  type MemberNode,
   type NodeHandlers,
   enclosingFunction,
   filledArray,
   handle,
   isArrayNode,
   isBranch,
+  isComma,
   isConst,
   isCreatedArray,
   isFunctionNode,
   isListed,
+  isMemberNode,
   outermost,
   unwrap,
 } from "../ast.ts";
@@ -61,6 +74,7 @@ import type {
   ArrayRef,
   ArraySource,
   BuiltinRef,
+  Constant,
   FunctionNode,
   InstanceRef,
   MemberRef,
@@ -75,7 +89,7 @@ import type {
 } from "../types.ts";
 import { arraySource } from "./arrays.ts";
 import { type ArrayCall, COPYING_METHODS, IN_PLACE_METHODS, arrayCallAt } from "./callbacks.ts";
-import { isPure } from "./constants.ts";
+import { evaluate, isPure } from "./constants.ts";
 import { heldArrays, isArrayValue, isGroupEntry } from "./held.ts";
 import { readsBytes } from "./radios.ts";
 import { returnedArray, returnsArrays } from "./results.ts";
@@ -90,14 +104,19 @@ function isBusKind(name: string | undefined): name is BusKind {
 }
 
 /** The value of `key` in an object literal; for `{ key }` shorthand, the name itself. */
-export function recordProperty(node: ObjectLiteralExpression, key: string): Node | undefined {
+export function recordProperty(
+  node: ObjectLiteralExpression,
+  key: string,
+  analysis: Analysis,
+): Node | undefined {
+  let found: Node | undefined;
   for (const property of node.properties) {
-    const isNamed = isPropertyAssignment(property) || isShorthandPropertyAssignment(property);
-    if (isNamed && propertyKey(property.name) === key) {
-      return isPropertyAssignment(property) ? property.initializer : property.name;
+    const entry = entryOf(property);
+    if (entry !== undefined && propertyKey(entry.name, analysis) === key) {
+      found = entry.value;
     }
   }
-  return undefined;
+  return found;
 }
 
 /** `name: value` or `name` in an object literal. */
@@ -117,8 +136,84 @@ export function entryOf(property: Node): Entry | undefined {
     : undefined;
 }
 
-export function propertyKey(name: Node): string | undefined {
-  return isIdentifier(name) || isStringLiteral(name) ? name.text : undefined;
+/** Property key stringification for compile-time constant string or integer keys. */
+export function constantKey(value: Constant | undefined): string | undefined {
+  if (typeof value === "string") {
+    return value;
+  }
+  return typeof value === "number" && Number.isSafeInteger(value) ? String(value) : undefined;
+}
+
+function computedKey(analysis: Analysis, node: ComputedPropertyName): string | undefined {
+  const { resolving } = analysis;
+  if (resolving.has(node)) {
+    return undefined;
+  }
+  resolving.add(node);
+  const key = constantKey(evaluate(analysis, node.expression));
+  resolving.delete(node);
+  return key;
+}
+
+export function staticPropertyKey(name: Node): string | undefined {
+  if (isIdentifier(name) || isStringLiteral(name) || isNoSubstitutionTemplateLiteral(name)) {
+    return name.text;
+  }
+  return isNumericLiteral(name) ? constantKey(Number(name.text.replaceAll("_", ""))) : undefined;
+}
+
+export function propertyKey(name: Node, analysis: Analysis): string | undefined {
+  return (
+    staticPropertyKey(name) ??
+    (isComputedPropertyName(name) ? computedKey(analysis, name) : undefined)
+  );
+}
+
+export function elementKey(
+  { dotDotDotToken, propertyName, name }: BindingElement,
+  analysis: Analysis,
+): string | undefined {
+  const key = propertyName ?? name;
+  return dotDotDotToken === undefined && key !== undefined ? propertyKey(key, analysis) : undefined;
+}
+
+/** Whether `node` is an array or optional array expression, whose numeric `[i]` indexes elements. */
+export function isArrayOwner(analysis: Analysis, node: Node): boolean {
+  const target = unwrap(node);
+  const fact = analysis.project.facts.ofNode.get(target);
+  if (fact?.kind === "sequence" || fact?.kind === "maybeArray") {
+    return true;
+  }
+  return arraySource(resolveRef(analysis, target)) !== undefined;
+}
+
+/** The compile-time member key of `a.b` or `a[CONST_KEY]`, or `undefined` for array/dynamic indices. */
+export function accessKey(analysis: Analysis, node: Node): string | undefined {
+  if (isPropertyAccessExpression(node)) {
+    return node.name.text;
+  }
+  if (!isElementAccessExpression(node)) {
+    return undefined;
+  }
+  const value = evaluate(analysis, node.argumentExpression);
+  if (typeof value === "number" && isArrayOwner(analysis, node.expression)) {
+    return undefined;
+  }
+  return constantKey(value);
+}
+
+/** Whether `node` is an element access that indexes an array (or uses a non-constant key). */
+export function isArrayIndex(analysis: Analysis, node: Node): node is ElementAccessExpression {
+  return isElementAccessExpression(node) && accessKey(analysis, node) === undefined;
+}
+
+/** Unwraps `.k` and `[CONST_KEY]` chains down to their root expression. */
+export function memberRoot(analysis: Analysis, node: Node): Node {
+  let current = node;
+  while (isMemberNode(current) && accessKey(analysis, current) !== undefined) {
+    current = unwrap(current.expression);
+  }
+  return current;
 }
 
 function externalRef({ module, name }: PanioExport): Ref {
@@ -168,7 +263,7 @@ export function configValue(
 ): Node | undefined {
   const argument = program.arguments?.[1];
   const config = argument && resolveRef(analysis, argument);
-  return config?.kind === "record" ? recordProperty(config.node, key) : undefined;
+  return config?.kind === "record" ? recordProperty(config.node, key, analysis) : undefined;
 }
 
 /** The object literal passed as `new Program(board, { [key]: ... })`. */
@@ -192,7 +287,7 @@ function namedValue(
   record: ObjectLiteralExpression | undefined,
   name: string,
 ): Ref | undefined {
-  const value = record && recordProperty(record, name);
+  const value = record && recordProperty(record, name, analysis);
   return value && resolveRef(analysis, value);
 }
 
@@ -231,7 +326,7 @@ function stateMember(
   group?: string,
 ): Ref {
   const name = statePath(group, key);
-  const value = fields && recordProperty(fields, key);
+  const value = fields && recordProperty(fields, key, analysis);
   const created = value && unwrap(value);
   if (created !== undefined && isObjectLiteralExpression(created)) {
     return { kind: "stateGroup", name, node: created };
@@ -291,11 +386,26 @@ export function bindingSource(analysis: Analysis, node: BindingElement): Ref | u
   return groupsState(ref) ? ref : declarationRef(analysis, declaration);
 }
 
+function isMissingMember(owner: Ref, member: Ref | undefined): boolean {
+  const isUndefined = member?.kind === "global" && member.name === "undefined";
+  const isAbsent = member === undefined || isUndefined;
+  return isAbsent && owner.kind === "record" && !owner.node.properties.some(isSpreadAssignment);
+}
+
 export function bindingElementRef(analysis: Analysis, node: BindingElement): Ref | undefined {
+  if (node.dotDotDotToken !== undefined) {
+    return undefined;
+  }
   const owner = bindingSource(analysis, node);
   const key = node.propertyName ?? node.name;
-  const name = key && propertyKey(key);
-  return owner && name !== undefined ? memberOf(analysis, owner, name) : undefined;
+  const name = key && propertyKey(key, analysis);
+  if (owner === undefined || name === undefined) {
+    return undefined;
+  }
+  const member = memberOf(analysis, owner, name);
+  return node.initializer !== undefined && isMissingMember(owner, member)
+    ? resolveRef(analysis, node.initializer)
+    : member;
 }
 
 export function isUndefinedName(analysis: Analysis, node: Node): boolean {
@@ -321,7 +431,7 @@ function isValueProperty({ owner, name }: MemberRef): boolean {
 
 /** A variable holds a copy of a value, but can give a device or event another name. */
 function aliased(ref: Ref | undefined, declaration: Node): Ref | undefined {
-  if (ref === undefined || ref.kind === "stateField") {
+  if (ref === undefined || ref.kind === "stateField" || ref.kind === "enum") {
     return undefined;
   }
   const isCopy =
@@ -351,13 +461,17 @@ function namedRef(
 
 /** Whether `node` can read an array out of a value; without a heap, only what arrives holds one. */
 function canReadHeld({ project, heap, readsLists }: Analysis, node: Node): boolean {
-  const isField = isPropertyAccessExpression(node) || isBindingElement(node);
+  const isField = isMemberNode(node) || isBindingElement(node);
   return heap !== undefined || (isField && (readsLists || project.facts.receives.size > 0));
 }
 
 /** A name for an array that comes out of another value, such as the variable of a `for` loop. */
 function heldName(analysis: Analysis, node: BindingElement | VariableDeclaration): Ref | undefined {
-  const isArray = analysis.project.facts.ofNode.get(node.name ?? node)?.kind === "sequence";
+  const { name } = node;
+  const isArray =
+    name !== undefined &&
+    isIdentifier(name) &&
+    analysis.project.facts.ofNode.get(name)?.kind === "sequence";
   return isArray && canReadHeld(analysis, node) ? pointerTo(node) : undefined;
 }
 
@@ -403,6 +517,9 @@ export function declarationRef(analysis: Analysis, node: Node): Ref | undefined 
   if (isBindingElement(node)) {
     const ref = aliased(bindingElementRef(analysis, node), node);
     return ref ? namedRef(analysis, ref, node) : heldName(analysis, node);
+  }
+  if (isEnumDeclaration(node)) {
+    return { kind: "enum", node };
   }
   return isFunctionNode(node) ? { kind: "function", node } : undefined;
 }
@@ -496,25 +613,39 @@ function choiceRef(analysis: Analysis, node: ConditionalExpression): Ref | undef
   return isArray ? pointerTo(node) : undefined;
 }
 
-function propertyRef(
-  analysis: Analysis,
-  { expression, name }: PropertyAccessExpression,
-): Ref | undefined {
-  const isNew = isObjectLiteralExpression(unwrap(expression));
-  const isLost = isNew && !isPure(analysis, expression);
-  const owner = isLost ? undefined : resolveRef(analysis, expression);
-  return owner && memberOf(analysis, owner, name.text);
+function memberRef(analysis: Analysis, node: MemberNode): Ref | undefined {
+  const key = accessKey(analysis, node);
+  if (key === undefined) {
+    return undefined;
+  }
+  const isNew = isObjectLiteralExpression(unwrap(node.expression));
+  const isLost = isNew && !isPure(analysis, node.expression);
+  const owner = isLost ? undefined : resolveRef(analysis, node.expression);
+  return owner && memberOf(analysis, owner, key);
+}
+
+function voidRef(analysis: Analysis, node: VoidExpression): Ref | undefined {
+  return isPure(analysis, node.expression) ? { kind: "global", name: "undefined" } : undefined;
+}
+
+function binaryRef(analysis: Analysis, node: BinaryExpression): Ref | undefined {
+  return isComma(node) && isPure(analysis, node.left) && isUndefinedName(analysis, node.right)
+    ? { kind: "global", name: "undefined" }
+    : undefined;
 }
 
 const REFS: NodeHandlers<Analysis, Ref | undefined> = {
   [SyntaxKind.AwaitExpression]: handle(isAwaitExpression, (analysis, { expression }) =>
     resolveRef(analysis, expression),
   ),
+  [SyntaxKind.BinaryExpression]: handle(isBinaryExpression, binaryRef),
   [SyntaxKind.CallExpression]: handle(isCallExpression, callRef),
   [SyntaxKind.ConditionalExpression]: handle(isConditionalExpression, choiceRef),
+  [SyntaxKind.ElementAccessExpression]: handle(isElementAccessExpression, memberRef),
   [SyntaxKind.Identifier]: handle(isIdentifier, identifierRef),
   [SyntaxKind.NewExpression]: handle(isNewExpression, instanceRef),
-  [SyntaxKind.PropertyAccessExpression]: handle(isPropertyAccessExpression, propertyRef),
+  [SyntaxKind.PropertyAccessExpression]: handle(isPropertyAccessExpression, memberRef),
+  [SyntaxKind.VoidExpression]: handle(isVoidExpression, voidRef),
 };
 
 /** What an expression stands for, without running it. */
@@ -586,7 +717,8 @@ export function replacedArray(analysis: Analysis, node: Node): ArrayNode | undef
   const target = assignedTarget(node);
   const isField =
     target !== undefined &&
-    isPropertyAccessExpression(target) &&
+    isMemberNode(target) &&
+    accessKey(analysis, target) !== undefined &&
     groupsState(resolveRef(analysis, target.expression));
   const ref = isField ? resolveRef(analysis, target) : undefined;
   return ref?.kind === "array" ? ref.node : undefined;
@@ -711,11 +843,17 @@ export function sequenceOf(analysis: Analysis, node: ArrayNode): SequenceFact | 
   return sequence?.kind === "sequence" ? sequence : undefined;
 }
 
+function isHeldArray(analysis: Analysis, node: ArrayNode): boolean {
+  const root = heldArrays(analysis.project);
+  return root !== undefined && analysis.bindings.get(root)?.has(node) === true;
+}
+
 /** A call or an assignment to an unannotated pointer can inherit a size that is too small. */
 export function hasGuessedElements(analysis: Analysis, node: ArrayNode): boolean {
-  const root = heldArrays(analysis.project);
-  const isHeld = root !== undefined && analysis.bindings.get(root)?.has(node) === true;
-  if (isHeld || !isListed(node)) {
+  if (sequenceOf(analysis, node)?.isTyped === true) {
+    return false;
+  }
+  if (isHeldArray(analysis, node) || !isListed(node)) {
     return targetOf(analysis, node)?.isAnnotated !== true;
   }
   const pointer = analysis.heap && assignedPointer(analysis, carrierOf(analysis, node).parent);
@@ -739,7 +877,7 @@ export function isImmutable(analysis: Analysis, node: ArrayNode): boolean {
 
 /** The path of a state field, such as `log.xs`, or of an entry in another object. */
 function entryPath(analysis: Analysis, { name, parent }: PropertyAssignment): string {
-  const key = propertyKey(name) ?? name.getText();
+  const key = propertyKey(name, analysis) ?? name.getText();
   const group = outermost(parent).parent;
   const isState = isObjectLiteralExpression(parent) && analysis.initialStates.has(parent);
   const isNested = !isState && isPropertyAssignment(group);
